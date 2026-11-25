@@ -68,6 +68,37 @@ pub fn build(b: *std.Build) void {
         self.assertIn("executed 1 tests", r.stdout)
         self.assertIn("1 passed; 0 skipped; 0 failed", r.stdout)
 
+    def test_scope_filters_intersect_runtime_selection(self):
+        result = self.run_case("--test-scope-filter=alpha", "--test-scope-filter=beta", "--test-filter=alpha")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("3 discovered; 1 matched; 2 excluded", result.stdout)
+        self.assertIn("executed 1 tests", result.stdout)
+        missing = self.run_case("--test-scope-filter=alpha", "--test-filter=NO_SUCH_TEST_42")
+        self.assertEqual(missing.returncode, 2, missing.stdout)
+        self.assertIn("no tests matched", missing.stdout)
+        # A runtime request outside the scope must not execute gamma's failure.
+        outside = self.run_case("--test-scope-filter=alpha", "--test-filter=gamma")
+        self.assertEqual(outside.returncode, 2, outside.stdout)
+        self.assertNotIn("DeliberateControl", outside.stdout)
+
+    def test_scope_alone_and_empty_scope_filter(self):
+        result = self.run_case("--test-scope-filter=alpha")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("executed 1 tests", result.stdout)
+        empty = self.run_case("--test-scope-filter=")
+        self.assertEqual(empty.returncode, 2, empty.stdout)
+        self.assertIn("expected nonempty --test-scope-filter", empty.stdout)
+
+    def test_scope_intersects_exact_names(self):
+        manifest = self.root / "scope-exact.names"
+        manifest.write_text("fixture.test.alpha pass\n")
+        inside = self.run_case("--test-scope-filter=alpha", f"--test-name-file={manifest}")
+        self.assertEqual(inside.returncode, 0, inside.stdout)
+        self.assertIn("executed 1 tests", inside.stdout)
+        outside = self.run_case("--test-scope-filter=beta", f"--test-name-file={manifest}")
+        self.assertEqual(outside.returncode, 2, outside.stdout)
+        self.assertIn("no tests matched", outside.stdout)
+
     def test_multiple_filters_union_deduplicates(self):
         r = self.run_case("--test-filter=alpha", "--test-filter=alpha", "--test-filter=beta")
         self.assertEqual(r.returncode, 0, r.stdout)

@@ -8596,10 +8596,12 @@ pub const LinuxServer = struct {
         defer out.deinit(self.allocator);
         if (self.isMaintenanceReactor()) self.latency_stats.mergeShards();
         try self.stats.writePrometheus(self.allocator, &out);
-        var diagnostic_metrics: [8192]u8 = undefined;
+        var diagnostic_metrics: [diagnostics_mod.max_metrics_len]u8 = undefined;
         try out.appendSlice(self.allocator, try self.diagnostics.renderMetricsWithCounters(&diagnostic_metrics, self.sessions.tokenPublicationStatsSnapshot(), self.media_plane.fir_pli_ssrc_budget.dropped));
         try writePromGauge(self.allocator, &out, "onyx_modules_degraded", "Modules unavailable after lifecycle failure", self.module_runtime.degradedCount());
         try writePromGauge(self.allocator, &out, "onyx_modules_config_generation", "Process-local committed module configuration generation", self.module_runtime.generation());
+        try writePromGauge(self.allocator, &out, "onyx_cloak_anon_rotation_interval_seconds", "Effective anonymous-only cloak rotation interval in shared UTC epochs; 0 disables scheduled rotation", self.config.cloak_anon_epoch_secs);
+        try writePromGauge(self.allocator, &out, "onyx_cloak_account_enabled", "Effective account cloak policy; 1 enables stable authenticated account cloaks", @intFromBool(self.config.cloak_account));
         try out.appendSlice(self.allocator, "# HELP onyx_module_hook_unavailable_total Typed module hook subscribers skipped or denied because they were unavailable\n" ++
             "# TYPE onyx_module_hook_unavailable_total counter\n");
         try out.print(self.allocator, "onyx_module_hook_unavailable_total {d}\n", .{self.module_runtime.bus.totalUnavailable()});
@@ -58091,6 +58093,84 @@ pub const LinuxServer = struct {
         conn.session.loginAs(lower);
     }
 
+    /// Publish one accepted post-registration account identity only after its
+    /// visible host has reached the selected account/persona policy. Publishing
+    /// first would bind the new account to the old anonymous host on peers and
+    /// in ACCOUNT notifications until a later profile refresh.
+    fn publishAuthenticatedIdentity(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) void {
+        if (!self.retainExplicitAccountHost(conn)) {
+            switch (conn.host_presentation.source) {
+                .operator, .persona_granted, .persona_verified, .persona_claimed, .persona_auto => self.replaceRejectedAccountHost(id, conn),
+                else => self.maybeApplyAccountCloak(id, conn),
+            }
+        }
+        self.reannounceVisibleHost(conn);
+        self.publishWhoisProfile(conn, true);
+        if (conn.session.account()) |account| self.emitAccountChange(id, conn, account);
+    }
+
+    /// A selected host carries positive provenance, not merely a string that
+    /// happens to look like a persona. Account replacement cannot inherit the
+    /// previous account's grant. An operator-assigned host remains bound to its
+    /// authenticated account and never confers operator privileges itself.
+    fn retainExplicitAccountHost(self: *LinuxServer, conn: *ConnState) bool {
+        const account = conn.session.account() orelse return false;
+        const intent = conn.host_presentation;
+        const digest = hostPresentationDigest(conn.session.host());
+        if (!intent.bound or !std.mem.eql(u8, &intent.digest, &digest)) return false;
+        switch (intent.source) {
+            .operator => {
+                return std.ascii.eqlIgnoreCase(intent.account(), account);
+            },
+            .persona_granted, .persona_verified, .persona_claimed => {
+                if (!std.ascii.eqlIgnoreCase(intent.account(), account)) return false;
+                return self.personaHostSource(account, conn.session.host()) == intent.source;
+            },
+            else => return false,
+        }
+    }
+
+    /// Revoking an explicit host must choose an actual replacement even when
+    /// friendly account cloaks are disabled. Recompute from the accepted peer
+    /// address under the current keyed policy; without that policy/address use
+    /// a neutral hidden host rather than disclosing an address hidden by the
+    /// previous persona. Stage without publishing, then use ordinary CHGHOST
+    /// delivery custody while the old prefix is still available.
+    fn replaceRejectedAccountHost(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) void {
+        var old_buf: [cloak.max_cloak_len]u8 = undefined;
+        const old = conn.session.host();
+        if (old.len > old_buf.len) {
+            var hidden_buf: [cloak.max_cloak_len]u8 = undefined;
+            setPresentedHost(conn, self.hiddenCloakHost(&hidden_buf), .generated_address);
+            self.poisonOwnedDelivery(conn);
+            return;
+        }
+        @memcpy(old_buf[0..old.len], old);
+        const old_intent = conn.host_presentation;
+        var hidden_buf: [cloak.max_cloak_len]u8 = undefined;
+        setPresentedHost(conn, self.hiddenCloakHost(&hidden_buf), .generated_address);
+        if (self.config.cloak_key != null) self.applyVisibleHost(conn);
+        const next_source = conn.host_presentation.source;
+        var next_buf: [cloak.max_cloak_len]u8 = undefined;
+        const next_len = conn.session.host().len;
+        @memcpy(next_buf[0..next_len], conn.session.host());
+        conn.session.setVisibleHost(old_buf[0..old.len]);
+        conn.host_presentation = old_intent;
+        const next = next_buf[0..next_len];
+        if (std.mem.eql(u8, conn.session.host(), next)) {
+            recordHostPresentation(conn, next_source);
+            return;
+        }
+        self.applyVhostLineWithSource(id, conn, next, next_source) catch {};
+        // Output/fanout may fail after committing the host. If an earlier
+        // validation/build failure prevented the commit, fail closed with the
+        // computed public host and abort this attachment's delivery custody.
+        if (!std.mem.eql(u8, conn.session.host(), next) or conn.host_presentation.source != next_source) {
+            setPresentedHost(conn, next, next_source);
+            self.poisonOwnedDelivery(conn);
+        }
+    }
+
     /// Successful account replacement is an authority boundary for live media.
     /// Retire the old account's physical publisher while its nick, membership,
     /// and account route are still intact. Failed authentication never reaches
@@ -58148,10 +58228,7 @@ pub const LinuxServer = struct {
         }
         loginSession(conn, account);
         conn.session.auth_factor = factor;
-        self.reannounceVisibleHost(conn);
-        self.publishWhoisProfile(conn, true);
-        if (conn.session.account()) |acct| self.emitAccountChange(id, conn, acct);
-        self.maybeApplyAccountCloak(id, conn);
+        self.publishAuthenticatedIdentity(id, conn);
         self.restoreAccountMetadata(conn, account);
         self.restoreAccountSilence(conn, account);
         try self.elevateOperFromAccount(conn);
@@ -58207,9 +58284,7 @@ pub const LinuxServer = struct {
         }
         loginSession(conn, account);
         conn.session.auth_factor = .password;
-        self.reannounceVisibleHost(conn);
-        self.publishWhoisProfile(conn, true);
-        if (conn.session.account()) |acct| self.emitAccountChange(idFromToken(conn.token), conn, acct);
+        self.publishAuthenticatedIdentity(idFromToken(conn.token), conn);
         var buf: [default_reply_bytes]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, ":{s} REGISTER SUCCESS {s} :Account registered\r\n", .{ self.serverName(), account }) catch return;
         try appendToConn(conn, line);
@@ -58479,13 +58554,7 @@ pub const LinuxServer = struct {
         }
         loginSession(conn, account);
         conn.session.auth_factor = .password;
-        self.reannounceVisibleHost(conn);
-        self.publishWhoisProfile(conn, true);
-        if (conn.session.account()) |acct| self.emitAccountChange(idFromToken(conn.token), conn, acct);
-        // Per-account cloak: switch the visible host to <account>.users.<suffix>
-        // now that the login is confirmed (post-registration path; the handshake
-        // path is handled by applyVisibleHost at registration).
-        self.maybeApplyAccountCloak(idFromToken(conn.token), conn);
+        self.publishAuthenticatedIdentity(idFromToken(conn.token), conn);
         self.restoreAccountMetadata(conn, account);
         self.restoreAccountSilence(conn, account);
         var buf: [default_reply_bytes]u8 = undefined;
@@ -115569,6 +115638,10 @@ test "GAP-O1 merges reactor latency samples once into the metrics snapshot" {
         .host = "127.0.0.1",
         .port = 0,
         .num_shards = 2,
+        .cloak_anon_epoch_secs = 86400,
+        .cloak_account = false,
+        .cloak_key = cloak.SecretKey.init(@splat('S')),
+        .cloak_suffix = "private-cloak-metrics-canary",
     }) catch |err| switch (err) {
         error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
         else => return err,
@@ -115585,12 +115658,33 @@ test "GAP-O1 merges reactor latency samples once into the metrics snapshot" {
     current_reactor = &server.reactors[1];
     server.latency_stats.record(.tls_handshake, server.latencyReactorIndex(), 500);
 
+    for ([_]bool{ false, true }) |registered| {
+        _ = server.diagnostics.record(1, 1, .tls_error, .{
+            .id = .{ .shard = 0, .slot = 1, .generation = 1 },
+            .fd = -1,
+            .transport = .tls,
+            .registered = registered,
+            .ktls_rx = false,
+            .ktls_tx = false,
+            .queued = 0,
+            .failure = error.BadRecord,
+        });
+    }
+
     const buf = try allocator.alloc(u8, 65_536);
     defer allocator.free(buf);
     current_reactor = &server.reactors[0];
     server.refreshMetricsSnapshot();
     var metrics_text = try server.metrics_snapshot.copyInto(buf);
     try std.testing.expect(std.mem.indexOf(u8, metrics_text, "onyx_tls_handshake_us_count 2\n") != null);
+    try expectContains(metrics_text, "# HELP onyx_cloak_anon_rotation_interval_seconds Effective anonymous-only cloak rotation interval in shared UTC epochs; 0 disables scheduled rotation\n");
+    try expectContains(metrics_text, "onyx_cloak_anon_rotation_interval_seconds 86400\n");
+    try expectContains(metrics_text, "onyx_cloak_account_enabled 0\n");
+    try expectContains(metrics_text, "onyx_connection_diagnostics_total{event=\"tls_error\"} 2\n");
+    try expectContains(metrics_text, "onyx_connection_diagnostics_by_registration_total{event=\"tls_error\",registered=\"false\"} 1\n");
+    try expectContains(metrics_text, "onyx_connection_diagnostics_by_registration_total{event=\"tls_error\",registered=\"true\"} 1\n");
+    try std.testing.expect(std.mem.indexOf(u8, metrics_text, "SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS") == null);
+    try std.testing.expect(std.mem.indexOf(u8, metrics_text, server.config.cloak_suffix) == null);
 
     current_reactor = &server.reactors[1];
     server.refreshMetricsSnapshot();
@@ -115599,9 +115693,21 @@ test "GAP-O1 merges reactor latency samples once into the metrics snapshot" {
 
     current_reactor = &server.reactors[0];
     server.latency_stats.record(.tls_handshake, server.latencyReactorIndex(), 1000);
+    server.config.cloak_anon_epoch_secs = 2_592_000;
+    server.config.cloak_account = true;
     server.refreshMetricsSnapshot();
     metrics_text = try server.metrics_snapshot.copyInto(buf);
     try std.testing.expect(std.mem.indexOf(u8, metrics_text, "onyx_tls_handshake_us_count 3\n") != null);
+    try expectContains(metrics_text, "onyx_cloak_anon_rotation_interval_seconds 2592000\n");
+    try expectContains(metrics_text, "onyx_cloak_account_enabled 1\n");
+    try std.testing.expect(std.mem.indexOf(u8, metrics_text, "onyx_cloak_anon_rotation_interval_seconds 86400\n") == null);
+
+    server.config.cloak_anon_epoch_secs = 0;
+    server.refreshMetricsSnapshot();
+    metrics_text = try server.metrics_snapshot.copyInto(buf);
+    try expectContains(metrics_text, "onyx_cloak_anon_rotation_interval_seconds 0\n");
+    try expectContains(metrics_text, "onyx_cloak_account_enabled 1\n");
+    try std.testing.expect(std.mem.indexOf(u8, metrics_text, "SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS") == null);
 }
 
 test "GAP-O2 MESH and metrics expose peer rtt backlog anti-entropy and partitioned versus down" {
@@ -116417,6 +116523,40 @@ test "cloak continuity: secured two-node wire admits speech then enforces an old
 
 const AccountCloakPolicyForTest = struct {
     const password = "correct horse battery staple";
+    fn verifyAccount(ptr: *anyopaque, creds: sasl.PlainCredentials) bool {
+        const services: *services_mod.Services = @ptrCast(@alignCast(ptr));
+        _ = services.identifyAccount(creds.authcid, creds.password) catch return false;
+        return true;
+    }
+    fn registered(server: *Server, nick: []const u8, sasl_account: ?[]const u8) !client_model.ClientId {
+        const id = try server.rx().clients.alloc(ConnState.init(-1));
+        const conn = server.connFor(id).?;
+        conn.token = try tokenFromId(id);
+        conn.overflow_allocator = server.allocator;
+        conn.test_sendq_capture = true;
+        server.applyAcceptedAddress(conn, .{ .ipv4 = .{ 203, 0, 113, 55 } });
+        server.injectSessionState(conn);
+        try command(server, id, "CAP LS 302");
+        try command(server, id, "CAP REQ :chghost account-notify sasl");
+        try expectContains(conn.send_buf[0..conn.send_len], " ACK ");
+        var buffer: [256]u8 = undefined;
+        try command(server, id, try std.fmt.bufPrint(&buffer, "NICK {s}", .{nick}));
+        try command(server, id, "USER account-user 0 * :Account host consistency");
+        if (sasl_account) |account| {
+            try command(server, id, "AUTHENTICATE PLAIN");
+            try expectContains(conn.send_buf[0..conn.send_len], "AUTHENTICATE +");
+            var raw_buffer: [128]u8 = undefined;
+            const raw = try std.fmt.bufPrint(&raw_buffer, "\x00{s}\x00{s}", .{ account, password });
+            var encoded_buffer: [192]u8 = undefined;
+            const encoded = std.base64.standard.Encoder.encode(&encoded_buffer, raw);
+            try command(server, id, try std.fmt.bufPrint(&buffer, "AUTHENTICATE {s}", .{encoded}));
+            try expectContains(conn.send_buf[0..conn.send_len], " 903 ");
+        }
+        try command(server, id, "CAP END");
+        try expectContains(conn.send_buf[0..conn.send_len], " 001 ");
+        try std.testing.expect(conn.session.registered());
+        return id;
+    }
     fn client(server: *Server, nick: []const u8) !client_model.ClientId {
         const id = try addTestLocalClient(server, nick, null);
         const conn = server.connFor(id).?;
@@ -116451,6 +116591,198 @@ const AccountCloakPolicyForTest = struct {
         try expectContains(server.connFor(admin).?.send_buf[0..server.connFor(admin).?.send_len], " 801 ");
     }
 };
+
+test "auth host consistency: REGISTER IDENTIFY and SASL publish the same account host" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    defer current_reactor = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(a, std.testing.io, tmp.dir, "auth-host-consistency.wal");
+    defer store.deinit();
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    const server = try createTestServer(a, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .account_services = &services,
+        .sasl_checker = .{ .ptr = &services, .verifyFn = AccountCloakPolicyForTest.verifyAccount },
+        .allow_plaintext_password_sasl = true,
+        .crypto_io = std.testing.io,
+        .cloak_account = true,
+        .cloak_key = cloak.SecretKey.init(@splat(0x58)),
+        .cloak_suffix = "OnYx",
+        .cloak_anon_epoch_secs = 2_592_000,
+    });
+    defer a.destroy(server);
+    defer server.deinit();
+    current_reactor = &server.reactors[0];
+    const observer_id = try AccountCloakPolicyForTest.registered(server, "HostObserver", null);
+    const observer = server.connFor(observer_id).?;
+    try AccountCloakPolicyForTest.command(server, observer_id, "JOIN #auth-host");
+    const register_id = try AccountCloakPolicyForTest.registered(server, "HostRegister", null);
+    const registered = server.connFor(register_id).?;
+    try AccountCloakPolicyForTest.command(server, register_id, "JOIN #auth-host");
+    try std.testing.expect(std.mem.endsWith(u8, registered.session.host(), ".opq4.onyx"));
+    resetTestSendQ(observer);
+    try AccountCloakPolicyForTest.command(server, register_id, "REGISTER Canonical * :correct horse battery staple");
+    try expectContains(registered.send_buf[0..registered.send_len], "REGISTER SUCCESS Canonical");
+    try std.testing.expectEqualStrings("canonical", registered.session.account().?);
+    try std.testing.expectEqualStrings("canonical.users.onyx", registered.session.host());
+    try std.testing.expectEqualStrings("canonical", registered.host_presentation.account());
+    try std.testing.expectEqual(host_presentation_snapshot.Source.generated_account, registered.host_presentation.source);
+    try expectContains(observer.send_buf[0..observer.send_len], ":HostRegister!account-user@canonical.users.onyx ACCOUNT canonical\r\n");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, observer.send_buf[0..observer.send_len], " CHGHOST "));
+
+    const identify_id = try AccountCloakPolicyForTest.registered(server, "HostIdentify", null);
+    const identified = server.connFor(identify_id).?;
+    try AccountCloakPolicyForTest.command(server, identify_id, "JOIN #auth-host");
+    resetTestSendQ(observer);
+    try AccountCloakPolicyForTest.identify(server, identify_id, "Canonical");
+    try std.testing.expectEqualStrings(registered.session.host(), identified.session.host());
+    try expectContains(observer.send_buf[0..observer.send_len], ":HostIdentify!account-user@canonical.users.onyx ACCOUNT canonical\r\n");
+
+    const sasl_id = try AccountCloakPolicyForTest.registered(server, "HostSasl", "Canonical");
+    const authenticated = server.connFor(sasl_id).?;
+    try std.testing.expectEqualStrings(registered.session.host(), authenticated.session.host());
+    try std.testing.expectEqualStrings("canonical", authenticated.session.account().?);
+    resetTestSendQ(observer);
+    try AccountCloakPolicyForTest.identify(server, register_id, "Canonical");
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, registered.send_buf[0..registered.send_len], " CHGHOST "));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, observer.send_buf[0..observer.send_len], " CHGHOST "));
+
+    // Rejected registration keeps the anonymous incarnation and publication
+    // cursor untouched; no successful account/host event reaches the channel.
+    const failed_id = try AccountCloakPolicyForTest.registered(server, "HostRejected", null);
+    const failed = server.connFor(failed_id).?;
+    try AccountCloakPolicyForTest.command(server, failed_id, "JOIN #auth-host");
+    const before_intent = failed.host_presentation;
+    const before_revision = failed.whois_profile_revision;
+    const before_guest = failed.guest_id;
+    var before_buffer: [cloak.max_cloak_len]u8 = undefined;
+    const before_host = try std.fmt.bufPrint(&before_buffer, "{s}", .{failed.session.host()});
+    resetTestSendQ(observer);
+    try AccountCloakPolicyForTest.command(server, failed_id, "REGISTER Canonical * :correct horse battery staple");
+    try expectContains(failed.send_buf[0..failed.send_len], "ACCOUNT_EXISTS");
+    try std.testing.expect(failed.session.account() == null);
+    try std.testing.expectEqualStrings(before_host, failed.session.host());
+    try std.testing.expectEqualDeep(before_intent, failed.host_presentation);
+    try std.testing.expectEqual(before_revision, failed.whois_profile_revision);
+    try std.testing.expectEqualSlices(u8, &before_guest, &failed.guest_id);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, observer.send_buf[0..observer.send_len], " CHGHOST "));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, observer.send_buf[0..observer.send_len], " ACCOUNT "));
+}
+
+test "auth host consistency: explicit hosts retain positive account provenance only" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    defer current_reactor = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(a, std.testing.io, tmp.dir, "auth-host-persona.wal");
+    defer store.deinit();
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    const server = try createTestServer(a, .{ .host = "127.0.0.1", .port = 0, .account_services = &services, .crypto_io = std.testing.io, .cloak_account = true, .cloak_key = cloak.SecretKey.init(@splat(0x59)) });
+    defer a.destroy(server);
+    defer server.deinit();
+    current_reactor = &server.reactors[0];
+    const id = try AccountCloakPolicyForTest.client(server, "PersonaRegister");
+    const conn = server.connFor(id).?;
+    try AccountCloakPolicyForTest.command(server, id, "REGISTER Canonical * :correct horse battery staple");
+    try std.testing.expectEqualStrings("canonical.users.onyx", conn.session.host());
+    try reconcileTestOper(&conn.session, oper_mod.OperPrivileges.full, "netadmin", "Network Admin");
+    try AccountCloakPolicyForTest.command(server, id, "VHOST staff.control");
+    try std.testing.expectEqualStrings("staff.control", conn.session.host());
+    try std.testing.expectEqualStrings("canonical", conn.host_presentation.account());
+    try std.testing.expectEqual(host_presentation_snapshot.Source.operator, conn.host_presentation.source);
+    try AccountCloakPolicyForTest.identify(server, id, "Canonical");
+    try std.testing.expectEqualStrings("staff.control", conn.session.host());
+    try std.testing.expect(!conn.session.isOper());
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, conn.send_buf[0..conn.send_len], " CHGHOST "));
+
+    try server.grantDurablePersona("canonical", "work", "work.control", .granted);
+    try AccountCloakPolicyForTest.command(server, id, "VHOST USE work");
+    try std.testing.expectEqual(host_presentation_snapshot.Source.persona_granted, conn.host_presentation.source);
+    try AccountCloakPolicyForTest.identify(server, id, "Canonical");
+    try std.testing.expectEqualStrings("work.control", conn.session.host());
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, conn.send_buf[0..conn.send_len], " CHGHOST "));
+
+    try AccountCloakPolicyForTest.command(server, id, "REGISTER Different * :correct horse battery staple");
+    try std.testing.expectEqualStrings("different.users.onyx", conn.session.host());
+    try std.testing.expectEqualStrings("different", conn.host_presentation.account());
+    try std.testing.expectEqual(host_presentation_snapshot.Source.generated_account, conn.host_presentation.source);
+}
+
+test "auth host consistency: disabled account cloaks revoke foreign explicit hosts without address disclosure" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    defer current_reactor = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(a, std.testing.io, tmp.dir, "auth-host-disabled.wal");
+    defer store.deinit();
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount("Canonical", AccountCloakPolicyForTest.password, &scratch);
+    _ = try services.registerAccount("Different", AccountCloakPolicyForTest.password, &scratch);
+    const key = cloak.SecretKey.init(@splat(0x5a));
+    const server = try createTestServer(a, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .account_services = &services,
+        .sasl_checker = .{ .ptr = &services, .verifyFn = AccountCloakPolicyForTest.verifyAccount },
+        .allow_plaintext_password_sasl = true,
+        .crypto_io = std.testing.io,
+        .cloak_account = false,
+        .cloak_key = key,
+        .cloak_anon_epoch_secs = 2_592_000,
+    });
+    defer a.destroy(server);
+    defer server.deinit();
+    current_reactor = &server.reactors[0];
+    const observer_id = try AccountCloakPolicyForTest.registered(server, "PolicyObserver", null);
+    const observer = server.connFor(observer_id).?;
+    try AccountCloakPolicyForTest.command(server, observer_id, "JOIN #auth-policy");
+    const id = try AccountCloakPolicyForTest.registered(server, "PolicyTransition", "Canonical");
+    const conn = server.connFor(id).?;
+    try AccountCloakPolicyForTest.command(server, id, "JOIN #auth-policy");
+    const reference_id = try AccountCloakPolicyForTest.registered(server, "PolicyReference", "Different");
+    const reference = server.connFor(reference_id).?;
+    try server.grantDurablePersona("canonical", "work", "work.control", .granted);
+    for ([_]enum { keyed, keyless, missing_peer }{ .keyed, .keyless, .missing_peer }) |policy| {
+        server.config.cloak_key = if (policy == .keyless) null else key;
+        conn.peer_addr = if (policy == .missing_peer) null else .{ .ipv4 = .{ 203, 0, 113, 55 } };
+        for ([_]host_presentation_snapshot.Source{ .operator, .persona_granted }) |source| {
+            try AccountCloakPolicyForTest.identify(server, id, "Canonical");
+            const selected_host = if (source == .operator) "staff.control" else "work.control";
+            if (source == .operator) {
+                try reconcileTestOper(&conn.session, oper_mod.OperPrivileges.full, "netadmin", "Network Admin");
+                try AccountCloakPolicyForTest.command(server, id, "VHOST staff.control");
+            } else try AccountCloakPolicyForTest.command(server, id, "VHOST USE work");
+            try std.testing.expectEqualStrings(selected_host, conn.session.host());
+            try std.testing.expectEqual(source, conn.host_presentation.source);
+            try AccountCloakPolicyForTest.identify(server, id, "Canonical");
+            try std.testing.expectEqualStrings(selected_host, conn.session.host());
+            try std.testing.expectEqualStrings("canonical", conn.host_presentation.account());
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, conn.send_buf[0..conn.send_len], " CHGHOST "));
+
+            resetTestSendQ(observer);
+            try AccountCloakPolicyForTest.identify(server, id, "Different");
+            const expected = if (policy == .keyed) reference.session.host() else "hidden.opq.onyx";
+            try std.testing.expectEqualStrings(expected, conn.session.host());
+            try std.testing.expectEqual(host_presentation_snapshot.Source.generated_address, conn.host_presentation.source);
+            try std.testing.expectEqualStrings("", conn.host_presentation.account());
+            try std.testing.expect(conn.host_presentation.bound);
+            try std.testing.expect(std.mem.indexOf(u8, conn.session.host(), "203.0.113.55") == null);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, observer.send_buf[0..observer.send_len], " CHGHOST "));
+            var expected_buf: [512]u8 = undefined;
+            const account_line = try std.fmt.bufPrint(&expected_buf, ":PolicyTransition!account-user@{s} ACCOUNT different\r\n", .{expected});
+            try expectContains(observer.send_buf[0..observer.send_len], account_line);
+            try AccountCloakPolicyForTest.command(server, observer_id, "WHOIS PolicyTransition");
+            const whois_host = try std.fmt.bufPrint(&expected_buf, " PolicyTransition account-user {s} ", .{expected});
+            try expectContains(observer.send_buf[0..observer.send_len], whois_host);
+        }
+    }
+}
 
 test "cloak account admission: Services punctuation and full-length names isolate actual SACCESS positive grants" {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
@@ -140899,7 +141231,7 @@ test "threaded server: oper DEBUG dumps the flight recorder" {
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "peer=") == null);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "nick=") == null);
     try std.testing.expectEqual(@as(u64, 1), server.diagnostics.count(.registered));
-    var metrics: [4096]u8 = undefined;
+    var metrics: [diagnostics_mod.max_metrics_len]u8 = undefined;
     try expectContains(try server.diagnostics.renderMetrics(&metrics), "onyx_connection_diagnostics_total{event=\"registered\"} 1");
 }
 

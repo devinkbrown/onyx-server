@@ -46,11 +46,14 @@ artifact revision may differ after documentation or test-only commits.
 ## Gates
 | Iterate | Ship |
 |---------|------|
-| focused `zig build test-*` + `-Dtest-filter=` | full `zig build test` (verify **count**, not only exit) |
+| `test-mod` / `test-exe` / `test-cli` or filterable leaf + `-Dtest-filter=` | full `zig build test` (verify **count**, not only exit) |
 | `zig fmt` on touched files | `zig fmt --check src/` + `git diff --check` |
 | `--check-config <toml>` | never run built daemon bare (stray `:6680`) |
 
 Focused: `test-mesh`, `test-helix`, `test-server`, `test-smoke`, `test-tls`, `test-media`, `test-config`, `test-mod`, `ct-check`.
+Fixed-scope gates run their complete scope and reject `-Dtest-filter`; use a
+single-root module prefix or cached runtime `-- --test-filter=` to narrow.
+Full aggregates also reject compile filters. A zero-name selection is a failure.
 
 ## Universal invariants
 - **HLC** wall-clock for cross-host LWW (never monotonic alone).

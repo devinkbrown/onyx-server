@@ -205,6 +205,38 @@ compatible Helix transition; current acceptance must also check its freshness. A
 
 `index.json`, per-channel JSON, and `status.json` write on the shared `[stats] interval` cadence (default 30s), throttled by `chanstats_last_write_ms`, and only when `chanstats_dir` and `crypto_io` are both configured ([src/daemon/server.zig](../../src/daemon/server.zig), [src/daemon/config_format.zig](../../src/daemon/config_format.zig), [src/daemon/server.zig](../../src/daemon/server.zig)). The flush runs inside the timer completion under `world.lockWrite`, so it is serialized against the recorder feed on a multi-reactor node and exactly one chanstats/status flush happens per interval ([src/daemon/server.zig](../../src/daemon/server.zig)).
 
+## Runtime privacy policy and connection diagnostics
+
+The metrics snapshot reads effective values from the running server's `Config`,
+not a fresh parse of its startup TOML. Editing a startup-only setting does not
+change these gauges until the running policy is applied:
+
+| Metric | Meaning |
+|---|---|
+| `onyx_cloak_anon_rotation_interval_seconds` | Anonymous-cloak interval in shared UTC epochs; zero disables scheduled rotation |
+| `onyx_cloak_account_enabled` | Runtime account-cloak policy, zero or one |
+| `onyx_connection_diagnostics_by_registration_total{event,registered}` | Connection event totals split by registration state at the event |
+
+The original `onyx_connection_diagnostics_total{event}` family is unchanged.
+Registration is not account authentication, and an unregistered connection is
+not automatically a scanner. These are event totals, not unique disconnected
+users, rates, or proof of a current incident. Diagnostics are process-local and
+reset when a successor initializes, including Helix; they are not checkpointed.
+No account names, addresses, tokens, secret keys, or arbitrary payloads are metric
+labels. The renderer exports a computed maximum size so callers can reserve
+enough scratch space even when every counter occupies its maximum decimal width.
+
+`tools/mesh_health_smoke.py` displays the available runtime policy as, for example,
+`anon_cloak_rotation=30d account_cloak=on`, plus separate registered TLS,
+pre-registration TLS, registered receive, and registered send error totals.
+Nonzero cumulative counters alone do not fail mesh health. The context remains
+visible when the mesh itself is unhealthy. Older binaries without these families
+remain supported; absence does not imply a zero count or a default cloak policy.
+Malformed, duplicate, or incomplete advertised metrics fail instead of silently
+falling back to an older schema. Run the tool with `--help` for usage without
+contacting a node. This describes the source interface; the dated fleet receipt
+in [production paths](../ops/onyx-server-paths.md) owns deployed availability.
+
 ## Operational example and freshness
 
 ```sh

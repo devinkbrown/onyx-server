@@ -63,9 +63,9 @@ in the [runbook](../RUNBOOK.md) and [development guide](../development.md).
 ## Configuration coverage
 
 `config_format.zig` defines the live `Config`, typed defaults and `parseToml`;
-`config_boot.zig`/`main.zig` own runtime wiring. The same-named extraction
-directory is not the live parser entry; inspect actual imports before using it
-as authority. Start from the
+`config_boot.zig`/`main.zig` own runtime wiring. The unused parallel
+`config_format/` implementation has been removed; the canonical parser includes
+the useful tests recovered from it. Start from the
 [reference TOML](../../etc/onyx-server.reference.toml), then use the
 [key-by-key configuration reference](config.md). Internal `server.Config` fields
 are not automatically operator-settable TOML options.

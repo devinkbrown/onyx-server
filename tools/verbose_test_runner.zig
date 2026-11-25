@@ -36,6 +36,8 @@ pub fn main(init: std.process.Init.Minimal) void {
     };
     var filters: [64][]const u8 = undefined;
     var filter_count: usize = 0;
+    var scope_filters: [64][]const u8 = undefined;
+    var scope_filter_count: usize = 0;
     var list_only = false;
     var shard_count: usize = 1;
     var shard_index: usize = 0;
@@ -48,6 +50,14 @@ pub fn main(init: std.process.Init.Minimal) void {
         } else if (std.mem.startsWith(u8, arg, "--cache-dir=")) {
             // Accepted for compatibility with Zig's test invocation. This runner
             // does not drive coverage-guided fuzzing, so the cache path is unused.
+        } else if (std.mem.startsWith(u8, arg, "--test-scope-filter=")) {
+            const filter = arg["--test-scope-filter=".len..];
+            if (filter.len == 0 or scope_filter_count == scope_filters.len) {
+                std.debug.print("expected nonempty --test-scope-filter (maximum {d} filters)\n", .{scope_filters.len});
+                std.process.exit(2);
+            }
+            scope_filters[scope_filter_count] = filter;
+            scope_filter_count += 1;
         } else if (std.mem.startsWith(u8, arg, "--test-filter=")) {
             const filter = arg["--test-filter=".len..];
             if (filter.len == 0 or filter_count == filters.len) {
@@ -110,9 +120,10 @@ pub fn main(init: std.process.Init.Minimal) void {
     }
     const exact_selection: ?*const std.StringHashMap(void) = if (name_file != null) &exact_names else null;
     const selected_filters = filters[0..filter_count];
+    const selected_scope = scope_filters[0..scope_filter_count];
     var matched_count: usize = 0;
     for (tests) |test_fn| {
-        if (selected(test_fn.name, selected_filters, group, shard_index, shard_count, exact_selection)) matched_count += 1;
+        if (selected(test_fn.name, selected_scope, selected_filters, group, shard_index, shard_count, exact_selection)) matched_count += 1;
     }
     std.debug.print("test selection: {d} discovered; {d} matched; {d} excluded\n", .{
         tests.len, matched_count, tests.len - matched_count,
@@ -123,7 +134,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     }
     if (list_only) {
         for (tests) |test_fn| {
-            if (selected(test_fn.name, selected_filters, group, shard_index, shard_count, exact_selection)) std.debug.print("{s}\n", .{test_fn.name});
+            if (selected(test_fn.name, selected_scope, selected_filters, group, shard_index, shard_count, exact_selection)) std.debug.print("{s}\n", .{test_fn.name});
         }
         std.debug.print("listed {d} tests; executed 0\n", .{matched_count});
         return;
@@ -137,7 +148,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     var slowest: [slowest_limit]SlowTest = @splat(.{});
 
     for (tests) |test_fn| {
-        if (!selected(test_fn.name, selected_filters, group, shard_index, shard_count, exact_selection)) continue;
+        if (!selected(test_fn.name, selected_scope, selected_filters, group, shard_index, shard_count, exact_selection)) continue;
         executed_count += 1;
         testing.allocator_instance = .init(std.heap.page_allocator, .{
             .canary = 0xc3a701ba,
@@ -211,11 +222,13 @@ fn parallelSafe(name: []const u8) bool {
         !std.mem.startsWith(u8, name, "crypto.tls_server.test.");
 }
 
-fn selected(name: []const u8, filters: []const []const u8, group: Group, shard_index: usize, shard_count: usize, exact: ?*const std.StringHashMap(void)) bool {
+fn selected(name: []const u8, scope_filters: []const []const u8, filters: []const []const u8, group: Group, shard_index: usize, shard_count: usize, exact: ?*const std.StringHashMap(void)) bool {
     if (exact) |names| {
         if (!names.contains(name)) return false;
     }
-    if (!matches(name, filters)) return false;
+    // A compile-filtered passthrough leaf supplies its scope independently:
+    // ordinary runtime filters form a union within, never beyond, that scope.
+    if (!matches(name, scope_filters) or !matches(name, filters)) return false;
     if (group != .all and parallelSafe(name) != (group == .parallel)) return false;
     return std.hash.Wyhash.hash(0, name) % shard_count == shard_index;
 }

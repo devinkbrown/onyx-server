@@ -142,12 +142,37 @@ pub const Record = struct {
 pub const event_count = @typeInfo(Event).@"enum".field_names.len;
 pub const history_capacity = 128;
 
+const split_metric = "onyx_connection_diagnostics_by_registration_total";
+const standalone_metrics = [_][]const u8{
+    "onyx_connection_diagnostics_sink_suppressed_total",
+    "onyx_connection_diagnostics_history_dropped_total",
+    "onyx_session_token_publication_rotations_required_total",
+    "onyx_session_token_publication_duplicate_publications_suppressed_total",
+    "onyx_media_fir_pli_ssrc_budget_dropped_total",
+};
+
+/// Maximum exposition size, including caller-supplied counters, with every
+/// counter at u64's largest decimal value. Callers must not guess a scratch
+/// size: an undersized metrics render would leave their previous snapshot stale.
+pub const max_metrics_len: usize = bound: {
+    var size: usize = 0;
+    for (@typeInfo(Event).@"enum".field_names) |name| {
+        size += "onyx_connection_diagnostics_total{event=\"".len + name.len + "\"} ".len + 20 + 1;
+        for ([_][]const u8{ "false", "true" }) |registered| {
+            size += split_metric.len + "{event=\"".len + name.len + "\",registered=\"".len + registered.len + "\"} ".len + 20 + 1;
+        }
+    }
+    for (standalone_metrics) |name| size += name.len + 1 + 20 + 1;
+    break :bound size;
+};
+
 /// Instance-owned, allocation-free state. All reactors may record concurrently.
 /// Counters always advance; history recording drops on contention, never waits.
 /// Sink suppression does not suppress counters or history. Snapshots are an
 /// observation, not a transactionally consistent view of the atomic counters.
 pub const Diagnostics = struct {
     counts: [event_count]std.atomic.Value(u64) = @splat(.init(0)),
+    counts_by_registration: [2][event_count]std.atomic.Value(u64) = .{ @splat(.init(0)), @splat(.init(0)) },
     sink_suppressed: std.atomic.Value(u64) = .init(0),
     history_dropped: std.atomic.Value(u64) = .init(0),
     sequence: std.atomic.Value(u64) = .init(0),
@@ -161,6 +186,7 @@ pub const Diagnostics = struct {
     /// event. The caller formats with its short-lived nick/peer view and dlog.
     pub fn record(self: *Diagnostics, wall_ms: u64, monotonic_ms: u64, event: Event, connection: Connection) ?u64 {
         _ = self.counts[@backingInt(event)].fetchAdd(1, .monotonic);
+        _ = self.counts_by_registration[@intFromBool(connection.registered)][@backingInt(event)].fetchAdd(1, .monotonic);
         const sequence = self.sequence.fetchAdd(1, .monotonic);
         if (self.history_lock.tryLock()) {
             self.history[self.next] = .{
@@ -185,12 +211,26 @@ pub const Diagnostics = struct {
         return self.counts[@backingInt(event)].load(.monotonic);
     }
 
+    /// Registration state at the event, not account authentication or a claim
+    /// that a connection belongs to a person rather than an automated client.
+    pub fn countByRegistration(self: *const Diagnostics, event: Event, registered: bool) u64 {
+        return self.counts_by_registration[@intFromBool(registered)][@backingInt(event)].load(.monotonic);
+    }
+
     /// Fixed-cardinality metrics; connection identities are never labels.
     pub fn renderMetrics(self: *const Diagnostics, out: []u8) error{NoSpaceLeft}![]const u8 {
         var n: usize = 0;
         inline for (@typeInfo(Event).@"enum".field_names) |name| {
             const event: Event = @field(Event, name);
             n += (try std.fmt.bufPrint(out[n..], "onyx_connection_diagnostics_total{{event=\"{s}\"}} {d}\n", .{ name, self.count(event) })).len;
+        }
+        inline for (@typeInfo(Event).@"enum".field_names) |name| {
+            const event: Event = @field(Event, name);
+            inline for ([_]bool{ false, true }) |registered| {
+                n += (try std.fmt.bufPrint(out[n..], split_metric ++ "{{event=\"{s}\",registered=\"{s}\"}} {d}\n", .{
+                    name, if (registered) "true" else "false", self.countByRegistration(event, registered),
+                })).len;
+            }
         }
         n += (try std.fmt.bufPrint(out[n..], "onyx_connection_diagnostics_sink_suppressed_total {d}\nonyx_connection_diagnostics_history_dropped_total {d}\n", .{
             self.sink_suppressed.load(.monotonic), self.history_dropped.load(.monotonic),
@@ -338,7 +378,7 @@ test "diagnostics formatting has bounded identifiers and no retained caller stri
 test "diagnostics metrics have bounded labels and independent instances" {
     var state: Diagnostics = .{};
     _ = state.record(1, 1, .registered, fixtureConnection());
-    var out: [4096]u8 = undefined;
+    var out: [max_metrics_len]u8 = undefined;
     const metrics = try state.renderMetrics(&out);
     try std.testing.expect(std.mem.indexOf(u8, metrics, "onyx_connection_diagnostics_total{event=\"registered\"} 1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, metrics, "slot=") == null);
@@ -371,7 +411,7 @@ test "diagnostics metrics render token publication and media FIR PLI counters" {
     try std.testing.expectEqual(@as(u64, 3), plane.fir_pli_ssrc_budget.dropped);
 
     var state: Diagnostics = .{};
-    var out: [4096]u8 = undefined;
+    var out: [max_metrics_len]u8 = undefined;
     const metrics = try state.renderMetricsWithCounters(&out, store.tokenPublicationStatsSnapshot(), plane.fir_pli_ssrc_budget.dropped);
     try std.testing.expect(std.mem.indexOf(u8, metrics, "onyx_session_token_publication_rotations_required_total 1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, metrics, "onyx_session_token_publication_duplicate_publications_suppressed_total 1\n") != null);
@@ -381,6 +421,55 @@ test "diagnostics metrics render token publication and media FIR PLI counters" {
     try std.testing.expectError(error.NoSpaceLeft, state.renderMetricsWithCounters(out[0..4], store.tokenPublicationStatsSnapshot(), plane.fir_pli_ssrc_budget.dropped));
 }
 
+test "diagnostics registration counters distinguish rejected handshakes from established client errors" {
+    var state: Diagnostics = .{};
+    var connection = fixtureConnection();
+    connection.registered = false;
+    connection.failure = error.BadRecord;
+    // History contention and sink suppression must not hide the distinction.
+    try std.testing.expect(state.history_lock.tryLock());
+    for (0..200) |_| _ = state.record(1, 1000, .tls_error, connection);
+    state.history_lock.unlock();
+    connection.registered = true;
+    connection.failure = error.ConnectionReset;
+    _ = state.record(2, 1000, .recv_error, connection);
+    try std.testing.expectEqual(@as(u64, 200), state.count(.tls_error));
+    try std.testing.expectEqual(@as(u64, 200), state.countByRegistration(.tls_error, false));
+    try std.testing.expectEqual(@as(u64, 0), state.countByRegistration(.tls_error, true));
+    try std.testing.expectEqual(@as(u64, 1), state.countByRegistration(.recv_error, true));
+    try std.testing.expect(state.sink_suppressed.load(.monotonic) > 0);
+    try std.testing.expectEqual(@as(u64, 200), state.history_dropped.load(.monotonic));
+    var out: [max_metrics_len]u8 = undefined;
+    const metrics = try state.renderMetrics(&out);
+    try std.testing.expect(std.mem.indexOf(u8, metrics, "onyx_connection_diagnostics_total{event=\"tls_error\"} 200\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metrics, split_metric ++ "{event=\"tls_error\",registered=\"false\"} 200\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metrics, split_metric ++ "{event=\"tls_error\",registered=\"true\"} 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metrics, "ConnectionReset") == null);
+    var other: Diagnostics = .{};
+    try std.testing.expectEqual(@as(u64, 0), other.countByRegistration(.tls_error, false));
+}
+
+test "diagnostics metrics capacity covers every registration and event counter at maximum width" {
+    var state: Diagnostics = .{};
+    const maximum = std.math.maxInt(u64);
+    for (&state.counts) |*count_| count_.store(maximum, .monotonic);
+    for (&state.counts_by_registration) |*partition| {
+        for (partition) |*count_| count_.store(maximum, .monotonic);
+    }
+    state.sink_suppressed.store(maximum, .monotonic);
+    state.history_dropped.store(maximum, .monotonic);
+    var out: [max_metrics_len]u8 = undefined;
+    const publication: sessions.TokenPublicationStats = .{
+        .rotations_required = std.math.maxInt(usize),
+        .duplicate_publications_suppressed = std.math.maxInt(usize),
+    };
+    const metrics = try state.renderMetricsWithCounters(&out, publication, maximum);
+    try std.testing.expect(metrics.len <= max_metrics_len);
+    if (@bitSizeOf(usize) == 64) try std.testing.expectEqual(max_metrics_len, metrics.len);
+    try std.testing.expectEqual(3 * event_count + standalone_metrics.len, std.mem.count(u8, metrics, "\n"));
+    try std.testing.expectError(error.NoSpaceLeft, state.renderMetricsWithCounters(out[0 .. metrics.len - 1], publication, maximum));
+}
+
 test "diagnostics concurrent producers retain exact totals without blocking" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var state: Diagnostics = .{};
@@ -388,6 +477,7 @@ test "diagnostics concurrent producers retain exact totals without blocking" {
         fn run(d: *Diagnostics, shard: u16) void {
             var connection = fixtureConnection();
             connection.id.shard = shard;
+            connection.registered = shard % 2 == 0;
             for (0..1000) |i| _ = d.record(@intCast(i), 1000, .accepted, connection);
         }
     };
@@ -401,6 +491,8 @@ test "diagnostics concurrent producers retain exact totals without blocking" {
     for (threads) |thread| thread.join();
     started = 0;
     try std.testing.expectEqual(@as(u64, 4000), state.count(.accepted));
+    try std.testing.expectEqual(@as(u64, 2000), state.countByRegistration(.accepted, true));
+    try std.testing.expectEqual(@as(u64, 2000), state.countByRegistration(.accepted, false));
     var records: [history_capacity]Record = undefined;
     for (try state.snapshot(&records)) |record| {
         try std.testing.expect(record.connection.id.shard < 4);

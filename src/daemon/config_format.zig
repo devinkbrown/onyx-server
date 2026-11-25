@@ -6042,34 +6042,47 @@ test "cloak parserValue resolver failures retain field or allocation error" {
     }
 }
 
-test "config_format split model and projection candidates stay unreachable drift candidates" {
-    // The live configuration authority is this file's `Config` and
-    // `parseToml`. The adjacent `config_format/` model/projection/tests files
-    // are an earlier split that no compiled root imports (so they are never
-    // even built) and that already lacks the Armor wave 2a/2b keys
-    // ([tls].groups, [tls].delegated_credentials, [webtransport] 0-RTT /
-    // resumption / stateless reset, [geo].news_ca_bundle*). Fail if anything
-    // outside that directory starts importing them, so they can never become
-    // a live, divergent second parser without being reconciled first.
-    const allocator = std.testing.allocator;
-    const needles = [_][]const u8{ "config_format/" ++ "model.zig", "config_format/" ++ "projection.zig" };
-    var src = std.Io.Dir.cwd().openDir(std.testing.io, "src", .{ .iterate = true }) catch return error.SkipZigTest;
-    defer src.close(std.testing.io);
-    var walker = try src.walk(allocator);
-    defer walker.deinit();
-    var scanned: usize = 0;
-    while (try walker.next(std.testing.io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
-        if (std.mem.startsWith(u8, entry.path, "daemon/config_format/")) continue;
-        const text = try entry.dir.readFileAlloc(std.testing.io, entry.basename, allocator, .limited(64 << 20));
-        defer allocator.free(text);
-        scanned += 1;
-        for (needles) |needle| {
-            if (std.mem.indexOf(u8, text, needle) != null) {
-                std.debug.print("{s} imports dead config candidate {s}\n", .{ entry.path, needle });
-                return error.TestUnexpectedResult;
-            }
-        }
-    }
-    try std.testing.expect(scanned > 100);
+test "parseToml: [limits] whowas_max_entries projects with bounded range" {
+    const allocator = testing.allocator;
+    var cfg = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[limits]\nwhowas_max_entries = 42\n", .{});
+    defer cfg.deinit(allocator);
+    try testing.expectEqual(@as(u32, 42), cfg.limits.whowas_max_entries);
+
+    var defaults = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n", .{});
+    defer defaults.deinit(allocator);
+    try testing.expectEqual(@as(u32, 20), defaults.limits.whowas_max_entries);
+
+    try testing.expectError(error.ParseError, parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[limits]\nwhowas_max_entries = 0\n", .{}));
+    try testing.expectError(error.ParseError, parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[limits]\nwhowas_max_entries = 101\n", .{}));
+}
+
+test "parseToml: [media] recording keys default off and require a directory when enabled" {
+    const allocator = testing.allocator;
+    var defaults = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n", .{});
+    defer defaults.deinit(allocator);
+    try testing.expect(!defaults.media.recording_enabled);
+    try testing.expect(defaults.media.recording_dir == null);
+    try testing.expectEqual(@as(u32, 7), defaults.media.recording_retention_days);
+
+    var enabled = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[media]\nrecording_enabled = true\nrecording_dir = \"recordings\"\nrecording_retention_days = 3\n", .{});
+    defer enabled.deinit(allocator);
+    try testing.expect(enabled.media.recording_enabled);
+    try testing.expectEqualStrings("recordings", enabled.media.recording_dir.?);
+    try testing.expectEqual(@as(u32, 3), enabled.media.recording_retention_days);
+
+    try testing.expectError(error.ParseError, parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[media]\nrecording_enabled = true\n", .{}));
+    try testing.expectError(error.ParseError, parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[media]\nrecording_enabled = true\nrecording_dir = \"\"\n", .{}));
+}
+
+test "parseToml: [mesh].presence_store_path is owned and optional" {
+    const allocator = testing.allocator;
+    var source = "[node]\nid = 1\n[listen]\nirc = 6667\n[mesh]\npresence_store_path = \"state/mesh-presence.wal\"\n".*;
+    var cfg = try parseToml(allocator, &source, .{});
+    defer cfg.deinit(allocator);
+    @memset(&source, 0);
+    try testing.expectEqualStrings("state/mesh-presence.wal", cfg.mesh.presence_store_path.?);
+
+    var defaults = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6667\n", .{});
+    defer defaults.deinit(allocator);
+    try testing.expect(defaults.mesh.presence_store_path == null);
 }

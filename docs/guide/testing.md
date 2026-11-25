@@ -62,8 +62,22 @@ filters form a union; each matching case runs once. Empty filters and selections
 matching no tests fail. Lists print names without running tests. Summaries distinguish
 discovered, matched, excluded, executed, passed, skipped, failed, leaked, and log errors.
 Runtime filters select full names; anonymous import anchors do not bypass selection.
-Keep `-Dtest-filter` for compile filtering on the original targets; it does not
-limit `test-cached`, `test-exe-cached`, or the full parallel gate. Windows cached
+On the recording and MESSAGE_V2 leaves that accept passthrough selection, compile
+scope and runtime selection intersect. A runtime filter or exact-name manifest
+cannot widen the compiled scope; disjoint selections fail. For example:
+
+```sh
+zig build test-message-relay-v2-leaf -Dtest-filter="secure relay v2 signed channel" -- --test-filter=round-trip
+```
+
+Use `-Dtest-filter` only on single-root `test-mod`, `test-exe`, `test-cli`, their
+verbose variants, or a filterable leaf. These compile the selection and apply
+the same runtime filter, so anonymous import anchors cannot turn a missing named
+selection into a passing gate. Full aggregates, fixed-scope subsystem gates,
+and cached targets reject this compile option before compiling. For a subsystem
+selection, use a module prefix such as
+`zig build test-mod -Dtest-filter=daemon.services --summary all`.
+Cached targets instead accept `-- --test-filter=<text>`. Windows cached
 roots fail before compilation; use the existing `test-mod[-verbose]` and
 `test-exe[-verbose]` targets, which retain Windows compile shards and stack setup.
 
@@ -80,9 +94,9 @@ Unfiltered `zig build test`, `test-verbose`, `all-checks`, and
 hosts. The release aggregates also run configuration compilation, WASM, bounded
 fuzz replay, and BoGo self-tests; they share the same complete three-root test
 dependency instead of launching an additional serial suite.
-`test-full-parallel` invokes the runner explicitly. Compile-filtered
-`zig build test -Dtest-filter=<text>`, Windows, and cross targets retain the reference
-graph. `test-serial` always selects that reference graph, running cases serially
+`test-full-parallel` invokes the runner explicitly. Full aggregates reject
+`-Dtest-filter`; choose a single-root lane for focused work. Windows and cross
+targets retain the reference graph. `test-serial` always selects that reference graph, running cases serially
 within each root. Both full graphs retain every module, executable, and CLI test.
 
 The parallel gate compiles one complete artifact for each of the module,
@@ -334,10 +348,17 @@ For daemon/TLS/server roadmap work, run:
 ```sh
 zig build test-smoke --summary all
 zig build test-roadmap-verbose --summary all
-zig build test -Dtest-filter="<feature keyword>" --summary all
+zig build test-mod -Dtest-filter="<feature keyword>" --summary all
 zig build test-smoke -Doptimize=safe --summary all
 zig build all-checks --summary all
 ```
+
+For the account-host and operational snapshot regressions, use
+`zig build test-mod -Dtest-filter="auth host consistency" -Dtest-filter=GAP-O1 --summary all`.
+For the isolated diagnostic counters and rendering bound, use
+`zig build test-mod -Dtest-filter=daemon.diagnostics.test. --summary all`.
+Fixed subsystem gates are representative scopes; the complete release gate still
+requires the exhaustive three-root inventory and terminal counts.
 
 For deploy or Helix work, add:
 

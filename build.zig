@@ -50,9 +50,16 @@ pub fn build(b: *std.Build) void {
     // them so failing-test traces stay readable.
     const strip_release = optimize != optimize_debug;
 
-    // Focused testing: `zig build test -Dtest-filter=<substr>` runs only matching
-    // tests — a big win on the full suite's compile+run time during iteration.
-    const test_filters = b.option([]const []const u8, "test-filter", "Only run tests whose name contains the given substring") orelse &.{};
+    // Compile a focused single-root lane, then apply the same runtime filter:
+    // `zig build test-mod -Dtest-filter=<substr>`. Runtime selection excludes
+    // anonymous import anchors and rejects a miss instead of reporting success.
+    // Full aggregates and fixed scopes reject this option rather than silently
+    // narrowing a release gate or ignoring the requested selection.
+    const test_filters = b.option([]const []const u8, "test-filter", "Compile and run matching named tests in a single-root lane (test-mod, test-exe, test-cli or a leaf)") orelse &.{};
+    if (test_filters.len > 64) std.debug.panic("-Dtest-filter supports at most 64 nonempty filters", .{});
+    for (test_filters) |filter| {
+        if (filter.len == 0) std.debug.panic("-Dtest-filter must be nonempty; omit it to run the complete gate", .{});
+    }
 
     // macOS/BSD reach the OS via libc (getentropy, clock_gettime, getpid) in
     // src/substrate/platform.zig. Linux uses raw syscalls (no libc) and Windows
@@ -390,7 +397,7 @@ pub fn build(b: *std.Build) void {
         .test_runner = verbose_test_runner,
     });
     const entrypoint_leaf = b.step("test-entrypoint-leaf", "Run filtered executable-root entrypoint tests");
-    entrypoint_leaf.dependOn(&b.addRunArtifact(entrypoint_tests).step);
+    entrypoint_leaf.dependOn(&selectedTestRun(b, entrypoint_tests, test_filters).step);
 
     const maintenance_tests_mod = b.createModule(.{
         .root_source_file = b.path("src/setup_maintenance.zig"),
@@ -401,7 +408,7 @@ pub fn build(b: *std.Build) void {
     });
     const maintenance_tests = b.addTest(.{ .root_module = maintenance_tests_mod, .filters = test_filters, .test_runner = verbose_test_runner });
     const maintenance_test_step = b.step("test-setup-maintenance", "Run existing-runtime maintenance wizard/backend tests");
-    maintenance_test_step.dependOn(&b.addRunArtifact(maintenance_tests).step);
+    maintenance_test_step.dependOn(&selectedTestRun(b, maintenance_tests, test_filters).step);
 
     // Custom test runners are their own @import("root"); bind this name
     // directly to the already tested module, preserving one file owner.
@@ -454,7 +461,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const run_spool_leaf_tests = b.addRunArtifact(spool_leaf_tests);
+    const run_spool_leaf_tests = selectedTestRun(b, spool_leaf_tests, test_filters);
     const spool_leaf_step = b.step("test-spool-leaf", "Run attachment delivery spool leaf tests; accepts -Dtest-filter=<text>");
     spool_leaf_step.dependOn(&run_spool_leaf_tests.step);
 
@@ -467,7 +474,7 @@ pub fn build(b: *std.Build) void {
     boot_policy_mod.addImport("build_info", test_info_mod);
     const boot_policy_tests = b.addTest(.{ .root_module = boot_policy_mod, .filters = test_filters, .test_runner = verbose_test_runner });
     const boot_policy_step = b.step("test-helix-boot-policy", "Run explicit Helix boot policy carry tests");
-    boot_policy_step.dependOn(&b.addRunArtifact(boot_policy_tests).step);
+    boot_policy_step.dependOn(&selectedTestRun(b, boot_policy_tests, test_filters).step);
 
     const service_identity_mod = b.createModule(.{
         .root_source_file = b.path("src/service_identity_preflight_tests.zig"),
@@ -482,7 +489,7 @@ pub fn build(b: *std.Build) void {
         .test_runner = verbose_test_runner,
     });
     const service_identity_step = b.step("test-service-identity-leaf", "Run read-only service identity preflight tests");
-    service_identity_step.dependOn(&b.addRunArtifact(service_identity_tests).step);
+    service_identity_step.dependOn(&selectedTestRun(b, service_identity_tests, test_filters).step);
 
     // Additive handoff descriptor custody gate.
     const handoff_leaf_mod = b.createModule(.{
@@ -497,7 +504,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const run_handoff_leaf_tests = b.addRunArtifact(handoff_leaf_tests);
+    const run_handoff_leaf_tests = selectedTestRun(b, handoff_leaf_tests, test_filters);
     const handoff_leaf_step = b.step("test-handoff-leaf", "Run Helix descriptor custody leaf tests; accepts -Dtest-filter=<text>");
     handoff_leaf_step.dependOn(&run_handoff_leaf_tests.step);
 
@@ -515,7 +522,7 @@ pub fn build(b: *std.Build) void {
         .test_runner = verbose_test_runner,
     });
     const cloak_world_bridge_step = b.step("test-cloak-world-bridge-leaf", "Run detached HWC2 relation bridge tests");
-    cloak_world_bridge_step.dependOn(&b.addRunArtifact(cloak_world_bridge_tests).step);
+    cloak_world_bridge_step.dependOn(&selectedTestRun(b, cloak_world_bridge_tests, test_filters).step);
 
     // Detached raw Services records; no live Store or CLI integration.
     const cloak_durable_mod = b.createModule(.{
@@ -531,7 +538,7 @@ pub fn build(b: *std.Build) void {
         .test_runner = verbose_test_runner,
     });
     const cloak_durable_step = b.step("test-cloak-durable-leaf", "Run detached raw Services audit tests");
-    cloak_durable_step.dependOn(&b.addRunArtifact(cloak_durable_tests).step);
+    cloak_durable_step.dependOn(&selectedTestRun(b, cloak_durable_tests, test_filters).step);
 
     // Additive focused iteration only; full session and release gates remain required.
     const session_store_leaf_mod = b.createModule(.{
@@ -546,7 +553,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const run_session_store_leaf_tests = b.addRunArtifact(session_store_leaf_tests);
+    const run_session_store_leaf_tests = selectedTestRun(b, session_store_leaf_tests, test_filters);
     const session_store_leaf_step = b.step("test-session-store-leaf", "Run session store leaf tests; accepts -Dtest-filter=<text>");
     session_store_leaf_step.dependOn(&run_session_store_leaf_tests.step);
 
@@ -563,7 +570,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const run_ringlane_leaf_tests = b.addRunArtifact(ringlane_leaf_tests);
+    const run_ringlane_leaf_tests = selectedTestRun(b, ringlane_leaf_tests, test_filters);
     const ringlane_leaf_step = b.step("test-ringlane-leaf", "Run Ringlane leaf tests; accepts -Dtest-filter=<text>");
     ringlane_leaf_step.dependOn(&run_ringlane_leaf_tests.step);
 
@@ -580,7 +587,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const run_cloak_leaf_tests = b.addRunArtifact(cloak_leaf_tests);
+    const run_cloak_leaf_tests = selectedTestRun(b, cloak_leaf_tests, test_filters);
     const cloak_leaf_step = b.step("test-cloak-leaf", "Run cloak and historical matcher leaf tests; accepts -Dtest-filter=<text>");
     cloak_leaf_step.dependOn(&run_cloak_leaf_tests.step);
 
@@ -597,7 +604,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const run_cloak_audit_leaf_tests = b.addRunArtifact(cloak_audit_leaf_tests);
+    const run_cloak_audit_leaf_tests = selectedTestRun(b, cloak_audit_leaf_tests, test_filters);
     const cloak_audit_leaf_step = b.step("test-cloak-audit-leaf", "Run pure cloak migration audit tests; accepts -Dtest-filter=<text>");
     cloak_audit_leaf_step.dependOn(&run_cloak_audit_leaf_tests.step);
 
@@ -615,7 +622,7 @@ pub fn build(b: *std.Build) void {
         .test_runner = verbose_test_runner,
     });
     const policy_list_audit_step = b.step("test-cloak-policy-list-leaf", "Run detached AKICK/WARD audit leaf tests");
-    policy_list_audit_step.dependOn(&b.addRunArtifact(policy_list_audit_tests).step);
+    policy_list_audit_step.dependOn(&selectedTestRun(b, policy_list_audit_tests, test_filters).step);
 
     // Creates an executable that will run `test` blocks from the provided module.
     // Here `mod` needs to define a target, which is why earlier we made sure to
@@ -667,7 +674,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const record_leaf_run = b.addRunArtifact(record_leaf_tests);
+    const record_leaf_run = scopedTestRun(b, record_leaf_tests, test_filters);
     record_leaf_run.addPassthruArgs();
     b.step("test-media-record-leaf", "Run isolated recording journal tests; accepts compile or runtime selection").dependOn(&record_leaf_run.step);
 
@@ -683,7 +690,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const relay_v2_leaf_run = b.addRunArtifact(relay_v2_leaf_tests);
+    const relay_v2_leaf_run = scopedTestRun(b, relay_v2_leaf_tests, test_filters);
     relay_v2_leaf_run.addPassthruArgs();
     b.step("test-message-relay-v2-leaf", "Run isolated signed MESSAGE_V2 codec tests; integration gates remain required").dependOn(&relay_v2_leaf_run.step);
 
@@ -695,7 +702,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const run_mod_tests_verbose = b.addRunArtifact(mod_tests_verbose);
+    const run_mod_tests_verbose = selectedTestRun(b, mod_tests_verbose, test_filters);
     const test_mod_verbose_step = b.step("test-mod-verbose", "Run module tests with per-test progress output; accepts -Dtest-filter=<text>");
     // The pinned Zig Windows compiler exits without a diagnostic when emitting
     // the unfiltered ~10k-test root artifact. Filter by top-level source path
@@ -736,7 +743,7 @@ pub fn build(b: *std.Build) void {
             test_mod_verbose_step.dependOn(&test_shards[index].verbose_run.step);
         }
     } else {
-        test_mod_step.dependOn(&run_mod_tests.step);
+        test_mod_step.dependOn(if (test_filters.len == 0) &run_mod_tests.step else &run_mod_tests_verbose.step);
         test_mod_verbose_step.dependOn(&run_mod_tests_verbose.step);
     }
 
@@ -751,13 +758,13 @@ pub fn build(b: *std.Build) void {
     // A run step that will run the second test executable.
     const run_exe_tests = b.addRunArtifact(exe_tests);
     const test_exe_step = b.step("test-exe", "Run only the daemon executable-root test artifact; accepts -Dtest-filter=<text>");
-    test_exe_step.dependOn(&run_exe_tests.step);
     const exe_tests_verbose = b.addTest(.{
         .root_module = test_exe_mod,
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const run_exe_tests_verbose = b.addRunArtifact(exe_tests_verbose);
+    const run_exe_tests_verbose = selectedTestRun(b, exe_tests_verbose, test_filters);
+    test_exe_step.dependOn(if (test_filters.len == 0) &run_exe_tests.step else &run_exe_tests_verbose.step);
     const test_exe_verbose_step = b.step("test-exe-verbose", "Run executable-root tests with per-test progress output; accepts -Dtest-filter=<text>");
     test_exe_verbose_step.dependOn(&run_exe_tests_verbose.step);
 
@@ -1106,13 +1113,13 @@ pub fn build(b: *std.Build) void {
     });
     const run_cli_tests = b.addRunArtifact(cli_tests);
     const test_cli_step = b.step("test-cli", "Run the armor CLI toolkit tests; accepts -Dtest-filter=<text>");
-    test_cli_step.dependOn(&run_cli_tests.step);
     const cli_tests_verbose = b.addTest(.{
         .root_module = test_cli_mod,
         .filters = test_filters,
         .test_runner = verbose_test_runner,
     });
-    const run_cli_tests_verbose = b.addRunArtifact(cli_tests_verbose);
+    const run_cli_tests_verbose = selectedTestRun(b, cli_tests_verbose, test_filters);
+    test_cli_step.dependOn(if (test_filters.len == 0) &run_cli_tests.step else &run_cli_tests_verbose.step);
     const test_cli_verbose_step = b.step("test-cli-verbose", "Run armor CLI tests with per-test progress output");
     test_cli_verbose_step.dependOn(&run_cli_tests_verbose.step);
 
@@ -2030,6 +2037,38 @@ pub fn build(b: *std.Build) void {
     }
     if (openbsd_package_permissions) |permissions| package_step.dependOn(&permissions.step);
 
+    if (test_filters.len != 0) {
+        // These graphs have fixed scopes or combine roots. A Fail must be the
+        // sole dependency: a sibling failure could still launch every compiler.
+        const fixed_or_aggregate = [_]*std.Build.Step{
+            retirement_smoke_step,      cloak_audit_native_step,
+            host_exec_helper_step,      issuer_exec_helper_step,
+            retry_exec_helper_step,     test_tls_step,
+            test_tls_verbose_step,      test_server_step,
+            test_server_verbose_step,   test_exploit_step,
+            test_attack_step,           test_config_step,
+            test_config_verbose_step,   test_ircx_step,
+            test_ircx_verbose_step,     test_event_step,
+            test_event_verbose_step,    test_mesh_step,
+            test_mesh_verbose_step,     test_media_step,
+            test_media_verbose_step,    test_services_step,
+            test_services_verbose_step, test_session_step,
+            test_session_verbose_step,  test_helix_step,
+            test_helix_verbose_step,    test_dst_step,
+            test_windows_step,          test_smoke_step,
+            test_smoke_verbose_step,    test_roadmap_step,
+            test_roadmap_verbose_step,  serial_test_step,
+            test_step,                  test_verbose_step,
+            all_checks_step,            all_checks_verbose_step,
+            fuzz_step,                  bogo_shim_test_step,
+        };
+        for (fixed_or_aggregate) |step| rejectCompileFilter(b, step, "use zig build test-mod -Dtest-filter=<text> (or test-exe/test-cli for their roots); " ++
+            "for reusable selection use zig build test-cached -- --test-filter=<text>");
+        rejectCompileFilter(b, cached_step, "use zig build test-cached -- --test-filter=<text>");
+        rejectCompileFilter(b, cached_exe_step, "use zig build test-exe-cached -- --test-filter=<text>");
+        rejectCompileFilter(b, parallel_step, "omit -Dtest-filter for the complete full gate; use a single-root lane for focused tests");
+    }
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means
@@ -2041,6 +2080,29 @@ pub fn build(b: *std.Build) void {
     //
     // Lastly, the Zig build system is relatively simple and self-contained,
     // and reading its source code will allow you to master it.
+}
+
+/// Compile filtering always retains anonymous import-anchor tests. Apply the
+/// user's selection again in the existing simple runner so only actual matches
+/// execute and a missing name cannot become an empty/anchor-only success.
+fn selectedTestRun(b: *std.Build, compile: *std.Build.Step.Compile, filters: []const []const u8) *std.Build.Step.Run {
+    const run = b.addRunArtifact(compile);
+    for (filters) |filter| run.addArg(b.fmt("--test-filter={s}", .{filter}));
+    return run;
+}
+
+/// Passthrough leaves permit additional runtime selectors. Keep the compile
+/// default in its own filter family so an explicit runtime filter refines that
+/// scope instead of widening the runner's ordinary union of filters.
+fn scopedTestRun(b: *std.Build, compile: *std.Build.Step.Compile, filters: []const []const u8) *std.Build.Step.Run {
+    const run = b.addRunArtifact(compile);
+    for (filters) |filter| run.addArg(b.fmt("--test-scope-filter={s}", .{filter}));
+    return run;
+}
+
+fn rejectCompileFilter(b: *std.Build, step: *std.Build.Step, guidance: []const u8) void {
+    step.dependencies.clearRetainingCapacity();
+    step.dependOn(&b.addFail(b.fmt("-Dtest-filter is not supported by '{s}': {s}", .{ step.name, guidance })).step);
 }
 
 fn patchWindowsTestStack(b: *std.Build, stack_tool: *std.Build.Step.Compile, compile: *std.Build.Step.Compile, run: *std.Build.Step.Run) *std.Build.Step {

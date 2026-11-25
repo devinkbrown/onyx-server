@@ -58,7 +58,11 @@ test lane has a `-verbose` sibling; verbose lanes print each test and timing.
 | `zig build release` | Build an optimized, stripped `ReleaseFast` daemon. | `build.zig` |
 | `zig build package` | Stage daemon, reference config and target-specific deployment assets. | `build.zig` |
 
-`-Dtest-filter=<text>` compile-filters the original focused targets.
+`-Dtest-filter=<text>` selects named tests in a single-root `test-mod`, `test-exe`,
+`test-cli`, verbose variant, or filterable leaf. The same runtime selection rejects
+an unmatched name, even when anonymous import anchors compiled successfully.
+Full aggregates and fixed-scope subsystem gates reject this option with the
+supported replacement command; they never silently narrow or ignore a selection.
 `test-cached` and `test-exe-cached` compile their complete root once and accept
 `-- --test-filter=<text>` at runtime. Unfiltered native POSIX `test` and
 `all-checks` use exhaustive bounded parallel shards; `test-serial` retains

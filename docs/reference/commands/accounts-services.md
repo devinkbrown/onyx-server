@@ -15,6 +15,15 @@ The `accounts` module registers the account and service commands (`src/daemon/mo
 - Example: `REGISTER alice alice@example.net correct-horse`
 - Sources: `src/daemon/modules/accounts.zig`, `src/daemon/server.zig`
 
+Successful post-registration account binding selects the final visible host
+before publishing account, WHOIS, or mesh identity updates. With account cloaking
+enabled, REGISTER and IDENTIFY therefore select the same canonical account cloak;
+pre-registration SASL uses the registration-time policy. A positively bound,
+still-authorized explicit host may survive re-identification to the same account.
+Switching accounts clears the previous account's explicit host authority even
+when friendly account cloaks are disabled, choosing a current keyed host or a
+neutral hidden host without exposing an address hidden by the previous persona.
+
 ## VERIFY
 
 - Syntax: `VERIFY [account] <code>`

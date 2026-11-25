@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded real build-graph controls: unsupported runtime targets fail before compilation."""
+"""Bounded real build-graph controls for complete gates and honest selection."""
 import os
 import hashlib
 from pathlib import Path
@@ -55,10 +55,6 @@ class RuntimeGraphControls(unittest.TestCase):
         self.assertEqual(serial.returncode, 0, serial.stdout)
         self.assertNotIn("parallel suite summary:", serial.stdout)
         self.assertIn("6/6 tests passed", serial.stdout)
-        filtered = self.fixture_build("test", "-Dtest-filter=alpha")
-        self.assertEqual(filtered.returncode, 0, filtered.stdout)
-        self.assertNotIn("parallel suite summary:", filtered.stdout)
-        self.assertIn("3/3 tests passed", filtered.stdout)
 
     def test_default_windows_and_cross_graphs_retain_legacy_compiler_path(self):
         for target in ("x86_64-windows", "aarch64-linux"):
@@ -143,17 +139,134 @@ test "application stamp" { try std.testing.expectEqualStrings("test", core.git_c
                 self.assertEqual(result.stdout.count("parallel suite summary:"), 1)
                 self.assertIn("artifacts=3 discovered=6 executed=6 passed=6 skipped=0 failed=0", result.stdout)
 
-    def test_filtered_release_aggregate_preserves_serial_selection(self):
-        for step in ("all-checks", "all-checks-verbose"):
+    def assert_selection_rejected_before_compilation(self, step):
+        result = self.fixture_build(step, "-Dtest-filter=alpha")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("-Dtest-filter is not supported by", result.stdout)
+        if "cached" not in step and step != "test-full-parallel":
+            self.assertIn("test-mod", result.stdout)
+        self.assertNotIn("compile test", result.stdout)
+        self.assertNotIn("zig test", result.stdout)
+        self.assertIn("0/2 steps succeeded", result.stdout)
+        return result
+
+    def test_fixed_scopes_and_aggregates_reject_compile_filters_before_compilers(self):
+        for step in (
+            "test-tls", "test-tls-verbose", "test-server", "test-server-verbose",
+            "test-config", "test-config-verbose", "test-exploit", "test-attack",
+            "test-ircx", "test-ircx-verbose", "test-event-spine", "test-event-spine-verbose",
+            "test-mesh", "test-mesh-verbose", "test-media", "test-media-verbose",
+            "test-services", "test-services-verbose", "test-session", "test-session-verbose",
+            "test-helix", "test-helix-verbose", "test-dst", "test-windows",
+            "test-smoke", "test-smoke-verbose", "test-roadmap", "test-roadmap-verbose",
+            "test", "test-serial", "test-verbose", "all-checks", "all-checks-verbose",
+            "fuzz", "bogo-shim-test", "test-session-retirement-cli", "test-cloak-audit-native",
+            "test-host-presentation-exec-helper", "test-issuer-production-exec-helper",
+            "test-session-retry-exec-helper",
+        ):
             with self.subTest(step=step):
-                result = self.fixture_build(step, "-Dtest-filter=beta")
-                self.assertEqual(result.returncode, 0, result.stdout)
-                self.assertNotIn("parallel suite summary:", result.stdout)
-                if step.endswith("-verbose"):
-                    self.assertEqual(result.stdout.count("verbose test summary: 1 passed; 0 skipped; 0 failed;"), 3)
-                    self.assertNotIn(".test.alpha", result.stdout)
-                else:
-                    self.assertIn("3/3 tests passed", result.stdout)
+                self.assert_selection_rejected_before_compilation(step)
+
+    def test_cached_lanes_reject_compile_filters_and_give_runtime_command(self):
+        for step in ("test-cached", "test-exe-cached", "test-full-parallel"):
+            with self.subTest(step=step):
+                result = self.assert_selection_rejected_before_compilation(step)
+                if step != "test-full-parallel":
+                    self.assertIn(f"zig build {step} -- --test-filter=<text>", result.stdout)
+
+    def test_compile_filters_select_named_matches_and_reject_anchor_only_success(self):
+        # Zig keeps anonymous tests even when no named declaration matches a
+        # compile filter. The runtime selector must reject that false success.
+        paths = [self.fixture / "src" / name for name in ("root.zig", "main.zig", "cli/armor_main.zig")]
+        originals = [path.read_text() for path in paths]
+        try:
+            for path, source in zip(paths, originals):
+                path.write_text(source + 'test {}\n')
+            for step in ("test-mod", "test-mod-verbose", "test-exe", "test-exe-verbose", "test-cli", "test-cli-verbose"):
+                with self.subTest(step=step):
+                    valid = self.fixture_build(step, "-Dtest-filter=alpha")
+                    self.assertEqual(valid.returncode, 0, valid.stdout)
+                    self.assertIn("1 matched; 1 excluded", valid.stdout)
+                    self.assertIn("executed 1 tests", valid.stdout)
+                    self.assertIn("1 passed; 0 skipped; 0 failed", valid.stdout)
+                    missing = self.fixture_build(step, "-Dtest-filter=absent")
+                    self.assertNotEqual(missing.returncode, 0, missing.stdout)
+                    self.assertIn("no tests matched; refusing empty success", missing.stdout)
+                    self.assertNotIn("1 passed;", missing.stdout)
+        finally:
+            for path, source in zip(paths, originals):
+                path.write_text(source)
+
+    def test_leaf_compile_selection_is_also_no_match_safe(self):
+        path = self.fixture / "src" / "spool_leaf_tests.zig"
+        path.write_text('test "alpha leaf" {}\ntest {}\n')
+        valid = self.fixture_build("test-spool-leaf", "-Dtest-filter=alpha")
+        self.assertEqual(valid.returncode, 0, valid.stdout)
+        self.assertIn("executed 1 tests", valid.stdout)
+        missing = self.fixture_build("test-spool-leaf", "-Dtest-filter=absent")
+        self.assertNotEqual(missing.returncode, 0, missing.stdout)
+        self.assertIn("no tests matched; refusing empty success", missing.stdout)
+
+    def test_passthrough_runtime_selection_refines_compile_scope(self):
+        source = ('test "scope alpha" {}\n'
+                  'test "scope beta" {}\n'
+                  'test "outside compile scope" {}\n'
+                  'test {}\n')
+        for step, filename in (("test-media-record-leaf", "media_record_leaf_tests.zig"),
+                               ("test-message-relay-v2-leaf", "message_relay_v2_leaf_tests.zig")):
+            (self.fixture / "src" / filename).write_text(source)
+            compile_arg = "-Dtest-filter=scope "
+            with self.subTest(step=step):
+                default = self.fixture_build(step, compile_arg)
+                self.assertEqual(default.returncode, 0, default.stdout)
+                self.assertIn("executed 2 tests", default.stdout)
+                valid = self.fixture_build(step, compile_arg, "--", "--test-filter=alpha")
+                self.assertEqual(valid.returncode, 0, valid.stdout)
+                self.assertIn("executed 1 tests", valid.stdout)
+                missing = self.fixture_build(step, compile_arg, "--", "--test-filter=NO_SUCH_TEST_42")
+                self.assertNotEqual(missing.returncode, 0, missing.stdout)
+                self.assertIn("no tests matched; refusing empty success", missing.stdout)
+                # An exact runtime selection must narrow the same compiled
+                # scope, and cannot silently fall back to the compile default.
+                listed = self.fixture_build(step, compile_arg, "--", "--list-tests")
+                self.assertEqual(listed.returncode, 0, listed.stdout)
+                alpha = next(line for line in listed.stdout.splitlines() if line.endswith(".test.scope alpha"))
+                manifest = self.fixture / (filename + ".names")
+                manifest.write_text(alpha + "\n")
+                exact = self.fixture_build(step, compile_arg, "--", f"--test-name-file={manifest}")
+                self.assertEqual(exact.returncode, 0, exact.stdout)
+                self.assertIn("executed 1 tests", exact.stdout)
+                excluded = self.fixture_build(step, compile_arg, "--", f"--test-name-file={manifest}", "--test-filter=beta")
+                self.assertNotEqual(excluded.returncode, 0, excluded.stdout)
+                self.assertIn("no tests matched; refusing empty success", excluded.stdout)
+
+    def test_unfiltered_named_scope_keeps_its_fixed_selection(self):
+        path = self.fixture / "src" / "root.zig"
+        original = path.read_text()
+        try:
+            path.write_text(original + 'test "threaded server: scope control" {}\n'
+                            'test "outside scope must never execute" { return error.WrongScopeExecuted; }\n')
+            result = self.fixture_build("test-server")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("1/1 tests passed", result.stdout)
+            self.assertNotIn("WrongScopeExecuted", result.stdout)
+        finally:
+            path.write_text(original)
+
+    def test_empty_compile_filter_fails_before_compilation(self):
+        result = self.fixture_build("test-mod", "-Dtest-filter=")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("-Dtest-filter must be nonempty", result.stdout)
+        self.assertNotIn("compile test", result.stdout)
+
+    def test_cached_runtime_selection_remains_reusable(self):
+        result = self.fixture_build("test-cached", "--", "--test-filter=alpha")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("2 discovered; 1 matched; 1 excluded", result.stdout)
+        self.assertIn("executed 1 tests", result.stdout)
+        missing = self.fixture_build("test-cached", "--", "--test-filter=absent")
+        self.assertNotEqual(missing.returncode, 0, missing.stdout)
+        self.assertIn("no tests matched; refusing empty success", missing.stdout)
 
     def build(self, *args):
         return subprocess.run([self.zig, "build", "--summary", "all", *args], cwd=self.root,
