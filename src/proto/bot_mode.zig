@@ -282,16 +282,28 @@ test "GAP-P0c WHOIS 335 follows bot mode while the registry and board stay uncal
         return err;
     };
     defer std.testing.allocator.free(text);
+    const webhook_text = std.Io.Dir.cwd().readFileAlloc(io, "src/daemon/server/webhook_cmd.zig", std.testing.allocator, .limited(4 << 20)) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer std.testing.allocator.free(webhook_text);
+    const fantasy_text = std.Io.Dir.cwd().readFileAlloc(io, "src/daemon/server/fantasy_cmd.zig", std.testing.allocator, .limited(4 << 20)) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer std.testing.allocator.free(fantasy_text);
     try std.testing.expect(std.mem.indexOf(u8, text, "const bot_registry_mod = @import(\"bot_registry.zig\");") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "const announce_board_mod = @import(\"announce_board.zig\");") != null);
     // BOTGRANT records the account so isBot matches the grant. The registry
     // does not build WHOIS 335 and does not answer channel ! commands.
-    try std.testing.expect(std.mem.indexOf(u8, text, "self.bot_registry.register(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "self.bot_registry.isBot(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "bot_registry.mayAnnounce") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "announce_board_mod.") == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "!weather") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "!news") != null);
+    try std.testing.expect(std.mem.indexOf(u8, webhook_text, "self.bot_registry.register(") != null or std.mem.indexOf(u8, text, "self.bot_registry.register(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, webhook_text, "self.bot_registry.isBot(") != null or std.mem.indexOf(u8, text, "self.bot_registry.isBot(") != null);
+    for ([_][]const u8{ text, webhook_text, fantasy_text }) |src_text| {
+        try std.testing.expect(std.mem.indexOf(u8, src_text, "bot_registry.mayAnnounce") == null);
+        try std.testing.expect(std.mem.indexOf(u8, src_text, "announce_board_mod.") == null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, fantasy_text, "!weather") != null or std.mem.indexOf(u8, text, "!weather") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fantasy_text, "!news") != null or std.mem.indexOf(u8, text, "!news") != null);
     std.debug.print("GAP-P0c branch=WHOIS 335 follows bot mode; BOTGRANT marks isBot; announce board stays uncalled; in-channel commands stay weather and news\n", .{});
 }
 

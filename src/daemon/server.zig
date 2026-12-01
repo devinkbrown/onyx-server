@@ -499,26 +499,26 @@ pub const MediaBridgeFixture = if (builtin.is_test) struct {
 
 const memo_mod = @import("memo.zig");
 const raid_shield = @import("raid_shield.zig");
-const webpush_mod = @import("webpush.zig");
+pub const webpush_mod = @import("webpush.zig");
 const memo_push_relay = @import("../proto/memo_push_relay.zig");
 const media_ws_relay = @import("../proto/media_ws_relay.zig");
 const transcript_mod = @import("transcript.zig");
 const announce_board_mod = @import("announce_board.zig");
 const bot_registry_mod = @import("bot_registry.zig");
-const ircx_create_cmd = @import("../proto/ircx_create_cmd.zig");
-const ircx_auth = @import("../proto/ircx_auth.zig");
-const ircx_saccess = @import("../proto/ircx_saccess.zig");
+pub const ircx_create_cmd = @import("../proto/ircx_create_cmd.zig");
+pub const ircx_auth = @import("../proto/ircx_auth.zig");
+pub const ircx_saccess = @import("../proto/ircx_saccess.zig");
 const elist = @import("../proto/elist.zig");
 const userip = @import("../proto/userip.zig");
 const server_stats = @import("server_stats.zig");
 const command_usage = @import("command_usage.zig");
 const metrics_http = @import("metrics_http.zig");
 const history_http = @import("history_http.zig");
-const webhook_mod = @import("webhook.zig");
+pub const webhook_mod = @import("webhook.zig");
 const webhook_http = @import("webhook_http.zig");
-const activity = @import("../proto/activity.zig");
+pub const activity = @import("../proto/activity.zig");
 const activity_subscriptions = @import("activity_subscriptions.zig");
-const node_identity = @import("node_identity.zig");
+pub const node_identity = @import("node_identity.zig");
 const node_short_id = @import("../crypto/node_short_id.zig");
 const secured_s2s_link = @import("secured_s2s_link.zig");
 const tls_conn = @import("tls_conn.zig");
@@ -531,10 +531,10 @@ const shard_mod = @import("shard.zig");
 const reactor_pool_mod = @import("reactor_pool.zig");
 const reuseport = @import("reuseport.zig");
 const windows_ipv6_scope = @import("windows_ipv6_scope.zig");
-const reactor_fabric = @import("reactor_fabric.zig");
+pub const reactor_fabric = @import("reactor_fabric.zig");
 const session_drop_tx = @import("session_drop_tx.zig");
 const deliver_handle = @import("deliver_handle.zig");
-const oper_mod = @import("oper.zig");
+pub const oper_mod = @import("oper.zig");
 const conn_class = @import("conn_class.zig");
 const flood_guard = @import("flood_guard.zig");
 const og_mod = @import("operator_groups.zig");
@@ -545,18 +545,18 @@ const tls_sni_load = @import("tls_sni_load.zig");
 const tls_ech_load = @import("tls_ech_load.zig");
 const crypto_x509 = @import("../crypto/x509.zig");
 const x509_verify = @import("../crypto/x509_verify.zig");
-const services_mod = @import("services.zig");
+pub const services_mod = @import("services.zig");
 const ocg2_runtime_mod = @import("ocg2_runtime.zig");
 const ocg2_projection_mod = @import("ocg2_projection_runtime.zig");
 const ocg2_live_projection = @import("ocg2_live_projection.zig");
 const audit_trail_mod = @import("audit_trail.zig");
 const certfp_bind_mod = @import("certfp_bind.zig");
-const webauthn = @import("../crypto/webauthn.zig");
-const webauthn_creds_mod = @import("webauthn_creds.zig");
-const base64url = @import("../proto/base64url.zig");
-const account_register = @import("../proto/account_register.zig");
+pub const webauthn = @import("../crypto/webauthn.zig");
+pub const webauthn_creds_mod = @import("webauthn_creds.zig");
+pub const base64url = @import("../proto/base64url.zig");
+pub const account_register = @import("../proto/account_register.zig");
 const account_notify = @import("../proto/account_notify.zig");
-const sessions_mod = @import("sessions.zig");
+pub const sessions_mod = @import("sessions.zig");
 const session_sid = @import("session_sid.zig");
 const mooring_hs = @import("../crypto/mooring_handshake.zig");
 const trace = @import("../proto/trace.zig");
@@ -670,15 +670,15 @@ const PreparedMonitorTransition = struct {
 const WhowasStore = whowas.Whowas(.{ .capacity = 256, .max_nick_len = 64, .max_user_len = 64 });
 /// Hard ceiling on WHOWAS results per query; `[limits] whowas_max_entries`
 /// (1..100, default 20) narrows it per deployment.
-const max_whowas_results = 100;
-const list = @import("../proto/list.zig");
+pub const max_whowas_results = 100;
+pub const list = @import("../proto/list.zig");
 const listx = @import("../proto/listx.zig");
-const who = @import("../proto/who.zig");
-const platform = @import("../substrate/platform.zig");
+pub const who = @import("../proto/who.zig");
+pub const platform = @import("../substrate/platform.zig");
 const reactor_mod = @import("../substrate/reactor.zig");
 
 /// Format the current wall-clock time as "YYYY-MM-DD HH:MM:SS UTC" for RPL_TIME.
-fn formatServerTime(buf: []u8) []const u8 {
+pub fn formatServerTime(buf: []u8) []const u8 {
     const ms = platform.realtimeMillis();
     const secs: u64 = @intCast(@divTrunc(ms, 1000));
     const es = std.time.epoch.EpochSeconds{ .secs = secs };
@@ -711,14 +711,14 @@ fn serverTimeTag(buf: []u8) []const u8 {
 
 /// The bare ISO-8601 server-time VALUE (no `@time=` key, no trailing space) for
 /// composing a multi-tag segment via buildTagPrefix.
-fn serverTimeValue(buf: []u8) []const u8 {
+pub fn serverTimeValue(buf: []u8) []const u8 {
     return serverTimeValueAt(buf, @intCast(platform.realtimeMillis()));
 }
 
 /// Format a specific event timestamp as an IRCv3 server-time value. Verified
 /// mesh events use the physical lane of their origin HLC so every attachment
 /// sees the same timestamp independent of relay latency or receiving node.
-fn serverTimeValueAt(buf: []u8, ms: u64) []const u8 {
+pub fn serverTimeValueAt(buf: []u8, ms: u64) []const u8 {
     const secs: u64 = ms / 1000;
     const millis: u16 = @intCast(ms % 1000);
     const es = std.time.epoch.EpochSeconds{ .secs = secs };
@@ -817,7 +817,7 @@ pub const server_version = "onyx-server-" ++ build_info.version;
 /// Personalized default MOTD, expanded per connection by `motd_template`
 /// (operators override the whole thing via `[motd] text`). Conditional blocks
 /// begin right after the prior line so an inactive branch leaves no blank line.
-const default_motd_template =
+pub const default_motd_template =
     "{greeting}, {nick}. Welcome to {network}.\n" ++
     "{if:place}You are connecting from {city|an unknown city}{if:region}, {region}{/if}{if:country} ({country}){/if}.\n{/if}" ++
     "{users} {plural:users:person:people} online{if:servers>1} across {servers} {plural:servers:server:servers}{/if}, {channels} {plural:channels:channel:channels} open.\n" ++
@@ -854,7 +854,7 @@ inline fn isPresenceChannel(name: []const u8) bool {
 }
 
 /// Sink adapter that writes complete (CRLF-terminated) builder lines to a conn.
-const ConnLineSink = struct {
+pub const ConnLineSink = struct {
     conn: *ConnState,
     // Narrow error set so it coerces into builder error sets (e.g. LusersError).
     pub fn send(self: *ConnLineSink, bytes: []const u8) error{OutputTooSmall}!void {
@@ -907,12 +907,12 @@ const ringlane = @import("ringlane.zig");
 const io_backend = @import("io_backend.zig");
 const reactor_backend = @import("reactor_backend.zig");
 const os_runtime = @import("os_runtime.zig");
-const sendq = @import("sendq.zig");
+pub const sendq = @import("sendq.zig");
 const output_class_budget = @import("output_class_budget.zig");
 const ws_output = @import("ws_output.zig");
 const search_cmd = @import("search_cmd.zig");
 const media_cmd = @import("media_cmd.zig");
-const oper_cmd = @import("oper_cmd.zig");
+pub const oper_cmd = @import("oper_cmd.zig");
 const mesh_search = @import("mesh_search.zig");
 const kernel_linux = @import("kernel_linux.zig");
 const client_socket_policy = @import("client_socket_policy.zig");
@@ -1694,8 +1694,8 @@ const default_line_bytes: usize = irc_line.MAX_LINE_BODY + 2;
 /// class policy means "use this default". Preserves the historical single-line
 /// LineTooLong bound when no class overrides recvq.
 const default_recvq_cap: usize = default_line_bytes;
-const server_name = server_config.server_name;
-const default_host = "localhost";
+pub const server_name = server_config.server_name;
+pub const default_host = "localhost";
 
 /// Number of channels tracked for the fantasy-bot per-channel cooldown.
 const fantasy_cmd = @import("server/fantasy_cmd.zig");
@@ -3652,14 +3652,14 @@ pub const ConnState = struct {
 
     /// Single eligibility cut for connection-backed routing, authority,
     /// projection and maintenance. Handshake/custody use their own boundaries.
-    fn isActiveMeshPeer(self: *const ConnState) bool {
+    pub fn isActiveMeshPeer(self: *const ConnState) bool {
         if (!self.meshAdmissionOpen() or self.s2s_transport_down) return false;
         if (self.s2s_secured) |link| return link.established();
         if (self.s2s) |link| return link.established();
         return false;
     }
 
-    fn ownsActiveMeshLink(self: *const ConnState, link: anytype) bool {
+    pub fn ownsActiveMeshLink(self: *const ConnState, link: anytype) bool {
         if (!self.isActiveMeshPeer()) return false;
         if (comptime @TypeOf(link) == *secured_s2s_link.SecuredLink)
             return self.s2s_secured == link;
@@ -3739,13 +3739,13 @@ const webauthn_challenge_ttl_ms: i64 = 5 * 60 * 1000;
 /// Upper bound for a decoded authenticatorData buffer (raw bytes). Covers the
 /// 37-byte header plus attestedCredentialData (aaguid + credId ≤ 256 + a COSE
 /// key ≤ 512 + small extensions) with generous slack.
-const webauthn_authdata_max: usize = 2048;
+pub const webauthn_authdata_max: usize = 2048;
 
 /// Upper bound for a decoded registration `attestationObject` (CBOR: {fmt,
 /// attStmt, authData}). Covers the authData bound above plus a `packed`/`fido-u2f`
 /// attStmt carrying an x5c leaf attestation certificate, with slack. Attacker-
 /// bounded: base64url decode caps the input before this buffer is touched.
-const webauthn_attobj_max: usize = 8192;
+pub const webauthn_attobj_max: usize = 8192;
 
 /// Per-connection pending passkey ceremony state (see `ConnState.webauthn_pending`).
 /// The challenge is the CSPRNG value the client signs; `account` is the target
@@ -3913,7 +3913,7 @@ const SessionMeshPageCache = struct {
     next_nonce: ?session_sid.Sid = null,
     next_cursor: ?session_replica_v2.InventoryScanCursor = null,
 
-    fn reset(self: *SessionMeshPageCache) void {
+    pub fn reset(self: *SessionMeshPageCache) void {
         if (self.allocator) |allocator| {
             inline for (.{ self.account, self.nick, self.payload }) |bytes| {
                 std.crypto.secureZero(u8, bytes);
@@ -3923,7 +3923,7 @@ const SessionMeshPageCache = struct {
         self.* = .{};
     }
 
-    fn bound(self: *const SessionMeshPageCache, owner: client_model.ClientId, account: []const u8, nick: []const u8, now: i64) bool {
+    pub fn bound(self: *const SessionMeshPageCache, owner: client_model.ClientId, account: []const u8, nick: []const u8, now: i64) bool {
         return if (self.owner) |id| id.eql(owner) and now <= self.expires_at_ms and
             std.ascii.eqlIgnoreCase(self.account, account) and std.mem.eql(u8, self.nick, nick) else false;
     }
@@ -4188,7 +4188,7 @@ fn workloadPeerKey(seed: u64, bytes: []const u8) u64 {
     return std.hash.Wyhash.hash(seed, bytes) | 1;
 }
 
-const Reactor = struct {
+pub const Reactor = struct {
     // Fixed metadata bound: one slot per existing 256-buffer target pool.
     // Rendered broadcast storage shares the daemon's existing global output
     // candidate byte budget; no per-client heap census grows with retries.
@@ -4627,7 +4627,7 @@ fn normalizeServerPolicy(allocator: std.mem.Allocator, raw: Config, accounts_ava
     return staged;
 }
 
-fn appendSaslInfoMech(out: []u8, len: *usize, name: []const u8) error{OutputTooSmall}!void {
+pub fn appendSaslInfoMech(out: []u8, len: *usize, name: []const u8) error{OutputTooSmall}!void {
     if (len.* != 0) {
         if (len.* >= out.len) return error.OutputTooSmall;
         out[len.*] = ',';
@@ -4638,7 +4638,7 @@ fn appendSaslInfoMech(out: []u8, len: *usize, name: []const u8) error{OutputTooS
     len.* += name.len;
 }
 
-fn channelAccessLevel(level: chanserv_cmd.AccessLevel) ?services_mod.AccessLevel {
+pub fn channelAccessLevel(level: chanserv_cmd.AccessLevel) ?services_mod.AccessLevel {
     return switch (level) {
         .founder => .founder,
         .op => .op,
@@ -4647,7 +4647,7 @@ fn channelAccessLevel(level: chanserv_cmd.AccessLevel) ?services_mod.AccessLevel
     };
 }
 
-fn channelAccessLevelName(level: services_mod.AccessLevel) []const u8 {
+pub fn channelAccessLevelName(level: services_mod.AccessLevel) []const u8 {
     return switch (level) {
         .founder => "FOUNDER",
         .admin => "ADMIN",
@@ -4664,7 +4664,7 @@ fn servicesAccessMode(level: services_mod.AccessLevel) chanmode.MemberMode {
     };
 }
 
-fn joinChannelAkickReason(tokens: []const []const u8, scratch: []u8) ![]const u8 {
+pub fn joinChannelAkickReason(tokens: []const []const u8, scratch: []u8) ![]const u8 {
     if (tokens.len == 0) return "Auto-kicked";
     var len: usize = 0;
     for (tokens, 0..) |token, i| {
@@ -4680,7 +4680,7 @@ fn joinChannelAkickReason(tokens: []const []const u8, scratch: []u8) ![]const u8
     return scratch[0..len];
 }
 
-fn akickLiveFailCode(err: anyerror) []const u8 {
+pub fn akickLiveFailCode(err: anyerror) []const u8 {
     return switch (err) {
         error.Duplicate => "AKICK_EXISTS",
         error.InvalidMask => "INVALID_PARAMS",
@@ -4993,11 +4993,11 @@ pub const PolicyUndo = union(PolicyKind) {
 
 /// Outbound event webhooks. Separate from the inbound Discord-compatible store.
 const outbound_webhook_slots: usize = 8;
-const outbound_webhook_attempt_cap: u8 = 3;
-const outbound_webhook_url_max: usize = 512;
-const outbound_webhook_secret_max: usize = 128;
+pub const outbound_webhook_attempt_cap: u8 = 3;
+pub const outbound_webhook_url_max: usize = 512;
+pub const outbound_webhook_secret_max: usize = 128;
 
-const OutboundWebhook = struct {
+pub const OutboundWebhook = struct {
     url: []u8,
     secret: []u8,
     mask: event_spine.CategoryMask,
@@ -8852,7 +8852,7 @@ pub const LinuxServer = struct {
     }
 
     /// The per-webhook rate policy assembled from config.
-    fn webhookRate(self: *const LinuxServer) webhook_mod.RateConfig {
+    pub fn webhookRate(self: *const LinuxServer) webhook_mod.RateConfig {
         return .{ .per_min = self.config.webhook_rate_per_min, .burst = self.config.webhook_rate_burst };
     }
 
@@ -9188,7 +9188,7 @@ pub const LinuxServer = struct {
     /// Persist the webhook binding set to `[webhook] store_path` (best-effort;
     /// mirrors `persistGrants`). Called after every WEBHOOK create/delete so the
     /// file is current before any restart or USR2 hot-upgrade.
-    fn persistWebhooks(self: *LinuxServer) void {
+    pub fn persistWebhooks(self: *LinuxServer) void {
         if (self.config.webhook_store_path.len == 0) return;
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.allocator);
@@ -9196,530 +9196,70 @@ pub const LinuxServer = struct {
         writeFileAbs(self.allocator, self.config.webhook_store_path, out.items);
     }
 
-    /// Restore persisted webhook bindings at boot (from `start`). No-op without a
-    /// configured path / readable file.
-    fn loadWebhooks(self: *LinuxServer) void {
-        if (self.config.webhook_store_path.len == 0) return;
-        const io = self.config.crypto_io orelse return;
-        const text = std.Io.Dir.cwd().readFileAlloc(io, self.config.webhook_store_path, self.allocator, .limited(1 << 20)) catch return;
-        defer self.allocator.free(text);
-        const restored = self.webhook_store.load(text, self.nowMs(), self.webhookRate());
-        if (restored != 0) srvLog("onyx-server: restored {d} webhook binding(s)\n", .{restored});
-    }
+    const webhook_cmd = @import("server/webhook_cmd.zig");
 
     fn restoreWebhooksAtStart(self: *LinuxServer) void {
-        if (self.inherited_webhook_store_restored) return;
-        self.loadWebhooks();
+        webhook_cmd.restoreWebhooksAtStart(self);
     }
 
-    /// `WEBHOOK CREATE <#channel> [name] | LIST <#channel> | DELETE <id>` —
-    /// manage Discord-compatible incoming webhook bindings. Every subcommand that
-    /// names a channel is gated on channel-operator status (network opers bypass).
     pub fn handleWebhook(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!self.config.webhook_enabled) {
-            try self.noticeTo(conn, "WEBHOOK: the webhook endpoint is not enabled on this server");
-            return;
-        }
-        if (parsed.param_count < 1) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"WEBHOOK"}, "Usage: WEBHOOK CREATE <#channel> [name] | LIST <#channel> | DELETE <id>");
-            return;
-        }
-        const params = parsed.paramSlice();
-        const sub = params[0];
-        if (std.ascii.eqlIgnoreCase(sub, "CREATE")) {
-            try self.webhookCreate(id, conn, params);
-        } else if (std.ascii.eqlIgnoreCase(sub, "LIST")) {
-            try self.webhookList(id, conn, params);
-        } else if (std.ascii.eqlIgnoreCase(sub, "DELETE")) {
-            try self.webhookDelete(id, conn, params);
-        } else {
-            try self.noticeTo(conn, "WEBHOOK: unknown subcommand (use CREATE, LIST, or DELETE)");
-        }
-    }
-
-    /// Channel-op gate for WEBHOOK subcommands: true if the caller is a channel
-    /// operator (or a network oper). On failure it queues the appropriate numeric
-    /// and returns false. Mirrors the KICK/MODE op predicate.
-    fn webhookChannelOpGate(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8) bool {
-        if (conn.session.isOper()) return true;
-        const mm = self.world.memberModes(channel, worldIdFromClient(id)) orelse {
-            queueNumeric(conn, .ERR_NOTONCHANNEL, &.{channel}, "You're not on that channel") catch {};
-            return false;
-        };
-        if (!mm.isOperator()) {
-            queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{channel}, "You're not channel operator") catch {};
-            return false;
-        }
-        return true;
-    }
-
-    fn webhookCreate(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, params: []const []const u8) !void {
-        if (params.len < 2) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"WEBHOOK"}, "Usage: WEBHOOK CREATE <#channel> [name]");
-            return;
-        }
-        const channel = params[1];
-        if (!world_model.isChannelName(channel)) {
-            try self.noticeTo(conn, "WEBHOOK: that is not a channel name");
-            return;
-        }
-        if (conn.session.account()) |account| {
-            if (self.accountIsGatedBot(account)) {
-                if (!self.bot_grants.allows(account, .webhook, channel, self.grantNowU64())) {
-                    try self.noticeTo(conn, "BOTGRANT: webhook refused");
-                    return;
-                }
-            } else if (!self.webhookChannelOpGate(id, conn, channel)) return;
-        } else if (!self.webhookChannelOpGate(id, conn, channel)) return;
-        const name = if (params.len >= 3) params[2] else channel;
-
-        var idm: [webhook_mod.id_bytes]u8 = undefined;
-        var tkm: [webhook_mod.token_bytes]u8 = undefined;
-        secure_fns.randomBytes(&idm);
-        secure_fns.randomBytes(&tkm);
-        const creator = conn.session.account() orelse conn.session.displayName();
-        const now_unix: i64 = @divTrunc(platform.realtimeMillis(), 1000);
-        const creds = self.webhook_store.create(channel, name, creator, now_unix, self.nowMs(), self.webhookRate(), idm, tkm) catch |e| {
-            const msg = switch (e) {
-                error.Full => "WEBHOOK: server webhook limit reached",
-                error.ChannelFull => "WEBHOOK: this channel already has the maximum number of webhooks",
-                error.BadChannel => "WEBHOOK: invalid channel name",
-            };
-            try self.noticeTo(conn, msg);
-            return;
-        };
-        self.persistWebhooks();
-
-        var url_buf: [512]u8 = undefined;
-        const url = self.webhookUrl(&url_buf, &creds.id, &creds.token);
-        var line: [640]u8 = undefined;
-        try self.noticeTo(conn, std.fmt.bufPrint(&line, "WEBHOOK: created for {s} — POST Discord webhook JSON to {s}", .{ channel, url }) catch "WEBHOOK: created");
-        try self.noticeTo(conn, "WEBHOOK: this URL contains the secret token and is shown only once — store it now.");
-    }
-
-    fn webhookList(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, params: []const []const u8) !void {
-        if (params.len < 2) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"WEBHOOK"}, "Usage: WEBHOOK LIST <#channel>");
-            return;
-        }
-        const channel = params[1];
-        if (!self.webhookChannelOpGate(id, conn, channel)) return;
-        var entries: [webhook_mod.max_per_channel]webhook_mod.ListEntry = undefined;
-        const n = self.webhook_store.list(channel, &entries);
-        if (n == 0) {
-            var b: [128]u8 = undefined;
-            try self.noticeTo(conn, std.fmt.bufPrint(&b, "WEBHOOK: no webhooks bound to {s}", .{channel}) catch "WEBHOOK: none");
-            return;
-        }
-        for (entries[0..n]) |*e| {
-            var b: [320]u8 = undefined;
-            // The token is NOT stored in plaintext and is never shown here.
-            try self.noticeTo(conn, std.fmt.bufPrint(&b, "WEBHOOK: id={s} name={s} by={s}", .{ e.id, e.name(), e.creator() }) catch continue);
-        }
-    }
-
-    fn webhookDelete(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, params: []const []const u8) !void {
-        if (params.len < 2) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"WEBHOOK"}, "Usage: WEBHOOK DELETE <id>");
-            return;
-        }
-        const wid = params[1];
-        var chbuf: [webhook_mod.max_channel]u8 = undefined;
-        const channel = self.webhook_store.channelOf(wid, &chbuf) orelse {
-            try self.noticeTo(conn, "WEBHOOK: no such webhook id");
-            return;
-        };
-        if (!self.webhookChannelOpGate(id, conn, channel)) return;
-        _ = self.webhook_store.remove(wid);
-        self.persistWebhooks();
-        try self.noticeTo(conn, "WEBHOOK: deleted");
-    }
-
-    /// Render the full webhook URL for the CREATE reply. Uses the configured
-    /// public base (a reverse-proxy origin) when set; otherwise derives
-    /// `http://<bind-ip>:<port>` from the listener config.
-    fn webhookUrl(self: *const LinuxServer, buf: []u8, id: []const u8, token: []const u8) []const u8 {
-        const base = self.config.webhook_public_base;
-        if (base.len != 0) {
-            const trimmed = if (base[base.len - 1] == '/') base[0 .. base.len - 1] else base;
-            return std.fmt.bufPrint(buf, "{s}/api/webhooks/{s}/{s}", .{ trimmed, id, token }) catch buf[0..0];
-        }
-        const a = self.config.webhook_bind_addr;
-        return std.fmt.bufPrint(buf, "http://{d}.{d}.{d}.{d}:{d}/api/webhooks/{s}/{s}", .{
-            (a >> 24) & 0xff, (a >> 16) & 0xff, (a >> 8) & 0xff, a & 0xff, self.config.webhook_port, id, token,
-        }) catch buf[0..0];
+        return webhook_cmd.handleWebhook(self, id, conn, parsed);
     }
 
     fn destroyOutboundWebhooks(self: *LinuxServer) void {
-        for (&self.outbound_webhooks) |*slot| self.clearOutboundSlot(slot);
+        webhook_cmd.destroyOutboundWebhooks(self);
     }
 
     fn clearOutboundSlot(self: *LinuxServer, slot: *?OutboundWebhook) void {
-        if (slot.*) |sub| {
-            self.allocator.free(sub.url);
-            @memset(sub.secret, 0);
-            self.allocator.free(sub.secret);
-            slot.* = null;
-        }
+        webhook_cmd.clearOutboundSlot(self, slot);
     }
 
     fn outboundWebhookCount(self: *const LinuxServer) usize {
-        var n: usize = 0;
-        for (self.outbound_webhooks) |slot| {
-            if (slot != null) n += 1;
-        }
-        return n;
+        return webhook_cmd.outboundWebhookCount(self);
     }
 
-    /// `OUTHOOK ADD <url> <secret> <categories>` registers a push target.
-    /// `DEL` removes one. `LIST` shows URLs and categories, never the secret.
-    /// Private, loopback, and link-local targets are refused unless
-    /// `webhook_allow_private` is set. Inbound `WEBHOOK` is unchanged.
     pub fn handleOutboundWebhook(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!conn.session.isOper()) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied- You're not an IRC operator");
-            return;
-        }
-        if (!self.requirePriv(conn, .server_admin)) return;
-        const p = parsed.paramSlice();
-        if (p.len < 1) {
-            try self.noticeTo(conn, "Usage: OUTHOOK ADD <url> <secret> <categories> | DEL <url> | LIST");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "LIST")) {
-            if (self.outboundWebhookCount() == 0) {
-                try self.noticeTo(conn, "OUTHOOK: none");
-                return;
-            }
-            for (self.outbound_webhooks) |slot| {
-                const sub = slot orelse continue;
-                var cats: [256]u8 = undefined;
-                const shown = outboundCategoryText(sub.mask, &cats);
-                var buf: [default_reply_bytes]u8 = undefined;
-                const note = std.fmt.bufPrint(&buf, "OUTHOOK: {s} categories={s}", .{ sub.url, shown }) catch continue;
-                try self.noticeTo(conn, note);
-            }
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "DEL") or std.ascii.eqlIgnoreCase(p[0], "DELETE")) {
-            if (p.len < 2) {
-                try self.noticeTo(conn, "Usage: OUTHOOK DEL <url>");
-                return;
-            }
-            for (&self.outbound_webhooks) |*slot| {
-                const sub = slot.* orelse continue;
-                if (!std.mem.eql(u8, sub.url, p[1])) continue;
-                self.clearOutboundSlot(slot);
-                _ = self.recordOperAudit(conn.session.displayName(), .other, p[1], "outbound webhook del");
-                try self.noticeTo(conn, "OUTHOOK: removed");
-                return;
-            }
-            try self.noticeTo(conn, "OUTHOOK: no such url");
-            return;
-        }
-        if (!std.ascii.eqlIgnoreCase(p[0], "ADD")) {
-            try self.noticeTo(conn, "OUTHOOK: subcommand must be ADD, DEL, or LIST");
-            return;
-        }
-        if (p.len < 4) {
-            try self.noticeTo(conn, "Usage: OUTHOOK ADD <url> <secret> <categories>");
-            return;
-        }
-        const url = p[1];
-        const secret = p[2];
-        if (url.len == 0 or url.len > outbound_webhook_url_max or secret.len == 0 or secret.len > outbound_webhook_secret_max) {
-            try self.noticeTo(conn, "OUTHOOK: url or secret is empty or too long");
-            return;
-        }
-        const parsed_url = http_fetch.parseUrl(url) catch {
-            try self.noticeTo(conn, "OUTHOOK: bad url");
-            return;
-        };
-        if (!self.config.webhook_allow_private and outboundHostPrivate(parsed_url.host)) {
-            try self.noticeTo(conn, "OUTHOOK: refusing private or local target");
-            return;
-        }
-        const mask = parseOutboundCategories(p[3]) orelse {
-            try self.noticeTo(conn, "OUTHOOK: unknown category");
-            return;
-        };
-        const url_copy = self.allocator.dupe(u8, url) catch {
-            try self.noticeTo(conn, "OUTHOOK: out of memory");
-            return;
-        };
-        const secret_copy = self.allocator.dupe(u8, secret) catch {
-            self.allocator.free(url_copy);
-            try self.noticeTo(conn, "OUTHOOK: out of memory");
-            return;
-        };
-        var replaced = false;
-        for (&self.outbound_webhooks) |*slot| {
-            const sub = slot.* orelse continue;
-            if (!std.mem.eql(u8, sub.url, url)) continue;
-            self.clearOutboundSlot(slot);
-            slot.* = .{ .url = url_copy, .secret = secret_copy, .mask = mask };
-            replaced = true;
-            break;
-        }
-        if (!replaced) {
-            var stored = false;
-            for (&self.outbound_webhooks) |*slot| {
-                if (slot.* != null) continue;
-                slot.* = .{ .url = url_copy, .secret = secret_copy, .mask = mask };
-                stored = true;
-                break;
-            }
-            if (!stored) {
-                self.allocator.free(url_copy);
-                @memset(secret_copy, 0);
-                self.allocator.free(secret_copy);
-                try self.noticeTo(conn, "OUTHOOK: limit reached");
-                return;
-            }
-        }
-        _ = self.recordOperAudit(conn.session.displayName(), .other, url, "outbound webhook");
-        try self.noticeTo(conn, if (replaced) "OUTHOOK: updated" else "OUTHOOK: registered");
+        return webhook_cmd.handleOutboundWebhook(self, conn, parsed);
     }
 
-    fn accountIsGatedBot(self: *const LinuxServer, account: []const u8) bool {
-        return self.bot_grants.isBot(account) or self.bot_registry.isBot(account);
+    pub fn accountIsGatedBot(self: *const LinuxServer, account: []const u8) bool {
+        return webhook_cmd.accountIsGatedBot(self, account);
     }
 
     fn botChannelSpeakDenied(self: *LinuxServer, conn: *ConnState, target: []const u8) bool {
-        if (!world_model.isChannelName(target)) return false;
-        const account = conn.session.account() orelse return false;
-        if (!self.accountIsGatedBot(account)) return false;
-        return !self.bot_grants.allows(account, .speak, target, self.grantNowU64());
+        return webhook_cmd.botChannelSpeakDenied(self, conn, target);
     }
 
-    /// `BOTGRANT ADD <account> <speak|webhook|history> <channel> <ttl-seconds>`
-    /// grants one scoped action. `DEL` revokes it. `LIST` shows live grants.
-    /// The account becomes a bot. The grant is not an oper bit.
     pub fn handleBotGrant(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!conn.session.isOper()) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied- You're not an IRC operator");
-            return;
-        }
-        if (!self.requirePriv(conn, .server_admin)) return;
-        const p = parsed.paramSlice();
-        if (p.len < 1) {
-            try self.noticeTo(conn, "Usage: BOTGRANT ADD <account> <speak|webhook|history> <channel> <ttl-seconds> | DEL <account> <kind> <channel> | LIST [account]");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "LIST")) {
-            const filter = if (p.len >= 2) p[1] else null;
-            var shown: usize = 0;
-            const now = self.grantNowU64();
-            var live: [bot_grant_snapshot.max_grants]bot_grant_snapshot.GrantView = undefined;
-            const n = self.bot_grants.copyLive(now, &live);
-            for (live[0..n]) |slot| {
-                if (filter) |name| {
-                    if (!std.ascii.eqlIgnoreCase(slot.account, name)) continue;
-                }
-                var buf: [default_reply_bytes]u8 = undefined;
-                const note = std.fmt.bufPrint(&buf, "BOTGRANT: {s} {s} {s} expires={d}", .{
-                    slot.account,
-                    @tagName(slot.kind),
-                    slot.scope,
-                    slot.expiry_ms,
-                }) catch continue;
-                try self.noticeTo(conn, note);
-                shown += 1;
-            }
-            if (shown == 0) try self.noticeTo(conn, "BOTGRANT: none");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "DEL") or std.ascii.eqlIgnoreCase(p[0], "DELETE")) {
-            if (p.len < 4) {
-                try self.noticeTo(conn, "Usage: BOTGRANT DEL <account> <speak|webhook|history> <channel>");
-                return;
-            }
-            const kind = bot_grant_snapshot.Kind.parse(p[2]) orelse {
-                try self.noticeTo(conn, "BOTGRANT: kind must be speak, webhook, or history");
-                return;
-            };
-            if (!self.bot_grants.remove(p[1], kind, p[3])) {
-                try self.noticeTo(conn, "BOTGRANT: no such grant");
-                return;
-            }
-            _ = self.recordOperAudit(conn.session.displayName(), .other, p[1], "bot grant del");
-            try self.noticeTo(conn, "BOTGRANT: revoked");
-            return;
-        }
-        if (!std.ascii.eqlIgnoreCase(p[0], "ADD")) {
-            try self.noticeTo(conn, "Usage: BOTGRANT ADD <account> <speak|webhook|history> <channel> <ttl-seconds> | DEL <account> <kind> <channel> | LIST [account]");
-            return;
-        }
-        if (p.len < 5) {
-            try self.noticeTo(conn, "Usage: BOTGRANT ADD <account> <speak|webhook|history> <channel> <ttl-seconds>");
-            return;
-        }
-        const account = p[1];
-        const kind = bot_grant_snapshot.Kind.parse(p[2]) orelse {
-            try self.noticeTo(conn, "BOTGRANT: kind must be speak, webhook, or history");
-            return;
-        };
-        const scope = p[3];
-        if (account.len == 0 or account.len > bot_grant_snapshot.max_account) {
-            try self.noticeTo(conn, "BOTGRANT: account name is empty or too long");
-            return;
-        }
-        if (!world_model.isChannelName(scope) or scope.len > bot_grant_snapshot.max_scope) {
-            try self.noticeTo(conn, "BOTGRANT: scope must be a channel name");
-            return;
-        }
-        const ttl = std.fmt.parseInt(u64, p[4], 10) catch {
-            try self.noticeTo(conn, "BOTGRANT: ttl must be a positive number of seconds");
-            return;
-        };
-        if (ttl == 0 or ttl > std.math.maxInt(u64) / 1000) {
-            try self.noticeTo(conn, "BOTGRANT: ttl must be a positive number of seconds");
-            return;
-        }
-        const now = self.grantNowU64();
-        const expiry = std.math.add(u64, now, ttl * 1000) catch {
-            try self.noticeTo(conn, "BOTGRANT: ttl is too large");
-            return;
-        };
-        self.bot_registry.register(account, .{}) catch {
-            try self.noticeTo(conn, "BOTGRANT: could not register the bot account");
-            return;
-        };
-        self.bot_grants.upsert(account, kind, scope, expiry, now) catch |err| {
-            const msg: []const u8 = switch (err) {
-                error.TooMany => "BOTGRANT: grant table is full",
-                else => "BOTGRANT: rejected",
-            };
-            try self.noticeTo(conn, msg);
-            return;
-        };
-        _ = self.recordOperAudit(conn.session.displayName(), .other, account, "bot grant");
-        try self.noticeTo(conn, "BOTGRANT: added");
+        return webhook_cmd.handleBotGrant(self, conn, parsed);
     }
 
-    /// Push one admitted oper event to every subscription whose mask includes
-    /// `category`. Each delivery signs the body and retries up to the cap.
     fn deliverOutboundWebhooks(self: *LinuxServer, category: event_spine.EventCategory, severity: event_spine.EventSeverity, message: []const u8) void {
-        var body_buf: [1024]u8 = undefined;
-        const body = formatOutboundBody(&body_buf, category, severity, self.serverName(), message) orelse {
-            self.outbound_webhook_dropped += 1;
-            return;
-        };
-        for (self.outbound_webhooks) |slot| {
-            const sub = slot orelse continue;
-            if (!sub.mask.contains(category)) continue;
-            self.postOutboundWebhook(sub, body);
-        }
+        webhook_cmd.deliverOutboundWebhooks(self, category, severity, message);
     }
 
     fn postOutboundWebhook(self: *LinuxServer, sub: OutboundWebhook, body: []const u8) void {
-        const parsed = http_fetch.parseUrl(sub.url) catch {
-            self.outbound_webhook_dropped += 1;
-            return;
-        };
-        const addr = self.resolveOutboundWebhookAddress(parsed.host, parsed.port) catch {
-            self.outbound_webhook_dropped += 1;
-            return;
-        };
-        const test_anchors = self.outboundTrustOverrideForTest();
-        var trust: ?outbound_trust.Store = if (parsed.tls and test_anchors == null)
-            self.loadOutboundTrust() catch {
-                self.outbound_webhook_dropped += 1;
-                return;
-            }
-        else
-            null;
-        defer if (trust) |*store| store.deinit();
-        var sig_buf: [71]u8 = undefined;
-        const signature = outboundSignature(sub.secret, body, &sig_buf);
-        var opts = http_fetch.Options{
-            .connect_timeout_ms = 400,
-            .recv_timeout_ms = 400,
-            .max_response_bytes = 4096,
-        };
-        opts.trust_anchors = if (test_anchors) |anchors| anchors else if (trust) |*store| store.anchors() else &.{};
-        opts.disallowed_certs = if (trust) |*store| store.disallowed() else &.{};
-        opts.windows_chain_policy = builtin.os.tag == .windows and trust != null;
-        var selected_addr = addr;
-        var tried_aaaa = false;
-        const hostname = outboundHostIsHostname(parsed.host, parsed.port);
-        var attempt: u8 = 0;
-        while (attempt < outbound_webhook_attempt_cap) : (attempt += 1) {
-            var connected = false;
-            opts.connect_established = &connected;
-            self.outbound_webhook_attempts += 1;
-            const resp = self.postOutboundAtAddress(parsed, body, signature, selected_addr, opts) catch |err| {
-                if (!tried_aaaa and shouldWindowsPinnedAAAAFallback(selected_addr, hostname, connected, err)) {
-                    selected_addr = self.resolveOutboundWebhookAAAAAddress(parsed.host, parsed.port) catch break;
-                    tried_aaaa = true;
-                    continue;
-                }
-                // A connected POST may have reached the peer. Transport errors
-                // after that point cannot justify an automatic replay.
-                if (connected) break;
-                continue;
-            };
-            defer self.allocator.free(resp);
-            if (httpStatus2xx(resp)) {
-                self.outbound_webhook_delivered += 1;
-                return;
-            }
-        }
-        self.outbound_webhook_dropped += 1;
+        webhook_cmd.postOutboundWebhook(self, sub, body);
     }
 
     fn resolveOutboundWebhookAddress(self: *LinuxServer, host: []const u8, port: u16) !std.Io.net.IpAddress {
-        if (!self.config.webhook_allow_private and outboundHostPrivate(host)) return error.PrivateOutboundAddress;
-        var host_buf: [256]u8 = undefined;
-        const lookup_host = outboundNormalizeHost(host, &host_buf);
-        if (lookup_host.len == 0) return error.BadUrl;
-        const addr = if (self.outbound_resolve_for_test) |resolve|
-            try resolve(lookup_host, port)
-        else
-            http_fetch.resolveHostA(lookup_host, port, 400) catch |err| blk: {
-                // Windows system DNS may return only an AAAA answer. This
-                // fallback remains inside the screened, pinned webhook path.
-                if (comptime builtin.os.tag == .windows) {
-                    if (err == error.HostNotFound) break :blk try http_fetch.resolveHostAAAA(lookup_host, port, 400);
-                }
-                return err;
-            };
-        if (!self.config.webhook_allow_private and outboundAddrPrivate(addr)) return error.PrivateOutboundAddress;
-        return addr;
+        return webhook_cmd.resolveOutboundWebhookAddress(self, host, port);
     }
 
     fn resolveOutboundWebhookAAAAAddress(self: *LinuxServer, host: []const u8, port: u16) !std.Io.net.IpAddress {
-        if (!self.config.webhook_allow_private and outboundHostPrivate(host)) return error.PrivateOutboundAddress;
-        var host_buf: [256]u8 = undefined;
-        const lookup_host = outboundNormalizeHost(host, &host_buf);
-        if (lookup_host.len == 0) return error.BadUrl;
-        const addr = if (self.outbound_resolve_aaaa_for_test) |resolve|
-            try resolve(lookup_host, port)
-        else
-            try http_fetch.resolveHostAAAA(lookup_host, port, 400);
-        if (addr != .ip6) return error.HostNotFound;
-        if (!self.config.webhook_allow_private and outboundAddrPrivate(addr)) return error.PrivateOutboundAddress;
-        return addr;
+        return webhook_cmd.resolveOutboundWebhookAAAAAddress(self, host, port);
     }
 
-    fn loadOutboundTrust(self: *LinuxServer) !outbound_trust.Store {
-        if (self.runtime_io) |io| return outbound_trust.load(self.allocator, io);
-        if (self.config.crypto_io) |io| return outbound_trust.load(self.allocator, io);
-        var local_io = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-        defer local_io.deinit();
-        return outbound_trust.load(self.allocator, local_io.io());
+    pub fn loadOutboundTrust(self: *LinuxServer) !outbound_trust.Store {
+        return webhook_cmd.loadOutboundTrust(self);
     }
 
     fn postOutboundAtAddress(self: *LinuxServer, url: http_fetch.Url, body: []const u8, signature: []const u8, addr: std.Io.net.IpAddress, opts: http_fetch.Options) ![]u8 {
-        if (comptime builtin.is_test) {
-            if (self.outbound_post_at_address_for_test) |post| return post(self.allocator, url, body, signature, addr, opts);
-        }
-        return http_fetch.postSignedAtAddress(self.allocator, url, body, signature, addr, opts);
+        return webhook_cmd.postOutboundAtAddress(self, url, body, signature, addr, opts);
     }
 
-    fn outboundTrustOverrideForTest(self: *LinuxServer) ?[]const []const u8 {
-        if (comptime builtin.is_test) return self.outbound_trust_anchors_for_test;
-        return null;
+    pub fn outboundTrustOverrideForTest(self: *LinuxServer) ?[]const []const u8 {
+        return webhook_cmd.outboundTrustOverrideForTest(self);
     }
 
     test "server start gates media transports on media_enabled" {
@@ -12470,7 +12010,7 @@ pub const LinuxServer = struct {
         writeStatsFileAtomic(io, self.config.chanstats_dir, "status.json", json);
     }
 
-    fn directoryRankScore(public_activity: chanstats_mod.ChanStats.PublicSummary) u64 {
+    pub fn directoryRankScore(public_activity: chanstats_mod.ChanStats.PublicSummary) u64 {
         return public_activity.messages +| (public_activity.active_channels_24h *| 100) +| (public_activity.channels *| 10);
     }
 
@@ -12670,7 +12210,7 @@ pub const LinuxServer = struct {
 
     /// Apply any TEMPMODE reverts whose timer has elapsed as real `-mode` MODE
     /// changes broadcast to the channel, then drop the spent entries.
-    fn sweepTempModes(self: *LinuxServer) void {
+    pub fn sweepTempModes(self: *LinuxServer) void {
         if (self.temp_modes.len() == 0) return;
         const now = self.nowMs();
         var actions: [32]svc_tempmode.RevertAction = undefined;
@@ -12743,7 +12283,7 @@ pub const LinuxServer = struct {
 
     /// Map a channel flag-mode letter to its `ChannelMode`, or null if the letter
     /// is not a supported boolean channel flag (TEMPMODE handles flags only).
-    fn channelFlagFromLetter(letter: u8) ?world_model.ChannelMode {
+    pub fn channelFlagFromLetter(letter: u8) ?world_model.ChannelMode {
         return switch (letter) {
             'i' => .invite_only,
             'm' => .moderated,
@@ -14617,7 +14157,7 @@ pub const LinuxServer = struct {
     /// timeouts are relative seconds, so the store compares against wall-clock
     /// seconds (same domain as LISTX C/T age filters); sourced through the
     /// reactor so deterministic simulation controls it.
-    fn accessNowSeconds(self: *const LinuxServer) u64 {
+    pub fn accessNowSeconds(self: *const LinuxServer) u64 {
         return self.meshWallMs() / 1000;
     }
 
@@ -14796,7 +14336,7 @@ pub const LinuxServer = struct {
 
     /// Push the current visible host to mesh peers: the presence roster and
     /// every channel this nick is actually in.
-    fn reannounceVisibleHost(self: *LinuxServer, conn: *const ConnState) void {
+    pub fn reannounceVisibleHost(self: *LinuxServer, conn: *const ConnState) void {
         const nick = conn.session.displayName();
         if (nick.len == 0 or std.mem.eql(u8, nick, "*")) return;
         const ident = membershipIdentityOf(conn);
@@ -17002,14 +16542,14 @@ pub const LinuxServer = struct {
     /// moves; `get(id)` validates shard+slot+generation under the completion-wide
     /// World lock before a foreign reactor touches that one atomic. A stale id
     /// therefore cannot poison a client that later reused its slot.
-    fn poisonDeliveryGeneration(self: *LinuxServer, id: client_model.ClientId) DeliveryOutcome {
+    pub fn poisonDeliveryGeneration(self: *LinuxServer, id: client_model.ClientId) DeliveryOutcome {
         const conn = self.connFor(id) orelse return .target_gone;
         conn.delivery_gap.store(true, .release);
         self.wakeShard(id.shard);
         return .poisoned;
     }
 
-    fn fenceMediaAndPoison(self: *LinuxServer, id: client_model.ClientId) void {
+    pub fn fenceMediaAndPoison(self: *LinuxServer, id: client_model.ClientId) void {
         if (id.isNone() or self.connFor(id) == null) return;
         if (self.media_routing_owner) |owner| {
             // fenceClientRetirement allocates nothing and its only rejection is
@@ -17381,7 +16921,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn enqueueDeliveryMaybeClose(self: *LinuxServer, id: client_model.ClientId, bytes: []const u8, close_after: bool, close_reason: []const u8) DeliveryOutcome {
+    pub fn enqueueDeliveryMaybeClose(self: *LinuxServer, id: client_model.ClientId, bytes: []const u8, close_after: bool, close_reason: []const u8) DeliveryOutcome {
         return self.enqueueDeliveryMaybeCloseEx(id, bytes, .{
             .close_after = close_after,
             .close_reason = close_reason,
@@ -17501,14 +17041,14 @@ pub const LinuxServer = struct {
 
     /// Wake the reactor owning `shard` through its own wake eventfd so its loop
     /// runs and drains its fabric inbox. No-op if that reactor has no eventfd.
-    inline fn wakeShard(self: *LinuxServer, shard: u12) void {
+    pub inline fn wakeShard(self: *LinuxServer, shard: u12) void {
         if (self.reactors[shard].wake) |*w| w.wake();
     }
 
     /// Account `n` cross-shard messages shed under sustained back-pressure. Bumps
     /// the fabric's observable counter and emits a rate-limited warn (first drop,
     /// then every 1024th) so a lossy fan-out surfaces in logs without spamming.
-    fn noteCrossShardDrop(self: *LinuxServer, fabric: *reactor_fabric.ReactorFabric, n: u64) void {
+    pub fn noteCrossShardDrop(self: *LinuxServer, fabric: *reactor_fabric.ReactorFabric, n: u64) void {
         const prior = fabric.recordDrop(n);
         if (prior % 1024 == 0) {
             var buf: [128]u8 = undefined;
@@ -17565,7 +17105,7 @@ pub const LinuxServer = struct {
     /// append or cross-shard fabric handoff). Use this wherever a numeric must go
     /// to a connection that is NOT the one currently being processed and may live
     /// on another shard.
-    fn deliverNumeric(
+    pub fn deliverNumeric(
         self: *LinuxServer,
         id: client_model.ClientId,
         code: Numeric,
@@ -17591,7 +17131,7 @@ pub const LinuxServer = struct {
         return self.reactors[id.shard].clients.get(id);
     }
 
-    fn slotClientId(reactor: *const Reactor, slot_index: usize, gen: u32) client_model.ClientId {
+    pub fn slotClientId(reactor: *const Reactor, slot_index: usize, gen: u32) client_model.ClientId {
         return .{ .shard = reactor.shard_id, .slot = @intCast(slot_index), .gen = gen };
     }
 
@@ -17625,7 +17165,7 @@ pub const LinuxServer = struct {
     /// Deliver `bytes` (a complete `:prefix ...` line), prepending the IRCv3
     /// server-time `tag` for recipients that negotiated the server-time cap.
     /// `tag` is precomputed once per event so all recipients share a timestamp.
-    fn deliverTimed(self: *LinuxServer, id: client_model.ClientId, tag: []const u8, bytes: []const u8) !void {
+    pub fn deliverTimed(self: *LinuxServer, id: client_model.ClientId, tag: []const u8, bytes: []const u8) !void {
         const conn = self.connFor(id) orelse return error.ClientNotFound;
         if (conn.closing) return;
         // Cap inspection is a serialized read of the owning reactor's session;
@@ -17638,7 +17178,7 @@ pub const LinuxServer = struct {
     /// `@time=` already formatted, and the sender's account if logged in). The
     /// actual `@k=v;k=v ` segment is assembled PER RECIPIENT from the caps they
     /// negotiated, so a client gets exactly the tags it asked for in one segment.
-    const MsgTags = struct {
+    pub const MsgTags = struct {
         time_value: []const u8, // ISO-8601, e.g. "2026-06-04T..Z" (no key)
         account: ?[]const u8, // sender's account, or null when not logged in
         /// Sender's raw IRCv3 tag segment (no leading '@'); only its client-only
@@ -18137,7 +17677,7 @@ pub const LinuxServer = struct {
         return chatter == .notice and conn.session.umodes.contains(.no_chan_notice);
     }
 
-    fn collectChannelDeliveryIds(
+    pub fn collectChannelDeliveryIds(
         self: *LinuxServer,
         channel: []const u8,
         min_rank: u8,
@@ -18160,7 +17700,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn collectDirectDeliveryIds(
+    pub fn collectDirectDeliveryIds(
         self: *LinuxServer,
         recipients: []const client_model.ClientId,
         sender_attachments: []const client_model.ClientId,
@@ -18234,7 +17774,7 @@ pub const LinuxServer = struct {
         mesh_busy_local,
     };
 
-    fn deliverTaggedMode(
+    pub fn deliverTaggedMode(
         self: *LinuxServer,
         id: client_model.ClientId,
         tags: MsgTags,
@@ -18302,7 +17842,7 @@ pub const LinuxServer = struct {
         return self.deliverTaggedMode(id, tags, bytes, .ordinary);
     }
 
-    fn deliverPreparedTagged(self: *LinuxServer, id: client_model.ClientId, tags: MsgTags, bytes: []const u8) !void {
+    pub fn deliverPreparedTagged(self: *LinuxServer, id: client_model.ClientId, tags: MsgTags, bytes: []const u8) !void {
         return self.deliverTaggedMode(id, tags, bytes, .prepared_batch);
     }
 
@@ -18371,7 +17911,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn broadcastChannelTagged(
+    pub fn broadcastChannelTagged(
         self: *LinuxServer,
         channel: []const u8,
         tags: MsgTags,
@@ -18515,7 +18055,7 @@ pub const LinuxServer = struct {
 
     /// Like broadcastChannelTagged but only to members whose status rank is >=
     /// min_rank (STATUSMSG: `@#chan`, `+#chan`, ...).
-    fn broadcastChannelMinRank(
+    pub fn broadcastChannelMinRank(
         self: *LinuxServer,
         channel: []const u8,
         tags: MsgTags,
@@ -18569,7 +18109,7 @@ pub const LinuxServer = struct {
     /// it negotiates V2; sending a legacy twin now would deliver it a second time
     /// when the retained object replays after upgrade. Genuine legacy-only
     /// events continue through this path unchanged.
-    fn relayLegacyToPeers(
+    pub fn relayLegacyToPeers(
         self: *LinuxServer,
         msg: s2s_link.RelayMessage,
         scope: RelayScope,
@@ -19216,7 +18756,7 @@ pub const LinuxServer = struct {
     /// Mirrors `signRelayOrigin` exactly for the CHANNEL_PROP CRDT. `pubkey_buf`/
     /// `sig_buf` back the returned slices and MUST outlive the
     /// `recordChannelPropClock` + announce that follow.
-    fn signLocalChannelProp(
+    pub fn signLocalChannelProp(
         self: *LinuxServer,
         present: bool,
         channel: []const u8,
@@ -19654,7 +19194,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    const AcceptedAuthoredRelayV2 = struct {
+    pub const AcceptedAuthoredRelayV2 = struct {
         relay_id: relay_v2_replay_guard.RelayId,
         wire: []u8,
         /// True when ADS1 reserved the reusable-session recipient batch in the
@@ -19663,12 +19203,12 @@ pub const LinuxServer = struct {
         /// prepared_batch (which only drains the empty spool and drops the line).
         has_attachment_batch: bool = true,
 
-        fn deinit(self: *AcceptedAuthoredRelayV2, allocator: std.mem.Allocator) void {
+        pub fn deinit(self: *AcceptedAuthoredRelayV2, allocator: std.mem.Allocator) void {
             allocator.free(self.wire);
             self.* = undefined;
         }
 
-        fn deliveryMode(self: AcceptedAuthoredRelayV2) TaggedDeliveryMode {
+        pub fn deliveryMode(self: AcceptedAuthoredRelayV2) TaggedDeliveryMode {
             return if (self.has_attachment_batch) .prepared_batch else .ordinary;
         }
     };
@@ -19803,7 +19343,7 @@ pub const LinuxServer = struct {
     /// Build and sign one immutable local MESSAGE_V2, finish every allocation
     /// (including canonical encode) before authority publication, then enter it
     /// through the same RVG2/Lotus transaction as inbound traffic.
-    fn admitAuthoredRelayV2(
+    pub fn admitAuthoredRelayV2(
         self: *LinuxServer,
         verb: message_relay_v2.Verb,
         target: []const u8,
@@ -19986,7 +19526,7 @@ pub const LinuxServer = struct {
     /// drift. Only secured, negotiated v2 links are eligible; inbound v2 is
     /// never downgraded into legacy MESSAGE, whose mutable fields and bounded
     /// seen set cannot preserve the same authority.
-    fn forwardAcceptedRelayV2(self: *LinuxServer, wire: []const u8) void {
+    pub fn forwardAcceptedRelayV2(self: *LinuxServer, wire: []const u8) void {
         _ = wire;
         // All MESSAGE_V2 egress, including the just-accepted live case, flows
         // through RVL2's per-origin ordered scheduler. Direct forwarding here
@@ -22007,7 +21547,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn closeConn(self: *LinuxServer, token: RingFdToken, reason: []const u8) !void {
+    pub fn closeConn(self: *LinuxServer, token: RingFdToken, reason: []const u8) !void {
         const acquired_world = self.lockModulePolicy();
         defer self.unlockModulePolicy(acquired_world);
         const id = idFromToken(token);
@@ -23881,7 +23421,7 @@ pub const LinuxServer = struct {
     /// Fire the informational `client_registered` typed hook for a freshly
     /// welcomed client. Veto is N/A (informational). Errors are swallowed: a
     /// subscriber fault must never break registration.
-    fn emitClientRegistered(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) void {
+    pub fn emitClientRegistered(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) void {
         if (self.sessionGroupEnabled()) {
             if (conn.session.account()) |account| {
                 if (self.sessions.resumeHandleForClient(account, monitorIdFromClient(id))) |handle|
@@ -25619,7 +25159,7 @@ pub const LinuxServer = struct {
         return true;
     }
 
-    fn announceChannelModeState(self: *LinuxServer, channel: []const u8) void {
+    pub fn announceChannelModeState(self: *LinuxServer, channel: []const u8) void {
         const ev = self.channelModeStateEvent(channel, self.nextMeshHlc());
         for (self.reactors) |*reactor| {
             for (reactor.clients.slots.items, 0..) |*slot, i| {
@@ -25664,7 +25204,7 @@ pub const LinuxServer = struct {
         ) catch {};
     }
 
-    fn nextChannelPropHlc(self: *LinuxServer) u64 {
+    pub fn nextChannelPropHlc(self: *LinuxServer) u64 {
         return self.nextMeshHlc();
     }
 
@@ -25708,7 +25248,7 @@ pub const LinuxServer = struct {
     /// On an LWW overwrite the previous owner + signature bytes are freed and the
     /// new ones duped in; the insert path dupes all owned bytes. Lifetime is
     /// balanced against `ChannelPropClock.deinit`.
-    fn recordChannelPropClock(
+    pub fn recordChannelPropClock(
         self: *LinuxServer,
         channel: []const u8,
         key: []const u8,
@@ -26109,12 +25649,12 @@ pub const LinuxServer = struct {
     /// Recognize the reserved namespace case-insensitively because PROP storage
     /// folds keys. Without this gate `E2EE.DEVICE.foo` could bypass the durable
     /// writer and overwrite the same folded live row as `e2ee.device.foo`.
-    fn isReservedDevicePropPrefix(raw: []const u8) bool {
+    pub fn isReservedDevicePropPrefix(raw: []const u8) bool {
         return raw.len >= e2ee_policy.device_prop_prefix.len and
             std.ascii.eqlIgnoreCase(raw[0..e2ee_policy.device_prop_prefix.len], e2ee_policy.device_prop_prefix);
     }
 
-    fn canonicalDevicePropKey(raw: []const u8, out: *[e2ee_policy.device_prop_prefix.len + e2ee_policy.max_device_id_len]u8) ?[]const u8 {
+    pub fn canonicalDevicePropKey(raw: []const u8, out: *[e2ee_policy.device_prop_prefix.len + e2ee_policy.max_device_id_len]u8) ?[]const u8 {
         if (!isReservedDevicePropPrefix(raw) or
             raw.len <= e2ee_policy.device_prop_prefix.len or
             raw.len > e2ee_policy.device_prop_prefix.len + e2ee_policy.max_device_id_len)
@@ -26126,7 +25666,7 @@ pub const LinuxServer = struct {
         return out[0 .. e2ee_policy.device_prop_prefix.len + device_id.len];
     }
 
-    fn validDurableDeviceValue(key: []const u8, value: []const u8) bool {
+    pub fn validDurableDeviceValue(key: []const u8, value: []const u8) bool {
         const parsed = splitE2eeDeviceValue(value) orelse return false;
         const canonical_device = key[e2ee_policy.device_prop_prefix.len..];
         const directory = @import("../proto/e2ee_device_directory.zig");
@@ -26284,7 +25824,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    fn durableDeviceNumericReply(
+    pub fn durableDeviceNumericReply(
         self: *LinuxServer,
         conn: *ConnState,
         entity: ircx_prop_store.Entity,
@@ -26303,7 +25843,7 @@ pub const LinuxServer = struct {
     /// Sign + record + announce a freshly LOCALLY-authored user/member PROP fact.
     /// Shared by the PROP set and delete paths in `handleProp` so both fan a signed
     /// ENTITY_PROP out to the mesh and seed a local clock for later bursts.
-    fn propagateLocalEntityProp(
+    pub fn propagateLocalEntityProp(
         self: *LinuxServer,
         present: bool,
         store_kind: ircx_prop_store.EntityKind,
@@ -26315,7 +25855,7 @@ pub const LinuxServer = struct {
         self.propagateLocalEntityPropAt(present, store_kind, entity, key, value, owner, self.nextChannelPropHlc());
     }
 
-    fn propagateLocalEntityPropAt(
+    pub fn propagateLocalEntityPropAt(
         self: *LinuxServer,
         present: bool,
         store_kind: ircx_prop_store.EntityKind,
@@ -26725,7 +26265,7 @@ pub const LinuxServer = struct {
         return true;
     }
 
-    fn announceMembership(self: *LinuxServer, channel: []const u8, nick: []const u8, status: u4, present: bool, ident: s2s_link.S2sLink.MemberIdentity, setter: []const u8) void {
+    pub fn announceMembership(self: *LinuxServer, channel: []const u8, nick: []const u8, status: u4, present: bool, ident: s2s_link.S2sLink.MemberIdentity, setter: []const u8) void {
         // Wall-clock mesh HLC — feeds route_table's cross-host LWW (nick/channel
         // keyed), so it must be recency-comparable, never monotonic (was the
         // per-host `self.nowMs()`, the membership-desync root cause). See nextMeshHlc.
@@ -26808,7 +26348,7 @@ pub const LinuxServer = struct {
     /// passes this node's signed origin, and the inbound re-broadcast path passes
     /// the remote author's stored `(node, pubkey, sig)` so every hop verifies the
     /// ORIGINAL author rather than this relay.
-    fn announceChannelProp(
+    pub fn announceChannelProp(
         self: *LinuxServer,
         channel: []const u8,
         key: []const u8,
@@ -29261,7 +28801,7 @@ pub const LinuxServer = struct {
         try self.armSendIfNeeded(conn);
     }
 
-    fn flushS2sOutboundTo(self: *LinuxServer, id: client_model.ClientId, out: []const u8) !void {
+    pub fn flushS2sOutboundTo(self: *LinuxServer, id: client_model.ClientId, out: []const u8) !void {
         if (out.len == 0) return;
         // The S2S link state is serialized by the world write lock; the actual
         // socket send buffer remains owned by `id.shard` via enqueueDelivery.
@@ -29275,7 +28815,7 @@ pub const LinuxServer = struct {
     /// complete records in `link`. On the owner, use the same whole-record SendQ
     /// pager as replay/burst release, which neither poisons nor clears on a full
     /// but otherwise healthy peer queue.
-    fn flushSecuredS2sOutboundTo(
+    pub fn flushSecuredS2sOutboundTo(
         self: *LinuxServer,
         id: client_model.ClientId,
         link: *secured_s2s_link.SecuredLink,
@@ -29616,14 +29156,14 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn serverAccessReason(entry: ircx_saccess.Entry, fallback: []const u8) []const u8 {
+    pub fn serverAccessReason(entry: ircx_saccess.Entry, fallback: []const u8) []const u8 {
         return entry.reason orelse fallback;
     }
 
     const ServerAccessDecision = union(enum) { grant, deny: ircx_saccess.Entry, gag, allow };
 
     const ServerAccessRule = union(enum) { grant: ircx_saccess.Entry, deny: ircx_saccess.Entry, gag: ircx_saccess.Entry, allow };
-    fn serverAccessRule(self: *LinuxServer, conn: *const ConnState) ServerAccessRule {
+    pub fn serverAccessRule(self: *LinuxServer, conn: *const ConnState) ServerAccessRule {
         var mask_buf: ClientPrefixBuffer = undefined;
         const mask = clientPrefix(conn, &mask_buf);
         const context = self.cloakMatchContext(conn);
@@ -29656,11 +29196,11 @@ pub const LinuxServer = struct {
         return false;
     }
 
-    fn accessEntryAllowsJoin(entry: ircx_access_store.EntryView) bool {
+    pub fn accessEntryAllowsJoin(entry: ircx_access_store.EntryView) bool {
         return entry.level != .deny;
     }
 
-    fn ircxAccessJoinEntry(self: *LinuxServer, channel: []const u8, conn: *ConnState) ircx_access_store.AccessError!?ircx_access_store.EntryView {
+    pub fn ircxAccessJoinEntry(self: *LinuxServer, channel: []const u8, conn: *ConnState) ircx_access_store.AccessError!?ircx_access_store.EntryView {
         var mask_buf: ClientPrefixBuffer = undefined;
         const mask = clientPrefix(conn, &mask_buf);
         // Authorization observes the current wall clock even when no timer or
@@ -29676,7 +29216,7 @@ pub const LinuxServer = struct {
     /// even when no live channel exists yet (otherwise the masked user could
     /// re-create the empty channel and walk straight in). Opers bypass.
     /// `precomputed_mask` reuses the caller's `nick!user@host` when available.
-    fn akickDenied(
+    pub fn akickDenied(
         self: *LinuxServer,
         conn: *ConnState,
         channel: []const u8,
@@ -29697,11 +29237,11 @@ pub const LinuxServer = struct {
         return false;
     }
 
-    const PreparedMediaChannelRetirementSet = struct {
+    pub const PreparedMediaChannelRetirementSet = struct {
         allocator: std.mem.Allocator,
         tickets: std.ArrayList(media_routing.PreparedChannelRetirement) = .empty,
 
-        fn prepare(server: *LinuxServer, ids: []const client_model.ClientId, channel: []const u8) !@This() {
+        pub fn prepare(server: *LinuxServer, ids: []const client_model.ClientId, channel: []const u8) !@This() {
             var result = @This(){ .allocator = server.allocator };
             errdefer result.deinit();
             const owner = server.media_routing_owner orelse return result;
@@ -29717,7 +29257,7 @@ pub const LinuxServer = struct {
             return result;
         }
 
-        fn commit(self: *@This()) void {
+        pub fn commit(self: *@This()) void {
             for (self.tickets.items) |*ticket| {
                 ticket.commit();
                 ticket.deinit();
@@ -29725,13 +29265,13 @@ pub const LinuxServer = struct {
             self.tickets.clearRetainingCapacity();
         }
 
-        fn deinit(self: *@This()) void {
+        pub fn deinit(self: *@This()) void {
             for (self.tickets.items) |*ticket| ticket.deinit();
             self.tickets.deinit(self.allocator);
         }
     };
 
-    const PreparedAkickReap = struct {
+    pub const PreparedAkickReap = struct {
         const Group = struct {
             representative: client_model.ClientId,
             physical_ids: []client_model.ClientId,
@@ -29748,7 +29288,7 @@ pub const LinuxServer = struct {
         groups: std.ArrayList(Group) = .empty,
         published: bool = false,
 
-        fn deinit(self: *PreparedAkickReap) void {
+        pub fn deinit(self: *PreparedAkickReap) void {
             // Rollback only unpublished accepted-intent arms. Monotonic journal
             // revision may advance; the old channel intent itself is restored.
             for (self.groups.items) |*group| {
@@ -29782,7 +29322,7 @@ pub const LinuxServer = struct {
             return ids.toOwnedSlice(self.server.allocator);
         }
 
-        fn prepare(server: *LinuxServer, channel: []const u8, mask: []const u8, reason: []const u8) !PreparedAkickReap {
+        pub fn prepare(server: *LinuxServer, channel: []const u8, mask: []const u8, reason: []const u8) !PreparedAkickReap {
             _ = try svc_akick.validateAddMask(mask);
             var result = PreparedAkickReap{ .server = server, .channel = channel };
             errdefer result.deinit();
@@ -29827,7 +29367,7 @@ pub const LinuxServer = struct {
             return result;
         }
 
-        fn commit(self: *PreparedAkickReap) void {
+        pub fn commit(self: *PreparedAkickReap) void {
             self.published = true;
             for (self.groups.items) |*group| group.media.commit();
             for (self.groups.items) |*group| {
@@ -29886,7 +29426,7 @@ pub const LinuxServer = struct {
     /// The false specialization is a read-only policy snapshot: no output,
     /// override audit, store-clock write, expiry prune or admission mutation.
     /// Actual JOIN keeps each historical override audit at its original branch.
-    fn joinPolicyGate(self: *LinuxServer, conn: *ConnState, id: client_model.ClientId, channel: []const u8, supplied_key: ?[]const u8, comptime live_effects: bool) JoinPolicyGate {
+    pub fn joinPolicyGate(self: *LinuxServer, conn: *ConnState, id: client_model.ClientId, channel: []const u8, supplied_key: ?[]const u8, comptime live_effects: bool) JoinPolicyGate {
         var gate: JoinPolicyGate = .{};
         const wid = worldIdFromClient(id);
         const invited = self.world.hasInvite(channel, wid);
@@ -30021,7 +29561,7 @@ pub const LinuxServer = struct {
     }
 
     /// True when `channel` has a +l member limit and is at or over it.
-    fn isChannelFull(self: *LinuxServer, channel: []const u8) bool {
+    pub fn isChannelFull(self: *LinuxServer, channel: []const u8) bool {
         const limit = self.world.channelLimit(channel) orelse return false;
         return self.world.memberCount(channel) >= limit;
     }
@@ -30098,7 +29638,7 @@ pub const LinuxServer = struct {
     /// `depth`), emit RPL_LINKCHANNEL (470), copy the target into `out`, and
     /// return it for the caller to JOIN. Returns null when no usable forward
     /// exists. Does NOT call joinOne itself (keeps joinOne's error set clean).
-    fn forwardTarget(self: *LinuxServer, conn: *ConnState, channel: []const u8, depth: u8, out: []u8) !?[]const u8 {
+    pub fn forwardTarget(self: *LinuxServer, conn: *ConnState, channel: []const u8, depth: u8, out: []u8) !?[]const u8 {
         if (depth != 0) return null;
         // User mode +Q (no-forward): a user who opted out is never redirected to a
         // +f forward target — the original blocked-JOIN deny numeric fires instead.
@@ -30118,7 +29658,7 @@ pub const LinuxServer = struct {
         return ftarget;
     }
 
-    fn joinOne(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8, key: ?[]const u8, depth: u8) !void {
+    pub fn joinOne(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8, key: ?[]const u8, depth: u8) !void {
         // Resolve an OID before joinOneWith mutates World. A miss keeps the
         // caller's token so the 403 parameter cannot be the real channel name.
         var oid_name: [256]u8 = undefined;
@@ -30177,7 +29717,7 @@ pub const LinuxServer = struct {
     /// cloned-channel path. CREATE pre-seats its founder to bypass inherited
     /// +i/+k gates; `prejoined_create` preserves that bypass while still treating
     /// the seat as a new logical JOIN for rendering, persistence, and mesh sync.
-    fn joinOneWith(
+    pub fn joinOneWith(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -30588,7 +30128,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn partOne(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8, reason: ?[]const u8) !void {
+    pub fn partOne(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8, reason: ?[]const u8) !void {
         if (self.channelConcealedOrMissing(id, channel, false)) {
             try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
             return;
@@ -31784,7 +31324,7 @@ pub const LinuxServer = struct {
         return !self.sharesAnyChannelWith(viewer_wid, target_wid);
     }
 
-    fn channelHiddenFromWhois(self: *LinuxServer, channel: []const u8, viewer_wid: world_model.ClientId) bool {
+    pub fn channelHiddenFromWhois(self: *LinuxServer, channel: []const u8, viewer_wid: world_model.ClientId) bool {
         if (!self.world.channelHasFlag(channel, .secret) and !self.world.isPrivate(channel) and !self.world.isHidden(channel)) return false;
         return !self.world.isMember(channel, viewer_wid);
     }
@@ -31810,7 +31350,7 @@ pub const LinuxServer = struct {
     /// channel: absent, or concealed (the `channelHiddenFromWhois` predicate)
     /// from a non-member. `override_active` is only the carve-out the calling
     /// site already honors for this action; it never revives a missing name.
-    fn channelConcealedOrMissing(self: *LinuxServer, id: client_model.ClientId, channel: []const u8, override_active: bool) bool {
+    pub fn channelConcealedOrMissing(self: *LinuxServer, id: client_model.ClientId, channel: []const u8, override_active: bool) bool {
         return existence_privacy.gateChannel(.{
             .exists = self.world.channelExists(channel),
             .concealment = .{
@@ -32497,7 +32037,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn publishWhoisProfile(self: *LinuxServer, conn: *ConnState, force: bool) void {
+    pub fn publishWhoisProfile(self: *LinuxServer, conn: *ConnState, force: bool) void {
         if (conn.s2s != null or conn.s2s_secured != null) return;
         if (!conn.session.registered()) return;
         const nick = conn.session.displayName();
@@ -33659,7 +33199,7 @@ pub const LinuxServer = struct {
         return .{ .ctx = ctx, .commit_fn = PreparedRemoteVisibleIdentity.commitOpaque, .release_fn = PreparedRemoteVisibleIdentity.releaseOpaque };
     }
 
-    fn findRemoteWhois(self: *LinuxServer, nick: []const u8) ?RemoteWhois {
+    pub fn findRemoteWhois(self: *LinuxServer, nick: []const u8) ?RemoteWhois {
         var found = self.findRemoteWhoisRaw(nick) orelse return null;
         if (self.remote_visible_identities.get(.{ .node = found.origin_node, .nick = found.nick })) |projection| {
             found.username = projection.visible.username;
@@ -33949,974 +33489,110 @@ pub const LinuxServer = struct {
         return n;
     }
 
-    /// INVITE <nick> <channel> — invite a user; +i channels require op (no +g
-    /// free-invite mode yet). RPL_INVITING to inviter + INVITE line to target.
+    const channel_util_cmd = @import("server/channel_util_cmd.zig");
+
     pub fn handleInvite(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const args = invite.parseInviteArgs(parsed.paramSlice()) catch {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"INVITE"}, "Not enough parameters");
-            return;
-        };
-        const target_wid = self.world.findNick(args.nick) orelse {
-            try queueNumeric(conn, .ERR_NOSUCHNICK, &.{args.nick}, "No such nick");
-            return;
-        };
-        if (self.channelConcealedOrMissing(id, args.channel, conn.session.hasPriv(.oper_override))) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{args.channel}, "No such channel");
-            return;
-        }
-        const inviter_modes = self.world.memberModes(args.channel, worldIdFromClient(id));
-        const result = invite.checkInvitePreconditions(.{
-            .on_channel = inviter_modes != null or conn.session.hasPriv(.oper_override),
-            .is_operator = (if (inviter_modes) |m| m.isOperator() else false) or conn.session.hasPriv(.oper_override),
-            .invite_only = self.world.channelHasFlag(args.channel, .invite_only),
-            .free_invite = self.world.channelHasFlag(args.channel, .free_invite),
-            .target_on_channel = self.world.isMember(args.channel, target_wid),
-        });
-        switch (result) {
-            .allow => {},
-            .deny_not_on_channel => return queueNumeric(conn, .ERR_NOTONCHANNEL, &.{args.channel}, "You're not on that channel"),
-            .deny_user_on_channel => return queueNumeric(conn, .ERR_USERONCHANNEL, &.{ args.nick, args.channel }, "is already on channel"),
-            .deny_chan_op_privs_needed => return queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{args.channel}, "You're not channel operator"),
-        }
-        if (self.connFor(clientIdFromWorld(target_wid))) |tconn| {
-            if (tconn.session.umodes.contains(.no_invite) and !conn.session.isOper()) {
-                const same_account = if (conn.session.account()) |sa|
-                    if (tconn.session.account()) |ta| std.ascii.eqlIgnoreCase(sa, ta) else false
-                else
-                    false;
-                if (!same_account) {
-                    try queueNumeric(conn, .ERR_CANTSENDTOUSER, &.{args.nick}, "is in +V mode (not accepting invites)");
-                    return;
-                }
-            }
-        }
-        // Record a persistent invite only when a channel gate consumes it: +i,
-        // +l, or +j. INVITE delivery itself still succeeds for ordinary channels.
-        if (self.world.channelHasFlag(args.channel, .invite_only) or
-            self.world.channelLimit(args.channel) != null or
-            self.world.throttleOf(args.channel) != null)
-        {
-            self.world.addInvite(args.channel, target_wid) catch {};
-        }
-
-        var num_buf: [default_reply_bytes]u8 = undefined;
-        const inviting = invite.buildInvitingNumeric(&num_buf, self.serverName(), conn.session.displayName(), args.nick, args.channel) catch return;
-        try appendToConn(conn, inviting);
-        try appendToConn(conn, "\r\n");
-
-        const prefix = invite.Prefix{ .nick = conn.session.displayName(), .user = conn.session.username(), .host = hostOf(conn) };
-        var line_buf: [default_reply_bytes]u8 = undefined;
-        const target_line = invite.buildTargetInviteLine(&line_buf, prefix, args.nick, args.channel) catch return;
-        // deliver() expects a CRLF-terminated line; the builder omits it.
-        var full_buf: [default_reply_bytes]u8 = undefined;
-        const full = std.fmt.bufPrint(&full_buf, "{s}\r\n", .{target_line}) catch return;
-        try self.deliver(clientIdFromWorld(target_wid), full);
-
-        // IRCv3 invite-notify: tell channel members who hold
-        // the cap, except the inviter — `:inviter!u@h INVITE <target> :<channel>`.
-        var notif_prefix: ClientPrefixBuffer = undefined;
-        var notif_buf: [default_reply_bytes]u8 = undefined;
-        const notif = try formatMessage(&notif_buf, clientPrefix(conn, &notif_prefix), "INVITE", &.{args.nick}, args.channel);
-        var members = self.world.memberIterator(args.channel) orelse return;
-        while (members.next()) |member| {
-            const mid = clientIdFromWorld(member.*);
-            if (mid.eql(id)) continue;
-            const mconn = self.connFor(mid) orelse continue;
-            if (!mconn.session.hasCap(.invite_notify)) continue;
-            try self.deliver(mid, notif);
-        }
+        return channel_util_cmd.handleInvite(self, id, conn, parsed);
     }
 
-    /// KILL <nick> :<reason> — oper-only forced disconnect. Delivers a KILL line
-    /// then routes the victim through the graceful close-on-drain path (its
-    /// channels see a QUIT once the buffer flushes). Non-opers get 481.
-    /// `CLOSE` (oper) — drop every still-unregistered connection. A classic
-    /// anti-flood tool: clears half-open/handshake-stalled clients without
-    /// touching registered users or server links. Each victim is torn down via
-    /// the standard drain-close path (queue ERROR, mark closing, arm send).
-    /// `UNREJECT <ip>` (oper) — forget an IP's accumulated reputation penalty so
-    /// a falsely-flagged host can reconnect immediately. No-op (but reported) if
-    /// reputation is disabled or the IP carries no penalty.
     pub fn handleUnreject(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        return oper_cmd.handleUnreject(self, conn, parsed);
+        return channel_util_cmd.handleUnreject(self, conn, parsed);
     }
 
-    /// `DRAIN [OFF]` (oper) — toggle drain mode. With no arg (or `ON`) the server
-    /// refuses new client connections; `DRAIN OFF` resumes accepting. Existing
-    /// clients and S2S links are never affected.
     pub fn handleDrain(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        return oper_cmd.handleDrain(self, conn, parsed);
+        return channel_util_cmd.handleDrain(self, conn, parsed);
     }
 
     pub fn handleClose(self: *LinuxServer, conn: *ConnState) !void {
-        return oper_cmd.handleClose(self, conn);
+        return channel_util_cmd.handleClose(self, conn);
     }
 
     pub fn handleKill(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        return oper_cmd.handleKill(self, conn, parsed);
+        return channel_util_cmd.handleKill(self, conn, parsed);
     }
 
-    /// Strip control bytes (CR/LF and any other <0x20, plus DEL) from a KILL reason
-    /// and clamp to the relay codec bound. Empty input (or a reason that was all
-    /// control bytes) falls back to "Killed". Incorporates the old svc_killpath
-    /// reason hardening into the live path.
     pub fn sanitizeKillReason(raw: []const u8, out: []u8) []const u8 {
-        var n: usize = 0;
-        for (raw) |b| {
-            if (b < 0x20 or b == 0x7f) continue;
-            if (n >= out.len) break;
-            out[n] = b;
-            n += 1;
-        }
-        if (n == 0) {
-            const fallback = "Killed";
-            const m = @min(fallback.len, out.len);
-            @memcpy(out[0..m], fallback[0..m]);
-            return out[0..m];
-        }
-        return out[0..n];
+        return channel_util_cmd.sanitizeKillReason(raw, out);
     }
 
-    /// Publish the oper-visible KILL Event-Spine alert (kill category), fanned
-    /// network-wide so opers everywhere see it. Issued ONCE on the killing node.
     pub fn publishKillEvent(self: *LinuxServer, real_killer: []const u8, target_nick: []const u8, reason: []const u8, override: bool) !void {
-        var kev_buf: [512]u8 = undefined;
-        const proof_id = self.recordOperAudit(real_killer, .kill, target_nick, reason);
-        const kev = if (proof_id) |pid|
-            if (override)
-                (std.fmt.bufPrint(&kev_buf, "{s} killed {s} as SYSTEM ({s}) proof={s}", .{ real_killer, target_nick, reason, pid[0..] }) catch "anonymous kill")
-            else
-                (std.fmt.bufPrint(&kev_buf, "{s} killed {s} ({s}) proof={s}", .{ real_killer, target_nick, reason, pid[0..] }) catch reason)
-        else if (override)
-            (std.fmt.bufPrint(&kev_buf, "{s} killed {s} as SYSTEM ({s})", .{ real_killer, target_nick, reason }) catch "anonymous kill")
-        else
-            (std.fmt.bufPrint(&kev_buf, "{s} killed {s} ({s})", .{ real_killer, target_nick, reason }) catch reason);
-        try self.publishOperEvent(.kill, .warn, kev);
+        return channel_util_cmd.publishKillEvent(self, real_killer, target_nick, reason, override);
     }
 
-    /// Disconnect a LOCAL client as a KILL: deliver its KILL line + an ERROR close,
-    /// then schedule the graceful close (the send-drain fires QUIT to channels).
-    /// `kill_prefix` sources the KILL line (`nick!user@host` or SYSTEM);
-    /// `public_killer` names the actor in the close reason. Cross-shard safe: a
-    /// target on another reactor is closed via enqueueDeliveryThenClose (never a
-    /// foreign-conn mutation); only a same-shard target is armed directly here.
     pub fn performKillDisconnect(self: *LinuxServer, target_id: client_model.ClientId, target_nick: []const u8, kill_prefix: []const u8, public_killer: []const u8, reason: []const u8) !void {
-        var msg_buf: [default_reply_bytes]u8 = undefined;
-        const kill_line = try formatMessage(&msg_buf, kill_prefix, "KILL", &.{target_nick}, reason);
-        try self.deliver(target_id, kill_line);
-
-        var err_buf: [default_reply_bytes]u8 = undefined;
-        const err_line = std.fmt.bufPrint(&err_buf, "ERROR :Closing Link: {s} (Killed ({s} ({s})))\r\n", .{ target_nick, public_killer, reason }) catch return error.OutputTooSmall;
-        try self.enqueueDeliveryThenClose(target_id, err_line, "Killed");
-
-        if (target_id.shard == self.rx().shard_id) {
-            if (self.connFor(target_id)) |tconn| {
-                tconn.closing = true;
-                try self.armSendIfNeeded(tconn);
-            }
-        }
+        return channel_util_cmd.performKillDisconnect(self, target_id, target_nick, kill_prefix, public_killer, reason);
     }
 
-    /// Send a signed KILL to the established mesh peer whose route_table owns
-    /// `target_nick`. Returns true once a matching peer was found and the frame
-    /// flushed. `killer` is the full mask (or SYSTEM); the owning node renders the
-    /// KILL line/close from it.
     pub fn sendKillToOwner(self: *LinuxServer, target_nick: []const u8, killer: []const u8, reason: []const u8) bool {
-        const origin = self.serverName();
-        for (self.reactors) |*reactor| {
-            for (reactor.clients.slots.items, 0..) |*slot, i| {
-                if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
-                const pid = slotClientId(reactor, i, slot.gen);
-                if (slot.value.s2s_secured) |link| {
-                    if (!link.established()) continue;
-                    if (link.routeNickNode(target_nick) == null) continue;
-                    link.sendKill(origin, killer, target_nick, reason) catch continue;
-                    if (!self.flushSecuredS2sOutboundTo(pid, link)) continue;
-                    return true;
-                } else if (slot.value.s2s) |link| {
-                    if (!link.established()) continue;
-                    if (link.routeNickNode(target_nick) == null) continue;
-                    link.sendKill(origin, killer, target_nick, reason) catch continue;
-                    self.flushS2sOutboundTo(pid, link.outbound()) catch continue;
-                    link.clearOutbound();
-                    return true;
-                }
-            }
-        }
-        return false;
+        return channel_util_cmd.sendKillToOwner(self, target_nick, killer, reason);
     }
 
-    /// Decode + apply this peer's inbound KILL frames: disconnect the named LOCAL
-    /// target on behalf of the remote killer. No oper-event re-publish (the issuing
-    /// node already fanned it network-wide); the resulting QUIT propagates normally.
-    /// A target that is not (or no longer) local is a no-op; malformed payloads are
-    /// skipped. The frame was already signature-verified by the substrate link.
     fn drainKills(self: *LinuxServer, conn: *const ConnState, link: anytype) void {
-        if (!conn.ownsActiveMeshLink(link)) return;
-        const payloads = link.takeKills() catch return;
-        defer {
-            for (payloads) |p| self.allocator.free(p);
-            self.allocator.free(payloads);
-        }
-        for (payloads) |p| {
-            const ev = kill_relay.decode(p) catch continue;
-            // Bind the origin to the authenticated sending peer (kills are sent
-            // DIRECTLY origin→owner, single hop) rather than trusting the
-            // wire-supplied origin_server, which a compromised peer could spoof.
-            self.applyRemoteKill(ev, trustedOrigin(link, ev.origin_server));
-        }
+        channel_util_cmd.drainKills(self, conn, link);
     }
 
-    fn applyRemoteKill(self: *LinuxServer, ev: kill_relay.KillRelay, origin: []const u8) void {
-        const wid = self.world.findNick(ev.target) orelse return;
-        const tid = clientIdFromWorld(wid);
-        const tconn = self.connFor(tid) orelse return;
-        if (tconn.s2s != null or tconn.s2s_secured != null) return; // never a peer link
-        if (tconn.closing) return;
-        // Local audit trail (queryable via MESH LOG) of the applied remote kill,
-        // tagged with the authenticated origin server so a cross-node kill of a
-        // user this node owns is traceable to its source — the origin's own
-        // OPER_EVENT fan carries the oper NOTICE, so this is a log, not a dup.
-        var detail_buf: [kill_relay.max_name_len + kill_relay.max_reason_len + 16]u8 = undefined;
-        const detail = std.fmt.bufPrint(&detail_buf, "by {s}: {s}", .{ ev.killer, ev.reason }) catch ev.reason;
-        self.logMeshEvent(.remote_kill, if (origin.len != 0) origin else ev.target, detail);
-        // The remote killer mask is both the KILL-line source and the close actor.
-        self.performKillDisconnect(tid, ev.target, ev.killer, ev.killer, ev.reason) catch {};
-    }
-
-    /// WHOWAS <nick> [count] — historical identities from the ring, most-recent
-    /// first (314 + 312 signoff, 406 if none, 369 end).
     pub fn handleWhowas(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (parsed.param_count < 1) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"WHOWAS"}, "Not enough parameters");
-            return;
-        }
-        const target = parsed.paramSlice()[0];
-        const configured_max: usize = @min(@as(usize, @intCast(self.config.whowas_max_entries)), max_whowas_results);
-        const requested_count = if (parsed.param_count >= 2)
-            std.fmt.parseInt(usize, parsed.paramSlice()[1], 10) catch configured_max
-        else
-            configured_max;
-        const max_results = @min(requested_count, configured_max);
-
-        var records: [max_whowas_results]whowas.Record = undefined;
-        const found = self.whowas.query(target, max_results, &records) catch records[0..0];
-        const n = found.len;
-
-        var entries: [max_whowas_results]whowas_reply.HistoryEntry = undefined;
-        for (found, 0..) |rec, i| {
-            entries[i] = .{
-                .nick = rec.nick,
-                .user = rec.user,
-                .host = rec.host,
-                .realname = rec.realname,
-                .account = rec.account,
-                .signoff_time = rec.signoff_time,
-                .server = if (rec.server.len != 0) rec.server else self.serverName(),
-            };
-        }
-
-        var scratch: [default_reply_bytes]u8 = undefined;
-        var sink = ConnLineSink{ .conn = conn };
-        whowas_reply.emitWhowas(&scratch, self.serverName(), conn.session.displayName(), target, entries[0..n], &sink) catch return;
+        return channel_util_cmd.handleWhowas(self, conn, parsed);
     }
 
-    /// KNOCK <channel> [:reason] — ask for an invite to a +i or +u channel.
-    /// A missing name and a secret, private, or hidden channel the caller
-    /// cannot see share one 403. Operators are not exempt. The notify path
-    /// is limited to three knocks per connection per 30 seconds (712). Channel
-    /// ops get RPL_KNOCK (710); the knocker gets RPL_KNOCKDLVR (711) only after
-    /// a local operator is notified. An open channel is 713. A member is 714.
     pub fn handleKnock(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (parsed.param_count < 1) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"KNOCK"}, "Not enough parameters");
-            return;
-        }
-        const channel = parsed.paramSlice()[0];
-        const reason = if (parsed.param_count >= 2) parsed.paramSlice()[1] else "wants to join";
-        const wid = worldIdFromClient(id);
-        // Same reply for a name that does not exist and a name this caller
-        // must not learn exists. Do not notify, publish, or spend the budget.
-        if (!self.world.channelExists(channel) or self.channelHiddenFromWhois(channel, wid)) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
-            return;
-        }
-        if (self.world.isMember(channel, wid)) {
-            try queueNumeric(conn, .ERR_KNOCKONCHAN, &.{channel}, "You are already on that channel");
-            return;
-        }
-        // IRCX KNOCK gating (additive, decision 6a): KNOCK is accepted when the
-        // channel is invite-only (+i) OR explicitly knock-enabled (+u). A channel
-        // with neither is "open" and refuses the knock (713).
-        const knock_invite = self.world.channelHasFlag(channel, .invite_only);
-        const knock_ext = self.world.channelHasExtFlag(channel, .knock);
-        if (!knock_invite and !knock_ext) {
-            try queueNumeric(conn, .ERR_CHANOPEN, &.{channel}, "Channel is open");
-            return;
-        }
-        if (!admitKnock(conn, @intCast(self.meshWallMs()))) {
-            try queueNumeric(conn, .ERR_TOOMANYKNOCK, &.{channel}, "Too many KNOCKs for this channel");
-            return;
-        }
-
-        // Notify every local operator-or-higher member.
-        var mask_buf: ClientPrefixBuffer = undefined;
-        const mask = clientPrefix(conn, &mask_buf);
-        const notified_ops = self.notifyLocalChanOpsKnock(channel, mask, reason);
-        if (notified_ops > 0) {
-            try queueNumeric(conn, .RPL_KNOCKDLVR, &.{channel}, "Your KNOCK has been delivered");
-        }
-
-        // MEMBER KNOCK event: a non-member asked to enter a gated channel. Lets
-        // MEMBER subscribers (and legacy oper-action opers) see knocks network-wide.
-        try self.publishMemberEvent("KNOCK", channel, conn.session.displayName(), reason);
+        return channel_util_cmd.handleKnock(self, id, conn, parsed);
     }
 
-    /// Send RPL_KNOCK (710) to every LOCAL operator-or-higher member of
-    /// `channel`. Returns the number of operators actually delivered to.
-    /// Shared by the local KNOCK handler and by remote MEMBER KNOCK event
-    /// synthesis, so both paths render an identical numeric.
-    fn notifyLocalChanOpsKnock(self: *LinuxServer, channel: []const u8, mask: []const u8, reason: []const u8) usize {
-        var members = self.world.memberIterator(channel) orelse return 0;
-        var notified_ops: usize = 0;
-        while (members.next()) |member| {
-            const mm = self.world.memberModes(channel, member.*) orelse continue;
-            if (!mm.isOperator()) continue;
-            const op_id = clientIdFromWorld(member.*);
-            const op_conn = self.connFor(op_id) orelse continue;
-            if (op_conn.closing) continue;
-            var line_buf: [default_reply_bytes]u8 = undefined;
-            const line = formatNumericLine(&line_buf, op_conn.session.displayName(), .RPL_KNOCK, &.{ channel, mask }, reason) catch continue;
-            if (self.enqueueDeliveryMaybeClose(op_id, line, false, "Client quit") == .delivered) notified_ops += 1;
-        }
-        return notified_ops;
-    }
-
-    /// A `MEMBER KNOCK <channel> <nick> [:<reason>]` Event Spine message
-    /// accepted from a mesh peer: give this node's local channel operators
-    /// the same 710 the origin node gave its own (the origin notifies only
-    /// its local ops directly, so without this a remote op never sees the
-    /// knock). Called only after spine admission succeeds, so the spine
-    /// exact-once guard bounds this to one synthesis per accepted event.
-    /// The mask uses the knocker's mesh-published visible identity
-    /// (`findRemoteWhois` applies the cloak projection; never a real host),
-    /// falling back to the bare nick when no roster row is known.
     fn synthesizeRemoteKnock(self: *LinuxServer, message: []const u8) void {
-        const prefix = "MEMBER KNOCK ";
-        if (!std.mem.startsWith(u8, message, prefix)) return;
-        var rest = message[prefix.len..];
-        const chan_end = std.mem.indexOfScalar(u8, rest, ' ') orelse return;
-        const channel = rest[0..chan_end];
-        rest = rest[chan_end + 1 ..];
-        if (channel.len == 0 or rest.len == 0) return;
-        var nick: []const u8 = rest;
-        var reason: []const u8 = "wants to join";
-        if (std.mem.indexOf(u8, rest, " :")) |sep| {
-            nick = rest[0..sep];
-            reason = rest[sep + 2 ..];
-            if (reason.len == 0) reason = "wants to join";
-        } else if (std.mem.indexOfScalar(u8, rest, ' ') != null) {
-            return; // a bare extra token is not a KNOCK shape we authored
-        }
-        if (nick.len == 0 or !self.world.channelExists(channel)) return;
-        var mask_buf: ClientPrefixBuffer = undefined;
-        var mask: []const u8 = nick;
-        if (self.findRemoteWhois(nick)) |rw| {
-            if (rw.username.len != 0 and rw.host.len != 0 and
-                std.mem.indexOfAny(u8, rw.username, " !@") == null and
-                std.mem.indexOfAny(u8, rw.host, " !@") == null)
-            {
-                mask = clientPrefixParts(nick, rw.username, rw.host, &mask_buf);
-            }
-        }
-        _ = self.notifyLocalChanOpsKnock(channel, mask, reason);
+        channel_util_cmd.synthesizeRemoteKnock(self, message);
     }
 
-    /// Three delivered knocks per connection inside a 30-second window.
-    /// Called only on the path that would notify operators.
-    fn admitKnock(conn: *ConnState, now_ms: i64) bool {
-        const window_ms: i64 = 30_000;
-        const budget: u8 = 3;
-        const elapsed = now_ms - conn.knock_window_start_ms;
-        if (conn.knock_count == 0 or elapsed < 0 or elapsed >= window_ms) {
-            conn.knock_window_start_ms = now_ms;
-            conn.knock_count = 1;
-            return true;
-        }
-        if (conn.knock_count >= budget) return false;
-        conn.knock_count += 1;
-        return true;
-    }
-
-    /// RENAME <#old> <#new> [:reason] — IRCv3 draft/channel-rename. A channel
-    /// operator (or server oper) renames a channel in place; membership/modes/
-    /// bans/topic carry over. Members negotiating draft/channel-rename receive a
-    /// native `:renamer RENAME #old #new [:reason]`; others get a PART(old)+
-    /// JOIN(new) fallback so their client tracks the move.
     pub fn handleRename(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const args = channel_rename.parseRenameArgs(parsed.paramSlice()) catch |e| {
-            const code: []const u8 = switch (e) {
-                error.MissingOldChannel, error.MissingNewChannel => "NEED_MORE_PARAMS",
-                error.NeedSameType => "NEED_SAME_TYPE",
-                else => "INVALID_PARAMS",
-            };
-            try self.failReply(conn, "RENAME", code, "Invalid RENAME parameters");
-            return;
-        };
-        const old = args.old_channel;
-        const new = args.new_channel;
-        if (self.channelConcealedOrMissing(id, old, false)) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{old}, "No such channel");
-            return;
-        }
-        const wid = worldIdFromClient(id);
-        if (!self.world.isMember(old, wid)) {
-            try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{old}, "You're not on that channel");
-            return;
-        }
-        const mm = self.world.memberModes(old, wid) orelse world_model.MemberModes.empty();
-        if (!mm.isOperator() and !conn.session.isOper()) {
-            try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{old}, "You're not channel operator");
-            return;
-        }
-        const ok = self.world.renameChannel(old, new) catch {
-            try self.failReply(conn, "RENAME", "CANNOT_RENAME", "Could not rename channel");
-            return;
-        };
-        if (!ok) {
-            try self.failReply(conn, "RENAME", "CHANNEL_NAME_IN_USE", "Target channel name is already in use");
-            return;
-        }
-
-        // Native RENAME line, sourced from the renamer's prefix.
-        var pfx_buf: ClientPrefixBuffer = undefined;
-        const pfx = clientPrefix(conn, &pfx_buf);
-        var rline_buf: [default_reply_bytes]u8 = undefined;
-        const rline = if (args.reason.len != 0)
-            std.fmt.bufPrint(&rline_buf, ":{s} RENAME {s} {s} :{s}\r\n", .{ pfx, old, new, args.reason }) catch return
-        else
-            std.fmt.bufPrint(&rline_buf, ":{s} RENAME {s} {s}\r\n", .{ pfx, old, new }) catch return;
-
-        // CHANNEL RENAME event: a channel changed name in place. The body reads
-        // chronologically ("CHANNEL RENAME #old #new") while the match subject is
-        // the SURVIVING channel, so CHANNEL subscribers' channel globs track the
-        // new name. Emitted before the member fan-out so it fires even for a
-        // single-member channel.
-        {
-            var ren_buf: [512]u8 = undefined;
-            if (std.fmt.bufPrint(&ren_buf, "CHANNEL RENAME {s} {s}", .{ old, new })) |ren_msg| {
-                try self.publishOperEventSubject(.announce, .notice, ren_msg, new);
-            } else |_| {}
-        }
-
-        // Fan out to every member (channel now lives under the new key).
-        var members = self.world.memberIterator(new) orelse return;
-        while (members.next()) |member| {
-            const mid = clientIdFromWorld(member.*);
-            const mconn = self.connFor(mid) orelse continue;
-            if (mconn.session.hasCap(.channel_rename)) {
-                self.deliver(mid, rline) catch {};
-            } else {
-                // PART(old)+JOIN(new) fallback, sourced as the member themself.
-                var mpfx_buf: ClientPrefixBuffer = undefined;
-                const mpfx = clientPrefix(mconn, &mpfx_buf);
-                var part_buf: [default_reply_bytes]u8 = undefined;
-                const part = std.fmt.bufPrint(&part_buf, ":{s} PART {s} :Channel renamed to {s}\r\n", .{ mpfx, old, new }) catch continue;
-                self.deliver(mid, part) catch {};
-                var join_buf: [default_reply_bytes]u8 = undefined;
-                const join = std.fmt.bufPrint(&join_buf, ":{s} JOIN {s}\r\n", .{ mpfx, new }) catch continue;
-                self.deliver(mid, join) catch {};
-            }
-        }
+        return channel_util_cmd.handleRename(self, id, conn, parsed);
     }
 
-    /// MONITOR +/-/C/L/S — IRCv3 contact notification. Targets' online/offline
-    /// transitions are reported (730/731); L lists (732/733), S reports status.
     pub fn handleMonitor(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        var replies_buf: [64]monitor.MonitorReply = undefined;
-        var storage: [default_reply_bytes]u8 = undefined;
-        var sink = monitor.MonitorReplySink{ .replies = &replies_buf, .storage = &storage };
-        // A per-connection-class `monitor` cap (when set) overrides the global
-        // advertised MONITOR limit for this client's adds.
-        const monitor_cap: ?usize = if (conn.class_policy.monitor != 0) conn.class_policy.monitor else null;
-        self.monitor.handleWithLimit(monitorIdFromClient(id), parsed.paramSlice(), &sink, monitor_cap) catch |err| switch (err) {
-            error.MissingParameter => return queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"MONITOR"}, "Not enough parameters"),
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return, // InvalidTarget / TooManyReplies / OutputTooSmall: best-effort
-        };
-        try self.flushMonitorReplies(&sink);
+        return channel_util_cmd.handleMonitor(self, id, conn, parsed);
     }
 
-    /// Route each structured MONITOR reply to its destination watcher and arm
-    /// that connection's send (replies may target clients other than the caller).
-    fn flushMonitorReplies(self: *LinuxServer, sink: *const monitor.MonitorReplySink) !void {
-        for (sink.slice()) |reply| {
-            const wid = clientIdFromMonitor(reply.client);
-            switch (reply.numeric) {
-                .ERR_MONLISTFULL => {
-                    var limit_buf: [16]u8 = undefined;
-                    const limit = std.fmt.bufPrint(&limit_buf, "{d}", .{self.config.monitorlimit}) catch "0";
-                    try self.deliverNumeric(wid, monitorNumeric(reply.numeric), &.{ limit, reply.targets }, reply.text);
-                },
-                .RPL_MONONLINE => {
-                    var mask_buf: [default_reply_bytes]u8 = undefined;
-                    const targets = self.monitorOnlineMasks(reply.targets, &mask_buf) catch reply.targets;
-                    try self.deliverNumeric(wid, monitorNumeric(reply.numeric), &.{}, targets);
-                },
-                else => {
-                    const trailing = if (reply.targets.len != 0) reply.targets else reply.text;
-                    try self.deliverNumeric(wid, monitorNumeric(reply.numeric), &.{}, trailing);
-                },
-            }
-        }
+    pub fn flushMonitorReplies(self: *LinuxServer, sink: *const monitor.MonitorReplySink) !void {
+        return channel_util_cmd.flushMonitorReplies(self, sink);
     }
 
-    fn monitorOnlineMasks(self: *LinuxServer, targets: []const u8, out: []u8) ServerError![]const u8 {
-        var buf = Buf{ .storage = out };
-        var it = std.mem.splitScalar(u8, targets, ',');
-        var first = true;
-        while (it.next()) |target| {
-            if (target.len == 0) continue;
-            if (!first) try buf.appendByte(',');
-            first = false;
-            if (self.world.findNick(target)) |wid| {
-                if (self.connFor(clientIdFromWorld(wid))) |live| {
-                    var prefix_buf: ClientPrefixBuffer = undefined;
-                    try buf.append(clientPrefix(live, &prefix_buf));
-                    continue;
-                }
-            }
-            try buf.append(target);
-        }
-        return buf.written();
-    }
-
-    /// Notify MONITOR watchers that `nick` just came online (on registration).
     fn monitorOnline(self: *LinuxServer, nick: []const u8) !void {
-        const watcher_count = self.monitor.watcherCount(nick);
-        var replies_buf: [64]monitor.MonitorReply = undefined;
-        var allocated_replies: ?[]monitor.MonitorReply = null;
-        defer if (allocated_replies) |buf| self.allocator.free(buf);
-        const replies = if (watcher_count <= replies_buf.len) replies_buf[0..] else blk: {
-            const buf = try self.allocator.alloc(monitor.MonitorReply, watcher_count);
-            allocated_replies = buf;
-            break :blk buf;
-        };
-
-        var storage_buf: [default_reply_bytes]u8 = undefined;
-        var allocated_storage: ?[]u8 = null;
-        defer if (allocated_storage) |buf| self.allocator.free(buf);
-        const storage_len = @max(default_reply_bytes, watcher_count * @max(nick.len, @as(usize, 1)));
-        const storage = if (storage_len <= storage_buf.len) storage_buf[0..] else blk: {
-            const buf = try self.allocator.alloc(u8, storage_len);
-            allocated_storage = buf;
-            break :blk buf;
-        };
-
-        var sink = monitor.MonitorReplySink{ .replies = replies, .storage = storage };
-        self.monitor.setOnline(nick, &sink) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.TooManyReplies, error.OutputTooSmall => {
-                try self.flushMonitorReplies(&sink);
-                return;
-            },
-            else => return,
-        };
-        try self.flushMonitorReplies(&sink);
+        return channel_util_cmd.monitorOnline(self, nick);
     }
 
-    /// Notify watchers that the final physical occupant of `nick` went offline.
-    /// Connection-owned subscriptions are removed independently by `closeConn`
-    /// even when a same-nick sibling keeps this rendered identity online.
     fn monitorOffline(self: *LinuxServer, nick: []const u8) !void {
-        try self.monitorOccupancyTransition(nick, nick, false, true);
+        return channel_util_cmd.monitorOffline(self, nick);
     }
 
-    /// STATS <letter> — server statistics. Supports u (uptime, 242), o (oper
-    /// blocks, 243), k/d (WARD ban masks/addresses, 216/225), y (connection
-    /// classes + per-class policy/match/live, 218), l (established S2S peer links,
-    /// 211), c (connect blocks / mesh peers, 213), i (allow blocks / connection
-    /// classes, 215), m (command usage counts, 212), p (online opers, public), and
-    /// z (runtime counters, 249, oper-only). Terminates with 219.
     pub fn handleStats(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        return oper_cmd.handleStats(self, conn, parsed);
+        return channel_util_cmd.handleStats(self, conn, parsed);
     }
 
-    /// RECOGNIZE ADD|DEL|LIST [mask] — manage YOUR account's host-recognition list
-    /// (svc_acclist). A later unauthenticated connection whose nick matches your
-    /// account and whose `nick!user@host` matches one of these masks is SOFT-
-    /// recognized (keeps the nick past the protection grace) but is granted NO
-    /// account privileges without SASL. Managing the list requires being identified.
     pub fn handleRecognize(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const acct = conn.session.account() orelse {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{"RECOGNIZE"}, "You must be identified to manage your recognition list");
-            return;
-        };
-        const svc = self.account_services orelse {
-            try queueNumeric(conn, .ERR_UNKNOWNCOMMAND, &.{"RECOGNIZE"}, "Account services are unavailable");
-            return;
-        };
-        if (parsed.param_count < 1) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"RECOGNIZE"}, "Usage: RECOGNIZE ADD|DEL|LIST [mask]");
-            return;
-        }
-        const params = parsed.paramSlice();
-        const sub = params[0];
-        const nick = conn.session.displayName();
-        var nb: [600]u8 = undefined;
-
-        if (std.ascii.eqlIgnoreCase(sub, "LIST")) {
-            var lb: [4096]u8 = undefined;
-            const blob = svc.recognizeBlob(acct, &lb);
-            if (blob.len == 0) {
-                const line = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :Recognition list for {s} is empty\r\n", .{ self.serverName(), nick, acct }) catch return;
-                try emitReplyLine(conn, line);
-                return;
-            }
-            var it = std.mem.splitScalar(u8, blob, '\n');
-            while (it.next()) |m| {
-                if (m.len == 0) continue;
-                const line = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :Recognize: {s}\r\n", .{ self.serverName(), nick, m }) catch continue;
-                try emitReplyLine(conn, line);
-            }
-            return;
-        }
-
-        if (params.len < 2 or params[1].len == 0) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"RECOGNIZE"}, "Usage: RECOGNIZE ADD|DEL <mask>");
-            return;
-        }
-        const mask = params[1];
-
-        if (std.ascii.eqlIgnoreCase(sub, "ADD")) {
-            const outcome = svc.recognizeAdd(acct, mask) catch {
-                try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{"RECOGNIZE"}, "Could not update recognition list");
-                return;
-            };
-            const msg = switch (outcome) {
-                .added => "added to your recognition list",
-                .already_present => "is already on your recognition list",
-                .list_full => "rejected: recognition list is full",
-                .invalid_mask => "rejected: invalid mask",
-            };
-            const line = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :Recognize {s}: {s}\r\n", .{ self.serverName(), nick, mask, msg }) catch return;
-            try emitReplyLine(conn, line);
-            return;
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "DEL") or std.ascii.eqlIgnoreCase(sub, "REMOVE")) {
-            const removed = svc.recognizeDel(acct, mask) catch {
-                try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{"RECOGNIZE"}, "Could not update recognition list");
-                return;
-            };
-            const msg = if (removed) "removed from your recognition list" else "was not on your recognition list";
-            const line = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :Recognize {s}: {s}\r\n", .{ self.serverName(), nick, mask, msg }) catch return;
-            try emitReplyLine(conn, line);
-            return;
-        }
-
-        try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"RECOGNIZE"}, "Usage: RECOGNIZE ADD|DEL|LIST [mask]");
+        return channel_util_cmd.handleRecognize(self, conn, parsed);
     }
 
-    /// MARKREAD <target> [timestamp=…] — IRCv3 read-marker. GET returns the
-    /// stored marker (or `*`); SET advances it (monotonic) and echoes it back.
-    /// Authenticated accounts share a durable mesh position. Guests retain only
-    /// this physical connection's local position.
     pub fn handleMarkread(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!conn.session.hasCap(.read_marker)) {
-            try self.failReply(conn, "MARKREAD", "NEED_REGISTRATION", "You must negotiate the draft/read-marker capability");
-            return;
-        }
-        if (self.read_marker_unavailable) {
-            try self.failReply(conn, "MARKREAD", "TEMPORARILY_UNAVAILABLE", "Read markers are unavailable");
-            return;
-        }
-        var owner_buf: [read_marker_store.default_max_owner_bytes]u8 = undefined;
-        const owner = readMarkerOwner(conn, &owner_buf) catch return;
-        const req = read_marker_store.parse(parsed.paramSlice()) catch {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"MARKREAD"}, "Invalid MARKREAD parameters");
-            return;
-        };
-        var out_buf: [default_reply_bytes]u8 = undefined;
-        const line = switch (req) {
-            .get => |target| blk: {
-                const ts = self.read_markers.get(owner, target) catch null;
-                break :blk if (ts) |t|
-                    (read_marker_store.buildTimestampResponse(target, t, &out_buf) catch return)
-                else
-                    (read_marker_store.buildResponse(target, .unset, &out_buf) catch return);
-            },
-            .set => |sr| blk: {
-                const ts = switch (sr.marker) {
-                    .timestamp => |t| t,
-                    .unset => break :blk (read_marker_store.buildResponse(sr.target, .unset, &out_buf) catch return),
-                };
-                const res = if (conn.session.account() != null)
-                    self.commitAccountReadMarker(owner, sr.target, ts) catch {
-                        try self.failReply(conn, "MARKREAD", "TEMPORARILY_UNAVAILABLE", "Could not save read marker; retry later");
-                        return;
-                    }
-                else
-                    self.read_markers.set(owner, sr.target, ts) catch return;
-                if (res.changed and conn.session.account() != null) {
-                    self.publishAccountReadMarker(owner, sr.target, res.timestamp, conn);
-                }
-                break :blk (read_marker_store.buildTimestampResponse(sr.target, res.timestamp, &out_buf) catch return);
-            },
-        };
-        try appendToConn(conn, line);
+        return channel_util_cmd.handleMarkread(self, conn, parsed);
     }
 
-    fn currentPinsValue(self: *LinuxServer, channel: []const u8) []const u8 {
-        const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
-        const ev = self.props.getProp(entity, "PINS") catch return "";
-        return ev.value;
-    }
-
-    fn emitPinsReply(self: *LinuxServer, conn: *ConnState, channel: []const u8, value: []const u8) !void {
-        var buf: [default_reply_bytes]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, ":{s} PINS {s} :{s}\r\n", .{ self.serverName(), channel, value }) catch return error.OutputTooSmall;
-        try appendToConn(conn, line);
-    }
-
-    fn persistPinsValue(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8, value: []const u8) !bool {
-        const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
-        const access = self.propAccess(id, conn, entity) orelse {
-            try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{channel}, "You're not channel operator");
-            return false;
-        };
-        switch (self.channelBuiltinSet(entity, "PINS", value, false)) {
-            .bad_value => {
-                try queueNumeric(conn, .ERR_BADVALUE, &.{ channel, "PINS" }, "Invalid property value");
-                return false;
-            },
-            .applied => return false,
-            .not_handled => {},
-        }
-        if (overrideActive(conn) and self.propOverrideWouldBypass(id, entity)) {
-            self.auditOverrideUse(conn, "PINS", channel, "SET");
-        }
-        const setter = ircx_prop_store.Setter{ .id = conn.session.displayName(), .access = access };
-        const ev = self.props.setProp(entity, "PINS", value, setter) catch {
-            try queueNumeric(conn, .ERR_BADVALUE, &.{ channel, "PINS" }, "Invalid property value");
-            return false;
-        };
-        const hlc = self.nextChannelPropHlc();
-        var pk_buf: [channel_prop_event.pubkey_len]u8 = undefined;
-        var sig_buf: [channel_prop_event.sig_len]u8 = undefined;
-        const ps = self.signLocalChannelProp(true, ev.entity.id, ev.key, ev.value, ev.owner, hlc, &pk_buf, &sig_buf);
-        if (self.recordChannelPropClock(ev.entity.id, ev.key, ev.owner, hlc, true, ps.node, ps.pubkey, ps.sig)) {
-            self.announceChannelProp(ev.entity.id, ev.key, ev.value, ev.owner, hlc, true, .{ .node = ps.node, .pubkey = ps.pubkey, .sig = ps.sig });
-        }
-        self.notifyLocalPropChange(conn, ev.entity, ev.key, ev.value);
-        return true;
-    }
-
-    /// PINS <#channel> [LIST|ADD <msgid>|DEL <msgid>|CLEAR] — first-class
-    /// front-end for the mesh-propagated `PINS` channel PROP. The command does
-    /// not create a second store; clients using IRCX PROP see the same state.
     pub fn handlePins(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (parsed.param_count < 1) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"PINS"}, "Usage: PINS <#channel> [LIST|ADD <msgid>|DEL <msgid>|CLEAR]");
-            return;
-        }
-        const channel = parsed.paramSlice()[0];
-        if (!world_model.isChannelName(channel) or self.channelConcealedOrMissing(id, channel, conn.session.isOper())) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
-            return;
-        }
-        const wid = worldIdFromClient(id);
-        if (!conn.session.isOper() and !self.world.isMember(channel, wid)) {
-            try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{channel}, "You're not on that channel");
-            return;
-        }
-
-        const current = self.currentPinsValue(channel);
-        if (parsed.param_count == 1 or std.ascii.eqlIgnoreCase(parsed.paramSlice()[1], "LIST")) {
-            try self.emitPinsReply(conn, channel, current);
-            return;
-        }
-
-        const sub = parsed.paramSlice()[1];
-        var next_buf: [ircx_prop_store.default_max_value]u8 = undefined;
-        var mutation: PinsMutation = undefined;
-        if (std.ascii.eqlIgnoreCase(sub, "ADD")) {
-            if (parsed.param_count < 3) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"PINS"}, "Usage: PINS <#channel> ADD <msgid>");
-                return;
-            }
-            mutation = pinsAddValue(current, parsed.paramSlice()[2], &next_buf, self.config.media_pins_max_per_channel, self.config.media_pins_max_msgid_bytes) orelse {
-                try queueNumeric(conn, .ERR_BADVALUE, &.{ channel, "PINS" }, "Invalid property value");
-                return;
-            };
-        } else if (std.ascii.eqlIgnoreCase(sub, "DEL") or std.ascii.eqlIgnoreCase(sub, "REMOVE")) {
-            if (parsed.param_count < 3) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"PINS"}, "Usage: PINS <#channel> DEL <msgid>");
-                return;
-            }
-            mutation = pinsDeleteValue(current, parsed.paramSlice()[2], &next_buf, self.config.media_pins_max_msgid_bytes) orelse {
-                try queueNumeric(conn, .ERR_BADVALUE, &.{ channel, "PINS" }, "Invalid property value");
-                return;
-            };
-        } else if (std.ascii.eqlIgnoreCase(sub, "CLEAR")) {
-            mutation = .{ .value = "", .changed = current.len != 0 };
-        } else {
-            try self.failReply(conn, "PINS", "INVALID_SUBCOMMAND", "Use LIST, ADD, DEL, or CLEAR");
-            return;
-        }
-
-        if (mutation.changed) {
-            if (!try self.persistPinsValue(id, conn, channel, mutation.value)) return;
-        }
-        try self.emitPinsReply(conn, channel, mutation.value);
+        return channel_util_cmd.handlePins(self, id, conn, parsed);
     }
 
     fn pushMarkreadOnJoin(self: *LinuxServer, conn: *ConnState, channel: []const u8) !void {
-        if (self.read_marker_unavailable) return;
-        if (!conn.session.hasCap(.read_marker)) return;
-        var owner_buf: [read_marker_store.default_max_owner_bytes]u8 = undefined;
-        const owner = readMarkerOwner(conn, &owner_buf) catch return;
-        const ts = (self.read_markers.get(owner, channel) catch null) orelse return;
-        var out_buf: [default_reply_bytes]u8 = undefined;
-        const line = read_marker_store.buildTimestampResponse(channel, ts, &out_buf) catch return;
-        try appendToConn(conn, line);
+        return channel_util_cmd.pushMarkreadOnJoin(self, conn, channel);
     }
 
-    /// SILENCE [+mask|-mask ...] — server-side ignore list. With no args (or a
-    /// query) it lists the caller's masks (RPL_SILELIST 271 / 272). Add/remove
-    /// ops are applied and echoed. Keyed by the caller's nick.
     pub fn handleSilence(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const owner = conn.session.displayName();
-        if (parsed.param_count == 0) {
-            var lbuf: [default_reply_bytes]u8 = undefined;
-            const masks = self.silence.list(owner, &lbuf) catch "";
-            if (masks.len != 0) try queueNumeric(conn, .RPL_SILELIST, &.{masks}, "");
-            try queueNumeric(conn, .RPL_ENDOFSILELIST, &.{}, "End of SILENCE list");
-            return;
-        }
-        const req = silence.parse(parsed.paramSlice()) catch {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"SILENCE"}, "Invalid SILENCE mask");
-            return;
-        };
-        var prefix_buf: ClientPrefixBuffer = undefined;
-        const prefix = clientPrefix(conn, &prefix_buf);
-        // A per-connection-class `silence` cap (when set) overrides the global
-        // advertised SILENCE limit for this owner's adds.
-        const silence_cap: usize = if (conn.class_policy.silence != 0)
-            conn.class_policy.silence
-        else
-            self.silence.params.max_masks_per_owner;
-        const silence_acct = conn.session.account();
-        for (req.slice()) |op| {
-            const changed = switch (op.kind) {
-                .add => self.silence.addWithLimit(owner, op.mask, silence_cap) catch continue,
-                .remove => self.silence.remove(owner, op.mask) catch continue,
-            };
-            if (!changed) continue;
-            // Account-persist so the ignore list survives reconnect / cold restart.
-            if (silence_acct) |a| if (self.account_services) |svc| switch (op.kind) {
-                .add => svc.silencePersistAdd(a, op.mask) catch {},
-                .remove => svc.silencePersistDel(a, op.mask) catch {},
-            };
-            var line_buf: [default_reply_bytes]u8 = undefined;
-            const sign: u8 = if (op.kind == .add) '+' else '-';
-            const line = std.fmt.bufPrint(&line_buf, ":{s} SILENCE {c}{s}\r\n", .{ prefix, sign, op.mask }) catch continue;
-            try appendToConn(conn, line);
-        }
+        return channel_util_cmd.handleSilence(self, conn, parsed);
     }
 
-    /// LISTCHANS — list the registered channels where YOU (your account) hold an
-    /// access grant, with your level. The durable reverse of `CHANNEL ACCESS LIST`;
-    /// handy for a "my channels" view in web clients. Requires being identified.
     pub fn handleListchans(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        _ = parsed;
-        const acct = conn.session.account() orelse {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{"LISTCHANS"}, "You must be identified to list your channels");
-            return;
-        };
-        const svc = self.account_services orelse {
-            try queueNumeric(conn, .ERR_UNKNOWNCOMMAND, &.{"LISTCHANS"}, "Account services are unavailable");
-            return;
-        };
-        var count: usize = 0;
-        const Ctx = struct { srv: *LinuxServer, conn: *ConnState, count: *usize };
-        svc.channelsForAccount(acct, Ctx{ .srv = self, .conn = conn, .count = &count }, struct {
-            fn cb(c: Ctx, channel: []const u8, level: services_mod.AccessLevel) void {
-                var nb: [600]u8 = undefined;
-                const line = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :LISTCHANS {s} {s}\r\n", .{ c.srv.serverName(), c.conn.session.displayName(), channel, @tagName(level) }) catch return;
-                emitReplyLine(c.conn, line) catch {};
-                c.count.* += 1;
-            }
-        }.cb);
-        var eb: [128]u8 = undefined;
-        const endl = std.fmt.bufPrint(&eb, ":{s} NOTICE {s} :End of LISTCHANS ({d})\r\n", .{ self.serverName(), conn.session.displayName(), count }) catch return;
-        try emitReplyLine(conn, endl);
+        return channel_util_cmd.handleListchans(self, conn, parsed);
     }
 
-    /// CHANBADWORDS <#channel> <ADD|DEL|LIST> [pattern] — per-channel word filter
-    /// (svc_chanbadwords). Channel operators manage the list; a matching message
-    /// from a non-op/non-oper member is blocked. Patterns are case-insensitive
-    /// substrings; the list is durable (survives restart).
     pub fn handleChanbadwords(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (parsed.param_count < 2) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"CHANBADWORDS"}, "Usage: CHANBADWORDS <#channel> <ADD|DEL|LIST> [pattern]");
-            return;
-        }
-        const params = parsed.paramSlice();
-        const channel = params[0];
-        const sub = params[1];
-        if (self.channelConcealedOrMissing(id, channel, false)) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
-            return;
-        }
-        const svc = self.account_services orelse {
-            try queueNumeric(conn, .ERR_UNKNOWNCOMMAND, &.{"CHANBADWORDS"}, "Account services are unavailable");
-            return;
-        };
-        const mm = self.world.memberModes(channel, worldIdFromClient(id)) orelse {
-            try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{channel}, "You're not on that channel");
-            return;
-        };
-        if (!mm.isOperator() and !conn.session.isOper()) {
-            try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{channel}, "You're not channel operator");
-            return;
-        }
-        const nick = conn.session.displayName();
-        var nb: [600]u8 = undefined;
-
-        if (std.ascii.eqlIgnoreCase(sub, "LIST")) {
-            const Ctx = struct { srv: *LinuxServer, conn: *ConnState, channel: []const u8 };
-            svc.chanBadwordForEach(channel, Ctx{ .srv = self, .conn = conn, .channel = channel }, struct {
-                fn cb(c: Ctx, pattern: []const u8) void {
-                    var b: [600]u8 = undefined;
-                    const line = std.fmt.bufPrint(&b, ":{s} NOTICE {s} :CHANBADWORDS {s} :{s}\r\n", .{ c.srv.serverName(), c.conn.session.displayName(), c.channel, pattern }) catch return;
-                    emitReplyLine(c.conn, line) catch {};
-                }
-            }.cb);
-            const endl = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :End of CHANBADWORDS for {s}\r\n", .{ self.serverName(), nick, channel }) catch return;
-            try emitReplyLine(conn, endl);
-            return;
-        }
-        if (params.len < 3 or params[2].len == 0) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"CHANBADWORDS"}, "Usage: CHANBADWORDS <#channel> <ADD|DEL> <pattern>");
-            return;
-        }
-        const pattern = params[2];
-        if (std.ascii.eqlIgnoreCase(sub, "ADD")) {
-            const ok = svc.chanBadwordAdd(channel, pattern) catch false;
-            const msg = if (ok) "added" else "rejected (duplicate, too long, or list full)";
-            const line = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :CHANBADWORDS {s} {s}: {s}\r\n", .{ self.serverName(), nick, channel, pattern, msg }) catch return;
-            try emitReplyLine(conn, line);
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(sub, "DEL") or std.ascii.eqlIgnoreCase(sub, "REMOVE")) {
-            const ok = svc.chanBadwordDel(channel, pattern) catch false;
-            const msg = if (ok) "removed" else "not found";
-            const line = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :CHANBADWORDS {s} {s}: {s}\r\n", .{ self.serverName(), nick, channel, pattern, msg }) catch return;
-            try emitReplyLine(conn, line);
-            return;
-        }
-        try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"CHANBADWORDS"}, "Usage: CHANBADWORDS <#channel> <ADD|DEL|LIST> [pattern]");
+        return channel_util_cmd.handleChanbadwords(self, id, conn, parsed);
     }
 
     fn lowerCopy(out: []u8, value: []const u8) ?[]const u8 {
@@ -34975,7 +33651,7 @@ pub const LinuxServer = struct {
         return .allow;
     }
 
-    fn ensureChathistoryTargetVisible(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, target: []const u8) !bool {
+    pub fn ensureChathistoryTargetVisible(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, target: []const u8) !bool {
         switch (self.historyView(id, conn, target)) {
             .allow => return true,
             .policy => {
@@ -35048,7 +33724,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    fn storeOfflineMemo(self: *LinuxServer, account: []const u8, from: []const u8, text: []const u8, now_ms: i64) !usize {
+    pub fn storeOfflineMemo(self: *LinuxServer, account: []const u8, from: []const u8, text: []const u8, now_ms: i64) !usize {
         // Reject a row that cannot fit the durable wire or configured store
         // record before accepting it into RAM, even if MemoBox limits rose.
         if (self.account_services) |svc|
@@ -35089,7 +33765,7 @@ pub const LinuxServer = struct {
         self.snapshotDurableMemos(now);
     }
 
-    fn clearOfflineMemo(self: *LinuxServer, account: []const u8) usize {
+    pub fn clearOfflineMemo(self: *LinuxServer, account: []const u8) usize {
         const n = self.memo.clear(account);
         self.snapshotDurableMemos(self.nowMs());
         return n;
@@ -35133,12 +33809,12 @@ pub const LinuxServer = struct {
     const read_marker_wire_max = 512;
     const ReadMarkerFactMap = std.StringHashMapUnmanaged([]u8);
 
-    fn isReadMarkerPropKey(key: []const u8) bool {
+    pub fn isReadMarkerPropKey(key: []const u8) bool {
         return key.len >= read_marker_prop_prefix.len and
             std.ascii.eqlIgnoreCase(key[0..read_marker_prop_prefix.len], read_marker_prop_prefix);
     }
 
-    fn readMarkerOwner(conn: *const ConnState, out: *[read_marker_store.default_max_owner_bytes]u8) ![]const u8 {
+    pub fn readMarkerOwner(conn: *const ConnState, out: *[read_marker_store.default_max_owner_bytes]u8) ![]const u8 {
         if (conn.session.account()) |account| {
             const canonical = try services_mod.canonicalAccount(account);
             const owner = canonical.asSlice();
@@ -35263,7 +33939,7 @@ pub const LinuxServer = struct {
         return .{ .owner = event.entity, .target = target, .timestamp = timestamp };
     }
 
-    fn commitAccountReadMarker(self: *LinuxServer, owner: []const u8, raw_target: []const u8, timestamp: read_marker_store.Timestamp) !read_marker_store.SetResult {
+    pub fn commitAccountReadMarker(self: *LinuxServer, owner: []const u8, raw_target: []const u8, timestamp: read_marker_store.Timestamp) !read_marker_store.SetResult {
         if (self.read_marker_unavailable) return error.ReadMarkerUnavailable;
         const svc = self.account_services orelse return error.ReadMarkerUnavailable;
         var target_buf: [read_marker_store.default_max_target_bytes]u8 = undefined;
@@ -35376,7 +34052,7 @@ pub const LinuxServer = struct {
         self.announceReadMarker(event);
     }
 
-    fn publishAccountReadMarker(self: *LinuxServer, account: []const u8, target: []const u8, timestamp: read_marker_store.Timestamp, excluded: ?*ConnState) void {
+    pub fn publishAccountReadMarker(self: *LinuxServer, account: []const u8, target: []const u8, timestamp: read_marker_store.Timestamp, excluded: ?*ConnState) void {
         var line_buf: [default_reply_bytes]u8 = undefined;
         const line = read_marker_store.buildTimestampResponse(target, timestamp, &line_buf) catch return;
         for (self.reactors) |*reactor| {
@@ -35512,7 +34188,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    fn snapshotContentFilter(self: *LinuxServer) void {
+    pub fn snapshotContentFilter(self: *LinuxServer) void {
         const svc = self.account_services orelse return;
         abuse_durable.replaceContentFilter(svc.store, &self.content_filter) catch |err| {
             srvLog("onyx-server: content filter durable snapshot failed ({s})\n", .{@errorName(err)});
@@ -35942,7 +34618,7 @@ pub const LinuxServer = struct {
         return null;
     }
 
-    fn historyEntryIsTagmsg(command: []const u8) bool {
+    pub fn historyEntryIsTagmsg(command: []const u8) bool {
         return std.mem.eql(u8, command, "TAGMSG");
     }
 
@@ -36062,7 +34738,7 @@ pub const LinuxServer = struct {
     /// Conservative SendQ reservation for a replay emitted one line per append.
     /// Userspace TLS creates at least one record for every append, so its record
     /// count is the number of IRC lines rather than ceil(total/16KiB).
-    fn linewiseReplayRawBound(replay: []const u8, websocket_open: bool, userspace_tls: bool) ?usize {
+    pub fn linewiseReplayRawBound(replay: []const u8, websocket_open: bool, userspace_tls: bool) ?usize {
         const lines = std.mem.count(u8, replay, "\n");
         var bytes = replay.len;
         if (websocket_open) {
@@ -36090,7 +34766,7 @@ pub const LinuxServer = struct {
     }
 
     /// Configured SLOWMODE gap in milliseconds. 0 means the channel is not limited.
-    fn channelSlowmodeGapMs(self: *LinuxServer, channel: []const u8) u64 {
+    pub fn channelSlowmodeGapMs(self: *LinuxServer, channel: []const u8) u64 {
         if (channel.len == 0 or (channel[0] != '#' and channel[0] != '&')) return 0;
         const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
         const ev = self.props.getProp(entity, "SLOWMODE") catch return 0;
@@ -36101,7 +34777,7 @@ pub const LinuxServer = struct {
 
     /// Draft IRCX LAG, in milliseconds. Only a stored `1` or `2` delays anyone.
     /// `0`, a missing property, and any other spelling add no delay.
-    fn channelLagGapMs(self: *LinuxServer, channel: []const u8) u64 {
+    pub fn channelLagGapMs(self: *LinuxServer, channel: []const u8) u64 {
         if (channel.len == 0 or (channel[0] != '#' and channel[0] != '&')) return 0;
         const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
         const ev = self.props.getProp(entity, "LAG") catch return 0;
@@ -36119,14 +34795,14 @@ pub const LinuxServer = struct {
 
     /// Voice and channel operators skip the gap unless SLOWVOICE is "0".
     /// Absent and "1" keep the exemption. Network operators are always exempt.
-    fn channelSlowmodeVoiceExempt(self: *LinuxServer, channel: []const u8) bool {
+    pub fn channelSlowmodeVoiceExempt(self: *LinuxServer, channel: []const u8) bool {
         if (channel.len == 0 or (channel[0] != '#' and channel[0] != '&')) return true;
         const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
         const ev = self.props.getProp(entity, "SLOWVOICE") catch return true;
         return !std.mem.eql(u8, ev.value, "0");
     }
 
-    fn slowmodeKey(channel: []const u8, nick: []const u8, buf: []u8) ?[]const u8 {
+    pub fn slowmodeKey(channel: []const u8, nick: []const u8, buf: []u8) ?[]const u8 {
         if (channel.len == 0 or nick.len == 0) return null;
         if (channel.len + 1 + nick.len > buf.len) return null;
         for (channel, 0..) |byte, index| buf[index] = std.ascii.toLower(byte);
@@ -36135,7 +34811,7 @@ pub const LinuxServer = struct {
         return buf[0 .. channel.len + 1 + nick.len];
     }
 
-    fn slowmodeTooSoon(self: *LinuxServer, channel: []const u8, nick: []const u8, gap_ms: u64) bool {
+    pub fn slowmodeTooSoon(self: *LinuxServer, channel: []const u8, nick: []const u8, gap_ms: u64) bool {
         var buf: [slowmode_key_max]u8 = undefined;
         const key = slowmodeKey(channel, nick, &buf) orelse return true;
         const last = self.slowmode_last.get(key) orelse return false;
@@ -36473,7 +35149,7 @@ pub const LinuxServer = struct {
     }
 
     /// Message-ID bounds keep the exact position of the pivot within ties.
-    fn resolveSelector(self: *LinuxServer, target: []const u8, sel: chathistory_cmd.Selector) ?lotus.Position {
+    pub fn resolveSelector(self: *LinuxServer, target: []const u8, sel: chathistory_cmd.Selector) ?lotus.Position {
         return switch (sel) {
             .timestamp => |ts| .{ .timestamp = ts },
             .msgid => |id| self.history.positionOf(target, id),
@@ -36488,7 +35164,7 @@ pub const LinuxServer = struct {
         try self.failReply(conn, "CHATHISTORY", "INVALID_PARAMS", reason);
     }
 
-    fn chathistoryCommandLine(line: []const u8) ?[]const u8 {
+    pub fn chathistoryCommandLine(line: []const u8) ?[]const u8 {
         const trimmed = std.mem.trimEnd(u8, line, "\r\n");
         if (trimmed.len == 0) return null;
         if (trimmed[0] != '@') return trimmed;
@@ -36497,7 +35173,7 @@ pub const LinuxServer = struct {
         return if (command_line.len == 0) null else command_line;
     }
 
-    fn handleChathistoryTargets(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, line: []const u8) !void {
+    pub fn handleChathistoryTargets(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, line: []const u8) !void {
         const query = chathistory_targets.TargetsQuery.parse(line) catch |err| {
             try self.chathistoryTargetsFail(conn, err);
             return;
@@ -36549,166 +35225,14 @@ pub const LinuxServer = struct {
         };
     }
 
-    pub fn handleChathistory(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView, line: []const u8) !void {
-        if (!conn.session.hasCap(.chathistory)) {
-            try self.failReply(conn, "CHATHISTORY", "NEED_REGISTRATION", "You must negotiate the draft/chathistory capability");
-            return;
-        }
-        // Module handlers receive the original wire line so they can inspect
-        // tags through `parsed`. The CHATHISTORY grammar itself begins at the
-        // command, not at an optional `@tags` prefix.
-        const command_line = chathistoryCommandLine(line) orelse {
-            try self.failReply(conn, "CHATHISTORY", "INVALID_PARAMS", "Invalid CHATHISTORY parameters");
-            return;
-        };
-        if (std.ascii.startsWithIgnoreCase(command_line, "CHATHISTORY TARGETS")) {
-            try self.handleChathistoryTargets(id, conn, command_line);
-            return;
-        }
-        const req = chathistory_cmd.parse(command_line) catch |err| {
-            // IRCv3 chathistory: malformed requests get a typed standard reply,
-            // `FAIL CHATHISTORY <code> :<reason>`, never silence.
-            const code = @tagName(chathistory_cmd.failCode(err));
-            const reason: []const u8 = switch (err) {
-                error.NEED_MORE_PARAMS => "Missing CHATHISTORY parameters",
-                error.INVALID_TARGET => "Invalid CHATHISTORY target",
-                else => "Invalid CHATHISTORY parameters",
-            };
-            try self.failReply(conn, "CHATHISTORY", code, reason);
-            return;
-        };
-        const hist_target = chathistory_cmd.requestTarget(req);
-        if (!try self.ensureChathistoryTargetVisible(id, conn, hist_target)) return;
-        if (world_model.isChannelName(hist_target)) {
-            if (conn.session.account()) |account| {
-                if (self.accountIsGatedBot(account) and !self.bot_grants.allows(account, .history, hist_target, self.grantNowU64())) {
-                    try self.failReply(conn, "CHATHISTORY", "ACCESS_DENIED", "BOTGRANT: history refused");
-                    return;
-                }
-            }
-        }
-        var buf: [64]lotus.Message = undefined;
-        var target: []const u8 = "";
-        var found: []const lotus.Message = buf[0..0];
-        // Optional named-conversation filter: a `+onyx/topic=<label>` message
-        // tag on the CHATHISTORY command restricts replay to one conversation.
-        // Absent/invalid => null (all messages, exactly as before).
-        var topic_buf: [topic_tag.max_label_len]u8 = undefined;
-        const topic_filter: ?[]const u8 = if (parsed.tags_raw) |tr| topic_tag.labelFromTags(tr, &topic_buf) else null;
-        switch (req) {
-            .latest => |r| {
-                target = r.target;
-                var key_buf: [320]u8 = undefined;
-                const store_target = self.historyKeyForTarget(conn, target, &key_buf);
-                const n = @min(@as(usize, r.limit), buf.len);
-                switch (chathistory_cmd.latestMode(r)) {
-                    .unbounded => found = self.history.latest(store_target, n, buf[0..n]) catch buf[0..0],
-                    .before_bound => if (self.resolveSelector(store_target, r.lower_bound.?)) |ts| {
-                        found = self.history.beforePosition(store_target, ts, n, buf[0..n]) catch buf[0..0];
-                    },
-                }
-            },
-            .before => |r| {
-                target = r.target;
-                var key_buf: [320]u8 = undefined;
-                const store_target = self.historyKeyForTarget(conn, target, &key_buf);
-                const n = @min(@as(usize, r.limit), buf.len);
-                if (self.resolveSelector(store_target, r.selector)) |ts| {
-                    found = self.history.beforePosition(store_target, ts, n, buf[0..n]) catch buf[0..0];
-                }
-            },
-            .after => |r| {
-                target = r.target;
-                var key_buf: [320]u8 = undefined;
-                const store_target = self.historyKeyForTarget(conn, target, &key_buf);
-                const n = @min(@as(usize, r.limit), buf.len);
-                if (self.resolveSelector(store_target, r.selector)) |ts| {
-                    found = self.history.afterPosition(store_target, ts, false, n, buf[0..n]) catch buf[0..0];
-                }
-            },
-            .between => |r| {
-                target = r.target;
-                var key_buf: [320]u8 = undefined;
-                const store_target = self.historyKeyForTarget(conn, target, &key_buf);
-                const n = @min(@as(usize, r.limit), buf.len);
-                if (self.resolveSelector(store_target, r.start)) |s| {
-                    if (self.resolveSelector(store_target, r.end)) |e| {
-                        found = self.history.betweenPositions(store_target, s, e, n, buf[0..n]) catch buf[0..0];
-                    }
-                }
-            },
-            .around => |r| {
-                target = r.target;
-                var key_buf: [320]u8 = undefined;
-                const store_target = self.historyKeyForTarget(conn, target, &key_buf);
-                // Return up to `limit` messages centred on the pivot: ~half strictly before it
-                // (reversed to chronological order) followed by the pivot and
-                // later, oldest-first.
-                if (self.resolveSelector(store_target, r.center)) |center| {
-                    const total = @min(@as(usize, r.limit), buf.len);
-                    const half = total / 2;
-                    var before_buf: [64]lotus.Message = undefined;
-                    var after_buf: [64]lotus.Message = undefined;
-                    const bn = @min(half, before_buf.len);
-                    const before_part = self.history.beforePosition(store_target, center, bn, before_buf[0..bn]) catch before_buf[0..0];
-                    const remaining = total - before_part.len;
-                    const an = @min(remaining, after_buf.len);
-                    const after_part = self.history.afterPosition(store_target, center, true, an, after_buf[0..an]) catch after_buf[0..0];
-                    var k: usize = 0;
-                    var i: usize = before_part.len; // before_part is newest-first; emit reversed
-                    while (i > 0 and k < buf.len) {
-                        i -= 1;
-                        buf[k] = before_part[i];
-                        k += 1;
-                    }
-                    for (after_part) |m| {
-                        if (k == buf.len) break;
-                        buf[k] = m;
-                        k += 1;
-                    }
-                    found = buf[0..k];
-                }
-            },
-        }
+    const misc_user_cmd = @import("server/misc_user_cmd.zig");
 
-        // Replay pages under its own budget: halve the page (keeping the end
-        // nearest the request anchor) until it fits, and never answer a
-        // nonempty page with an empty batch that would read as end-of-history.
-        const keep_head = req == .after or req == .between;
-        var page = found;
-        const turn = &self.rx().output_class_turn;
-        while (true) {
-            const replay = self.renderHistoryReplayOwned(conn, "1", target, page, topic_filter) catch {
-                try self.failReply(conn, "CHATHISTORY", "REPLAY_TOO_LARGE", "History replay is too large; request fewer messages");
-                return;
-            };
-            defer self.allocator.free(replay);
-            const websocket_open = if (conn.ws) |ws| ws.phase == .open else false;
-            const userspace_tls = if (conn.tls) |tls| tls.handshakeDone() and !conn.tls_tx_offloaded else false;
-            const charge = linewiseReplayRawBound(replay, websocket_open, userspace_tls) orelse replay.len;
-            const decision = turn.decide(self.output_class_policy, .replay, sendq.backlog(conn), conn.sendq_cap, charge);
-            if (decision == .admit) {
-                appendHistoryReplay(conn, replay) catch {
-                    self.poisonOwnedDelivery(conn);
-                    return;
-                };
-                turn.commit(.replay, charge);
-                return;
-            }
-            if (page.len <= 1) {
-                turn.record(.replay, decision);
-                try self.failReply(conn, "CHATHISTORY", "TEMPORARILY_UNAVAILABLE", "History replay is deferred while output drains; retry shortly");
-                return;
-            }
-            const keep = page.len / 2;
-            page = if (keep_head) page[0..keep] else page[page.len - keep ..];
-        }
+    pub fn handleChathistory(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView, line: []const u8) !void {
+        return misc_user_cmd.handleChathistory(self, id, conn, parsed, line);
     }
 
-    /// A CHATHISTORY entry is a draft/event-playback EVENT (rather than an
-    /// ordinary message) when its replay command is neither PRIVMSG nor NOTICE.
     fn historyEntryIsEvent(command: []const u8) bool {
-        return !std.mem.eql(u8, command, "PRIVMSG") and !std.mem.eql(u8, command, "NOTICE") and !historyEntryIsTagmsg(command);
+        return misc_user_cmd.historyEntryIsEvent(command);
     }
 
     /// draft/search result cap. The command body lives in `search_cmd.zig`.
@@ -37014,77 +35538,12 @@ pub const LinuxServer = struct {
         self.drainMeshSearchAdmitted(&bridge);
     }
 
-    /// `UNFURL ON|OFF|<https-url>`. The daemon flag defaults off. A client that
-    /// has not sent ON is refusing previews. The fetch is one https GET with no
-    /// Cookie header and no cookie jar. Private, link-local, and loopback
-    /// addresses are refused before the connection.
     pub fn handleUnfurl(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!conn.session.registered()) {
-            try queueNumeric(conn, .ERR_NOTREGISTERED, &.{}, "You have not registered");
-            return;
-        }
-        if (!self.config.unfurl_enabled) {
-            try self.noticeTo(conn, "UNFURL: disabled");
-            return;
-        }
-        const p = parsed.paramSlice();
-        if (p.len < 1 or p[0].len == 0) {
-            try self.noticeTo(conn, "Usage: UNFURL <ON|OFF|https://host/path>");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "ON")) {
-            conn.unfurl_opt_in = true;
-            try self.noticeTo(conn, "UNFURL: previews on");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "OFF")) {
-            conn.unfurl_opt_in = false;
-            try self.noticeTo(conn, "UNFURL: client refused");
-            return;
-        }
-        if (!conn.unfurl_opt_in) {
-            try self.noticeTo(conn, "UNFURL: client refused");
-            return;
-        }
-        const target = unfurl.parseHttps(p[0]) catch {
-            try self.noticeTo(conn, "UNFURL: https URLs only");
-            return;
-        };
-        const addr = self.resolveUnfurlAddress(target) catch |err| {
-            try self.noticeTo(conn, if (err == error.PrivateUnfurlAddress) "UNFURL: address refused" else "UNFURL: could not resolve");
-            return;
-        };
-        var request_buf: [512]u8 = undefined;
-        const request = unfurl.buildTargetRequest(&request_buf, target) catch {
-            try self.noticeTo(conn, "UNFURL: url is too long");
-            return;
-        };
-        var body_buf: [unfurl.max_body]u8 = undefined;
-        const body = self.unfurlBody(request, target, addr, &body_buf) catch {
-            try self.noticeTo(conn, "UNFURL: could not fetch");
-            return;
-        };
-        var title_buf: [unfurl.max_field]u8 = undefined;
-        var desc_buf: [unfurl.max_field]u8 = undefined;
-        var image_buf: [unfurl.max_field]u8 = undefined;
-        const preview = unfurl.parse(body, &title_buf, &desc_buf, &image_buf);
-        var notice_buf: [640]u8 = undefined;
-        const notice = std.fmt.bufPrint(&notice_buf, "UNFURL title={s} description={s} image={s}", .{ preview.title, preview.description, preview.image }) catch {
-            try self.noticeTo(conn, "UNFURL: preview is too long");
-            return;
-        };
-        try self.noticeTo(conn, notice);
+        return misc_user_cmd.handleUnfurl(self, conn, parsed);
     }
 
     fn resolveUnfurlAddress(self: *LinuxServer, target: unfurl.Target) !std.Io.net.IpAddress {
-        const addr = if (target.literal) |literal|
-            literal
-        else if (self.unfurl_resolve_for_test) |resolve|
-            try resolve(target.host)
-        else
-            try resolveUnfurlHostname(target.host, target.port, http_fetch.resolveHostA, http_fetch.resolveHostAAAA);
-        if (unfurl.deniedAddress(addr)) return error.PrivateUnfurlAddress;
-        return addr;
+        return misc_user_cmd.resolveUnfurlAddress(self, target);
     }
 
     fn resolveUnfurlHostname(
@@ -37093,618 +35552,79 @@ pub const LinuxServer = struct {
         resolve_a: *const fn ([]const u8, u16, u31) anyerror!std.Io.net.IpAddress,
         resolve_aaaa: *const fn ([]const u8, u16, u31) anyerror!std.Io.net.IpAddress,
     ) !std.Io.net.IpAddress {
-        return resolve_a(host, port, 2000) catch |err| {
-            // Windows DNS can report HostNotFound when only AAAA answers exist.
-            if (comptime builtin.os.tag == .windows) {
-                if (err == error.HostNotFound) return resolve_aaaa(host, port, 2000);
-            }
-            return err;
-        };
-    }
-
-    fn resolveUnfurlAAAAAddress(self: *LinuxServer, target: unfurl.Target) !std.Io.net.IpAddress {
-        if (target.literal != null) return error.PrivateUnfurlAddress;
-        const addr = if (self.unfurl_resolve_aaaa_for_test) |resolve|
-            try resolve(target.host)
-        else
-            try http_fetch.resolveHostAAAA(target.host, target.port, 2000);
-        if (addr != .ip6) return error.HostNotFound;
-        if (unfurl.deniedAddress(addr)) return error.PrivateUnfurlAddress;
-        return addr;
+        return misc_user_cmd.resolveUnfurlHostname(host, port, resolve_a, resolve_aaaa);
     }
 
     fn unfurlBody(self: *LinuxServer, request: []const u8, target: unfurl.Target, addr: std.Io.net.IpAddress, dest: []u8) ![]const u8 {
-        if (self.unfurl_fetch_for_test) |fetch| {
-            const n = try fetch(request, dest);
-            return dest[0..@min(n, dest.len)];
-        }
-        if (self.unfurl_fetch_at_address_for_test) |fetch| {
-            const n = try fetch(request, addr, dest);
-            return dest[0..@min(n, dest.len)];
-        }
-        const test_anchors = self.outboundTrustOverrideForTest();
-        var trust: ?outbound_trust.Store = if (test_anchors == null) try self.loadOutboundTrust() else null;
-        defer if (trust) |*store| store.deinit();
-        var connected = false;
-        const opts = http_fetch.Options{
-            .max_response_bytes = unfurl.max_body,
-            .trust_anchors = if (test_anchors) |anchors| anchors else if (trust) |*store| store.anchors() else &.{},
-            .disallowed_certs = if (trust) |*store| store.disallowed() else &.{},
-            .windows_chain_policy = builtin.os.tag == .windows and trust != null,
-            .connect_established = &connected,
-        };
-        const raw = self.getUnfurlAtAddress(target, request, addr, opts) catch |err| blk: {
-            if (!shouldWindowsPinnedAAAAFallback(addr, target.literal == null, connected, err)) return err;
-            const fallback_addr = try self.resolveUnfurlAAAAAddress(target);
-            connected = false;
-            break :blk try self.getUnfurlAtAddress(target, request, fallback_addr, opts);
-        };
-        defer self.allocator.free(raw);
-        const split = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return dest[0..0];
-        const body = raw[split + 4 ..];
-        const n = @min(body.len, dest.len);
-        @memcpy(dest[0..n], body[0..n]);
-        return dest[0..n];
+        return misc_user_cmd.unfurlBody(self, request, target, addr, dest);
     }
 
-    fn getUnfurlAtAddress(self: *LinuxServer, target: unfurl.Target, request: []const u8, addr: std.Io.net.IpAddress, opts: http_fetch.Options) ![]u8 {
-        if (comptime builtin.is_test) {
-            if (self.unfurl_get_at_address_for_test) |get| return get(self.allocator, target.host, target.port, request, addr, opts);
-        }
-        return http_fetch.getAtAddress(self.allocator, target.host, target.port, true, request, addr, opts);
-    }
-
-    /// `APPEAL <text>` files one structured appeal per host per window. The
-    /// connection does not need to be registered or joined. `APPEAL LIST` and
-    /// `APPEAL ANSWER <id> :<text>` are oper-only. The answer is audited. Nothing
-    /// on this path is sent to a channel.
     pub fn handleAppeal(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const p = parsed.paramSlice();
-        if (p.len < 1 or p[0].len == 0) {
-            try self.noticeTo(conn, "Usage: APPEAL <text> | APPEAL LIST | APPEAL ANSWER <id> :<text>");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "LIST")) {
-            if (!conn.session.isOper()) {
-                try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied");
-                return;
-            }
-            var views: [appeal.max_appeals]appeal.View = undefined;
-            const n = self.appeals.list(&views);
-            if (n == 0) {
-                try self.noticeTo(conn, "APPEAL none");
-                return;
-            }
-            for (views[0..n]) |view| {
-                var buf: [512]u8 = undefined;
-                const line = std.fmt.bufPrint(&buf, "APPEAL {d} {s} {s} {s} :{s}", .{
-                    view.id,
-                    view.nick,
-                    view.host,
-                    if (view.answered) "answered" else "open",
-                    view.text,
-                }) catch continue;
-                try self.noticeTo(conn, line);
-            }
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "ANSWER")) {
-            if (!conn.session.isOper()) {
-                try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied");
-                return;
-            }
-            if (p.len < 3) {
-                try self.noticeTo(conn, "Usage: APPEAL ANSWER <id> :<text>");
-                return;
-            }
-            const id = std.fmt.parseInt(u64, p[1], 10) catch {
-                try self.noticeTo(conn, "APPEAL no such id");
-                return;
-            };
-            self.appeals.answer(id, p[2]) catch {
-                try self.noticeTo(conn, "APPEAL no such id");
-                return;
-            };
-            var id_buf: [32]u8 = undefined;
-            const id_text = std.fmt.bufPrint(&id_buf, "{d}", .{id}) catch "0";
-            var reason_buf: [180]u8 = undefined;
-            const reason = std.fmt.bufPrint(&reason_buf, "appeal answer: {s}", .{p[2]}) catch "appeal answer";
-            _ = self.recordOperAudit(conn.session.displayName(), .other, id_text, reason);
-            try self.noticeTo(conn, "APPEAL answered");
-            return;
-        }
-        const host = conn.session.realHost();
-        const key = if (host.len != 0) host else conn.session.displayName();
-        const nick = conn.session.displayName();
-        const wall = self.meshWallMs();
-        const now: i64 = if (wall > @as(u64, std.math.maxInt(i64))) std.math.maxInt(i64) else @intCast(wall);
-        const id = self.appeals.file(nick, key, p[0], now) catch |err| switch (err) {
-            error.Window => {
-                try self.noticeTo(conn, "APPEAL already filed");
-                return;
-            },
-            else => {
-                try self.noticeTo(conn, "APPEAL could not file");
-                return;
-            },
-        };
-        var buf: [64]u8 = undefined;
-        const notice = std.fmt.bufPrint(&buf, "APPEAL filed {d}", .{id}) catch "APPEAL filed";
-        try self.noticeTo(conn, notice);
+        return misc_user_cmd.handleAppeal(self, conn, parsed);
     }
 
-    /// `OPERMOTD` — show the operator MOTD (RPL_OMOTDSTART/OMOTD/ENDOFOMOTD, or
-    /// ERR_NOOPERMOTD if unset). `OPERMOTD SET :<text>` (oper-only) replaces it.
     pub fn handleOperMotd(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        return oper_cmd.handleOperMotd(self, conn, parsed);
+        return misc_user_cmd.handleOperMotd(self, conn, parsed);
     }
 
-    /// `AUTOJOIN <ADD|DEL|LIST> [#channel]` — manage the caller's per-account
-    /// auto-join list (applied automatically on each login). Requires login.
     pub fn handleAutojoin(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const account = conn.session.account() orelse {
-            try self.failReply(conn, "AUTOJOIN", "ACCOUNT_REQUIRED", "Log in to manage autojoin");
-            return;
-        };
-        const p = parsed.paramSlice();
-        if (p.len == 0 or std.ascii.eqlIgnoreCase(p[0], "LIST")) {
-            const chans = self.autojoins.list(account) catch &.{};
-            for (chans) |c| {
-                var b: [default_reply_bytes]u8 = undefined;
-                const line = std.fmt.bufPrint(&b, ":{s} NOTICE {s} :AUTOJOIN {s}\r\n", .{ self.serverName(), conn.session.displayName(), c }) catch continue;
-                try emitReplyLine(conn, line);
-            }
-            try self.noticeTo(conn, "AUTOJOIN: end of list");
-            return;
-        }
-        if (p.len < 2 or p[1].len == 0) {
-            try self.noticeTo(conn, "Usage: AUTOJOIN <ADD|DEL|LIST> [#channel]");
-            return;
-        }
-        const channel = p[1];
-        if (std.ascii.eqlIgnoreCase(p[0], "ADD")) {
-            self.autojoins.add(account, channel) catch {
-                try self.noticeTo(conn, "AUTOJOIN: could not add (invalid channel, duplicate, or limit)");
-                return;
-            };
-            try self.noticeTo(conn, "AUTOJOIN added");
-        } else if (std.ascii.eqlIgnoreCase(p[0], "DEL")) {
-            self.autojoins.remove(account, channel) catch {
-                try self.noticeTo(conn, "AUTOJOIN: no such entry");
-                return;
-            };
-            try self.noticeTo(conn, "AUTOJOIN removed");
-        } else {
-            try self.noticeTo(conn, "Usage: AUTOJOIN <ADD|DEL|LIST> [#channel]");
-        }
+        return misc_user_cmd.handleAutojoin(self, conn, parsed);
     }
 
-    /// `GROUP <ADD|DEL|LIST|PRIMARY> [nick]` — group multiple nicks under the
-    /// caller's account, with a primary. Backed by memo_group.NickGroup. Requires
-    /// login. (Distinct from single-nick registration ownership.)
     pub fn handleGroup(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const account = conn.session.account() orelse {
-            try self.failReply(conn, "GROUP", "ACCOUNT_REQUIRED", "Log in to manage your nick group");
-            return;
-        };
-        const p = parsed.paramSlice();
-        if (p.len == 0 or std.ascii.eqlIgnoreCase(p[0], "LIST")) {
-            var buf: [64][]const u8 = undefined;
-            const nicks = self.nick_groups.list(account, &buf) catch &.{};
-            const primary = (self.nick_groups.primary(account) catch null) orelse "";
-            for (nicks) |nk| {
-                var b: [default_reply_bytes]u8 = undefined;
-                const star: []const u8 = if (std.ascii.eqlIgnoreCase(nk, primary)) " (primary)" else "";
-                const line = std.fmt.bufPrint(&b, ":{s} NOTICE {s} :GROUP {s}{s}\r\n", .{ self.serverName(), conn.session.displayName(), nk, star }) catch continue;
-                try emitReplyLine(conn, line);
-            }
-            try self.noticeTo(conn, "GROUP: end of list");
-            return;
-        }
-        if (p.len < 2 or p[1].len == 0) {
-            try self.noticeTo(conn, "Usage: GROUP <ADD|DEL|LIST|PRIMARY> [nick]");
-            return;
-        }
-        const nick = p[1];
-        if (std.ascii.eqlIgnoreCase(p[0], "ADD")) {
-            _ = self.nick_groups.add(account, nick) catch {
-                try self.noticeTo(conn, "GROUP: could not add (invalid, duplicate, or limit)");
-                return;
-            };
-            try self.noticeTo(conn, "GROUP nick added");
-        } else if (std.ascii.eqlIgnoreCase(p[0], "DEL")) {
-            _ = self.nick_groups.remove(account, nick) catch {
-                try self.noticeTo(conn, "GROUP: no such grouped nick");
-                return;
-            };
-            try self.noticeTo(conn, "GROUP nick removed");
-        } else if (std.ascii.eqlIgnoreCase(p[0], "PRIMARY")) {
-            self.nick_groups.setPrimary(account, nick) catch {
-                try self.noticeTo(conn, "GROUP: nick must be in your group first");
-                return;
-            };
-            try self.noticeTo(conn, "GROUP primary set");
-        } else {
-            try self.noticeTo(conn, "Usage: GROUP <ADD|DEL|LIST|PRIMARY> [nick]");
-        }
+        return misc_user_cmd.handleGroup(self, conn, parsed);
     }
 
-    /// `VERIFY [account] <code>` — confirm a pending account email verification
-    /// issued at REGISTER time. The one-argument form keeps legacy behaviour by
-    /// using the caller's logged-in account.
     pub fn handleVerify(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!self.authenticationAvailable())
-            return self.failReply(conn, "VERIFY", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
-        if (parsed.param_count < 1 or parsed.paramSlice()[0].len == 0) {
-            try self.noticeTo(conn, "Usage: VERIFY [account] <code>");
-            return;
-        }
-        const params = parsed.paramSlice();
-        var account: []const u8 = undefined;
-        var code: []const u8 = undefined;
-        if (parsed.param_count >= 2 and params[1].len != 0) {
-            account = params[0];
-            code = params[1];
-        } else {
-            account = conn.session.account() orelse {
-                try self.failReply(conn, "VERIFY", "ACCOUNT_REQUIRED", "Log in before verifying");
-                return;
-            };
-            code = params[0];
-        }
-        if (self.account_services) |svc| {
-            var scratch: [1024]u8 = undefined;
-            const now_u: u64 = @intCast(@max(0, self.nowMs()));
-            const durable = svc.confirmAccountEmail(account, code, now_u, &scratch) catch null;
-            if (durable) |result| switch (result) {
-                .verified => {
-                    _ = self.account_verifies.cancel(account);
-                    try self.noticeTo(conn, "VERIFY: your account email is now verified");
-                    return;
-                },
-                .expired => {
-                    _ = self.account_verifies.cancel(account);
-                    try self.failReply(conn, "VERIFY", "EXPIRED", "Verification code expired; re-register or request a new one");
-                    return;
-                },
-                .bad_token => {
-                    try self.failReply(conn, "VERIFY", "INVALID_CODE", "Incorrect verification code");
-                    return;
-                },
-                .no_pending => {},
-            };
-        }
-        const now_u: u64 = @intCast(@max(0, self.nowMs()));
-        switch (self.account_verifies.confirm(account, code, now_u)) {
-            .verified => try self.noticeTo(conn, "VERIFY: your account email is now verified"),
-            .expired => try self.failReply(conn, "VERIFY", "EXPIRED", "Verification code expired; re-register or request a new one"),
-            .no_pending => try self.noticeTo(conn, "VERIFY: nothing to verify for your account"),
-            .bad_token => try self.failReply(conn, "VERIFY", "INVALID_CODE", "Incorrect verification code"),
-            .locked => try self.failReply(conn, "VERIFY", "TOO_MANY_ATTEMPTS", "Too many attempts; verification locked"),
-        }
+        return misc_user_cmd.handleVerify(self, conn, parsed);
     }
 
-    /// RFC 4648 base32 alphabet (no padding) — a TOTP shared secret is a string of
-    /// these symbols; 256 = 8*32, so masking a uniform random byte is unbiased.
-    const totp_b32_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    /// Secret length in base32 symbols (32 symbols = 160 bits = 20 bytes).
-    const totp_secret_symbols = 32;
-
-    /// Current Unix time in SECONDS for TOTP — the wall clock the authenticator
-    /// app uses, never the daemon's monotonic `nowMs`.
     fn totpUnixSeconds() i64 {
-        return @divFloor(platform.realtimeMillis(), 1000);
+        return misc_user_cmd.totpUnixSeconds();
     }
 
-    /// Whether `account` has active TOTP 2FA — the ENFORCEMENT source of truth.
-    /// Reads the persisted enrollment (only a CONFIRMed secret is stored), which
-    /// is thread-safe (services lock) and never mutates the in-memory store, so
-    /// it is safe to call from any login path (incl. the SASL gate). A pending,
-    /// unpersisted enrollment correctly does not require a second factor.
-    fn totpRequired(self: *LinuxServer, account: []const u8) bool {
-        const svc = self.account_services orelse return false;
-        // Unknown durable policy after ambiguous I/O must never relax 2FA.
-        if (!svc.authenticationAvailable()) return true;
-        return svc.totpEnrolled(account);
+    pub fn totpRequired(self: *LinuxServer, account: []const u8) bool {
+        return misc_user_cmd.totpRequired(self, account);
     }
 
-    fn authenticationAvailable(self: *LinuxServer) bool {
-        const svc = self.account_services orelse return true;
-        return svc.authenticationAvailable();
+    pub fn authenticationAvailable(self: *LinuxServer) bool {
+        return misc_user_cmd.authenticationAvailable(self);
     }
 
-    /// `sasl.TotpGate` adapter: lets the SASL completion path (which has only the
-    /// session, not the server) query 2FA status through an installed fat pointer.
     fn totpGateActive(ptr: *anyopaque, account: []const u8) bool {
-        const self: *LinuxServer = @ptrCast(@alignCast(ptr));
-        return self.totpRequired(account);
+        return misc_user_cmd.totpGateActive(ptr, account);
     }
 
-    /// `sasl.ScramCredentialGate` adapter: re-checks the proved SCRAM
-    /// verifier fingerprint against the durable account store at bind time.
     fn scramCredentialGateMatches(ptr: *anyopaque, account: []const u8, fingerprint: sasl.ScramCredentialFingerprint) bool {
-        const self: *LinuxServer = @ptrCast(@alignCast(ptr));
-        const svc = self.account_services orelse return false;
-        return svc.scramCredentialMatches(account, fingerprint);
+        return misc_user_cmd.scramCredentialGateMatches(ptr, account, fingerprint);
     }
 
-    /// `sasl.AccountStatusGate` adapter: lets the SASL completion path (which
-    /// holds only the session) refuse a SUSPENDED or FORBIDDEN account through an
-    /// installed fat pointer. This is the chokepoint that closes the SCRAM /
-    /// OAUTHBEARER bypass — their verifiers never consult account status. When no
-    /// account store is present, no registered account can exist to succeed, so
-    /// "not blocked" is safe.
     fn accountStatusGateBlocked(ptr: *anyopaque, account: []const u8) bool {
-        const self: *LinuxServer = @ptrCast(@alignCast(ptr));
-        const svc = self.account_services orelse return false;
-        return !svc.authenticationAvailable() or svc.accountAuthBlocked(account);
+        return misc_user_cmd.accountStatusGateBlocked(ptr, account);
     }
 
-    /// `sasl.AccountKnownGate` adapter: unknown OAuth accounts fail closed
-    /// unless the operator explicitly enables session binding for them.
     fn accountKnownGateKnown(ptr: *anyopaque, account: []const u8) bool {
-        const self: *LinuxServer = @ptrCast(@alignCast(ptr));
-        const svc = self.account_services orelse return false;
-        return svc.accountIsRegistered(account);
+        return misc_user_cmd.accountKnownGateKnown(ptr, account);
     }
 
-    /// Whether `account` has ACTIVE TOTP 2FA, ensuring the secret is loaded into
-    /// the live store (lazily restoring a persisted secret after a restart) so a
-    /// subsequent `self.totp.verify` can check a code with the replay guard. Use
-    /// `totpRequired` for a pure read-only gate check.
     fn totpActiveForAccount(self: *LinuxServer, account: []const u8) bool {
-        if (!self.authenticationAvailable()) return false;
-        if (self.totp.isEnrolled(account)) return true;
-        // A pending (unconfirmed) in-memory enrollment is authoritative — never
-        // overwrite it with a persisted load (which would discard the pending
-        // secret the user is mid-enrolling).
-        if (self.totp.isPending(account)) return false;
-        const svc = self.account_services orelse return false;
-        var buf: [services_mod.Services.totp_secret_max]u8 = undefined;
-        const b32 = svc.totpSecretGet(account, &buf) orelse return false;
-        self.totp.loadActive(account, b32) catch return false;
-        return self.totp.isEnrolled(account);
+        return misc_user_cmd.totpActiveForAccount(self, account);
     }
 
-    /// `TOTP <ENROLL | CONFIRM <code> | DISABLE | STATUS>` — manage the logged-in
-    /// account's TOTP two-factor authentication. ENROLL mints a secret (shown in
-    /// band + as an otpauth:// URI for the authenticator app); CONFIRM activates
-    /// it (and durably persists it); login then requires a code (handleIdentify /
-    /// SASL). Requires being logged in.
     pub fn handleTotp(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const account = conn.session.account() orelse
-            return self.failReply(conn, "TOTP", "ACCOUNT_REQUIRED", "Log in to an account before managing TOTP");
-        const svc = self.account_services orelse
-            return self.failReply(conn, "TOTP", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
-        if (!svc.authenticationAvailable())
-            return self.failReply(conn, "TOTP", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
-        if (parsed.param_count == 0)
-            return self.failReply(conn, "TOTP", "NEED_MORE_PARAMS", "Usage: TOTP <ENROLL|CONFIRM <code>|DISABLE|STATUS>");
-        const sub = parsed.paramSlice()[0];
-
-        if (std.ascii.eqlIgnoreCase(sub, "STATUS")) {
-            const state = if (self.totpActiveForAccount(account))
-                "active"
-            else if (self.totp.isPending(account))
-                "pending — run TOTP CONFIRM <code> to activate"
-            else
-                "disabled";
-            return channelNotice(conn, "TOTP: two-factor authentication is {s}", .{state});
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "DISABLE")) {
-            // Fixed lock order: TotpStore -> Services -> prepared WAL batch.
-            // Pin the runtime entry through durable deletion + token revocation;
-            // a failed admission leaves active/pending state and replay intact.
-            const was = blk: {
-                var change = self.totp.stageRemoval(account);
-                defer change.deinit();
-                const existed = change.outcome == .ok or svc.totpEnrolled(account);
-                svc.totpPolicyCommit(account, null) catch
-                    return self.failReply(conn, "TOTP", "TEMPORARILY_UNAVAILABLE", "Could not persist TOTP policy; try again after storage recovery");
-                _ = change.commitRemoval();
-                break :blk existed;
-            };
-            return channelNotice(conn, "TOTP: two-factor authentication {s}", .{if (was) "disabled" else "was not enabled"});
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "ENROLL")) {
-            // The shared secret must never cross a plaintext link.
-            if (!conn.is_tls)
-                return self.failReply(conn, "TOTP", "INSECURE_TRANSPORT", "Enroll TOTP over a secure (TLS) connection; the secret must not cross plaintext");
-            if (self.totpRequired(account) or self.totp.isEnrolled(account))
-                return self.failReply(conn, "TOTP", "ALREADY_ENROLLED", "TOTP is already active; DISABLE it first to re-enroll");
-            const io = self.config.crypto_io orelse
-                return self.failReply(conn, "TOTP", "TEMPORARILY_UNAVAILABLE", "No randomness source configured");
-            var rnd: [totp_secret_symbols]u8 = undefined;
-            defer std.crypto.secureZero(u8, &rnd);
-            io.random(&rnd);
-            var secret: [totp_secret_symbols]u8 = undefined;
-            defer std.crypto.secureZero(u8, &secret);
-            for (rnd, 0..) |b, i| secret[i] = totp_b32_alphabet[b & 0x1f];
-            self.totp.enroll(account, &secret) catch
-                return self.failReply(conn, "TOTP", "INTERNAL_ERROR", "Could not start enrollment");
-            const issuer = self.serverName();
-            var uri: [320]u8 = undefined;
-            const otpauth = std.fmt.bufPrint(&uri, "otpauth://totp/{s}:{s}?secret={s}&issuer={s}&algorithm=SHA1&digits=6&period=30", .{ issuer, account, &secret, issuer }) catch "";
-            try channelNotice(conn, "TOTP: add this to your authenticator, then run TOTP CONFIRM <code>", .{});
-            try channelNotice(conn, "TOTP: secret {s}", .{&secret});
-            if (otpauth.len != 0) try channelNotice(conn, "TOTP: {s}", .{otpauth});
-            return;
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "CONFIRM")) {
-            if (parsed.param_count < 2)
-                return self.failReply(conn, "TOTP", "NEED_MORE_PARAMS", "Usage: TOTP CONFIRM <code>");
-            const code = parsed.paramSlice()[1];
-            const outcome = blk: {
-                var change = self.totp.stageConfirmation(account, code, totpUnixSeconds());
-                defer change.deinit();
-                if (change.outcome == .ok) {
-                    // The borrowed secret stays pinned by the TOTP lock. The
-                    // batch revokes sst_ authority in the same durable cut.
-                    svc.totpPolicyCommit(account, change.secretB32()) catch
-                        return self.failReply(conn, "TOTP", "TEMPORARILY_UNAVAILABLE", "Could not persist TOTP policy; try again after storage recovery");
-                    change.commitConfirmation();
-                }
-                break :blk change.outcome;
-            };
-            switch (outcome) {
-                .ok => {
-                    return channelNotice(conn, "TOTP: two-factor authentication is now ACTIVE — future logins require a code", .{});
-                },
-                .bad_code => return self.failReply(conn, "TOTP", "INVALID_CODE", "Incorrect code; try the current one from your authenticator"),
-                .not_enrolled => return self.failReply(conn, "TOTP", "NO_PENDING", "Nothing to confirm — run TOTP ENROLL first"),
-            }
-        }
-
-        return self.failReply(conn, "TOTP", "INVALID_SUBCOMMAND", "Usage: TOTP <ENROLL|CONFIRM <code>|DISABLE|STATUS>");
+        return misc_user_cmd.handleTotp(self, conn, parsed);
     }
 
-    /// `RECOVERYCODES <STATUS|GENERATE [password]|CLEAR [password]|LOGIN <account> <code>>`
-    /// Offline single-use account recovery codes (Era 2 B8). GENERATE replaces the
-    /// entire set and returns plaintext once; LOGIN consumes a code and logs in
-    /// (bypasses password + TOTP). Codes are never re-listed after generation.
     pub fn handleRecoveryCodes(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!self.authenticationAvailable())
-            return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
-        const svc = self.account_services orelse return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
-        const p = parsed.paramSlice();
-        if (p.len < 1) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"RECOVERYCODES"}, "Usage: RECOVERYCODES <STATUS|GENERATE|CLEAR|LOGIN>");
-            return;
-        }
-        const sub = p[0];
-        if (std.ascii.eqlIgnoreCase(sub, "STATUS")) {
-            const account = conn.session.account() orelse
-                return self.failReply(conn, "RECOVERYCODES", "ACCOUNT_REQUIRED", "Log in before checking recovery codes");
-            const remaining = svc.recoveryCodesRemaining(account);
-            try channelNotice(conn, "RECOVERYCODES: {d} unused code{s}", .{ remaining, if (remaining == 1) "" else "s" });
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(sub, "GENERATE")) {
-            const account = conn.session.account() orelse
-                return self.failReply(conn, "RECOVERYCODES", "ACCOUNT_REQUIRED", "Log in before generating recovery codes");
-            if (!conn.is_tls) return self.failReply(conn, "RECOVERYCODES", "INSECURE_TRANSPORT", "Generate recovery codes only over TLS");
-            if (p.len >= 2) {
-                _ = svc.identifyAccount(account, p[1]) catch |err| switch (err) {
-                    error.AuthFailed => return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Password incorrect"),
-                    else => return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not verify password"),
-                };
-            }
-            const io = self.config.crypto_io orelse
-                return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "No randomness source configured");
-            var plain: [services_mod.Services.recovery_code_count][services_mod.Services.recovery_code_raw_len]u8 = undefined;
-            var code_slices: [services_mod.Services.recovery_code_count][]const u8 = undefined;
-            var i: usize = 0;
-            while (i < plain.len) : (i += 1) {
-                var raw: [services_mod.Services.recovery_code_raw_len]u8 = undefined;
-                io.random(&raw);
-                const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-                for (&plain[i], raw) |*out, b| out.* = alphabet[b % alphabet.len];
-                code_slices[i] = plain[i][0..];
-            }
-            svc.recoveryCodesReplace(account, code_slices[0..]) catch
-                return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not store recovery codes");
-            try channelNotice(conn, "RECOVERYCODES: generated {d} single-use codes — copy them now; they will not be shown again", .{plain.len});
-            i = 0;
-            while (i < plain.len) : (i += 1) {
-                var shown: [11]u8 = undefined;
-                @memcpy(shown[0..5], plain[i][0..5]);
-                shown[5] = '-';
-                @memcpy(shown[6..11], plain[i][5..10]);
-                try channelNotice(conn, "RECOVERYCODES: {d}. {s}", .{ i + 1, shown[0..] });
-            }
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(sub, "CLEAR")) {
-            const account = conn.session.account() orelse
-                return self.failReply(conn, "RECOVERYCODES", "ACCOUNT_REQUIRED", "Log in before clearing recovery codes");
-            if (p.len >= 2) {
-                _ = svc.identifyAccount(account, p[1]) catch |err| switch (err) {
-                    error.AuthFailed => return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Password incorrect"),
-                    else => return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not verify password"),
-                };
-            }
-            svc.recoveryCodesClear(account) catch
-                return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not clear recovery codes");
-            try channelNotice(conn, "RECOVERYCODES: all recovery codes cleared", .{});
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(sub, "LOGIN")) {
-            if (p.len < 3) {
-                return self.failReply(conn, "RECOVERYCODES", "NEED_MORE_PARAMS", "Usage: RECOVERYCODES LOGIN <account> <code>");
-            }
-            const account = p[1];
-            var code_buf: [64]u8 = undefined;
-            var code_len: usize = 0;
-            for (p[2]) |c| {
-                if (c == '-' or c == ' ') continue;
-                if (code_len >= code_buf.len) break;
-                code_buf[code_len] = std.ascii.toUpper(c);
-                code_len += 1;
-            }
-            const code = code_buf[0..code_len];
-            svc.recoveryCodeConsume(account, code) catch |err| switch (err) {
-                error.AuthFailed, error.NotFound => return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Invalid or already-used recovery code"),
-                else => return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not consume recovery code"),
-            };
-            self.finishLoginWithFactor(conn, account, .recovery) catch |err| switch (err) {
-                error.StorePoisoned => return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery"),
-                error.GuestPresenceUnavailable => return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "Could not retire the previous guest route"),
-                else => return err,
-            };
-            self.recordAccountLogin(conn, account, .recovery, conn.session.tls_certfp orelse "");
-            try channelNotice(conn, "RECOVERYCODES: login ok — that code is now spent", .{});
-            return;
-        }
-        return self.failReply(conn, "RECOVERYCODES", "INVALID_SUBCOMMAND", "Usage: RECOVERYCODES <STATUS|GENERATE|CLEAR|LOGIN>");
+        return misc_user_cmd.handleRecoveryCodes(self, conn, parsed);
     }
 
-    /// `WELCOME <ADD :line | CLEAR | SHOW>` — oper-managed network onboarding
-    /// pack delivered once per account on first login (backed by welcome_pack).
     pub fn handleWelcome(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const p = parsed.paramSlice();
-        if (p.len == 0 or std.ascii.eqlIgnoreCase(p[0], "SHOW")) {
-            for (self.welcome.lines()) |l| {
-                var b: [default_reply_bytes]u8 = undefined;
-                const line = std.fmt.bufPrint(&b, ":{s} NOTICE {s} :WELCOME :{s}\r\n", .{ self.serverName(), conn.session.displayName(), l }) catch continue;
-                try emitReplyLine(conn, line);
-            }
-            try self.noticeTo(conn, "WELCOME: end of pack");
-            return;
-        }
-        if (!conn.session.isOper()) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied- You're not an IRC operator");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "CLEAR")) {
-            self.welcome.setLines(&.{}) catch {};
-            try self.noticeTo(conn, "WELCOME pack cleared");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "ADD") and p.len >= 2 and p[1].len != 0) {
-            // Rebuild the pack = current lines + the new one, via independent
-            // dupes so setLines never aliases the pack's own storage.
-            var tmp: std.ArrayListUnmanaged([]const u8) = .empty;
-            defer {
-                for (tmp.items) |it| self.allocator.free(it);
-                tmp.deinit(self.allocator);
-            }
-            for (self.welcome.lines()) |l| try tmp.append(self.allocator, try self.allocator.dupe(u8, l));
-            try tmp.append(self.allocator, try self.allocator.dupe(u8, p[1]));
-            self.welcome.setLines(tmp.items) catch {
-                try self.noticeTo(conn, "WELCOME: could not add (limit or invalid)");
-                return;
-            };
-            try self.noticeTo(conn, "WELCOME line added");
-            return;
-        }
-        try self.noticeTo(conn, "Usage: WELCOME <ADD :line | CLEAR | SHOW>");
+        return misc_user_cmd.handleWelcome(self, conn, parsed);
     }
 
     /// On login, deliver the onboarding pack to a brand-new account exactly once.
-    fn deliverWelcome(self: *LinuxServer, conn: *ConnState) void {
+    pub fn deliverWelcome(self: *LinuxServer, conn: *ConnState) void {
         const account = conn.session.account() orelse return;
         const lines = (self.welcome.deliverOnce(account) catch return) orelse return;
         for (lines) |l| {
@@ -37782,7 +35702,7 @@ pub const LinuxServer = struct {
     /// sessions remain separate authority domains even when they render the same
     /// nick. The caller supplies an empty list and performs this before mutation,
     /// so allocation failure cannot leave only part of a logical identity updated.
-    fn collectAttachedExactTokenClients(
+    pub fn collectAttachedExactTokenClients(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -37832,7 +35752,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn clientsShareExactToken(
+    pub fn clientsShareExactToken(
         self: *LinuxServer,
         left_id: client_model.ClientId,
         left: *ConnState,
@@ -37860,7 +35780,7 @@ pub const LinuxServer = struct {
         previous: ?sessions_mod.LocalChannelProjection,
     };
 
-    fn armReversibleLocalChannelProjectionForClient(
+    pub fn armReversibleLocalChannelProjectionForClient(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -37884,7 +35804,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    fn armLocalChannelProjectionForClient(
+    pub fn armLocalChannelProjectionForClient(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -37901,7 +35821,7 @@ pub const LinuxServer = struct {
         )).work;
     }
 
-    fn rollbackReversibleLocalChannelProjection(
+    pub fn rollbackReversibleLocalChannelProjection(
         self: *LinuxServer,
         armed: ReversibleLocalChannelProjectionArm,
     ) void {
@@ -38177,7 +36097,7 @@ pub const LinuxServer = struct {
 
     /// PART is a logical-session action: remove every local attachment sharing
     /// the token, after the single PART line has been delivered to all of them.
-    fn completeLocalChannelRemoval(
+    pub fn completeLocalChannelRemoval(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -38207,7 +36127,7 @@ pub const LinuxServer = struct {
             self.announceMembership(channel, nick, 0, false, membershipIdentityOf(conn), "");
     }
 
-    fn renderedNickSurvivesTokenRemoval(
+    pub fn renderedNickSurvivesTokenRemoval(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -38225,7 +36145,7 @@ pub const LinuxServer = struct {
         return false;
     }
 
-    fn completeLocalMemberModeMutation(
+    pub fn completeLocalMemberModeMutation(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -38270,7 +36190,7 @@ pub const LinuxServer = struct {
     /// required when no-evict bootstrap tracking leaves an at-cap reconnect
     /// intentionally untracked: exact resume must get a bounded chance to replace
     /// its selected detached row, while all ordinary participation stays gated.
-    fn armBoundedExactResumeHoldIfNeeded(
+    pub fn armBoundedExactResumeHoldIfNeeded(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -38375,7 +36295,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn applyLoginJoinState(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) void {
+    pub fn applyLoginJoinState(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) void {
         const account = conn.session.account() orelse return;
         self.syncLiveSessionChannels(id, conn, account);
         if (self.restoreDetachedBeforeAutojoin(id, conn, account)) return;
@@ -38422,7 +36342,7 @@ pub const LinuxServer = struct {
     /// firewall (DENY/GAG/GRANT/NOCHANNEL/NONICK) survives restart and hot
     /// rebuild. Mirrors `persistWardMirror`; best-effort, never blocks the live
     /// add (the in-memory `self.saccess` already holds the authoritative entry).
-    fn persistSaccessMirror(self: *LinuxServer, entry: ircx_saccess.Entry) void {
+    pub fn persistSaccessMirror(self: *LinuxServer, entry: ircx_saccess.Entry) void {
         const svc = self.account_services orelse return;
         var scratch: [512]u8 = undefined;
         svc.persistSaccess(.{
@@ -38433,13 +36353,13 @@ pub const LinuxServer = struct {
         }, &scratch) catch {};
     }
 
-    fn deleteSaccessMirror(self: *LinuxServer, entry_type: ircx_saccess.EntryType, mask: []const u8) void {
+    pub fn deleteSaccessMirror(self: *LinuxServer, entry_type: ircx_saccess.EntryType, mask: []const u8) void {
         const svc = self.account_services orelse return;
         var scratch: [512]u8 = undefined;
         svc.deleteSaccess(entry_type.token(), mask, &scratch) catch {};
     }
 
-    fn clearSaccessMirror(self: *LinuxServer, entry_type: ?ircx_saccess.EntryType) void {
+    pub fn clearSaccessMirror(self: *LinuxServer, entry_type: ?ircx_saccess.EntryType) void {
         const svc = self.account_services orelse return;
         const tok: ?[]const u8 = if (entry_type) |et| et.token() else null;
         svc.clearSaccess(tok) catch {};
@@ -48997,677 +46917,58 @@ pub const LinuxServer = struct {
         return oper_cmd.handleTestmask(self, conn, parsed);
     }
 
-    /// MODEX <#chan[,nick]> [+/-NAMED...] — IRCX named-mode front-end. Translates
-    /// named modes (AUTHONLY/OWNER/…) to mode letters and delegates to the regular
-    /// MODE engine (which gates + broadcasts). A bare MODEX queries active modes
-    /// (RPL_MODEXLIST 826 + RPL_MODEXEND 827).
+    const ircx_cmd = @import("server/ircx_cmd.zig");
+
     pub fn handleModex(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        var changes_buf: [ircx_modex.DEFAULT_MAX_CHANGES]ircx_modex.ModeChange = undefined;
-        const req = ircx_modex.parseParams(parsed.paramSlice(), &changes_buf) catch {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"MODEX"}, "Invalid MODEX");
-            return;
-        };
-        const channel = req.target.channel;
-        if (self.channelConcealedOrMissing(id, channel, overrideActive(conn))) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
-            return;
-        }
-        if (req.changes.len == 0) {
-            // Query: collect active mode letters (base + IRCX-extended) as names.
-            const ctx = ircx_modex.ReplyContext{ .server_name = self.serverName(), .requester = conn.session.displayName() };
-            var names: [48][]const u8 = undefined;
-            var nn: usize = 0;
-            var flags_buf: [16]u8 = undefined;
-            const base = self.world.channelModeString(channel, &flags_buf);
-            var ext_buf: [32]u8 = undefined;
-            const ext = chanmode_ext.renderModes(self.world.channelExtModes(channel), &ext_buf) catch ext_buf[0..0];
-            for ([_][]const u8{ base, ext }) |letters| {
-                for (letters) |c| {
-                    if (c == '+' or c == '-') continue;
-                    if (ircx_modex.letterToName(c)) |name| {
-                        if (nn < names.len) {
-                            names[nn] = name;
-                            nn += 1;
-                        }
-                    } else |_| {}
-                }
-            }
-            var lbuf: [default_reply_bytes]u8 = undefined;
-            if (ircx_modex.writeModexList(&lbuf, ctx, channel, names[0..nn])) |line| {
-                try appendToConn(conn, line);
-            } else |_| {}
-            var ebuf: [default_reply_bytes]u8 = undefined;
-            if (ircx_modex.writeModexEnd(&ebuf, ctx, channel)) |line| {
-                try appendToConn(conn, line);
-            } else |_| {}
-            return;
-        }
-        var has_named_ext = false;
-        for (req.changes) |chg| {
-            if (modexDirectExtFlag(chg) != null) {
-                has_named_ext = true;
-                break;
-            }
-        }
-        var direct_applied_buf: [64]u8 = undefined;
-        var direct_applied = Buf{ .storage = &direct_applied_buf };
-        var direct_sign: u8 = 0;
-        if (has_named_ext) {
-            const active_override = overrideActive(conn);
-            const setter_opt = self.world.memberModes(channel, worldIdFromClient(id));
-            if (setter_opt == null and !active_override) {
-                try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{channel}, "You're not on that channel");
-                return;
-            }
-            const setter = setter_opt orelse world_model.MemberModes.empty();
-            if (!setter.isOperator() and !active_override) {
-                try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{channel}, "You're not channel operator");
-                return;
-            }
-            const override_modex_bypass = active_override and !setter.isOperator();
-            for (req.changes) |chg| {
-                const flag = modexDirectExtFlag(chg) orelse continue;
-                if (chanmode_ext.requiresOper(flag) and !conn.session.isOper()) {
-                    try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "That channel mode is operator-only");
-                    continue;
-                }
-                const on = chg.op == .add;
-                const changed = self.world.setChannelExtFlag(channel, flag, on) catch continue;
-                if (changed) appendModeLetter(&direct_applied, &direct_sign, chg.op.sign(), chg.letter.?);
-            }
-            if (direct_applied.written().len != 0) {
-                var prefix_buf: ClientPrefixBuffer = undefined;
-                var line_buf: [default_reply_bytes]u8 = undefined;
-                const msg = try formatMessage(&line_buf, clientPrefix(conn, &prefix_buf), "MODE", &.{ channel, direct_applied.written() }, null);
-                try self.broadcastChannel(channel, msg, null);
-                self.announceChannelModeState(channel);
-                if (override_modex_bypass) self.auditOverrideUse(conn, "MODEX", channel, "changed named channel mode without normal channel authority");
-            }
-        }
-        // Set: synthesize equivalent MODE letters for the non-direct cases and
-        // delegate (reuses all gating, tier rules, and broadcast). Member-mode
-        // nicks become positional params, appended in the same order as their
-        // letters so handleMode aligns them.
-        var synth = irc_line.LineView{ .raw = "", .command = "MODE" };
-        synth.params[0] = channel;
-        synth.param_count = 1;
-        var ms_buf: [128]u8 = undefined;
-        var ms = Buf{ .storage = &ms_buf };
-        for (req.changes) |chg| {
-            if (modexDirectExtFlag(chg) != null) continue;
-            if (chg.letter) |letter| {
-                ms.appendByte(chg.op.sign()) catch break;
-                ms.appendByte(letter) catch break;
-            }
-        }
-        if (ms.written().len == 0) return;
-        synth.params[1] = ms.written();
-        synth.param_count = 2;
-        for (req.changes) |chg| {
-            if (modexDirectExtFlag(chg) != null) continue;
-            if (chg.letter == null) continue;
-            if (chg.param) |p| {
-                if (synth.param_count < synth.params.len) {
-                    synth.params[synth.param_count] = p;
-                    synth.param_count += 1;
-                }
-            }
-        }
-        try self.handleMode(id, conn, &synth);
+        return ircx_cmd.handleModex(self, id, conn, parsed);
     }
 
-    /// EVENT ADD|CHANGE|DELETE|CLEAR|LIST — IRCX EVENT subscription control.
-    /// Opers manage IRCX CHANNEL/MEMBER/USER subscriptions with
-    /// per-type subject masks; delivery maps those IRCX types onto Event Spine
-    /// categories while replies stay on the IRCX numeric surface.
+    const event_cmd = @import("server/event_cmd.zig");
+
     pub fn handleEvent(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const params = parsed.paramSlice();
-        const is_oper = conn.session.isOper();
-        // Operators retain the full Event Spine command (gated by the
-        // `event_subscribe` privilege). Ordinary clients may LIST/ADD/CHANGE/
-        // DELETE/CLEAR the channel-scoped types CHANNEL, MEMBER, and MEDIA.
-        // USER, category feeds, BROADCAST, and OBSERVE stay operator-only.
-        // Delivery of CHANNEL, MEMBER, and MEDIA still requires membership.
-        if (is_oper and !self.requirePriv(conn, .event_subscribe)) return;
-        // EVENT BROADCAST :<message> — send an oper announce (the former WALLOPS,
-        // now folded into the Event Spine): delivered as a chatsvc `:<srv> EVENT
-        // <oper> <message>` line to every announce-subscribed operator.
-        if (params.len > 0 and std.ascii.eqlIgnoreCase(params[0], "BROADCAST")) {
-            if (!is_oper) {
-                try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; EVENT BROADCAST is for operators");
-                return;
-            }
-            if (params.len < 2 or params[1].len == 0) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"EVENT"}, "Not enough parameters");
-                return;
-            }
-            var subj_buf: ClientPrefixBuffer = undefined;
-            const subject = clientPrefix(conn, &subj_buf);
-            var msg_buf: [512]u8 = undefined;
-            const message = std.fmt.bufPrint(&msg_buf, "{s}: {s}", .{ subject, params[1] }) catch params[1];
-            try self.publishOperEvent(.announce, .notice, message);
-            return;
-        }
-        // EVENT OBSERVE <mask> [actions…] | OFF | LIST — a standing operator
-        // observation subscription. Unlike a one-shot spy dump, this records the
-        // operator's interest mask and pushes a live `EVENT <oper> OBSERVE …` feed
-        // of matching client lifecycle events (with real hosts); subscribing also
-        // emits an immediate snapshot of the currently-matching population.
-        if (params.len > 0 and std.ascii.eqlIgnoreCase(params[0], "OBSERVE")) {
-            if (!is_oper) {
-                try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; EVENT OBSERVE is for operators");
-                return;
-            }
-            try self.handleObserve(conn, params);
-            return;
-        }
-
-        if (params.len == 0 or std.ascii.eqlIgnoreCase(params[0], "LIST")) {
-            const filter: ?event_spine.IrcxEventType = if (params.len >= 2) blk: {
-                break :blk event_spine.IrcxEventType.parse(params[1]) orelse {
-                    try queueNumeric(conn, .ERR_NOSUCHEVENT, &.{params[1]}, "No such event");
-                    return;
-                };
-            } else null;
-
-            // draft-pfenning-04: RPL_EVENTSTART (808) opens the list, one
-            // RPL_EVENTLIST (809) per subscribed event, RPL_EVENTEND (810) closes.
-            try queueNumeric(conn, .RPL_EVENTSTART, &.{}, "Start of event list");
-            for (event_spine.ircx_event_types) |typ| {
-                if (filter) |wanted| {
-                    if (wanted != typ) continue;
-                }
-                if (!conn.session.subscribesToIrcxEvent(typ)) continue;
-                try queueNumeric(conn, .RPL_EVENTLIST, &.{ typ.wireName(), conn.session.ircxEventSubjectMask(typ) }, "Event subscription");
-            }
-            try queueNumeric(conn, .RPL_EVENTEND, &.{}, "End of event list");
-            // Opers also see their Event Spine category subscriptions + severity
-            // floor (the KILL/FLOOD/… plane, separate from the IRCX list above).
-            if (is_oper) try self.replyEventCategories(conn, conn.session.event_mask);
-            return;
-        }
-
-        if (std.ascii.eqlIgnoreCase(params[0], "SEVERITY")) {
-            return self.handleEventSeverity(conn, is_oper, params);
-        }
-
-        if (std.ascii.eqlIgnoreCase(params[0], "REPLAY")) {
-            return self.handleEventReplay(conn, is_oper, params);
-        }
-
-        if (std.ascii.eqlIgnoreCase(params[0], "STATS")) {
-            return self.handleEventStats(conn, is_oper, params);
-        }
-
-        if (std.ascii.eqlIgnoreCase(params[0], "ADD")) {
-            if (params.len < 2) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"EVENT ADD"}, "Not enough parameters");
-                return;
-            }
-            // IRCX plane (CHANNEL/MEMBER/USER/MEDIA) first; a token that is not an
-            // IRCX type falls through to the Event Spine CATEGORY plane below.
-            if (event_spine.IrcxEventType.parse(params[1])) |typ| {
-                if (!clientIrcxTypeAllowed(is_oper, typ)) {
-                    try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; USER events are for operators");
-                    return;
-                }
-                if (conn.session.subscribesToIrcxEvent(typ)) {
-                    try queueNumeric(conn, .ERR_EVENTDUP, &.{params[1]}, "Event already subscribed");
-                    return;
-                }
-                const mask = if (params.len >= 3 and params[2].len != 0) params[2] else "*";
-                conn.session.setIrcxEventSubscription(typ, mask) catch {
-                    try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"EVENT ADD"}, "EVENT subject mask too long");
-                    return;
-                };
-                // IRCX EVENT lives on its own subscription plane (token-routed by
-                // type); it deliberately does NOT pollute the legacy oper category
-                // mask, so a USER subscriber receives only USER events.
-                try queueNumeric(conn, .RPL_EVENTADD, &.{ params[1], conn.session.ircxEventSubjectMask(typ) }, "Event added");
-                return;
-            }
-            return self.handleEventCategoryOp(conn, is_oper, .add, params[1..]);
-        }
-
-        if (std.ascii.eqlIgnoreCase(params[0], "CHANGE")) {
-            if (params.len < 2) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"EVENT CHANGE"}, "Not enough parameters");
-                return;
-            }
-            const typ = event_spine.IrcxEventType.parse(params[1]) orelse {
-                try queueNumeric(conn, .ERR_NOSUCHEVENT, &.{params[1]}, "No such event");
-                return;
-            };
-            if (!is_oper and typ != .media) {
-                try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; only MEDIA events are client-subscribable");
-                return;
-            }
-            if (!conn.session.subscribesToIrcxEvent(typ)) {
-                try queueNumeric(conn, .ERR_EVENTMIS, &.{params[1]}, "Not subscribed to event");
-                return;
-            }
-            const mask = if (params.len >= 3 and params[2].len != 0) params[2] else "*";
-            conn.session.setIrcxEventSubscription(typ, mask) catch {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"EVENT CHANGE"}, "EVENT subject mask too long");
-                return;
-            };
-            try queueNumeric(conn, .RPL_EVENTCHANGE, &.{ params[1], conn.session.ircxEventSubjectMask(typ) }, "Event updated");
-            return;
-        }
-
-        if (std.ascii.eqlIgnoreCase(params[0], "DELETE") or std.ascii.eqlIgnoreCase(params[0], "DEL")) {
-            if (params.len < 2) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"EVENT DELETE"}, "Not enough parameters");
-                return;
-            }
-            if (event_spine.IrcxEventType.parse(params[1])) |typ| {
-                if (!clientIrcxTypeAllowed(is_oper, typ)) {
-                    try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; USER events are for operators");
-                    return;
-                }
-                if (!conn.session.clearIrcxEventSubscription(typ)) {
-                    try queueNumeric(conn, .ERR_EVENTMIS, &.{params[1]}, "Not subscribed to event");
-                    return;
-                }
-                try queueNumeric(conn, .RPL_EVENTDELETE, &.{params[1]}, "Event removed");
-                return;
-            }
-            return self.handleEventCategoryOp(conn, is_oper, .del, params[1..]);
-        }
-
-        if (std.ascii.eqlIgnoreCase(params[0], "CLEAR")) {
-            if (params.len >= 2) {
-                const typ = event_spine.IrcxEventType.parse(params[1]) orelse {
-                    try queueNumeric(conn, .ERR_NOSUCHEVENT, &.{params[1]}, "No such event");
-                    return;
-                };
-                if (!conn.session.clearIrcxEventSubscription(typ)) {
-                    try queueNumeric(conn, .ERR_EVENTMIS, &.{params[1]}, "Not subscribed to event");
-                    return;
-                }
-                try queueNumeric(conn, .RPL_EVENTDELETE, &.{params[1]}, "Event removed");
-            } else {
-                conn.session.clearIrcxEventSubscriptions();
-                // Also drop the Event Spine category subscriptions + severity floor.
-                conn.session.setEventMask(event_spine.CategoryMask.empty());
-                conn.session.clearEventSubjectMasks();
-                conn.session.setEventMinSeverity(.debug);
-                try self.noticeTo(conn, "All event subscriptions cleared");
-            }
-            return;
-        }
-
-        var notice_buf: [256]u8 = undefined;
-        const notice = std.fmt.bufPrint(&notice_buf, "Unknown EVENT subcommand '{s}'. Usage: EVENT ADD|DEL|CLEAR|LIST|SEVERITY|REPLAY|STATS <CHANNEL|MEMBER|USER|MEDIA | category | ALL> [mask]", .{params[0]}) catch "Unknown EVENT subcommand";
-        try self.noticeTo(conn, notice);
+        return event_cmd.handleEvent(self, conn, parsed);
     }
 
-    /// Live Event Spine CATEGORY subscription (oper-only): toggle bits on the
-    /// session's category mask for the KILL/FLOOD/SECURITY/… taxonomy — the plane
-    /// that was previously settable ONLY via `[[opers]] presubscribe` config.
-    /// `EVENT ADD|DEL <cat...>`; "ALL" resolves to every category. Distinct from
-    /// the token-routed IRCX plane (handled by the caller for known IRCX types).
-    fn handleEventCategoryOp(self: *LinuxServer, conn: *ConnState, is_oper: bool, op: enum { add, del }, tokens: []const []const u8) !void {
-        if (!is_oper) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; category events are for operators");
-            return;
-        }
-        if (tokens.len == 0) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"EVENT"}, "Not enough parameters");
-            return;
-        }
-        var delta = event_spine.CategoryMask.empty();
-        for (tokens) |tok| {
-            if (std.ascii.eqlIgnoreCase(tok, "ALL")) {
-                delta = delta.include(event_spine.CategoryMask.all());
-                continue;
-            }
-            const cat = event_spine.EventCategory.parse(tok) orelse {
-                try queueNumeric(conn, .ERR_NOSUCHEVENT, &.{tok}, "No such event category");
-                return;
-            };
-            delta.add(cat);
-        }
-        const cur = conn.session.event_mask;
-        const next = switch (op) {
-            .add => cur.include(delta),
-            .del => cur.exclude(delta),
-        };
-        conn.session.setEventMask(next);
-        try self.replyEventCategories(conn, next);
-    }
-
-    /// `EVENT SEVERITY [level]` (oper-only): set — or, with no arg, report — the
-    /// minimum Event Spine severity delivered to this session's category feed.
-    fn handleEventSeverity(self: *LinuxServer, conn: *ConnState, is_oper: bool, params: []const []const u8) !void {
-        if (!is_oper) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; EVENT SEVERITY is for operators");
-            return;
-        }
-        if (params.len < 2 or params[1].len == 0) {
-            var b: [96]u8 = undefined;
-            try self.noticeTo(conn, std.fmt.bufPrint(&b, "Event minimum severity: {s} (debug|info|notice|warn|error|critical)", .{conn.session.eventMinSeverity().token()}) catch "Event minimum severity");
-            return;
-        }
-        const sev = event_spine.EventSeverity.parse(params[1]) orelse {
-            try self.noticeTo(conn, "Unknown severity; use debug|info|notice|warn|error|critical");
-            return;
-        };
-        conn.session.setEventMinSeverity(sev);
-        var b: [96]u8 = undefined;
-        try self.noticeTo(conn, std.fmt.bufPrint(&b, "Event minimum severity set to {s}", .{sev.token()}) catch "Event minimum severity set");
-    }
-
-    /// `EVENT REPLAY [JSON] [category|ALL] [count]` (oper-only): re-send recent
-    /// Event Spine events from the node-wide history ring — what happened before
-    /// this oper connected/subscribed. Filtered by the optional category and the
-    /// session's minimum-severity floor; delivered oldest→newest as NOTICEs with
-    /// either a relative-age prefix or bounded JSON records for operator UIs.
     fn handleEventReplay(self: *LinuxServer, conn: *ConnState, is_oper: bool, params: []const []const u8) !void {
-        if (!is_oper) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; EVENT REPLAY is for operators");
-            return;
-        }
-        var filter_cat: ?u8 = null;
-        var count: usize = 30;
-        var argi: usize = 1;
-        var json = false;
-        if (params.len > argi and std.ascii.eqlIgnoreCase(params[argi], "JSON")) {
-            json = true;
-            argi += 1;
-        }
-        // A leading non-numeric arg is a category (or ALL); then an optional count.
-        if (params.len > argi and params[argi].len != 0 and !isAsciiDigits(params[argi])) {
-            if (!std.ascii.eqlIgnoreCase(params[argi], "ALL")) {
-                filter_cat = @backingInt(event_spine.EventCategory.parse(params[argi]) orelse {
-                    try queueNumeric(conn, .ERR_NOSUCHEVENT, &.{params[argi]}, "No such event category");
-                    return;
-                });
-            }
-            argi += 1;
-        }
-        if (params.len > argi and isAsciiDigits(params[argi])) {
-            count = std.fmt.parseInt(usize, params[argi], 10) catch 30;
-        }
-        count = std.math.clamp(count, 1, 200);
-
-        var buf: [200]event_history_mod.StoredEvent = undefined;
-        const got = self.event_history.collect(filter_cat, @backingInt(conn.session.eventMinSeverity()), buf[0..count]);
-
-        if (json) {
-            var hb: [160]u8 = undefined;
-            try self.noticeTo(conn, std.fmt.bufPrint(&hb, "{{\"type\":\"event-replay\",\"count\":{d},\"severity_floor\":\"{s}\"}}", .{
-                got,
-                conn.session.eventMinSeverity().token(),
-            }) catch "{\"type\":\"event-replay\"}");
-            var i = got;
-            while (i > 0) {
-                i -= 1;
-                self.noticeEventReplayJson(conn, &buf[i]) catch continue;
-            }
-            var eb: [96]u8 = undefined;
-            try self.noticeTo(conn, std.fmt.bufPrint(&eb, "{{\"type\":\"event-replay-end\",\"count\":{d}}}", .{got}) catch "{\"type\":\"event-replay-end\"}");
-            return;
-        }
-
-        var hb: [96]u8 = undefined;
-        try self.noticeTo(conn, std.fmt.bufPrint(&hb, "Event replay: {d} event(s){s}", .{ got, if (got == 0) " (history empty or nothing matched)" else "" }) catch "Event replay");
-        const now = platform.realtimeMillis();
-        // `collect` returned newest-first; walk backwards to render chronologically.
-        var i = got;
-        while (i > 0) {
-            i -= 1;
-            const ev = &buf[i];
-            const cat = ev.categoryEnum() orelse continue;
-            var age_buf: [16]u8 = undefined;
-            const age = formatRelativeAge(&age_buf, now - ev.ts_unix_ms);
-            var line_buf: [default_reply_bytes]u8 = undefined;
-            const text = std.fmt.bufPrint(&line_buf, "[{s} ago] {s}/{s} <{s}> {s}", .{
-                age, cat.code(), ev.severityEnum().token(), ev.origin(), ev.message(),
-            }) catch continue;
-            try self.noticeTo(conn, text);
-        }
-        if (got != 0) try self.noticeTo(conn, "End of event replay.");
+        return event_cmd.handleEventReplay(self, conn, is_oper, params);
     }
 
-    fn noticeEventReplayJson(self: *LinuxServer, conn: *ConnState, ev: *const event_history_mod.StoredEvent) !void {
-        const cat = ev.categoryEnum() orelse return;
-        const sev = ev.severityEnum();
-        var line_buf: [default_reply_bytes]u8 = undefined;
-        var w = std.Io.Writer.fixed(&line_buf);
-        try w.print("{{\"type\":\"event\",\"ts\":{d},\"category\":", .{ev.ts_unix_ms});
-        try writeJsonEscaped(&w, cat.token());
-        try w.writeAll(",\"category_code\":");
-        try writeJsonEscaped(&w, cat.code());
-        try w.writeAll(",\"severity\":");
-        try writeJsonEscaped(&w, sev.token());
-        try w.writeAll(",\"origin\":");
-        try writeJsonEscaped(&w, ev.origin());
-        try w.writeAll(",\"message\":");
-        try writeJsonEscaped(&w, ev.message());
-        try w.writeByte('}');
-        try self.noticeTo(conn, w.buffered());
-    }
-
-    /// Render the machine-readable operator UI form of `EVENT STATS`.
-    fn writeEventStatsJson(self: *LinuxServer, w: *std.Io.Writer) !void {
-        try w.print("{{\"total\":{d},\"history_depth\":{d},\"categories\":{{", .{ self.event_stats.totalCount(), self.event_history.len() });
-        var first = true;
-        inline for (@typeInfo(event_spine.EventCategory).@"enum".field_names) |field_name| {
-            const cat: event_spine.EventCategory = @field(event_spine.EventCategory, field_name);
-            if (!first) try w.writeAll(",");
-            first = false;
-            try w.print("\"{s}\":{d}", .{ cat.token(), self.event_stats.categoryCount(@backingInt(cat)) });
-        }
-        try w.writeAll("},\"severities\":{");
-        first = true;
-        inline for (@typeInfo(event_spine.EventSeverity).@"enum".field_names) |field_name| {
-            const sev: event_spine.EventSeverity = @field(event_spine.EventSeverity, field_name);
-            if (!first) try w.writeAll(",");
-            first = false;
-            try w.print("\"{s}\":{d}", .{ sev.token(), self.event_stats.severityCount(@backingInt(sev)) });
-        }
-        try w.writeAll(
-            "},\"operator_surfaces\":{" ++
-                "\"event_replay_json\":true," ++
-                "\"event_stats_json\":true," ++
-                "\"audit_event_spine\":true," ++
-                "\"audit_json\":true," ++
-                "\"audit_proof_json\":true," ++
-                "\"proofmark\":true," ++
-                "\"admission_security_events\":true," ++
-                "\"security_reputation_events\":true," ++
-                "\"security_throttle_events\":true," ++
-                "\"security_clone_events\":true" ++
-                "}",
-        );
-        try w.writeAll("}}");
-    }
-
-    /// `EVENT STATS [JSON]` (oper-only): per-category + per-severity Event Spine
-    /// event counts since boot, plus the total and the live history-ring depth.
-    fn handleEventStats(self: *LinuxServer, conn: *ConnState, is_oper: bool, params: []const []const u8) !void {
-        if (!is_oper) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; EVENT STATS is for operators");
-            return;
-        }
-        if (params.len >= 2 and std.ascii.eqlIgnoreCase(params[1], "JSON")) {
-            var buf: [1024]u8 = undefined;
-            var w = std.Io.Writer.fixed(&buf);
-            try self.writeEventStatsJson(&w);
-            try self.noticeTo(conn, w.buffered());
-            return;
-        }
-        var hb: [96]u8 = undefined;
-        try self.noticeTo(conn, std.fmt.bufPrint(&hb, "Event stats since boot: {d} total, {d} in history ring", .{ self.event_stats.totalCount(), self.event_history.len() }) catch "Event stats");
-        // Per-category line (skip zero-count categories to stay compact).
-        {
-            var buf: [640]u8 = undefined;
-            var w = std.Io.Writer.fixed(&buf);
-            w.writeAll("  by category:") catch {};
-            var any = false;
-            inline for (@typeInfo(event_spine.EventCategory).@"enum".field_names) |field_name| {
-                const cat: event_spine.EventCategory = @field(event_spine.EventCategory, field_name);
-                const n = self.event_stats.categoryCount(@backingInt(cat));
-                if (n != 0) {
-                    var nb: [40]u8 = undefined;
-                    w.writeAll(std.fmt.bufPrint(&nb, " {s}={d}", .{ cat.code(), n }) catch "") catch {};
-                    any = true;
-                }
-            }
-            if (!any) w.writeAll(" (none yet)") catch {};
-            try self.noticeTo(conn, w.buffered());
-        }
-        // Per-severity line.
-        {
-            var buf: [320]u8 = undefined;
-            var w = std.Io.Writer.fixed(&buf);
-            w.writeAll("  by severity:") catch {};
-            inline for (@typeInfo(event_spine.EventSeverity).@"enum".field_names) |field_name| {
-                const sev: event_spine.EventSeverity = @field(event_spine.EventSeverity, field_name);
-                const n = self.event_stats.severityCount(@backingInt(sev));
-                if (n != 0) {
-                    var nb: [40]u8 = undefined;
-                    w.writeAll(std.fmt.bufPrint(&nb, " {s}={d}", .{ sev.token(), n }) catch "") catch {};
-                }
-            }
-            try self.noticeTo(conn, w.buffered());
-        }
-    }
-
-    /// NOTICE the session's current Event Spine category subscriptions + severity.
-    fn replyEventCategories(self: *LinuxServer, conn: *ConnState, mask: event_spine.CategoryMask) !void {
-        var buf: [512]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
-        w.writeAll("Event categories:") catch {};
-        if (mask.isEmpty()) {
-            w.writeAll(" (none)") catch {};
-        } else {
-            inline for (@typeInfo(event_spine.EventCategory).@"enum".field_names) |field_name| {
-                const cat: event_spine.EventCategory = @field(event_spine.EventCategory, field_name);
-                if (mask.contains(cat)) {
-                    w.writeAll(" ") catch {};
-                    w.writeAll(cat.code()) catch {};
-                }
-            }
-        }
-        var sb: [48]u8 = undefined;
-        const sev_note = std.fmt.bufPrint(&sb, " (min severity: {s})", .{conn.session.eventMinSeverity().token()}) catch "";
-        w.writeAll(sev_note) catch {};
-        try self.noticeTo(conn, w.buffered());
-    }
-
-    /// Stable observer key for a connection (bitcast ClientId, matching the
-    /// monitor/session keying convention).
     fn observeKey(conn: *const ConnState) u64 {
-        return monitorIdFromClient(idFromToken(conn.token));
+        return event_cmd.observeKey(conn);
     }
 
-    /// Build an OBSERVE subject from a live connection. `host` is the REAL host —
-    /// observation is an operator-trust surface, so it deliberately bypasses the
-    /// cloak applied to ordinary visibility.
     fn observeSubject(conn: *const ConnState, detail: []const u8) observe_mod.Subject {
-        return .{
-            .nick = conn.session.displayName(),
-            .user = conn.session.username(),
-            .host = conn.session.realHost(),
-            .account = conn.session.account(),
-            .detail = detail,
-        };
+        return event_cmd.observeSubject(conn, detail);
     }
 
     fn publishChannelEvent(self: *LinuxServer, action: []const u8, channel: []const u8) !void {
-        var msg_buf: [256]u8 = undefined;
-        const message = std.fmt.bufPrint(&msg_buf, "CHANNEL {s} {s}", .{ action, channel }) catch return error.OutputTooSmall;
-        try self.publishOperEventSubject(.announce, .notice, message, channel);
+        return event_cmd.publishChannelEvent(self, action, channel);
     }
 
-    /// CHANNEL event carrying a trailing detail token (e.g. the applied mode
-    /// string for MODE, or the new name for RENAME): `"CHANNEL <action> <chan>
-    /// <detail>"`. Subject stays the channel so CHANNEL subscribers' channel-glob
-    /// masks match. An empty detail degrades to the bare channel form.
     pub fn publishChannelEventDetail(self: *LinuxServer, action: []const u8, channel: []const u8, detail: []const u8) !void {
-        if (detail.len == 0) return self.publishChannelEvent(action, channel);
-        var msg_buf: [512]u8 = undefined;
-        const message = std.fmt.bufPrint(&msg_buf, "CHANNEL {s} {s} {s}", .{ action, channel, detail }) catch return error.OutputTooSmall;
-        try self.publishOperEventSubject(.announce, .notice, message, channel);
+        return event_cmd.publishChannelEventDetail(self, action, channel, detail);
     }
 
-    fn publishMemberEvent(self: *LinuxServer, action: []const u8, channel: []const u8, nick: []const u8, detail: ?[]const u8) !void {
-        var msg_buf: [512]u8 = undefined;
-        const message = if (detail) |text|
-            std.fmt.bufPrint(&msg_buf, "MEMBER {s} {s} {s} :{s}", .{ action, channel, nick, text }) catch return error.OutputTooSmall
-        else
-            std.fmt.bufPrint(&msg_buf, "MEMBER {s} {s} {s}", .{ action, channel, nick }) catch return error.OutputTooSmall;
-        try self.publishOperEventSubject(.oper_action, .notice, message, channel);
+    pub fn publishMemberEvent(self: *LinuxServer, action: []const u8, channel: []const u8, nick: []const u8, detail: ?[]const u8) !void {
+        return event_cmd.publishMemberEvent(self, action, channel, nick, detail);
     }
 
-    /// Publish a MEDIA (voice/video) presence/state transition as a first-class
-    /// IRCX EVENT: `"MEDIA <action> <channel> <nick> [detail]"`. Routes through the
-    /// Event Spine — local subscribers across all shards + every mesh peer — so
-    /// call presence converges network-wide (the old local-only media notice
-    /// broadcast did not). Subject is the channel so MEDIA subscribers' channel-glob
-    /// masks match; delivery to a NON-oper additionally requires channel membership
-    /// (see `mediaEventAllowed`), preserving member-only visibility.
     pub fn publishMediaEvent(self: *LinuxServer, action: []const u8, channel: []const u8, nick: []const u8, detail: []const u8) !void {
-        // E2EE key-exchange envelopes are still bounded by the IRC/Event Spine
-        // line ceiling, but can legitimately exceed the old presence-only
-        // scratch size. The server relays these opaque tokens; it never parses
-        // or stores the enclosed key material.
-        var msg_buf: [event_spine.max_event_line_len]u8 = undefined;
-        const message = if (detail.len != 0)
-            std.fmt.bufPrint(&msg_buf, "MEDIA {s} {s} {s} {s}", .{ action, channel, nick, detail }) catch return error.OutputTooSmall
-        else
-            std.fmt.bufPrint(&msg_buf, "MEDIA {s} {s} {s}", .{ action, channel, nick }) catch return error.OutputTooSmall;
-        if (std.ascii.eqlIgnoreCase(action, "JOIN") or std.ascii.eqlIgnoreCase(action, "LEAVE") or
-            std.ascii.eqlIgnoreCase(action, "E2EE-DETACH") or std.ascii.eqlIgnoreCase(action, "E2EE-HANDSHAKE") or
-            std.ascii.eqlIgnoreCase(action, "E2EE-GROUPKEY"))
-        {
-            _ = try self.acceptMediaLifecycleEvent(message, channel);
-        } else {
-            // Preserve existing collapse policy for captions/activity/log-like
-            // MEDIA chatter; it cannot acknowledge a retirement/crypto edge.
-            try self.publishOperEventSubject(.service, .notice, message, channel);
-        }
+        return event_cmd.publishMediaEvent(self, action, channel, nick, detail);
     }
 
-    const media_e2ee_p256_public_bytes: usize = 65;
-    pub const media_e2ee_attachment_bytes: usize = 16;
-    const media_e2ee_handshake_unsigned_bytes: usize = 211;
-    pub const media_e2ee_handshake_v2_bytes: usize = 275;
-    const media_e2ee_handshake_domain = "onyx-media-handshake-v2\x00";
-    pub const media_e2ee_max_wrapped_key_bytes: usize = 512;
-    pub const media_e2ee_max_base64_bytes: usize = std.base64.standard.Encoder.calcSize(media_e2ee_max_wrapped_key_bytes);
-
-    /// Validate canonical padded RFC 4648 base64 without interpreting the
-    /// decoded cryptographic payload. Decoding into fixed stack storage proves
-    /// both the alphabet/padding and decoded-size bounds; re-encoding rejects
-    /// alternate/non-canonical encodings of the same bytes.
+    pub const media_e2ee_attachment_bytes = event_cmd.media_e2ee_attachment_bytes;
+    pub const media_e2ee_handshake_unsigned_bytes = event_cmd.media_e2ee_handshake_unsigned_bytes;
+    pub const media_e2ee_handshake_v2_bytes = event_cmd.media_e2ee_handshake_v2_bytes;
+    pub const media_e2ee_handshake_domain = event_cmd.media_e2ee_handshake_domain;
+    pub const media_e2ee_max_wrapped_key_bytes = event_cmd.media_e2ee_max_wrapped_key_bytes;
+    pub const media_e2ee_max_base64_bytes = event_cmd.media_e2ee_max_base64_bytes;
     pub fn validMediaE2eeBase64(encoded: []const u8, min_decoded: usize, max_decoded: usize) bool {
-        if (encoded.len == 0 or encoded.len > media_e2ee_max_base64_bytes or encoded.len % 4 != 0) return false;
-        const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return false;
-        if (decoded_len < min_decoded or decoded_len > max_decoded) return false;
-
-        var decoded: [media_e2ee_max_wrapped_key_bytes]u8 = undefined;
-        std.base64.standard.Decoder.decode(decoded[0..decoded_len], encoded) catch return false;
-        var canonical: [media_e2ee_max_base64_bytes]u8 = undefined;
-        const canonical_len = std.base64.standard.Encoder.calcSize(decoded_len);
-        const reencoded = std.base64.standard.Encoder.encode(canonical[0..canonical_len], decoded[0..decoded_len]);
-        return std.mem.eql(u8, encoded, reencoded);
+        return event_cmd.validMediaE2eeBase64(encoded, min_decoded, max_decoded);
     }
 
-    /// Validate the signed-v2 handshake envelope's immutable framing while
-    /// leaving its cryptographic contents opaque to the relay. Return the stable
-    /// physical attachment id so subsequent GROUPKEY authorship can be bound to
-    /// this exact authenticated connection.
     pub fn mediaE2eeHandshakeAttachment(encoded: []const u8) ?[media_e2ee_attachment_bytes]u8 {
-        if (!validMediaE2eeBase64(encoded, media_e2ee_handshake_v2_bytes, media_e2ee_handshake_v2_bytes)) return null;
-        var envelope: [media_e2ee_handshake_v2_bytes]u8 = undefined;
-        std.base64.standard.Decoder.decode(&envelope, encoded) catch return null;
-        if (envelope[0] != 2 or envelope[17] != 0x04 or envelope[82] != 0x04) return null;
-        const attachment: [media_e2ee_attachment_bytes]u8 = envelope[1..17].*;
-        _ = sessions_mod.AttachmentId.fromBytes(attachment) catch return null;
-        return attachment;
+        return event_cmd.mediaE2eeHandshakeAttachment(encoded);
     }
 
     fn mediaE2eeHandshakeTranscript(
@@ -49675,415 +46976,80 @@ pub const LinuxServer = struct {
         unsigned: []const u8,
         out: *[media_e2ee_handshake_domain.len + client_model.MAX_CHANNEL_NAME_BYTES + 1 + media_e2ee_handshake_unsigned_bytes]u8,
     ) ?[]const u8 {
-        if (channel.len == 0 or channel.len > client_model.MAX_CHANNEL_NAME_BYTES or
-            unsigned.len != media_e2ee_handshake_unsigned_bytes) return null;
-        var offset: usize = 0;
-        @memcpy(out[offset..][0..media_e2ee_handshake_domain.len], media_e2ee_handshake_domain);
-        offset += media_e2ee_handshake_domain.len;
-        for (channel) |byte| {
-            out[offset] = std.ascii.toLower(byte);
-            offset += 1;
-        }
-        out[offset] = 0;
-        offset += 1;
-        @memcpy(out[offset..][0..unsigned.len], unsigned);
-        offset += unsigned.len;
-        return out[0..offset];
+        return event_cmd.mediaE2eeHandshakeTranscript(channel, unsigned, out);
     }
 
     pub fn mediaE2eeHandshakeSignatureValid(channel: []const u8, envelope: *const [media_e2ee_handshake_v2_bytes]u8) bool {
-        const Ed25519 = std.crypto.sign.Ed25519;
-        const public_bytes: [Ed25519.PublicKey.encoded_length]u8 = envelope[179..211].*;
-        const public_key = Ed25519.PublicKey.fromBytes(public_bytes) catch return false;
-        const signature_bytes: [Ed25519.Signature.encoded_length]u8 = envelope[media_e2ee_handshake_unsigned_bytes..media_e2ee_handshake_v2_bytes].*;
-        const signature = Ed25519.Signature.fromBytes(signature_bytes);
-        var transcript_buf: [media_e2ee_handshake_domain.len + client_model.MAX_CHANNEL_NAME_BYTES + 1 + media_e2ee_handshake_unsigned_bytes]u8 = undefined;
-        const transcript = mediaE2eeHandshakeTranscript(channel, envelope[0..media_e2ee_handshake_unsigned_bytes], &transcript_buf) orelse return false;
-        signature.verifyStrict(transcript, public_key) catch return false;
-        return true;
+        return event_cmd.mediaE2eeHandshakeSignatureValid(channel, envelope);
     }
 
     pub fn mediaE2eeAttachmentToken(token: []const u8) ?[media_e2ee_attachment_bytes]u8 {
-        if (token.len != base64url.encodedLen(media_e2ee_attachment_bytes)) return null;
-        var raw: [media_e2ee_attachment_bytes]u8 = undefined;
-        const decoded = base64url.decode(&raw, token) catch return null;
-        if (decoded.len != raw.len) return null;
-        var canonical_buf: [base64url.encodedLen(media_e2ee_attachment_bytes)]u8 = undefined;
-        const canonical = base64url.encode(&canonical_buf, &raw) catch return null;
-        if (!std.mem.eql(u8, canonical, token)) return null;
-        _ = sessions_mod.AttachmentId.fromBytes(raw) catch return null;
-        return raw;
+        return event_cmd.mediaE2eeAttachmentToken(token);
     }
 
     pub fn accountHasMediaIdentityKey(self: *LinuxServer, account: []const u8, public_key: [account_identity.public_key_len]u8) bool {
-        const entity = ircx_prop_store.Entity{ .kind = .user, .id = account };
-        var views: [ircx_prop_store.default_max_props_per_entity]ircx_prop_store.EntryView = undefined;
-        const rows = self.props.listProps(entity, &views) catch return false;
-        for (rows) |row| {
-            if (!account_identity.isPropKey(row.key)) continue;
-            const claim = account_identity.parseClaimValue(row.value) orelse continue;
-            if (std.crypto.timing_safe.eql([account_identity.public_key_len]u8, claim.public_key, public_key)) return true;
-        }
-        return false;
+        return event_cmd.accountHasMediaIdentityKey(self, account, public_key);
     }
 
-    /// Epochs are opaque client ratchet coordinates, but their wire form is
-    /// canonical and bounded: unsigned decimal u64, no sign or leading zeroes.
     pub fn validMediaE2eeEpoch(epoch: []const u8) bool {
-        if (epoch.len == 0 or epoch.len > 20) return false;
-        if (epoch.len > 1 and epoch[0] == '0') return false;
-        for (epoch) |ch| if (!std.ascii.isDigit(ch)) return false;
-        _ = std.fmt.parseInt(u64, epoch, 10) catch return false;
-        return true;
+        return event_cmd.validMediaE2eeEpoch(epoch);
     }
 
-    /// Render a caller-only MEDIA response in Event Spine wire form. Transport
-    /// credentials and MAC keys are intentionally targeted to the requesting
-    /// session instead of published to all MEDIA subscribers.
     pub fn sendMediaEventReply(self: *LinuxServer, conn: *ConnState, action: []const u8, channel: []const u8, detail: []const u8) !void {
-        var line_buf: [event_spine.max_event_line_len]u8 = undefined;
-        defer std.crypto.secureZero(u8, &line_buf);
-        try appendToConn(conn, try self.renderMediaEventReply(conn, action, channel, detail, &line_buf));
+        return event_cmd.sendMediaEventReply(self, conn, action, channel, detail);
     }
 
-    /// Caller-owned rendering only. A capability candidate retains these exact
-    /// issuer bytes until protected output and authority can publish together.
     fn renderMediaEventReply(self: *LinuxServer, conn: *const ConnState, action: []const u8, channel: []const u8, detail: []const u8, line_buf: []u8) ![]const u8 {
-        var msg_buf: [event_spine.max_event_line_len]u8 = undefined;
-        defer std.crypto.secureZero(u8, &msg_buf);
-        const message = if (detail.len != 0)
-            std.fmt.bufPrint(&msg_buf, "MEDIA {s} {s} {s}", .{ action, channel, detail }) catch return error.OutputTooSmall
-        else
-            std.fmt.bufPrint(&msg_buf, "MEDIA {s} {s}", .{ action, channel }) catch return error.OutputTooSmall;
-
-        var tag_buf: [128]u8 = undefined;
-        const tags = if (conn.session.hasCap(.message_tags))
-            event_spine.buildEventTags(&tag_buf, .service, .notice) catch ""
-        else
-            "";
-        return event_spine.renderEventTagged(tags, self.serverName(), conn.session.displayName(), message, line_buf) catch return error.OutputTooSmall;
+        return event_cmd.renderMediaEventReply(self, conn, action, channel, detail, line_buf);
     }
 
-    /// CHANNEL, MEMBER, and MEDIA bodies put the channel in the third token.
-    fn mediaEventChannel(message: []const u8) ?[]const u8 {
-        var it = std.mem.tokenizeScalar(u8, message, ' ');
-        _ = it.next() orelse return null;
-        _ = it.next() orelse return null;
-        return it.next();
-    }
-
-    /// A non-oper may subscribe to channel-scoped IRCX types. USER names every
-    /// connect, so it stays an operator feed.
-    fn clientIrcxTypeAllowed(is_oper: bool, typ: event_spine.IrcxEventType) bool {
-        if (is_oper) return true;
-        return typ == .channel or typ == .member or typ == .media;
-    }
-
-    /// Whether `message` may be delivered to the recipient identified by `id` /
-    /// `session`. CHANNEL, MEMBER, and MEDIA are channel-scoped: a non-oper must
-    /// be a member of the event's channel. USER and every oper pass here.
     fn mediaEventAllowed(self: *LinuxServer, id: client_model.ClientId, session: *const dispatch.ClientSession, message: []const u8) bool {
-        const typ = event_spine.IrcxEventType.fromMessage(message) orelse return true;
-        if (typ != .channel and typ != .member and typ != .media) return true;
-        if (session.isOper()) return true;
-        const chan = mediaEventChannel(message) orelse return false;
-        return self.world.isMember(chan, worldIdFromClient(id));
-    }
-
-    fn userEventSubject(conn: *const ConnState, storage: *ClientPrefixBuffer) []const u8 {
-        const real_host = conn.session.realHost();
-        const host = if (real_host.len == 0) default_host else real_host;
-        return clientPrefixParts(conn.session.displayName(), conn.session.username(), host, storage);
+        return event_cmd.mediaEventAllowed(self, id, session, message);
     }
 
     fn publishUserConnectEvent(self: *LinuxServer, conn: *const ConnState) !void {
-        var subject_buf: ClientPrefixBuffer = undefined;
-        const subject = userEventSubject(conn, &subject_buf);
-        var msg_buf: [320]u8 = undefined;
-        const message = std.fmt.bufPrint(&msg_buf, "USER CONNECT {s}", .{subject}) catch return error.OutputTooSmall;
-        try self.publishOperEventSubject(.connect, .notice, message, subject);
+        return event_cmd.publishUserConnectEvent(self, conn);
     }
 
     fn publishUserDisconnectEvent(self: *LinuxServer, conn: *const ConnState, reason: []const u8) !void {
-        var subject_buf: ClientPrefixBuffer = undefined;
-        const subject = userEventSubject(conn, &subject_buf);
-        var msg_buf: [512]u8 = undefined;
-        const message = std.fmt.bufPrint(&msg_buf, "USER DISCONNECT {s} :{s}", .{ subject, reason }) catch return error.OutputTooSmall;
-        try self.publishOperEventSubject(.disconnect, .notice, message, subject);
+        return event_cmd.publishUserDisconnectEvent(self, conn, reason);
     }
 
     fn publishUserNickEvent(self: *LinuxServer, old_prefix: []const u8, newnick: []const u8) !void {
-        var msg_buf: [384]u8 = undefined;
-        const message = std.fmt.bufPrint(&msg_buf, "USER NICK {s} -> {s}", .{ old_prefix, newnick }) catch return error.OutputTooSmall;
-        try self.publishOperEventSubject(.oper_action, .notice, message, old_prefix);
+        return event_cmd.publishUserNickEvent(self, old_prefix, newnick);
     }
 
-    /// Generic USER administrative-lifecycle event (e.g. OPER): `"USER <action>
-    /// <subject> [:detail]"`. Published under OPER_ACTION so legacy oper
-    /// subscribers see operator-status transitions, while IRCX USER subscribers
-    /// receive it via leading-token routing. An empty detail omits the trailer.
     fn publishUserEvent(self: *LinuxServer, conn: *const ConnState, action: []const u8, detail: []const u8) !void {
-        var subject_buf: ClientPrefixBuffer = undefined;
-        const subject = userEventSubject(conn, &subject_buf);
-        var msg_buf: [512]u8 = undefined;
-        const message = if (detail.len != 0)
-            std.fmt.bufPrint(&msg_buf, "USER {s} {s} :{s}", .{ action, subject, detail }) catch return error.OutputTooSmall
-        else
-            std.fmt.bufPrint(&msg_buf, "USER {s} {s}", .{ action, subject }) catch return error.OutputTooSmall;
-        try self.publishOperEventSubject(.oper_action, .notice, message, subject);
-    }
-
-    fn willChannelDestroyOnPart(self: *LinuxServer, channel: []const u8) bool {
-        return self.world.memberCount(channel) == 1 and !self.world.channelHasExtFlag(channel, .registered);
+        return event_cmd.publishUserEvent(self, conn, action, detail);
     }
 
     fn publishChannelDestroyEventsForClient(self: *LinuxServer, id: client_model.ClientId) void {
-        const wid = worldIdFromClient(id);
-        var it = self.world.channels.iterator();
-        while (it.next()) |entry| {
-            if (!entry.value_ptr.members.contains(wid)) continue;
-            if (entry.value_ptr.members.count() != 1) continue;
-            if (entry.value_ptr.ext_modes.has(.registered)) continue;
-            self.publishChannelEvent("DESTROY", entry.key_ptr.*) catch {};
-        }
+        event_cmd.publishChannelDestroyEventsForClient(self, id);
     }
 
-    /// Push a live OBSERVE record to every operator whose standing filter matches
-    /// the subject for this action. Best-effort; delivery failures are ignored.
-    /// Publish a lifecycle OBSERVE record: deliver to THIS node's watching opers
-    /// (across ALL shards) AND fan it to every mesh peer so a standing
-    /// `EVENT OBSERVE <mask>` matches network-wide. Mirror of the Event-Spine
-    /// publish split (`publishOperEventSubject`).
     fn notifyObservers(self: *LinuxServer, action: observe_mod.Action, subject: observe_mod.Subject) void {
-        self.deliverObserveLocal(self.serverName(), action, subject);
-        self.meshBroadcastObserveEvent(action, subject);
+        event_cmd.notifyObservers(self, action, subject);
     }
 
-    fn truncObserve(s: []const u8, max: usize) []const u8 {
-        return if (s.len > max) s[0..max] else s;
-    }
-
-    /// Deliver one OBSERVE record to this node's watching opers across ALL shards,
-    /// rendered `:<origin_server> EVENT <oper> OBSERVE …` (origin = this server for
-    /// a local event, or the raising peer for a mesh-drained one). Pure local
-    /// fan-out; never touches the wire.
-    /// Push an OBSERVE line to watchers homed on THIS reactor only (no cross-shard
-    /// fan). Shared by the local-publish path and the cross-shard receive
-    /// (`deliverObserveFromWire`), so the receiving shard never re-fans (loop-safe).
-    fn deliverObserveToReactor(self: *LinuxServer, origin_server: []const u8, action: observe_mod.Action, subject: observe_mod.Subject) void {
-        if (self.observe.count() == 0) return;
-        var it = self.rx().clients.iterator();
-        while (it.next()) |entry| {
-            if (!entry.value.session.isOper()) continue;
-            const filter = self.observe.get(observeKey(entry.value)) orelse continue;
-            if (!observe_mod.Registry.matches(filter, subject, action)) continue;
-            var buf: [default_reply_bytes]u8 = undefined;
-            const line = observe_mod.Registry.formatEvent(&buf, origin_server, entry.value.session.displayName(), action, subject) orelse continue;
-            self.deliver(entry.id, line) catch {};
-        }
-    }
-
-    const ObserveDecoded = struct { origin: []const u8, action: observe_mod.Action, subject: observe_mod.Subject };
-
-    /// Decode an observe_event payload into an origin + action + structured
-    /// subject, rejecting an action `u8` that is not a defined `observe_mod.Action`
-    /// variant (a hostile peer could send any value). Borrows `bytes`.
-    fn decodeObserveEvent(bytes: []const u8) ?ObserveDecoded {
-        const ev = observe_event.decode(bytes) catch return null;
-        var action_opt: ?observe_mod.Action = null;
-        inline for (@typeInfo(observe_mod.Action).@"enum".field_values) |f_value| {
-            if (f_value == ev.action) action_opt = @fromBackingInt(@intCast(ev.action));
-        }
-        const action = action_opt orelse return null;
-        return .{ .origin = ev.origin_server, .action = action, .subject = .{
-            .nick = ev.nick,
-            .user = ev.user,
-            .host = ev.host,
-            .account = ev.account,
-            .detail = ev.detail,
-        } };
-    }
-
-    /// Decode a cross-shard-handed observe_event payload and deliver it to THIS
-    /// reactor's watchers (no re-fan — the publishing shard already addressed every
-    /// other shard).
-    fn deliverObserveFromWire(self: *LinuxServer, bytes: []const u8) void {
-        const d = decodeObserveEvent(bytes) orelse return;
-        self.deliverObserveToReactor(d.origin, d.action, d.subject);
-    }
-
-    /// A shard-wide OBSERVE handoff is one logical delivery per matching watcher.
-    /// If the shared fabric record cannot be admitted, publish the ordering gap to
-    /// those exact live generations instead of silently leaving them connected
-    /// after they missed a record. Non-matching clients on the shard are untouched.
-    fn poisonObserveSubscribersOnShard(
-        self: *LinuxServer,
-        shard: u12,
-        action: observe_mod.Action,
-        subject: observe_mod.Subject,
-    ) void {
-        if (shard >= self.reactors.len) return;
-        var it = self.reactors[shard].clients.iterator();
-        while (it.next()) |entry| {
-            const conn = entry.value;
-            if (conn.closing or !conn.session.isOper()) continue;
-            // `observeKey(conn)` reconstructs the shard from `current_reactor`
-            // and is therefore valid only for owner-local iteration. This path
-            // deliberately scans a FOREIGN shard after a failed shared handoff;
-            // use the iterator's exact generational id so poison cannot miss or
-            // select a same-slot observer on the publishing shard.
-            const filter = self.observe.get(monitorIdFromClient(entry.id)) orelse continue;
-            if (!observe_mod.Registry.matches(filter, subject, action)) continue;
-            _ = self.poisonDeliveryGeneration(entry.id);
-        }
+    fn decodeObserveEvent(bytes: []const u8) ?event_cmd.ObserveDecoded {
+        return event_cmd.decodeObserveEvent(bytes);
     }
 
     fn deliverObserveLocal(self: *LinuxServer, origin_server: []const u8, action: observe_mod.Action, subject: observe_mod.Subject) void {
-        // Watchers homed on THIS reactor.
-        self.deliverObserveToReactor(origin_server, action, subject);
-        // Cross-shard: watchers on OTHER reactors are not in this reactor's client
-        // table. Encode the event once and hand it to each other shard's inbox; that
-        // reactor decodes (`drainFabric`) and matches its own watchers. The fabric is
-        // null for a single-shard daemon, so this is a no-op there.
-        if (self.fabric) |*fabric| {
-            var enc: [observe_event.max_encoded_len]u8 = undefined;
-            const wire = observe_event.encode(.{
-                .action = @backingInt(action),
-                .origin_server = truncObserve(origin_server, observe_event.max_origin_len),
-                .nick = truncObserve(subject.nick, observe_event.max_nick_len),
-                .user = truncObserve(subject.user, observe_event.max_user_len),
-                .host = truncObserve(subject.host, observe_event.max_host_len),
-                .account = if (subject.account) |a| truncObserve(a, observe_event.max_account_len) else null,
-                .detail = truncObserve(subject.detail, observe_event.max_detail_len),
-            }, &enc) catch return;
-            const my_shard = self.rx().shard_id;
-            const total: u12 = @intCast(fabric.numShards());
-            var shard: u12 = 0;
-            while (shard < total) : (shard += 1) {
-                if (shard == my_shard) continue;
-                const buf = fabric.acquire(shard, wire) orelse {
-                    self.poisonObserveSubscribersOnShard(shard, action, subject);
-                    self.noteCrossShardDrop(fabric, 1);
-                    continue;
-                };
-                const fan = reactor_fabric.DeliverMsg{
-                    .to = client_model.ClientId.invalid,
-                    .buf = buf,
-                    .broadcast_observe = true,
-                };
-                if (fabric.sendTo(shard, fan)) {
-                    self.wakeShard(shard);
-                } else {
-                    fabric.release(shard, buf);
-                    self.poisonObserveSubscribersOnShard(shard, action, subject);
-                    self.noteCrossShardDrop(fabric, 1);
-                }
-            }
-        }
+        event_cmd.deliverObserveLocal(self, origin_server, action, subject);
     }
 
-    /// Fan a locally-raised OBSERVE record to every established mesh peer as a
-    /// signed OBSERVE_EVENT carrying our server name as the origin. Best-effort; a
-    /// send failure to one peer never blocks the others or the local delivery.
-    /// Unconditional like the Event-Spine fan-out — the fired actions (connect,
-    /// quit, nick, oper-up) are session-lifecycle, the same low volume the
-    /// `.connect`/`.disconnect` Event-Spine categories already broadcast.
-    fn meshBroadcastObserveEvent(self: *LinuxServer, action: observe_mod.Action, subject: observe_mod.Subject) void {
-        const act: u8 = @backingInt(action);
-        const origin = self.serverName();
-        for (self.reactors) |*reactor| {
-            for (reactor.clients.slots.items, 0..) |*slot, i| {
-                if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
-                const pid = slotClientId(reactor, i, slot.gen);
-                if (slot.value.s2s_secured) |link| {
-                    if (!link.established()) continue;
-                    link.sendObserveEvent(act, origin, subject.nick, subject.user, subject.host, subject.account, subject.detail) catch continue;
-                    if (!self.flushSecuredS2sOutboundTo(pid, link)) continue;
-                } else if (slot.value.s2s) |link| {
-                    if (!link.established()) continue;
-                    link.sendObserveEvent(act, origin, subject.nick, subject.user, subject.host, subject.account, subject.detail) catch continue;
-                    self.flushS2sOutboundTo(pid, link.outbound()) catch continue;
-                    link.clearOutbound();
-                }
-            }
-        }
-    }
-
-    /// Decode a peer's inbound OBSERVE_EVENT payloads and deliver each to this
-    /// node's watching opers (all shards), rendered with the ORIGIN server the
-    /// event carries (NOT this node). Never re-broadcast — a peer already fanned it
-    /// to every node directly. An action value that is not a defined
-    /// `observe_mod.Action` variant (a hostile peer could send any `u8`) is skipped.
     fn drainObserveEvents(self: *LinuxServer, conn: *const ConnState, link: anytype) void {
-        if (!conn.ownsActiveMeshLink(link)) return;
-        const payloads = link.takeObserveEvents() catch return;
-        defer {
-            for (payloads) |p| self.allocator.free(p);
-            self.allocator.free(payloads);
-        }
-        for (payloads) |p| {
-            const d = decodeObserveEvent(p) orelse continue;
-            // Mesh-drained: deliver to THIS node's watchers across all shards
-            // (reactor 0 owns the link; fan to the rest). Never re-broadcast.
-            // Origin is the authenticated peer, not the spoofable wire field.
-            self.deliverObserveLocal(trustedOrigin(link, d.origin), d.action, d.subject);
-        }
+        event_cmd.drainObserveEvents(self, conn, link);
     }
 
-    /// `EVENT OBSERVE <mask> [actions…] | OFF | LIST` — manage the caller's
-    /// observation subscription. Oper-gated by the EVENT command itself.
     pub fn handleObserve(self: *LinuxServer, conn: *ConnState, params: []const []const u8) !void {
-        const key = observeKey(conn);
-        if (params.len < 2 or params[1].len == 0 or std.ascii.eqlIgnoreCase(params[1], "LIST")) {
-            if (self.observe.get(key)) |f| {
-                try self.noticeTo(conn, "OBSERVE: active");
-                var lbuf: [default_reply_bytes]u8 = undefined;
-                if (std.fmt.bufPrint(&lbuf, ":{s} EVENT {s} OBSERVE filter {s}\r\n", .{ self.serverName(), conn.session.displayName(), f.mask })) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-            } else {
-                try self.noticeTo(conn, "OBSERVE: no active subscription (EVENT OBSERVE <mask>)");
-            }
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(params[1], "OFF")) {
-            _ = self.observe.clear(key);
-            try self.noticeTo(conn, "OBSERVE: subscription cleared");
-            return;
-        }
-        // Optional trailing action tokens narrow the subscription; default = all.
-        var actions: u16 = 0;
-        for (params[2..]) |tok| {
-            if (observe_mod.Action.parse(tok)) |a| actions |= a.bit();
-        }
-        self.observe.set(key, params[1], actions, self.nowMs()) catch {
-            try self.noticeTo(conn, "OBSERVE: could not set subscription (mask too long or too many observers)");
-            return;
-        };
-        var hbuf: [default_reply_bytes]u8 = undefined;
-        if (std.fmt.bufPrint(&hbuf, ":{s} EVENT {s} OBSERVE watching {s}\r\n", .{ self.serverName(), conn.session.displayName(), params[1] })) |line| {
-            try appendToConn(conn, line);
-        } else |_| {}
-        // Immediate snapshot: enumerate the currently-matching population so the
-        // operator gets present state, not only future transitions.
-        var it = self.rx().clients.iterator();
-        while (it.next()) |entry| {
-            if (!entry.value.session.registered()) continue;
-            const subj = observeSubject(entry.value, "present");
-            var hm: [512]u8 = undefined;
-            const mask_str = std.fmt.bufPrint(&hm, "{s}!{s}@{s}", .{ subj.nick, subj.user, subj.host }) catch continue;
-            if (!observe_mod.globMatch(params[1], mask_str)) continue;
-            var lbuf: [default_reply_bytes]u8 = undefined;
-            if (std.fmt.bufPrint(&lbuf, ":{s} EVENT {s} OBSERVE present {s}!{s}@{s} acct={s}\r\n", .{ self.serverName(), conn.session.displayName(), subj.nick, subj.user, subj.host, subj.account orelse "*" })) |line| {
-                try appendToConn(conn, line);
-            } else |_| {}
-        }
-        try self.noticeTo(conn, "OBSERVE: end of snapshot");
+        return event_cmd.handleObserve(self, conn, params);
     }
 
     /// Whether `conn` may view/manage the IRCX ACCESS list of `channel`: opers or
     /// channel-operators only (access masks are operator-sensitive).
-    fn accessCanManage(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8, level: ?ircx_access_store.Level) bool {
+    pub fn accessCanManage(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8, level: ?ircx_access_store.Level) bool {
         if (conn.session.isOper()) return true;
         const mm = self.world.memberModes(channel, worldIdFromClient(id)) orelse return false;
         // FOUNDER entries are founder-only; OWNER entries owner-or-founder; op
@@ -50095,7 +47061,7 @@ pub const LinuxServer = struct {
         return mm.isOperator();
     }
 
-    fn accessOverrideWouldBypass(self: *LinuxServer, id: client_model.ClientId, channel: []const u8, level: ?ircx_access_store.Level) bool {
+    pub fn accessOverrideWouldBypass(self: *LinuxServer, id: client_model.ClientId, channel: []const u8, level: ?ircx_access_store.Level) bool {
         const mm = self.world.memberModes(channel, worldIdFromClient(id)) orelse return true;
         if (level) |lv| {
             if (lv == .founder) return !mm.contains(.founder);
@@ -50483,776 +47449,46 @@ pub const LinuxServer = struct {
         return true;
     }
 
-    /// RESV/UNRESV — reserve a channel-name glob network-wide (oper-only).
-    /// `RESV <pattern> <duration-ms> :reason | RESV DEL <pattern> | RESV LIST`
-    /// and `UNRESV <pattern>`. Reserved names are refused at JOIN for non-opers.
+    const oper_control_cmd = @import("server/oper_control_cmd.zig");
+
     pub fn handleResv(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        // Operator gate is enforced declaratively by the registry (access=.oper).
-        const nick = conn.session.displayName();
-        const cmd = svc_resv.parseServerCommand(parsed.command, parsed.paramSlice(), self.nowMs()) catch |err| {
-            const msg = switch (err) {
-                error.MissingParameter => "Usage: RESV <#pattern> <duration-ms> :reason | RESV DEL <#pattern> | RESV LIST",
-                error.UnknownCommand => "Unknown RESV command",
-                error.InvalidDuration, error.DurationOverflow => "RESV: invalid duration",
-                error.EmptyPattern, error.PatternTooLong, error.PatternIsNotChannel, error.InvalidPattern => "RESV: pattern must be a valid channel glob (e.g. #help*)",
-                error.ReasonTooLong => "RESV: reason too long",
-                error.SetterTooLong => "RESV: setter too long",
-                error.TooManyReservations => "RESV list is full",
-            };
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"RESV"}, msg);
-            return;
-        };
-
-        switch (cmd) {
-            .add => |req| {
-                self.chan_resv.addParsed(req, nick, self.nowMs()) catch |err| {
-                    const msg = switch (err) {
-                        error.TooManyReservations => "RESV list is full",
-                        error.PatternTooLong, error.InvalidPattern, error.PatternIsNotChannel, error.EmptyPattern => "RESV: invalid pattern",
-                        error.ReasonTooLong => "RESV: reason too long",
-                        else => "RESV add failed",
-                    };
-                    var nb: [256]u8 = undefined;
-                    const nl = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :{s}\r\n", .{ protocol_inventory.currentServerName(), nick, msg }) catch return;
-                    try emitReplyLine(conn, nl);
-                    return;
-                };
-                var nb: [384]u8 = undefined;
-                const nl = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :RESV added: {s}\r\n", .{ protocol_inventory.currentServerName(), nick, req.pattern }) catch return;
-                try emitReplyLine(conn, nl);
-            },
-            .remove => |pattern| {
-                const removed = self.chan_resv.remove(pattern);
-                var nb: [320]u8 = undefined;
-                const nl = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :{s}\r\n", .{ protocol_inventory.currentServerName(), nick, if (removed) "RESV removed" else "RESV pattern not found" }) catch return;
-                try emitReplyLine(conn, nl);
-            },
-            .list => {
-                var buf: [256]svc_resv.Reservation = undefined;
-                for (self.chan_resv.list(&buf)) |e| {
-                    var line_buf: [768]u8 = undefined;
-                    const ln = std.fmt.bufPrint(&line_buf, ":{s} NOTICE {s} :RESV {s} :{s}\r\n", .{ protocol_inventory.currentServerName(), nick, e.pattern, e.reason }) catch continue;
-                    try emitReplyLine(conn, ln);
-                }
-                var eb: [128]u8 = undefined;
-                const endl = std.fmt.bufPrint(&eb, ":{s} NOTICE {s} :End of RESV list\r\n", .{ protocol_inventory.currentServerName(), nick }) catch return;
-                try emitReplyLine(conn, endl);
-            },
-            .sweep => {
-                const n = self.chan_resv.sweep(self.nowMs());
-                var nb: [256]u8 = undefined;
-                const nl = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :RESV swept {d} expired\r\n", .{ protocol_inventory.currentServerName(), nick, n }) catch return;
-                try emitReplyLine(conn, nl);
-            },
-        }
+        return oper_control_cmd.handleResv(self, conn, parsed);
     }
 
-    /// JUPE/UNJUPE — forbid a server-name glob from linking into the mesh
-    /// (oper-only). `JUPE <pattern> <duration-ms> :reason | JUPE DEL <pattern> |
-    /// JUPE LIST | JUPE SWEEP` and `UNJUPE <pattern>`. A juped name is refused
-    /// when a peer presenting it reaches the link-established transition; an
-    /// already-linked peer that becomes juped is dropped on its next drive.
     pub fn handleJupe(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        // Operator gate is enforced declaratively by the registry (access=.oper).
-        const nick = conn.session.displayName();
-        const srv = protocol_inventory.currentServerName();
-        const cmd = svc_jupe.parseServerCommand(parsed.command, parsed.paramSlice(), self.nowMs()) catch |err| {
-            const msg = switch (err) {
-                error.MissingParameter => "Usage: JUPE <server-glob> <duration-ms> :reason | JUPE DEL <glob> | JUPE LIST",
-                error.UnknownCommand => "Unknown JUPE command",
-                error.InvalidDuration, error.DurationOverflow => "JUPE: invalid duration",
-                error.EmptyPattern, error.PatternTooLong, error.InvalidPattern => "JUPE: pattern must be a server-name glob (e.g. *.evil.net)",
-                error.ReasonTooLong => "JUPE: reason too long",
-                error.SetterTooLong => "JUPE: setter too long",
-                error.TooManyEntries => "JUPE list is full",
-            };
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"JUPE"}, msg);
-            return;
-        };
-
-        switch (cmd) {
-            .add => |req| {
-                self.server_jupe.addParsed(req, nick, self.nowMs()) catch |err| {
-                    const msg = switch (err) {
-                        error.TooManyEntries => "JUPE list is full",
-                        error.PatternTooLong, error.InvalidPattern, error.EmptyPattern => "JUPE: invalid pattern",
-                        error.ReasonTooLong => "JUPE: reason too long",
-                        else => "JUPE add failed",
-                    };
-                    var nb: [256]u8 = undefined;
-                    const nl = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :{s}\r\n", .{ srv, nick, msg }) catch return;
-                    try emitReplyLine(conn, nl);
-                    return;
-                };
-                // Already-linked peers matching the new jupe are dropped on their
-                // next drive (each on its own reactor thread — see refuseJupedPeer),
-                // so a JUPE takes effect within a keepalive without a cross-reactor
-                // mutation here.
-                var nb: [384]u8 = undefined;
-                const nl = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :JUPE added: {s} (takes effect on next peer activity)\r\n", .{ srv, nick, req.pattern }) catch return;
-                try emitReplyLine(conn, nl);
-                const proof_id = self.recordOperAudit(nick, .jupe, req.pattern, req.reason);
-                var event_buf: [default_reply_bytes]u8 = undefined;
-                const event_msg = if (proof_id) |pid|
-                    std.fmt.bufPrint(&event_buf, "JUPE ADD {s} proof={s}", .{ req.pattern, pid[0..] }) catch "JUPE ADD"
-                else
-                    std.fmt.bufPrint(&event_buf, "JUPE ADD {s}", .{req.pattern}) catch "JUPE ADD";
-                try self.publishOperEvent(.oper_action, .notice, event_msg);
-            },
-            .remove => |pattern| {
-                const removed = self.server_jupe.remove(pattern);
-                var nb: [320]u8 = undefined;
-                const nl = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :{s}\r\n", .{ srv, nick, if (removed) "JUPE removed" else "JUPE pattern not found" }) catch return;
-                try emitReplyLine(conn, nl);
-            },
-            .list => {
-                var buf: [256]svc_jupe.Entry = undefined;
-                for (self.server_jupe.list(&buf)) |e| {
-                    var line_buf: [896]u8 = undefined;
-                    const ln = std.fmt.bufPrint(&line_buf, ":{s} NOTICE {s} :JUPE {s} (by {s}) :{s}\r\n", .{ srv, nick, e.pattern, e.setter, e.reason }) catch continue;
-                    try emitReplyLine(conn, ln);
-                }
-                var eb: [128]u8 = undefined;
-                const endl = std.fmt.bufPrint(&eb, ":{s} NOTICE {s} :End of JUPE list\r\n", .{ srv, nick }) catch return;
-                try emitReplyLine(conn, endl);
-            },
-            .sweep => {
-                const n = self.server_jupe.sweep(self.nowMs());
-                var nb: [256]u8 = undefined;
-                const nl = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :JUPE swept {d} expired\r\n", .{ srv, nick, n }) catch return;
-                try emitReplyLine(conn, nl);
-            },
-        }
+        return oper_control_cmd.handleJupe(self, conn, parsed);
     }
 
-    /// Whether `server_name` is currently juped (forbidden from linking). Empty
-    /// names never match. Shared by both S2S drive paths.
-    fn serverNameJuped(self: *const LinuxServer, peer_name: []const u8) ?svc_jupe.Entry {
-        if (peer_name.len == 0) return null;
-        return self.server_jupe.isJuped(peer_name, self.nowMs());
-    }
-
-    /// Drop a peer link whose remote server name is juped. Logs the refusal and
-    /// marks the connection closing (mirroring the collision-loser path). Returns
-    /// true when the link was refused so the caller stops driving it. `s2s_dedup`
-    /// is set so the close does not emit a spurious netsplit.
     fn refuseJupedPeer(self: *LinuxServer, conn: *ConnState, remote_name: []const u8) bool {
-        if (self.serverNameJuped(remote_name) == null) return false;
-        conn.s2s_dedup = true;
-        conn.closing = true;
-        self.logMeshEvent(.peer_down, remote_name, "link refused: server is juped");
-        self.publishOperEvent(.server_link, .warn, "JUPE refused server link") catch {};
-        return true;
+        return oper_control_cmd.refuseJupedPeer(self, conn, remote_name);
     }
 
-    /// FORCEOP / FORCEDEOP / FORCEJOIN / FORCEPART / FORCETOPIC — operator force
-    /// actions over channels and members. Each maps to a real server effect
-    /// (MODE/JOIN/KICK/TOPIC) applied on behalf of the target; no pseudo-client.
     pub fn handleForceAction(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        _ = id;
-        // Operator gate is enforced declaratively by the registry (access=.oper).
-        // The pure parser expects the verb as argv[0], then the parameters.
-        var argv: [8][]const u8 = undefined;
-        var n: usize = 0;
-        argv[n] = parsed.command;
-        n += 1;
-        for (parsed.paramSlice()) |p| {
-            if (n == argv.len) break;
-            argv[n] = p;
-            n += 1;
-        }
-        const action = svc_forceaction.parseRequest(argv[0..n]) catch |err| {
-            const msg = switch (err) {
-                error.NeedMoreParams => "Not enough parameters",
-                error.TooManyParams => "Too many parameters",
-                error.InvalidChannel => "Invalid channel name",
-                error.InvalidNick => "Invalid nickname",
-                error.TopicTooLong => "Topic too long",
-                error.ReasonTooLong => "Reason too long",
-                error.UnknownAction => "Unknown force action",
-            };
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{parsed.command}, msg);
-            return;
-        };
-        switch (action) {
-            .forcejoin => |t| try self.forceJoin(conn, t.channel, t.nick),
-            .forcepart => |t| try self.forcePart(conn, t.channel, t.nick, t.reason),
-            .forceop => |t| try self.forceMemberOp(conn, t.channel, t.nick, true),
-            .forcedeop => |t| try self.forceMemberOp(conn, t.channel, t.nick, false),
-            .forcetopic => |t| try self.forceTopic(conn, t.channel, t.topic),
-        }
+        return oper_control_cmd.handleForceAction(self, id, conn, parsed);
     }
 
-    /// Resolve a target nick to its live (client-id, conn). Emits ERR_NOSUCHNICK
-    /// on `conn` and returns null when the nick is not online.
-    fn resolveTargetConn(self: *LinuxServer, conn: *ConnState, nick: []const u8) ?struct { id: client_model.ClientId, conn: *ConnState } {
-        const twid = self.world.findNick(nick) orelse {
-            queueNumeric(conn, .ERR_NOSUCHNICK, &.{nick}, "No such nick") catch {};
-            return null;
-        };
-        const tid = clientIdFromWorld(twid);
-        const tconn = self.connFor(tid) orelse {
-            queueNumeric(conn, .ERR_NOSUCHNICK, &.{nick}, "No such nick") catch {};
-            return null;
-        };
-        return .{ .id = tid, .conn = tconn };
+    pub fn resolveTargetConn(self: *LinuxServer, conn: *ConnState, nick: []const u8) ?oper_control_cmd.ResolvedTargetConn {
+        return oper_control_cmd.resolveTargetConn(self, conn, nick);
     }
 
-    fn forceJoin(self: *LinuxServer, conn: *ConnState, channel: []const u8, nick: []const u8) !void {
-        const t = self.resolveTargetConn(conn, nick) orelse return;
-        try self.joinOne(t.id, t.conn, channel, null, 0);
-        self.auditForceAction(conn, .forcejoin, "FORCEJOIN", channel, nick);
-        try self.noticeTo(conn, "Force action applied");
-    }
-
-    fn forcePart(self: *LinuxServer, conn: *ConnState, channel: []const u8, nick: []const u8, reason: []const u8) !void {
-        if (!self.world.channelExists(channel)) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
-            return;
-        }
-        const t = self.resolveTargetConn(conn, nick) orelse return;
-        const part_reason = if (reason.len > 0) reason else "Removed by operator";
-        try self.partOne(t.id, t.conn, channel, part_reason);
-        self.auditForceAction(conn, .forcepart, "FORCEPART", channel, nick);
-        try self.noticeTo(conn, "Force action applied");
-    }
-
-    fn forceMemberOp(self: *LinuxServer, conn: *ConnState, channel: []const u8, nick: []const u8, adding: bool) !void {
-        if (!self.world.channelExists(channel)) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
-            return;
-        }
-        const twid = self.world.findNick(nick) orelse {
-            try queueNumeric(conn, .ERR_NOSUCHNICK, &.{nick}, "No such nick");
-            return;
-        };
-        const current = self.world.memberModes(channel, twid) orelse {
-            try queueNumeric(conn, .ERR_USERNOTINCHANNEL, &.{ nick, channel }, "They aren't on that channel");
-            return;
-        };
-        var desired = current;
-        if (adding) desired.add(.op) else desired.remove(.op);
-        if (desired.bits == current.bits) {
-            self.auditForceAction(conn, if (adding) .forceop else .forcedeop, if (adding) "FORCEOP" else "FORCEDEOP", channel, nick);
-            try self.noticeTo(conn, "Force action applied (no change)");
-            return;
-        }
-        const target_id = clientIdFromWorld(twid);
-        const target_conn = self.connFor(target_id);
-        const local_projection = if (target_conn) |local_target|
-            self.armLocalChannelProjectionForClient(target_id, local_target, channel, true, desired.bits) catch {
-                try self.failReply(conn, if (adding) "FORCEOP" else "FORCEDEOP", "TEMPORARILY_UNAVAILABLE", "Session channel state is busy; retry force action");
-                return;
-            }
-        else
-            null;
-        const changed = self.world.setMemberMode(channel, twid, .op, adding) catch unreachable;
-        std.debug.assert(changed);
-        if (target_conn) |local_target| {
-            self.completeLocalMemberModeMutation(target_id, local_target, channel, nick, desired, local_projection, conn.session.displayName());
-        } else {
-            self.announceMembership(channel, nick, @truncate(desired.bits), true, .{}, conn.session.displayName());
-        }
-        var buf: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, ":{s} MODE {s} {s}o {s}\r\n", .{ self.serverName(), channel, if (adding) "+" else "-", nick }) catch return;
-        try self.broadcastChannel(channel, line, null);
-        self.auditForceAction(conn, if (adding) .forceop else .forcedeop, if (adding) "FORCEOP" else "FORCEDEOP", channel, nick);
-    }
-
-    fn forceTopic(self: *LinuxServer, conn: *ConnState, channel: []const u8, topic: []const u8) !void {
-        if (!self.world.channelExists(channel)) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
-            return;
-        }
-        try self.world.setTopic(channel, topic, self.serverName(), @divFloor(platform.realtimeMillis(), 1000));
-        var buf: [default_reply_bytes]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, ":{s} TOPIC {s} :{s}\r\n", .{ self.serverName(), channel, topic }) catch return;
-        try self.broadcastChannel(channel, line, null);
-        self.auditForceAction(conn, .forcetopic, "FORCETOPIC", channel, topic);
-    }
-
-    fn auditForceAction(self: *LinuxServer, conn: *ConnState, action: svc_operaudit.Action, command: []const u8, channel: []const u8, detail: []const u8) void {
-        var target_buf: [320]u8 = undefined;
-        const target = std.fmt.bufPrint(&target_buf, "{s} {s}", .{ channel, detail }) catch channel;
-        const proof_id = self.recordOperAudit(conn.session.displayName(), action, target, command);
-        var event_buf: [default_reply_bytes]u8 = undefined;
-        const event_note = if (proof_id) |pid|
-            std.fmt.bufPrint(&event_buf, "{s} {s} {s} proof={s}", .{ command, channel, detail, pid[0..] }) catch return
-        else
-            std.fmt.bufPrint(&event_buf, "{s} {s} {s}", .{ command, channel, detail }) catch return;
-        self.publishOperEvent(.oper_action, .notice, event_note) catch {};
-    }
-
-    /// Map a member's channel-status modes to the mass-kick rank ladder.
-    fn masskickRank(mm: world_model.MemberModes) svc_masskick.Rank {
-        if (mm.contains(.founder)) return .founder;
-        if (mm.contains(.owner)) return .owner;
-        if (mm.contains(.op)) return .op;
-        if (mm.contains(.voice)) return .voice;
-        return .member;
-    }
-
-    /// CLEAR <#channel> USERS [KEEP <rank>] [ALLOW <acct[,acct]>] [:reason] —
-    /// mass-kick every member below the keep rank (default: keep founders) that
-    /// is not on the account allowlist. Requires channel founder or server oper.
     pub fn handleClear(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        // Reassemble the command line for the pure parser ("CLEAR <args...>").
-        var lb: [1024]u8 = undefined;
-        var used: usize = 0;
-        const verb = "CLEAR";
-        @memcpy(lb[0..verb.len], verb);
-        used = verb.len;
-        for (parsed.paramSlice(), 0..) |tok, index| {
-            const trailing = parsed.has_trailing and index + 1 == parsed.param_count;
-            const prefix_bytes: usize = if (trailing) 2 else 1;
-            // Never parse a truncated prefix as a different accepted CLEAR.
-            if (prefix_bytes > lb.len - used or tok.len > lb.len - used - prefix_bytes) {
-                try self.failReply(conn, "CLEAR", "INVALID_PARAMS", "CLEAR parameters exceed the reconstruction limit");
-                return;
-            }
-            lb[used] = ' ';
-            used += 1;
-            if (trailing) {
-                lb[used] = ':';
-                used += 1;
-            }
-            @memcpy(lb[used..][0..tok.len], tok);
-            used += tok.len;
-        }
-        var allow_buf: [16][]const u8 = undefined;
-        const req = svc_masskick.parseClearUsers(lb[0..used], &allow_buf) catch |err| {
-            const reply = svc_masskick.numericForError(err, "*");
-            try self.noticeTo(conn, reply.text);
-            return;
-        };
-        if (self.channelConcealedOrMissing(id, req.channel, conn.session.isOper())) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{req.channel}, "No such channel");
-            return;
-        }
-        const actor_mm = self.world.memberModes(req.channel, worldIdFromClient(id)) orelse blk: {
-            if (conn.session.isOper()) break :blk world_model.MemberModes.empty();
-            try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{req.channel}, "You're not on that channel");
-            return;
-        };
-        const actor = svc_masskick.Actor{
-            .nick = conn.session.displayName(),
-            .rank = masskickRank(actor_mm),
-            .is_oper = conn.session.isOper(),
-        };
-        if (!svc_masskick.canExecuteClearUsers(actor)) {
-            try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{req.channel}, "CLEAR requires channel founder or operator");
-            return;
-        }
-
-        // Snapshot the membership (nick/account/rank). Borrowed slices stay valid
-        // for the duration of this call.
-        var members: [256]svc_masskick.Member = undefined;
-        var member_ids: [256]client_model.ClientId = undefined;
-        var mn: usize = 0;
-        var it = self.world.memberIterator(req.channel) orelse {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{req.channel}, "No such channel");
-            return;
-        };
-        while (it.next()) |member| {
-            if (mn == members.len) break;
-            const mid = clientIdFromWorld(member.*);
-            const mconn = self.connFor(mid) orelse continue;
-            const mm = self.world.memberModes(req.channel, member.*) orelse world_model.MemberModes.empty();
-            members[mn] = .{
-                .nick = mconn.session.displayName(),
-                .account = mconn.session.account(),
-                .rank = masskickRank(mm),
-            };
-            member_ids[mn] = mid;
-            mn += 1;
-        }
-
-        var plan_buf: [256]svc_masskick.KickPlanEntry = undefined;
-        const plan = svc_masskick.buildKickPlan(actor, req, members[0..mn], &plan_buf) catch |err| {
-            const reply = svc_masskick.numericForError(err, req.channel);
-            try self.noticeTo(conn, reply.text);
-            return;
-        };
-
-        const Victim = struct {
-            entry: svc_masskick.KickPlanEntry,
-            id: client_model.ClientId,
-            conn: *ConnState,
-            projection: ?sessions_mod.LocalChannelProjectionWork = null,
-        };
-        var victims: [256]Victim = undefined;
-        var victim_len: usize = 0;
-        for (plan) |entry| {
-            if (entry.member_index >= mn) continue;
-            // CLEAR is nick-addressed. If any concrete World row rendering this
-            // nick was protected by the planner (for example its highest rank is
-            // not kickable), preserve every row rather than privately stripping
-            // only a lower-ranked token and leaving a misleading partial user.
-            var rendered_identity_protected = false;
-            for (members[0..mn], 0..) |sibling, sibling_index| {
-                if (!std.ascii.eqlIgnoreCase(sibling.nick, entry.nick)) continue;
-                var sibling_planned = false;
-                for (plan) |planned| {
-                    if (planned.member_index == sibling_index) {
-                        sibling_planned = true;
-                        break;
-                    }
-                }
-                if (!sibling_planned) {
-                    rendered_identity_protected = true;
-                    break;
-                }
-            }
-            if (rendered_identity_protected) continue;
-            const target_id = member_ids[entry.member_index];
-            const target_conn = self.connFor(target_id) orelse continue;
-            var duplicate_group = false;
-            for (victims[0..victim_len]) |victim| {
-                if (self.clientsShareExactToken(victim.id, victim.conn, target_id, target_conn)) {
-                    duplicate_group = true;
-                    break;
-                }
-            }
-            if (duplicate_group) continue;
-            victims[victim_len] = .{ .entry = entry, .id = target_id, .conn = target_conn };
-            victim_len += 1;
-        }
-        var first_arm_error = false;
-        var kicked: usize = 0;
-        var logical_ids: std.ArrayList(client_model.ClientId) = .empty;
-        defer logical_ids.deinit(self.allocator);
-        for (victims[0..victim_len]) |*victim| {
-            logical_ids.clearRetainingCapacity();
-            self.collectAttachedExactTokenClients(victim.id, victim.conn, &logical_ids) catch {
-                first_arm_error = true;
-                continue;
-            };
-            var media_retirement = PreparedMediaChannelRetirementSet.prepare(self, logical_ids.items, req.channel) catch {
-                first_arm_error = true;
-                continue;
-            };
-            defer media_retirement.deinit();
-            victim.projection = self.armLocalChannelProjectionForClient(
-                victim.id,
-                victim.conn,
-                req.channel,
-                false,
-                0,
-            ) catch {
-                first_arm_error = true;
-                continue;
-            };
-            media_retirement.commit();
-            for (logical_ids.items) |physical_id| {
-                const physical = self.connFor(physical_id) orelse continue;
-                _ = self.retireMediaPhysicalChannel(physical_id, physical, req.channel, physical.session.displayName()) catch {
-                    for (logical_ids.items) |blocked_id| self.fenceMediaAndPoison(blocked_id);
-                    break;
-                };
-            }
-            const nick_survives = self.renderedNickSurvivesTokenRemoval(
-                victim.id,
-                victim.conn,
-                req.channel,
-                victim.entry.nick,
-            );
-            var line_buf: [default_reply_bytes]u8 = undefined;
-            if (svc_masskick.formatKickLine(protocol_inventory.currentServerName(), victim.entry, &line_buf)) |line| {
-                if (nick_survives) {
-                    for (logical_ids.items) |logical_id| {
-                        if (!self.world.isMember(req.channel, worldIdFromClient(logical_id))) continue;
-                        self.deliverTimed(logical_id, "", line) catch {};
-                    }
-                } else {
-                    self.broadcastChannel(req.channel, line, null) catch {};
-                }
-            } else |_| {}
-            self.completeLocalChannelRemoval(
-                victim.id,
-                victim.conn,
-                req.channel,
-                victim.entry.nick,
-                logical_ids.items,
-                victim.projection,
-                !nick_survives,
-            );
-            kicked += 1;
-        }
-        if (first_arm_error)
-            try self.failReply(conn, "CLEAR", "PARTIAL", "CLEAR removed staged sessions; retry to finish busy sessions");
-        var nb: [128]u8 = undefined;
-        const note = std.fmt.bufPrint(&nb, "CLEAR {s}: removed {d} user(s)", .{ req.channel, kicked }) catch return;
-        try self.noticeTo(conn, note);
+        return oper_control_cmd.handleClear(self, id, conn, parsed);
     }
 
-    /// DEFER AT <unix-ms> <#channel> :<text>
-    /// DEFER CRON <min> <hour> <dom> <mon> <dow> <#channel> :<text>
-    /// DEFER AT <unix-ms> OPER <#channel> <flag>
-    /// DEFER CRON <min> <hour> <dom> <mon> <dow> OPER <#channel> <flag>
-    ///
-    /// A registered user defers one channel message. An oper defers one boolean
-    /// channel mode. Reactor 0 fires each job once. The body is stored through
-    /// the offline memo path and, when fired, through history.
     pub fn handleDefer(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!conn.session.registered()) {
-            try queueNumeric(conn, .ERR_NOTREGISTERED, &.{}, "You have not registered");
-            return;
-        }
-        const p = parsed.paramSlice();
-        if (p.len < 4) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"DEFER"}, "Usage: DEFER AT <unix-ms> <#channel> :<text> | DEFER CRON <min> <hour> <dom> <mon> <dow> <#channel> :<text> | DEFER <when> OPER <#channel> <flag>");
-            return;
-        }
-        const cron_form = std.ascii.eqlIgnoreCase(p[0], "CRON");
-        const at_form = std.ascii.eqlIgnoreCase(p[0], "AT");
-        if (!cron_form and !at_form) {
-            try self.noticeTo(conn, "DEFER: invalid schedule");
-            return;
-        }
-
-        var due_ms: i64 = 0;
-        var cron_buf: [schedule_snapshot.max_cron]u8 = undefined;
-        var cron_len: usize = 0;
-        const rest: []const []const u8 = if (at_form) blk: {
-            due_ms = std.fmt.parseInt(i64, p[1], 10) catch {
-                try self.noticeTo(conn, "DEFER: invalid schedule");
-                return;
-            };
-            if (due_ms < 0) {
-                try self.noticeTo(conn, "DEFER: invalid schedule");
-                return;
-            }
-            break :blk p[2..];
-        } else blk: {
-            if (p.len < 8) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"DEFER"}, "Usage: DEFER CRON <min> <hour> <dom> <mon> <dow> <#channel> :<text>");
-                return;
-            }
-            var n: usize = 0;
-            for (p[1..6], 0..) |field, i| {
-                if (field.len == 0) {
-                    try self.noticeTo(conn, "DEFER: invalid schedule");
-                    return;
-                }
-                if (i != 0) {
-                    if (n >= cron_buf.len) {
-                        try self.noticeTo(conn, "DEFER: invalid schedule");
-                        return;
-                    }
-                    cron_buf[n] = ' ';
-                    n += 1;
-                }
-                if (n + field.len > cron_buf.len) {
-                    try self.noticeTo(conn, "DEFER: invalid schedule");
-                    return;
-                }
-                @memcpy(cron_buf[n..][0..field.len], field);
-                n += field.len;
-            }
-            const parsed_cron = cron.parse(cron_buf[0..n]) catch {
-                try self.noticeTo(conn, "DEFER: invalid schedule");
-                return;
-            };
-            const wall = self.meshWallMs();
-            const unix_secs: i64 = if (wall / 1000 > @as(u64, std.math.maxInt(i64))) std.math.maxInt(i64) else @intCast(wall / 1000);
-            const next = cron.nextAfter(parsed_cron, unix_secs) orelse {
-                try self.noticeTo(conn, "DEFER: invalid schedule");
-                return;
-            };
-            due_ms = std.math.mul(i64, next, 1000) catch {
-                try self.noticeTo(conn, "DEFER: invalid schedule");
-                return;
-            };
-            cron_len = n;
-            break :blk p[6..];
-        };
-
-        const oper_form = rest.len >= 1 and std.ascii.eqlIgnoreCase(rest[0], "OPER");
-        var target: []const u8 = undefined;
-        var body: []const u8 = undefined;
-        var mode: u8 = 0;
-        var kind: u8 = schedule_snapshot.kind_channel;
-        var mode_body: [2]u8 = undefined;
-        if (oper_form) {
-            if (!conn.session.isOper()) {
-                try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied");
-                return;
-            }
-            if (rest.len < 3 or rest[2].len != 1) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"DEFER"}, "Usage: DEFER AT <unix-ms> OPER <#channel> <flag>");
-                return;
-            }
-            target = rest[1];
-            mode = rest[2][0];
-            if (channelFlagFromLetter(mode) == null) {
-                try queueNumeric(conn, .ERR_UNKNOWNMODE, &.{target}, "DEFER supports boolean channel flags only");
-                return;
-            }
-            kind = schedule_snapshot.kind_oper;
-            mode_body[0] = '+';
-            mode_body[1] = mode;
-            body = &mode_body;
-        } else {
-            if (rest.len < 2 or rest[1].len == 0) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"DEFER"}, "Usage: DEFER AT <unix-ms> <#channel> :<text>");
-                return;
-            }
-            target = rest[0];
-            body = rest[1];
-            if (body.len > 400) {
-                try self.noticeTo(conn, "DEFER: message is too long");
-                return;
-            }
-            for (body) |ch| {
-                if (ch == '\r' or ch == '\n' or ch == 0) {
-                    try self.noticeTo(conn, "DEFER: invalid schedule");
-                    return;
-                }
-            }
-        }
-        if (!world_model.isChannelName(target) or self.channelConcealedOrMissing(id, target, kind == schedule_snapshot.kind_oper)) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{target}, "No such channel");
-            return;
-        }
-        if (kind == schedule_snapshot.kind_channel and !self.world.isMember(target, worldIdFromClient(id))) {
-            try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{target}, "You're not on that channel");
-            return;
-        }
-        const sender = conn.session.displayName();
-        if (sender.len == 0 or sender.len > schedule_snapshot.max_sender or target.len > schedule_snapshot.max_target) {
-            try self.noticeTo(conn, "DEFER: invalid schedule");
-            return;
-        }
-        if (self.schedules.find(kind, target) != null) {
-            try self.noticeTo(conn, "DEFER: already scheduled");
-            return;
-        }
-
-        const job_id = self.schedules.takeId() catch {
-            try self.noticeTo(conn, "DEFER: could not schedule (limit)");
-            return;
-        };
-        var key_buf: [schedule_snapshot.max_key]u8 = undefined;
-        const key = schedule_snapshot.keyFromId(job_id, &key_buf);
-        _ = self.storeOfflineMemo(key, sender, body, self.nowMs()) catch {
-            try self.noticeTo(conn, "DEFER: could not store the message");
-            return;
-        };
-        self.schedules.insert(.{
-            .id = job_id,
-            .kind = kind,
-            .when_kind = if (cron_form) schedule_snapshot.when_cron else schedule_snapshot.when_timestamp,
-            .mode = mode,
-            .due_ms = due_ms,
-            .target = target,
-            .sender = sender,
-            .key = key,
-            .cron = cron_buf[0..cron_len],
-        }) catch {
-            try self.noticeTo(conn, "DEFER: could not schedule (limit)");
-            return;
-        };
-        try self.noticeTo(conn, "DEFER: scheduled");
+        return oper_control_cmd.handleDefer(self, id, conn, parsed);
     }
 
-    /// TEMPMODE ADD <#chan> <flag> [param] <duration> | CANCEL <#chan> <flag>
-    /// [param] | SWEEP — schedule an auto-reverting channel flag mode. ADD sets
-    /// the flag now and queues the `-flag` revert; the timer sweep applies it.
-    /// Requires channel operator or server oper. Flag (boolean) modes only.
     pub fn handleTempmode(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const cmd = svc_tempmode.parseParams(parsed.paramSlice(), self.nowMs()) catch {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"TEMPMODE"}, "Usage: TEMPMODE ADD <#chan> <flag> [param] <duration> | CANCEL <#chan> <flag> [param] | SWEEP");
-            return;
-        };
-        switch (cmd) {
-            .add => |a| {
-                if (self.channelConcealedOrMissing(id, a.channel, conn.session.isOper())) {
-                    try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{a.channel}, "No such channel");
-                    return;
-                }
-                if (!self.canModerateChannel(id, conn, a.channel)) {
-                    try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{a.channel}, "You're not channel operator");
-                    return;
-                }
-                const mode = channelFlagFromLetter(a.mode_letter) orelse {
-                    try queueNumeric(conn, .ERR_UNKNOWNMODE, &.{a.channel}, "TEMPMODE supports boolean channel flags only");
-                    return;
-                };
-                _ = self.world.setChannelFlag(a.channel, mode, true) catch {};
-                _ = self.temp_modes.addParsed(a) catch {
-                    try self.noticeTo(conn, "TEMPMODE: could not schedule (limit or invalid window)");
-                    return;
-                };
-                var buf: [128]u8 = undefined;
-                const line = std.fmt.bufPrint(&buf, ":{s} MODE {s} +{c}\r\n", .{ self.serverName(), a.channel, a.mode_letter }) catch return;
-                try self.broadcastChannel(a.channel, line, null);
-            },
-            .cancel => |c| {
-                if (!self.canModerateChannel(id, conn, c.channel)) {
-                    try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{c.channel}, "You're not channel operator");
-                    return;
-                }
-                const removed = self.temp_modes.cancelAll(c.channel, c.mode_letter, c.param);
-                var nb: [160]u8 = undefined;
-                const note = std.fmt.bufPrint(&nb, "TEMPMODE: cancelled {d} scheduled revert(s)", .{removed}) catch return;
-                try self.noticeTo(conn, note);
-            },
-            .sweep => {
-                if (!conn.session.isOper()) {
-                    try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "TEMPMODE SWEEP is operator-only");
-                    return;
-                }
-                self.sweepTempModes();
-                try self.noticeTo(conn, "TEMPMODE: swept due reverts");
-            },
-        }
+        return oper_control_cmd.handleTempmode(self, id, conn, parsed);
     }
 
-    /// Record a login/logout event in an account's SEEN history (no-op for an
-    /// empty account). Keys are owned; the value is allocation-free inline state.
     fn recordSeen(self: *LinuxServer, account: []const u8, mask: []const u8, event: svc_lastseen.EventKind) void {
-        if (account.len == 0) return;
-        const gop = self.seen.getOrPut(self.allocator, account) catch return;
-        if (!gop.found_existing) {
-            const key = self.allocator.dupe(u8, account) catch {
-                _ = self.seen.remove(account);
-                return;
-            };
-            gop.key_ptr.* = key;
-            gop.value_ptr.* = svc_lastseen.SeenHistory.init();
-        }
-        gop.value_ptr.record(platform.realtimeMillis(), mask, event);
+        oper_control_cmd.recordSeen(self, account, mask, event);
     }
 
-    /// SEEN <account> — report an account's last-seen / last-login time and its
-    /// recent login/logout history. Available to any registered user.
     pub fn handleSeen(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const p = parsed.paramSlice();
-        if (p.len < 1) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"SEEN"}, "Usage: SEEN <account>");
-            return;
-        }
-        const account = p[0];
-        const hist = self.seen.getPtr(account) orelse {
-            var nb: [192]u8 = undefined;
-            const note = std.fmt.bufPrint(&nb, "SEEN {s}: no record", .{account}) catch return;
-            try self.noticeTo(conn, note);
-            return;
-        };
-        var sb: [256]u8 = undefined;
-        const summary = std.fmt.bufPrint(&sb, "SEEN {s}: last_seen={d} last_login={d}", .{
-            account,
-            hist.lastSeen() orelse 0,
-            hist.lastLogin() orelse 0,
-        }) catch return;
-        try self.noticeTo(conn, summary);
-        var recs: [svc_lastseen.ring_capacity]svc_lastseen.Record = undefined;
-        const n = hist.recent(svc_lastseen.default_render_count, &recs);
-        for (recs[0..n]) |*r| {
-            var lb: [256]u8 = undefined;
-            const line = std.fmt.bufPrint(&lb, "  {s} {d} {s}", .{ r.event.label(), r.timestamp, r.hostmask() }) catch continue;
-            try self.noticeTo(conn, line);
-        }
+        return oper_control_cmd.handleSeen(self, conn, parsed);
     }
 
     /// Lazily load the configured MaxMind GeoIP database on first use. Returns
@@ -51423,7 +47659,7 @@ pub const LinuxServer = struct {
     /// Compute the aggregation prefix string for an IP: a.b.c.0/24 for IPv4,
     /// the first four hextets + ::/64 for IPv6. Non-IP hosts (e.g. "localhost")
     /// fall back to the host itself. Allocated from `a`.
-    fn netPrefixString(a: std.mem.Allocator, ip: []const u8) std.mem.Allocator.Error![]const u8 {
+    pub fn netPrefixString(a: std.mem.Allocator, ip: []const u8) std.mem.Allocator.Error![]const u8 {
         if (std.mem.indexOfScalar(u8, ip, ':') != null) {
             // IPv6: keep up to the first four groups, then ::/64.
             var groups: usize = 0;
@@ -51443,1257 +47679,94 @@ pub const LinuxServer = struct {
         return std.fmt.allocPrint(a, "{s}.0/24", .{ip[0..last_dot]});
     }
 
-    /// CLONES — oper report of connection clusters sharing an exact IP or a
-    /// /24/64 network prefix (>= 2 members). Read-only snapshot aggregation.
     pub fn handleClones(self: *LinuxServer, conn: *ConnState) !void {
-        // Operator gate is enforced declaratively by the registry (access=.oper).
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-
-        // Anti-clone policy summary: the global concurrent caps, the connection
-        // rate throttle, and a pointer to the per-class caps (STATS Y).
-        {
-            var sb: [320]u8 = undefined;
-            const clones_ip = if (self.config.max_clones_per_ip == 0) "off" else "on";
-            const clones_net = if (self.config.max_clones_per_net == 0) "off" else "on";
-            const hdr = std.fmt.bufPrint(&sb, "CLONES policy: max_per_ip={d} ({s}) max_per_net={d} ({s}); per-class clone caps via STATS Y", .{
-                self.config.max_clones_per_ip, clones_ip, self.config.max_clones_per_net, clones_net,
-            }) catch "CLONES policy";
-            try self.noticeTo(conn, hdr);
-            if (self.config.max_clones_per_ip_net != 0) {
-                var nb: [200]u8 = undefined;
-                const nl = std.fmt.bufPrint(&nb, "CLONES network-wide: max_per_ip_net={d} (mesh-aggregated, salted IP hash; accounts +2, limit_exempt opers bypass); {d} hash(es) tracked", .{
-                    self.config.max_clones_per_ip_net, self.mesh_clones.local.count() + self.mesh_clones.remote_total.count(),
-                }) catch "CLONES network-wide";
-                try self.noticeTo(conn, nl);
-            }
-            if (self.conn_throttle) |*t| {
-                var tb: [200]u8 = undefined;
-                const tl = std.fmt.bufPrint(&tb, "CLONES throttle: {d} connect(s)/{d}ms per IP (loopback + trusted-proxy exempt); {d} IP(s) tracked", .{
-                    self.config.throttle_connects, self.config.throttle_window_ms, t.trackedIps(),
-                }) catch "CLONES throttle";
-                try self.noticeTo(conn, tl);
-            } else {
-                try self.noticeTo(conn, "CLONES throttle: disabled (set [limits] throttle_connects)");
-            }
-        }
-
-        var conns: std.ArrayListUnmanaged(svc_clonescan.Connection) = .empty;
-        var it = self.rx().clients.iterator();
-        while (it.next()) |entry| {
-            const c = entry.value;
-            if (!c.session.registered()) continue;
-            if (c.s2s != null or c.s2s_secured != null) continue;
-            const ip = c.session.realHost();
-            if (ip.len == 0) continue;
-            const prefix = netPrefixString(a, ip) catch continue;
-            conns.append(a, .{
-                .account = c.session.account(),
-                .ip = ip,
-                .prefix = prefix,
-                .nick = c.session.displayName(),
-            }) catch break;
-        }
-
-        var report = svc_clonescan.scan(self.allocator, conns.items, .{}) catch {
-            try self.noticeTo(conn, "CLONES: scan failed");
-            return;
-        };
-        defer report.deinit();
-
-        if (report.clusterCount() == 0) {
-            try self.noticeTo(conn, "CLONES: no clone clusters found");
-            return;
-        }
-        for (report.clusters) |cluster| {
-            const kind_str = switch (cluster.kind) {
-                .exact_ip => "ip",
-                .net_prefix => "net",
-            };
-            var hb: [256]u8 = undefined;
-            const header = std.fmt.bufPrint(&hb, "CLONES {s} {s} ({d} clients)", .{ kind_str, cluster.key, cluster.members.len }) catch continue;
-            try self.noticeTo(conn, header);
-            for (cluster.members) |member| {
-                var gb: [96]u8 = undefined;
-                const geo = self.geoTag(member.ip, &gb);
-                var mb: [416]u8 = undefined;
-                const line = std.fmt.bufPrint(&mb, "  {s} {s} {s}{s}", .{ member.nick, member.ip, member.account orelse "*", geo }) catch continue;
-                try self.noticeTo(conn, line);
-            }
-        }
-        try self.noticeTo(conn, "CLONES: end of report");
+        return oper_control_cmd.handleClones(self, conn);
     }
 
     /// Whether `conn` may moderate `channel`: server opers or channel operators.
-    fn canModerateChannel(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8) bool {
+    pub fn canModerateChannel(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8) bool {
         if (conn.session.isOper()) return true;
         const mm = self.world.memberModes(channel, worldIdFromClient(id)) orelse return false;
         return mm.isOperator();
     }
 
-    fn handleServerAccessRequest(self: *LinuxServer, conn: *ConnState, req: ircx_saccess.Request) !void {
-        if (!self.requirePriv(conn, .service_admin)) return;
-        const ctx = ircx_saccess.ReplyContext{ .server_name = self.serverName(), .requester = conn.session.displayName() };
-        var buf: [default_reply_bytes]u8 = undefined;
-        switch (req) {
-            .list => |entry_type| {
-                if (ircx_saccess.buildAccessStart(&buf, ctx)) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-                var entries: [256]ircx_saccess.Entry = undefined;
-                const rows = self.saccess.list(entry_type, &entries) catch entries[0..0];
-                for (rows) |entry| {
-                    var ebuf: [default_reply_bytes]u8 = undefined;
-                    const line = ircx_saccess.buildAccessEntry(&ebuf, ctx, entry) catch continue;
-                    try appendToConn(conn, line);
-                }
-                var end_buf: [default_reply_bytes]u8 = undefined;
-                if (ircx_saccess.buildAccessEnd(&end_buf, ctx)) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-            },
-            .add => |entry| {
-                self.saccess.add(entry) catch {
-                    try queueNumeric(conn, .ERR_TOOMANYACCESSES, &.{"*"}, "Cannot add SACCESS entry");
-                    return;
-                };
-                // Durable mirror: persist AFTER the live add succeeds so the
-                // entry replays on the next boot.
-                self.persistSaccessMirror(entry);
-                if (ircx_saccess.buildAccessAdd(&buf, ctx, entry)) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-            },
-            .delete => |entry| {
-                const removed = self.saccess.remove(entry.entry_type, entry.mask) catch false;
-                // Persist the delete unconditionally so a stale persisted entry
-                // (e.g. one that pre-dated this process) is also reaped.
-                self.deleteSaccessMirror(entry.entry_type, entry.mask);
-                _ = removed;
-                if (ircx_saccess.buildAccessDelete(&buf, ctx, entry)) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-            },
-            .clear => |entry_type| {
-                _ = self.saccess.clear(entry_type);
-                self.clearSaccessMirror(entry_type);
-                if (ircx_saccess.buildAccessEnd(&buf, ctx)) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-            },
-        }
-    }
-
     pub fn handleSaccess(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const req = ircx_saccess.parseSaccess(parsed.paramSlice()) catch {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"SACCESS"}, "Invalid SACCESS");
-            return;
-        };
-        try self.handleServerAccessRequest(conn, req);
+        return ircx_cmd.handleSaccess(self, conn, parsed);
     }
 
-    fn auditAccessChange(self: *LinuxServer, conn: *ConnState, action: svc_operaudit.Action, channel: []const u8, detail: []const u8) void {
-        const proof_id = self.recordOperAudit(conn.session.displayName(), action, channel, detail);
-        var event_buf: [default_reply_bytes]u8 = undefined;
-        const event_note = if (proof_id) |pid|
-            std.fmt.bufPrint(&event_buf, "ACCESS {s} {s} proof={s}", .{ channel, detail, pid[0..] }) catch return
-        else
-            std.fmt.bufPrint(&event_buf, "ACCESS {s} {s}", .{ channel, detail }) catch return;
-        self.publishOperEvent(.oper_action, .notice, event_note) catch {};
-    }
-
-    const JoinExplanation = struct {
-        rule: []const u8 = "allow",
-        result: []const u8 = "policy_allow",
-        expiry: enum { none_recorded, permanent, absolute_seconds, absolute_millis, unknown } = .none_recorded,
-        seconds: u64 = 0,
-        millis: i64 = 0,
-        mask: ?[]const u8 = null,
-        reason: ?[]const u8 = null,
-        issuer: ?[]const u8 = null,
-    };
+    const JoinExplanation = ircx_cmd.JoinExplanation;
     fn redactOtherSubjectExpiry(explanation: *JoinExplanation, named_other: bool, source_read: bool) void {
-        if (named_other and !source_read) {
-            explanation.expiry = .unknown;
-            explanation.seconds = 0;
-            explanation.millis = 0;
-        }
-    }
-    fn explanationForSaccess(entry: ircx_saccess.Entry, rule: []const u8, expose_expiry: bool) JoinExplanation {
-        return .{ .rule = rule, .result = "connection_context", .expiry = if (expose_expiry and (entry.duration == null or entry.duration.? == 0)) .permanent else .unknown, .mask = entry.mask, .reason = entry.reason };
-    }
-    fn explanationFieldSafe(value: []const u8) bool {
-        for (value) |byte| if (byte < 0x20 or byte == 0x7f) return false;
-        return true;
-    }
-    fn emitJoinExplanation(self: *LinuxServer, requester: *ConnState, explanation: JoinExplanation, private_details: bool) !void {
-        var expiry_buf: [64]u8 = undefined;
-        const expiry = switch (explanation.expiry) {
-            .absolute_seconds => try std.fmt.bufPrint(&expiry_buf, "absolute_unix_seconds:{d}", .{explanation.seconds}),
-            .absolute_millis => try std.fmt.bufPrint(&expiry_buf, "absolute_store_millis:{d}", .{explanation.millis}),
-            else => @tagName(explanation.expiry),
-        };
-        var line: [default_reply_bytes]u8 = undefined;
-        try self.noticeTo(requester, try std.fmt.bufPrint(&line, "ACCESS EXPLAIN result={s} rule={s} expiry={s} details={s}", .{ explanation.result, explanation.rule, expiry, if (private_details) "authorized" else "redacted" }));
-        if (private_details) {
-            if (explanation.mask) |mask| {
-                if (explanationFieldSafe(mask)) try self.noticeTo(requester, try std.fmt.bufPrint(&line, "ACCESS EXPLAIN mask={s}", .{mask}));
-            }
-            if (explanation.issuer) |issuer| {
-                if (explanationFieldSafe(issuer)) try self.noticeTo(requester, try std.fmt.bufPrint(&line, "ACCESS EXPLAIN issuer={s}", .{issuer}));
-            }
-            if (explanation.reason) |reason| {
-                if (explanationFieldSafe(reason)) try self.noticeTo(requester, try std.fmt.bufPrint(&line, "ACCESS EXPLAIN reason={s}", .{reason}));
-            }
-        }
+        ircx_cmd.redactOtherSubjectExpiry(explanation, named_other, source_read);
     }
 
-    fn canReadAkickExplanation(self: *LinuxServer, requester: *const ConnState, channel: []const u8) bool {
-        const services = self.account_services orelse return false;
-        const account = requester.session.account() orelse return false;
-        const level = (services.channelAccessLevelFor(channel, account) catch return false) orelse return false;
-        return level.allows(.admin);
+    pub fn emitJoinExplanation(self: *LinuxServer, requester: *ConnState, explanation: JoinExplanation, private_details: bool) !void {
+        return ircx_cmd.emitJoinExplanation(self, requester, explanation, private_details);
     }
 
-    /// Read-only current direct JOIN policy snapshot, with no key supplied.
-    /// Connection admission context is distinct from the direct JOIN decision;
-    /// SACCESS GAG affects speech, and host GRANT does not override NOCHANNEL.
-    fn handleAccessExplain(self: *LinuxServer, requester_id: client_model.ClientId, requester: *ConnState, params: []const []const u8) !void {
-        const req = permission_explain.parseExplainRequest(params) orelse {
-            try self.noticeTo(requester, "ACCESS EXPLAIN unavailable");
-            return;
-        };
-        const authorized = requester.session.hasPriv(.audit_read);
-        const named_other = req.namedOther(requester.session.displayName());
-        // No World/nick/channel lookup can occur before this capability gate.
-        if (named_other and !authorized) {
-            try self.noticeTo(requester, "ACCESS EXPLAIN unavailable");
-            return;
-        }
-        const acquired = self.lockModulePolicy();
-        defer self.unlockModulePolicy(acquired);
-        const channel = req.channel;
-        if (!world_model.isChannelName(channel) or channel.len > self.config.channellen or
-            !self.world.channelExists(channel) or (self.channelHiddenFromWhois(channel, worldIdFromClient(requester_id)) and !(named_other and requester.session.hasPriv(.oper_spy))))
-        {
-            try self.noticeTo(requester, "ACCESS EXPLAIN unavailable");
-            return;
-        }
-        const subject_id = if (named_other) blk: {
-            const wid = self.world.findNick(req.subject.named) orelse {
-                try self.noticeTo(requester, "ACCESS EXPLAIN unavailable");
-                return;
-            };
-            break :blk clientIdFromWorld(wid);
-        } else requester_id;
-        const subject = self.connFor(subject_id) orelse {
-            try self.noticeTo(requester, "ACCESS EXPLAIN unavailable");
-            return;
-        };
-        if (subject.closing or subject.s2s != null or subject.s2s_secured != null) {
-            try self.noticeTo(requester, "ACCESS EXPLAIN unavailable");
-            return;
-        }
-        if (req.action == .speak) return self.explainSpeak(requester_id, requester, subject_id, subject, channel, named_other);
-        const saccess_details = named_other and requester.session.hasPriv(.service_admin);
-        const access_details = named_other and self.accessCanManage(requester_id, requester, channel, null);
-        // Same single matcher as connection enforcement: GRANT, DENY, GAG.
-        switch (self.serverAccessRule(subject)) {
-            .grant => |entry| try self.emitJoinExplanation(requester, explanationForSaccess(entry, "connection_saccess_grant", !named_other or saccess_details), saccess_details),
-            .deny => |entry| try self.emitJoinExplanation(requester, explanationForSaccess(entry, "connection_saccess_deny", !named_other or saccess_details), saccess_details),
-            .gag => |entry| try self.emitJoinExplanation(requester, explanationForSaccess(entry, "connection_saccess_gag", !named_other or saccess_details), saccess_details),
-            .allow => {},
-        }
-        if (self.saccess.matchChannel(channel)) |entry| {
-            var explanation = explanationForSaccess(entry, "saccess_nochannel", !named_other or saccess_details);
-            explanation.result = "policy_deny";
-            try self.emitJoinExplanation(requester, explanation, saccess_details);
-            return;
-        }
-        const wid = worldIdFromClient(subject_id);
-        const member = self.world.isMember(channel, wid);
-        if (!member) {
-            if (self.chan_resv.match(channel, self.nowMs())) |resv| if (!subject.session.isOper()) {
-                try self.emitJoinExplanation(requester, .{ .rule = "channel_reservation", .result = "policy_deny", .expiry = if (resv.expires_ms == 0) .permanent else .absolute_millis, .millis = resv.expires_ms, .mask = resv.pattern, .reason = resv.reason, .issuer = resv.set_by }, named_other and requester.session.isOper());
-                return;
-            };
-            const cap = if (subject.class_policy.max_channels != 0) subject.class_policy.max_channels else self.config.chanlimit;
-            if (!subject.session.isOper() and self.world.channelCountOf(wid) >= cap) {
-                try self.emitJoinExplanation(requester, .{ .rule = "channel_limit", .result = "policy_deny" }, false);
-                return;
-            }
-        } else {
-            try self.emitJoinExplanation(requester, .{ .rule = "already_member" }, false);
-            return;
-        }
-        const gate = self.joinPolicyGate(subject, subject_id, channel, null, false);
-        var explanation: JoinExplanation = .{ .rule = @tagName(gate.rule), .result = if (gate.numeric == null) "policy_allow" else "policy_deny" };
-        var private_details = false;
-        if (gate.rule == .restricted or gate.rule == .access_unavailable) explanation.expiry = .unknown;
-        if (gate.override_used and gate.numeric == null) explanation.rule = "oper_override";
-        if (gate.akick) |ak| {
-            private_details = named_other and self.canReadAkickExplanation(requester, channel);
-            explanation.mask = ak.mask;
-            explanation.reason = ak.reason;
-            explanation.issuer = ak.setter;
-            explanation.expiry = if (ak.expires_at_ms == null) .permanent else .absolute_millis;
-            explanation.millis = ak.expires_at_ms orelse 0;
-            redactOtherSubjectExpiry(&explanation, named_other, private_details);
-        } else if (gate.access_entry) |entry| {
-            private_details = access_details;
-            explanation.mask = entry.mask;
-            explanation.issuer = entry.set_by;
-            explanation.expiry = if (entry.expires_at == null) .permanent else .absolute_seconds;
-            explanation.seconds = entry.expires_at orelse 0;
-            redactOtherSubjectExpiry(&explanation, named_other, access_details);
-            if (gate.numeric == null and accessEntryAllowsJoin(entry)) explanation.rule = "access_allow";
-        }
-        if (gate.numeric != null) {
-            if (self.world.forwardOf(channel) != null) explanation.result = "conditional_forward_not_evaluated";
-            try self.emitJoinExplanation(requester, explanation, private_details);
-            return;
-        }
-        const invited = self.world.hasInvite(channel, wid);
-        if (!subject.session.isOper() and !invited and self.world.throttleWouldDeny(channel, self.nowMs(), self.config.raid_joins, self.config.raid_secs)) {
-            try self.emitJoinExplanation(requester, .{ .rule = "join_throttle", .result = "policy_deny" }, false);
-            return;
-        }
-        const access_override = if (gate.access_entry) |entry| accessEntryAllowsJoin(entry) else false;
-        if (!access_override and !invited and self.isChannelFull(channel)) {
-            if (!overrideActive(subject)) {
-                explanation = .{ .rule = "channel_full", .result = if (self.world.channelHasExtFlag(channel, .cloneable) or self.world.forwardOf(channel) != null) "conditional_redirect_not_evaluated" else "policy_deny" };
-            }
-        }
-        try self.emitJoinExplanation(requester, explanation, private_details);
-    }
-
-    /// Q04: explain whether `subject` may PRIVMSG `channel` now. Samples the
-    /// same facts `senderSilenced` and `channelSpeechGate` read; never records
-    /// a slowmode send, audits an override, or touches delivery state.
-    fn explainSpeak(
-        self: *LinuxServer,
-        requester_id: client_model.ClientId,
-        requester: *ConnState,
-        subject_id: client_model.ClientId,
-        subject: *ConnState,
-        channel: []const u8,
-        named_other: bool,
-    ) !void {
-        const wid = worldIdFromClient(subject_id);
-        const member_modes = self.world.memberModes(channel, wid) orelse world_model.MemberModes.empty();
-        var mask_buf: ClientPrefixBuffer = undefined;
-        const mask = clientPrefix(subject, &mask_buf);
-        var banned = false;
-        var muted = false;
-        if (mask.len != 0) {
-            var chan_buf: [64][]const u8 = undefined;
-            const ban_ctx = banContextFor(self, subject, wid, mask, &chan_buf);
-            banned = self.world.isBannedCtx(channel, ban_ctx);
-            muted = self.world.isMutedCtx(channel, ban_ctx);
-        }
-        // World matchers report only a bool, so matched entries carry no
-        // mask/issuer/reason and expiry stays `none_recorded`.
-        const facts: permission_explain.SpeakFacts = .{
-            .override_active = overrideActive(subject),
-            .silence = self.senderSilenceKind(subject),
-            .member = self.world.isMember(channel, wid),
-            .can_speak_moderated = member_modes.canSpeakModerated(),
-            .channel_operator = member_modes.isOperator(),
-            .network_oper = subject.session.isOper(),
-            .has_account = subject.session.account() != null,
-            .has_prefix = mask.len != 0,
-            .no_external = self.world.channelHasFlag(channel, .no_external),
-            .moderated = self.world.channelHasFlag(channel, .moderated),
-            .mod_reg = self.world.channelHasFlag(channel, .mod_reg),
-            .opmoderate = self.world.channelHasExtFlag(channel, .opmoderate),
-            .ban = if (banned) .{} else null,
-            .quiet = if (muted) .{} else null,
-            .nocolor = self.world.channelHasExtFlag(channel, .nocolor),
-            .no_ctcp = self.world.channelHasFlag(channel, .no_ctcp),
-            .no_notice = self.world.channelHasFlag(channel, .no_notice),
-            .e2ee_required = self.channelEncryptionPolicy(channel) == .required,
-            .pacing = .{
-                .slowmode_gap_ms = self.channelSlowmodeGapMs(channel),
-                .lag_gap_ms = self.channelLagGapMs(channel),
-                .slowvoice_exempt = self.channelSlowmodeVoiceExempt(channel),
-                .last_send = self.slowmodeLastSend(channel, subject.session.displayName()),
-            },
-        };
-        const view = permission_explain.explainSpeak(facts, .{
-            .named_other = named_other,
-            .source_read = named_other and self.accessCanManage(requester_id, requester, channel, null),
-            .audit_read = requester.session.hasPriv(.audit_read),
-        });
-        const wire: permission_explain.Wire = .{ .server_name = self.serverName(), .nick = requester.session.displayName() };
-        var line_buf: [permission_explain.max_line_bytes]u8 = undefined;
-        const summary = permission_explain.formatSpeakLine(&line_buf, wire, view, .summary) orelse {
-            try self.noticeTo(requester, "ACCESS EXPLAIN unavailable");
-            return;
-        };
-        try emitReplyLine(requester, summary);
-        inline for (.{ .context, .mask, .issuer, .reason }) |kind| {
-            if (permission_explain.formatSpeakLine(&line_buf, wire, view, kind)) |line| try emitReplyLine(requester, line);
-        }
-    }
-
-    /// Q04: read-only view of the slowmode/LAG limiter, with the same verdicts
-    /// as `slowmodeTooSoon`: an unusable key or clock regression denies.
-    fn slowmodeLastSend(self: *LinuxServer, channel: []const u8, nick: []const u8) permission_explain.LastSend {
-        var buf: [slowmode_key_max]u8 = undefined;
-        const key = slowmodeKey(channel, nick, &buf) orelse return .unknown;
-        const last = self.slowmode_last.get(key) orelse return .none;
-        const now = self.nowU64();
-        if (now < last) return .unknown;
-        return .{ .elapsed_ms = now - last };
-    }
-
-    /// P08: read-only moderation-impact preview. Evaluates a candidate
-    /// ACCESS rule against caller-supplied representative subjects using
-    /// the store's production matcher; never stores the rule. Cloak
-    /// derivation is per-subject address state and is not evaluated here,
-    /// which the reply states explicitly.
-    fn handleAccessPreview(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, params: []const []const u8) !void {
-        // ACCESS <channel> PREVIEW <level> <mask> [timeout_seconds] <subject>...
-        if (params.len < 5) {
-            try self.noticeTo(conn, "ACCESS PREVIEW unavailable");
-            return;
-        }
-        const channel = params[0];
-        const level = ircx_access_store.Level.parse(params[2]) orelse {
-            try self.noticeTo(conn, "ACCESS PREVIEW unavailable");
-            return;
-        };
-        if (!self.accessCanManage(id, conn, channel, level)) {
-            try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{channel}, "You're not channel operator");
-            return;
-        }
-        var timeout: ?u64 = null;
-        var subject_start: usize = 4;
-        if (params.len >= 6) {
-            const maybe_timeout = params[4];
-            const all_digits = maybe_timeout.len > 0 and for (maybe_timeout) |c| {
-                if (!std.ascii.isDigit(c)) break false;
-            } else true;
-            if (all_digits) {
-                timeout = std.fmt.parseUnsigned(u64, maybe_timeout, 10) catch null;
-                if (timeout != null) subject_start = 5;
-            }
-        }
-        const subjects = params[subject_start..];
-        if (subjects.len == 0) {
-            try self.noticeTo(conn, "ACCESS PREVIEW unavailable");
-            return;
-        }
-        self.access.now_seconds = self.accessNowSeconds();
-        var rows: [16]ircx_access_store.AccessStore.PreviewRow = undefined;
-        const preview = self.access.previewMatch(.{
-            .channel = channel,
-            .level = level,
-            .mask = params[3],
-            .timeout = timeout,
-        }, subjects, self.access.now_seconds, &rows) catch {
-            try self.noticeTo(conn, "ACCESS PREVIEW unavailable");
-            return;
-        };
-        var line: [default_reply_bytes]u8 = undefined;
-        const expiry: u64 = preview.expires_at orelse 0;
-        try self.noticeTo(conn, try std.fmt.bufPrint(&line, "ACCESS PREVIEW channel={s} level={s} matched={d}/{d} shown={d} expires_at={d} expired={} cloak=not_evaluated precedence=not_evaluated", .{ channel, @tagName(level), preview.matched_total, preview.subjects_total, preview.rows.len, expiry, preview.expired }));
-        for (preview.rows) |row| {
-            if (!explanationFieldSafe(row.subject)) continue;
-            try self.noticeTo(conn, try std.fmt.bufPrint(&line, "ACCESS PREVIEW subject={s} matches={}", .{ row.subject, row.matches }));
-        }
-    }
-
-    /// Q06: hourly reminder to the issuer of each ACCESS rule expiring
-    /// within the next hour. Only the issuer is notified (they authored
-    /// the rule, so its channel/level/mask are their own details); nobody
-    /// else learns anything. Offline issuers are skipped silently.
     fn remindAccessExpiringIssuers(self: *LinuxServer) void {
-        self.access.now_seconds = self.accessNowSeconds();
-        var expiring: [32]ircx_access_store.EntryView = undefined;
-        var expired: [0]ircx_access_store.EntryView = undefined;
-        const sweep = self.access.expirySweep(self.access.now_seconds, 3600, &expiring, &expired);
-        var line: [default_reply_bytes]u8 = undefined;
-        for (sweep.expiring) |entry| {
-            if (!explanationFieldSafe(entry.set_by) or !explanationFieldSafe(entry.channel) or !explanationFieldSafe(entry.mask)) continue;
-            const wid = self.world.findNick(entry.set_by) orelse continue;
-            const issuer = self.connFor(clientIdFromWorld(wid)) orelse continue;
-            if (issuer.closing) continue;
-            const text = std.fmt.bufPrint(&line, "ACCESS EXPIRY channel={s} level={s} mask={s} expires_at={d}", .{ entry.channel, @tagName(entry.level), entry.mask, entry.expires_at orelse 0 }) catch continue;
-            self.noticeTo(issuer, text) catch continue;
-        }
+        ircx_cmd.remindAccessExpiringIssuers(self);
     }
 
     pub fn handleAccess(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (parsed.param_count >= 2 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[1], "EXPLAIN"))
-            return self.handleAccessExplain(id, conn, parsed.paramSlice());
-        if (parsed.param_count >= 2 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[1], "PREVIEW"))
-            return self.handleAccessPreview(id, conn, parsed.paramSlice());
-        if (parsed.param_count >= 1 and std.mem.eql(u8, parsed.paramSlice()[0], "*")) {
-            const req = ircx_saccess.parseAccess(parsed.paramSlice()) catch {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"ACCESS"}, "Invalid ACCESS");
-                return;
-            };
-            try self.handleServerAccessRequest(conn, req);
-            return;
-        }
-        const req = ircx_access_store.parse(parsed.paramSlice()) catch {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"ACCESS"}, "Invalid ACCESS");
-            return;
-        };
-        // Refresh the store clock so ADD stamps a correct absolute expiry and
-        // LIST/CLEAR see currently-lapsed timed entries as gone.
-        self.access.now_seconds = self.accessNowSeconds();
-        self.syncAccessLocalNode();
-        const ctx = ircx_access_store.ReplyContext{ .server_name = self.serverName(), .requester = conn.session.displayName() };
-        var buf: [default_reply_bytes]u8 = undefined;
-        switch (req) {
-            .list => |sel| {
-                if (!self.accessCanManage(id, conn, sel.channel, sel.level)) {
-                    try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{sel.channel}, "You're not channel operator");
-                    return;
-                }
-                if (ircx_access_store.buildAccessStart(&buf, ctx, sel.channel)) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-                var views: [ircx_access_store.DEFAULT_MAX_ENTRIES]ircx_access_store.EntryView = undefined;
-                const rows = self.access.listMatching(sel, &views) catch views[0..0];
-                for (rows) |ev| {
-                    var ebuf: [default_reply_bytes]u8 = undefined;
-                    const eln = ircx_access_store.buildAccessEntry(&ebuf, ctx, ev) catch continue;
-                    try appendToConn(conn, eln);
-                }
-                var endbuf: [default_reply_bytes]u8 = undefined;
-                if (ircx_access_store.buildAccessEnd(&endbuf, ctx, sel.channel)) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-            },
-            .add => |a| {
-                if (!self.accessCanManage(id, conn, a.channel, a.level)) {
-                    try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{a.channel}, "You're not channel operator");
-                    return;
-                }
-                if (overrideActive(conn) and self.accessOverrideWouldBypass(id, a.channel, a.level)) {
-                    var detail_buf: [192]u8 = undefined;
-                    const detail = std.fmt.bufPrint(&detail_buf, "ADD {s} {s}", .{ a.level.token(), a.mask }) catch "ADD";
-                    self.auditOverrideUse(conn, "ACCESS", a.channel, detail);
-                }
-                const access_hlc_before = self.access.hlc;
-                self.access.add(a.channel, a.level, a.mask, conn.session.displayName(), a.timeout) catch {
-                    try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{a.channel}, "Cannot add ACCESS entry");
-                    return;
-                };
-                self.broadcastAccessChangesSince(access_hlc_before, a.channel);
-                const ev = ircx_access_store.EntryView{
-                    .channel = a.channel,
-                    .level = a.level,
-                    .mask = a.mask,
-                    .set_by = conn.session.displayName(),
-                    .duration = a.timeout,
-                };
-                if (ircx_access_store.buildAccessAdd(&buf, ctx, ev)) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-                var detail_buf: [256]u8 = undefined;
-                const detail = std.fmt.bufPrint(&detail_buf, "ADD {s} {s}", .{ a.level.token(), a.mask }) catch "ADD";
-                self.auditAccessChange(conn, .access_add, a.channel, detail);
-            },
-            .delete => |d| {
-                if (!self.accessCanManage(id, conn, d.channel, d.level)) {
-                    try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{d.channel}, "You're not channel operator");
-                    return;
-                }
-                if (overrideActive(conn) and self.accessOverrideWouldBypass(id, d.channel, d.level)) {
-                    var detail_buf: [192]u8 = undefined;
-                    const detail = std.fmt.bufPrint(&detail_buf, "DELETE {s} {s}", .{ d.level.token(), d.mask }) catch "DELETE";
-                    self.auditOverrideUse(conn, "ACCESS", d.channel, detail);
-                }
-                const access_hlc_before = self.access.hlc;
-                // A missed DELETE still stamps a tombstone (it may retract an
-                // in-flight ADD), so originate whenever the store accepted
-                // the write, not only when a local row existed.
-                if ((self.access.remove(d.channel, d.level, d.mask) catch null) != null)
-                    self.broadcastAccessChangesSince(access_hlc_before, d.channel);
-                if (ircx_access_store.buildAccessDelete(&buf, ctx, d)) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-                var detail_buf: [256]u8 = undefined;
-                const detail = std.fmt.bufPrint(&detail_buf, "DELETE {s} {s}", .{ d.level.token(), d.mask }) catch "DELETE";
-                self.auditAccessChange(conn, .access_delete, d.channel, detail);
-            },
-            .clear => |sel| {
-                if (!self.accessCanManage(id, conn, sel.channel, sel.level)) {
-                    try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{sel.channel}, "You're not channel operator");
-                    return;
-                }
-                if (overrideActive(conn) and self.accessOverrideWouldBypass(id, sel.channel, sel.level)) {
-                    var detail_buf: [64]u8 = undefined;
-                    const detail = if (sel.level) |level|
-                        (std.fmt.bufPrint(&detail_buf, "CLEAR {s}", .{level.token()}) catch "CLEAR")
-                    else
-                        "CLEAR *";
-                    self.auditOverrideUse(conn, "ACCESS", sel.channel, detail);
-                }
-                const access_hlc_before = self.access.hlc;
-                if ((self.access.clear(sel) catch null) != null)
-                    self.broadcastAccessChangesSince(access_hlc_before, sel.channel);
-                if (ircx_access_store.buildAccessEnd(&buf, ctx, sel.channel)) |line| {
-                    try appendToConn(conn, line);
-                } else |_| {}
-                var detail_buf: [64]u8 = undefined;
-                const detail = if (sel.level) |level|
-                    (std.fmt.bufPrint(&detail_buf, "CLEAR {s}", .{level.token()}) catch "CLEAR")
-                else
-                    "CLEAR *";
-                self.auditAccessChange(conn, .access_clear, sel.channel, detail);
-            },
-            .copy => |c| {
-                // A template copy writes every level including FOUNDER, so gate it
-                // on the FOUNDER tier of the DESTINATION rather than the per-level
-                // rank a single ADD needs — otherwise an op could seed itself a
-                // FOUNDER entry by copying a channel it controls. The source is
-                // gated as a read (LIST rank) for the same reason ACCESS LIST is:
-                // an ACL is not public.
-                if (!self.accessCanManage(id, conn, c.destination, .founder)) {
-                    try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{c.destination}, "You're not channel operator");
-                    return;
-                }
-                if (!self.accessCanManage(id, conn, c.source, null)) {
-                    try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{c.source}, "You're not channel operator");
-                    return;
-                }
-                if (overrideActive(conn) and
-                    (self.accessOverrideWouldBypass(id, c.destination, .founder) or
-                        self.accessOverrideWouldBypass(id, c.source, null)))
-                {
-                    var od_buf: [192]u8 = undefined;
-                    const od = std.fmt.bufPrint(&od_buf, "COPY {s}", .{c.source}) catch "COPY";
-                    self.auditOverrideUse(conn, "ACCESS", c.destination, od);
-                }
-                const access_hlc_before = self.access.hlc;
-                const result = self.access.copyFrom(c.destination, c.source, c.mode) catch {
-                    // A REPLACE copy clears the destination before its sizing
-                    // check can refuse, so this failure may already have
-                    // stamped local tombstones. Originate whatever actually
-                    // changed or the mesh would diverge permanently.
-                    self.broadcastAccessChangesSince(access_hlc_before, c.destination);
-                    try self.failReply(conn, "ACCESS", "ACCESS_COPY_FAILED", "Cannot copy ACCESS template");
-                    return;
-                };
-                self.broadcastAccessChangesSince(access_hlc_before, c.destination);
-                // Deliberately NO bare 805 here. A client folds 803 -> 804* -> 805
-                // and commits whatever it buffered, so an 805 with no preceding
-                // burst commits an EMPTY list — which is correct after CLEAR but
-                // would wipe the client's view of an ACL that COPY just populated.
-                // The NOTE reports the outcome; the client re-LISTs to see it.
-                var note_buf: [192]u8 = undefined;
-                const note = std.fmt.bufPrint(
-                    &note_buf,
-                    "copied {d} entries from {s}, removed {d}; re-run ACCESS {s} LIST",
-                    .{ result.copied, c.source, result.removed, c.destination },
-                ) catch "ACCESS template copied";
-                try self.noteReply(conn, "ACCESS", "ACCESS_COPIED", note);
-                var detail_buf: [256]u8 = undefined;
-                const detail = std.fmt.bufPrint(&detail_buf, "COPY {s} {s} copied={d} removed={d}", .{
-                    c.source,
-                    if (c.mode == .replace) "REPLACE" else "MERGE",
-                    result.copied,
-                    result.removed,
-                }) catch "COPY";
-                self.auditAccessChange(conn, .access_copy, c.destination, detail);
-            },
-        }
+        return ircx_cmd.handleAccess(self, id, conn, parsed);
     }
 
-    /// Effective IRCX PROP access level for `conn` mutating `entity`, or null when
-    /// the client may not write it. Opers act as sysop; channel/member props need
-    /// channel-operator; user props need self-ownership.
-    fn propAccess(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, entity: ircx_prop_store.Entity) ?ircx_prop_store.AccessLevel {
-        if (conn.session.isOper()) return .sysop;
-        switch (entity.kind) {
-            .channel => {
-                const mm = self.world.memberModes(entity.id, worldIdFromClient(id)) orelse return null;
-                return if (mm.isOperator()) .owner else null;
-            },
-            .member => {
-                const split = std.mem.indexOfScalar(u8, entity.id, ':') orelse return null;
-                const chan = entity.id[0..split];
-                const mm = self.world.memberModes(chan, worldIdFromClient(id)) orelse return null;
-                return if (mm.isOperator()) .owner else null;
-            },
-            .user => return if (std.ascii.eqlIgnoreCase(entity.id, conn.session.displayName())) .member else null,
-        }
+    pub fn propAccess(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, entity: ircx_prop_store.Entity) ?ircx_prop_store.AccessLevel {
+        return ircx_cmd.propAccess(self, id, conn, entity);
     }
 
-    fn propOverrideWouldBypass(self: *LinuxServer, id: client_model.ClientId, entity: ircx_prop_store.Entity) bool {
-        return switch (entity.kind) {
-            .channel => blk: {
-                const mm = self.world.memberModes(entity.id, worldIdFromClient(id)) orelse break :blk true;
-                break :blk !mm.isOperator();
-            },
-            .member => blk: {
-                const split = std.mem.indexOfScalar(u8, entity.id, ':') orelse break :blk true;
-                const chan = entity.id[0..split];
-                const mm = self.world.memberModes(chan, worldIdFromClient(id)) orelse break :blk true;
-                break :blk !mm.isOperator();
-            },
-            .user => false,
-        };
+    pub fn propOverrideWouldBypass(self: *LinuxServer, id: client_model.ClientId, entity: ircx_prop_store.Entity) bool {
+        return ircx_cmd.propOverrideWouldBypass(self, id, entity);
     }
 
-    /// Whether `key` on `entity` is an IRCX secret channel property (the *KEY
-    /// family), which must not be disclosed to clients lacking the read tier.
-    fn propIsSecret(entity: ircx_prop_store.Entity, key: []const u8) bool {
-        if (entity.kind != .channel) return false;
-        const info = ircx_prop_store.channelPropInfo(key) orelse return false;
-        return info.secret;
-    }
-
-    /// Minimum channel member rank required to READ a secret channel key, in the
-    /// per-tier visibility model: OWNERKEY → owner, HOSTKEY → op, VOICEKEY →
-    /// voice, MEMBERKEY → any member. Ranks match `chanmode.MemberModes.rank()`
-    /// (founder 4 > owner 3 > op 2 > voice 1 > plain member 0).
-    fn secretKeyMinRank(key: []const u8) u8 {
-        const k = ircx_prop_store.channelPropKey(key) orelse return 0;
-        return switch (k) {
-            .founderkey => chanmode.rankOfMode(.founder),
-            .ownerkey => chanmode.rankOfMode(.owner),
-            .hostkey => chanmode.rankOfMode(.op),
-            .voicekey => chanmode.rankOfMode(.voice),
-            else => 0, // memberkey (any member) + any non-tier key
-        };
-    }
-
-    /// Whether member `id`/`conn` may READ the secret key `key` on `entity`.
-    /// Channel keys use the per-tier rank gate (`secretKeyMinRank`); opers always
-    /// may; non-channel entities fall back to the coarse `propAccess` gate. This
-    /// is the single source of truth for secret-key visibility — PROP GET/LIST
-    /// and the PROP-change notify fanout MUST both use it so a member is never
-    /// notified of a value they could not GET.
-    fn maySeeSecretKey(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, entity: ircx_prop_store.Entity, key: []const u8) bool {
-        if (conn.session.isOper()) return true;
-        if (entity.kind != .channel) return self.propAccess(id, conn, entity) != null;
-        const mm = self.world.memberModes(entity.id, worldIdFromClient(id)) orelse return false;
-        return mm.rank() >= secretKeyMinRank(key);
-    }
-
-    /// Fan a PROP set/delete out to LOCAL IRCX clients permitted to see it,
-    /// mirroring PROP GET visibility exactly (a client is never notified of a
-    /// value it could not GET). Wire form `:<setter-prefix> PROP <entity> <key>
-    /// :<value>` (empty value = delete). The IRCX gate (`conn.ircx`) is what makes
-    /// PROP-notify "just work"; there is no separate capability. Reactor-local:
-    /// peer links carry the signed mesh fact separately, so a target on another
-    /// shard converges via the S2S burst, not this fanout.
-    fn notifyLocalPropChange(
+    pub fn notifyLocalPropChange(
         self: *LinuxServer,
         setter_conn: *ConnState,
         entity: ircx_prop_store.Entity,
         key: []const u8,
         value: []const u8,
     ) void {
-        var prefix_buf: ClientPrefixBuffer = undefined;
-        const prefix = clientPrefix(setter_conn, &prefix_buf);
-        var line_buf: [default_reply_bytes]u8 = undefined;
-        const line = std.fmt.bufPrint(&line_buf, ":{s} PROP {s} {s} :{s}\r\n", .{ prefix, entity.id, key, value }) catch return;
-        switch (entity.kind) {
-            .channel => self.fanChannelPropNotify(entity.id, key, line, setter_conn),
-            .member => {
-                // member entity id is "<channel>:<nick>" — fan to the channel.
-                const split = std.mem.indexOfScalar(u8, entity.id, ':') orelse return;
-                self.fanChannelPropNotify(entity.id[0..split], key, line, setter_conn);
-            },
-            .user => self.fanUserPropNotify(entity.id, line, setter_conn),
-        }
+        ircx_cmd.notifyLocalPropChange(self, setter_conn, entity, key, value);
     }
 
-    /// Deliver `line` to every LOCAL IRCX member of `channel` allowed to see
-    /// `key` (per-tier rank gate for secret keys, all members otherwise), except
-    /// `except` if given (the local setter, who gets the direct echo). `except`
-    /// is null for mesh-originated changes (no local setter).
-    fn fanChannelPropNotify(self: *LinuxServer, channel: []const u8, key: []const u8, line: []const u8, except: ?*ConnState) void {
-        const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
-        const secret = propIsSecret(entity, key);
-        const min_rank: u8 = if (secret) secretKeyMinRank(key) else 0;
-        var members = self.world.memberIterator(channel) orelse return;
-        while (members.next()) |member| {
-            if (secret) {
-                const mm = self.world.memberModes(channel, member.*) orelse continue;
-                if (mm.rank() < min_rank) continue;
-            }
-            const mid = clientIdFromWorld(member.*);
-            const mconn = self.connFor(mid) orelse continue;
-            if (except) |e| if (mconn == e) continue;
-            if (!mconn.ircx) continue;
-            self.deliver(mid, line) catch continue;
-        }
+    pub fn fanChannelPropNotify(self: *LinuxServer, channel: []const u8, key: []const u8, line: []const u8, except: ?*ConnState) void {
+        ircx_cmd.fanChannelPropNotify(self, channel, key, line, except);
     }
 
-    /// Deliver `line` to the target user (if local + IRCX) and to every local
-    /// IRCX client sharing a channel with the target (deduped), except `except`
-    /// if given (null for mesh-originated changes — no local setter).
-    fn fanUserPropNotify(self: *LinuxServer, target_nick: []const u8, line: []const u8, except: ?*ConnState) void {
-        const twid = self.world.findNick(target_nick) orelse return;
-        var seen = std.AutoHashMap(u64, void).init(self.allocator);
-        defer seen.deinit();
-        const tid = clientIdFromWorld(twid);
-        if (self.connFor(tid)) |tconn| {
-            const is_except = if (except) |e| tconn == e else false;
-            if (!is_except and tconn.ircx) {
-                seen.put(@as(u64, @bitCast(tid)), {}) catch {};
-                self.deliver(tid, line) catch {};
-            }
-        }
-        var it = self.world.channels.iterator();
-        while (it.next()) |entry| {
-            if (!entry.value_ptr.members.contains(twid)) continue;
-            var members = self.world.memberIterator(entry.key_ptr.*) orelse continue;
-            while (members.next()) |member| {
-                const mid = clientIdFromWorld(member.*);
-                const skey = @as(u64, @bitCast(mid));
-                if (seen.contains(skey)) continue;
-                seen.put(skey, {}) catch {};
-                const mconn = self.connFor(mid) orelse continue;
-                if (except) |e| if (mconn == e) continue;
-                if (!mconn.ircx) continue;
-                self.deliver(mid, line) catch continue;
-            }
-        }
+    pub fn fanUserPropNotify(self: *LinuxServer, target_nick: []const u8, line: []const u8, except: ?*ConnState) void {
+        ircx_cmd.fanUserPropNotify(self, target_nick, line, except);
     }
 
-    /// Computed/linked IRCX channel built-in property reads. These reflect live
-    /// channel state, not the generic PROP store: NAME (the channel), MEMBERCOUNT
-    /// (live count), MEMBERLIMIT (the +l limit), MEMBERKEY (the +k key). MEMBERKEY
-    /// is secret and reached only after the caller's per-tier read gate passes.
-    /// Returns a value rendered into `buf`, or null to fall through to the store.
-    fn channelBuiltinGet(self: *LinuxServer, entity: ircx_prop_store.Entity, key: []const u8, buf: []u8) ?[]const u8 {
-        if (entity.kind != .channel) return null;
-        if (std.ascii.eqlIgnoreCase(key, "NAME")) return entity.id;
-        if (std.ascii.eqlIgnoreCase(key, "OID")) {
-            const oid = self.world.channelOid(entity.id) orelse return null;
-            if (oid == 0) return null;
-            // IRCX object id: '0' type prefix + 8 hex digits.
-            return std.fmt.bufPrint(buf, "0{x:0>8}", .{oid}) catch null;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "CREATION")) {
-            const created = self.world.channelCreatedUnix(entity.id) orelse return null;
-            if (created == 0) return null;
-            return std.fmt.bufPrint(buf, "{d}", .{created}) catch null;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "MEMBERCOUNT")) {
-            return std.fmt.bufPrint(buf, "{d}", .{self.world.memberCount(entity.id)}) catch null;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "MEMBERLIMIT")) {
-            const limit = self.world.channelLimit(entity.id) orelse return null;
-            return std.fmt.bufPrint(buf, "{d}", .{limit}) catch null;
-        }
-        // MEMBERKEY is the live +k channel key (linked, not stored). It is secret,
-        // so this is only reached after the caller's maySeeSecretKey gate passes
-        // (the sole caller is the gated PROP GET path); a member-tier requester or
-        // oper may read it — matching `MODE #chan`, which shows +k to members.
-        if (std.ascii.eqlIgnoreCase(key, "MEMBERKEY")) {
-            const k = self.world.channelKey(entity.id) orelse return null;
-            if (k.len == 0) return null;
-            if (k.len > buf.len) return null;
-            @memcpy(buf[0..k.len], k);
-            return buf[0..k.len];
-        }
-        return null;
-    }
-
-    fn userBuiltinProviderForKey(key: []const u8) ?ircx_prop_providers.Provider {
-        const lookup_key: []const u8 = if (std.ascii.eqlIgnoreCase(key, "MEMBEROF")) "MEMBER_OF" else key;
-        var registry = ircx_prop_providers.ProviderRegistry.init();
-        defer registry.deinit();
-        const provider = registry.lookup(lookup_key) orelse return null;
-        if (provider.scope != .user) return null;
-        return provider;
-    }
-
-    fn isGeoUserProviderName(name: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(name, "country") or
-            std.ascii.eqlIgnoreCase(name, "region") or
-            std.ascii.eqlIgnoreCase(name, "city") or
-            std.ascii.eqlIgnoreCase(name, "asn") or
-            std.ascii.eqlIgnoreCase(name, "asorg");
-    }
-
-    fn isReadOnlyGeoUserBuiltinKey(key: []const u8) bool {
-        const provider = userBuiltinProviderForKey(key) orelse return false;
-        return isGeoUserProviderName(provider.name);
-    }
-
-    fn renderUserProviderValue(value: ircx_prop_providers.PropValue, buf: []u8) ?[]const u8 {
-        return switch (value) {
-            .text => |text| text,
-            .number => |n| std.fmt.bufPrint(buf, "{d}", .{n}) catch null,
-            .boolean => |flag| if (flag) "1" else "0",
-            .list => |items| blk: {
-                var w: usize = 0;
-                for (items) |item| {
-                    const need = item.len + @as(usize, if (w == 0) 0 else 1);
-                    if (w + need > buf.len) break;
-                    if (w != 0) {
-                        buf[w] = ' ';
-                        w += 1;
-                    }
-                    @memcpy(buf[w .. w + item.len], item);
-                    w += item.len;
-                }
-                break :blk buf[0..w];
-            },
-        };
-    }
-
-    fn fillUserGeoSnapshot(
-        self: *LinuxServer,
-        target_nick: []const u8,
-        tconn: *const ConnState,
-        snapshot: *ircx_prop_providers.Snapshot,
-        country_buf: *[4]u8,
-    ) void {
-        const stored_country = self.metaValue(target_nick, "country");
-        if (stored_country.len != 0) snapshot.geo_country = stored_country;
-
-        const ip = parseGeoIp(tconn.session.realHost()) orelse return;
-        if (self.ensureGeoip()) |db| {
-            if (snapshot.geo_country == null) {
-                snapshot.geo_country = db.lookupCountry(ip, country_buf) catch null;
-            }
-            snapshot.geo_city = db.lookupName(ip, "city", "en") catch null;
-            snapshot.geo_region = db.lookupString(ip, &.{ "subdivisions", "0", "names", "en" }) catch null;
-        }
-
-        const asn_info = self.lookupGeoAsn(ip);
-        snapshot.geo_asn = asn_info.asn;
-        snapshot.geo_asorg = asn_info.asorg;
-    }
-
-    /// Welcome-burst origin NOTICE: "connecting from <City>, <Region>, <Country> ·
-    /// AS<n> (<org>)" derived from the client's OWN real IP. Shown only to the
-    /// connecting user (privacy-safe; the GeoIP PROP keys gate cross-user reads).
-    /// Omitted entirely when GeoIP yields nothing.
     fn emitGeoOriginNotice(self: *LinuxServer, conn: *ConnState) void {
-        var snapshot = ircx_prop_providers.Snapshot{};
-        var country_buf: [4]u8 = undefined;
-        self.fillUserGeoSnapshot(conn.session.displayName(), conn, &snapshot, &country_buf);
-
-        // Location segment: "City, Region, Country" (skip empty parts).
-        var geo_buf: [256]u8 = undefined;
-        var geo_len: usize = 0;
-        for ([_][]const u8{ snapshot.geo_city orelse "", snapshot.geo_region orelse "", snapshot.geo_country orelse "" }) |p| {
-            if (p.len == 0) continue;
-            const seg = std.fmt.bufPrint(geo_buf[geo_len..], "{s}{s}", .{ if (geo_len == 0) "" else ", ", p }) catch break;
-            geo_len += seg.len;
-        }
-        const geo = geo_buf[0..geo_len];
-
-        // Network segment: "AS<n> (<org>)".
-        var asn_buf: [80]u8 = undefined;
-        const asorg = snapshot.geo_asorg orelse "";
-        const asn: []const u8 = if (snapshot.geo_asn) |n|
-            (if (asorg.len != 0)
-                std.fmt.bufPrint(&asn_buf, "AS{d} ({s})", .{ n, asorg }) catch ""
-            else
-                std.fmt.bufPrint(&asn_buf, "AS{d}", .{n}) catch "")
-        else
-            "";
-
-        if (geo.len == 0 and asn.len == 0) return;
-
-        var out: [default_reply_bytes]u8 = undefined;
-        const line = (if (geo.len != 0 and asn.len != 0)
-            std.fmt.bufPrint(&out, ":{s} NOTICE {s} :connecting from {s} | {s}\r\n", .{ self.serverName(), conn.session.displayName(), geo, asn })
-        else if (geo.len != 0)
-            std.fmt.bufPrint(&out, ":{s} NOTICE {s} :connecting from {s}\r\n", .{ self.serverName(), conn.session.displayName(), geo })
-        else
-            std.fmt.bufPrint(&out, ":{s} NOTICE {s} :connecting via {s}\r\n", .{ self.serverName(), conn.session.displayName(), asn })) catch return;
-        emitReplyLine(conn, line) catch {};
+        ircx_cmd.emitGeoOriginNotice(self, conn);
     }
 
-    fn userProfileValue(self: *LinuxServer, entity: ircx_prop_store.Entity, key: []const u8) ?[]const u8 {
-        const ev = self.props.getProp(entity, key) catch return null;
-        return if (ev.value.len == 0) null else ev.value;
+    pub const BuiltinSet = ircx_cmd.BuiltinSet;
+
+    pub fn channelBuiltinSet(self: *LinuxServer, entity: ircx_prop_store.Entity, key: []const u8, value: []const u8, deleting: bool) BuiltinSet {
+        return ircx_cmd.channelBuiltinSet(self, entity, key, value, deleting);
     }
 
-    fn fillUserProfileSnapshot(self: *LinuxServer, entity: ircx_prop_store.Entity, snapshot: *ircx_prop_providers.Snapshot) bool {
-        var filled = false;
-        if (self.userProfileValue(entity, "display")) |value| {
-            snapshot.profile_display_name = value;
-            filled = true;
-        }
-        if (self.userProfileValue(entity, "real")) |value| {
-            snapshot.profile_real_name = value;
-            filled = true;
-        }
-        if (self.userProfileValue(entity, "title")) |value| {
-            snapshot.profile_title = value;
-            filled = true;
-        }
-        if (self.userProfileValue(entity, "location")) |value| {
-            snapshot.profile_location = value;
-            filled = true;
-        }
-        if (self.userProfileValue(entity, "note")) |value| {
-            snapshot.profile_note = value;
-            filled = true;
-        }
-        if (self.userProfileValue(entity, "URL")) |value| {
-            snapshot.profile_url = value;
-            filled = true;
-        }
-        if (self.userProfileValue(entity, "GENDER")) |value| {
-            snapshot.profile_gender = value;
-            filled = true;
-        }
-        if (self.userProfileValue(entity, "PICTURE")) |value| {
-            snapshot.profile_picture = value;
-            filled = true;
-        }
-        if (self.userProfileValue(entity, "BIO")) |value| {
-            snapshot.profile_bio = value;
-            filled = true;
-        }
-        if (self.userProfileValue(entity, "EMAIL")) |value| {
-            snapshot.profile_email = value;
-            filled = true;
-        }
-        return filled;
-    }
-
-    /// Computed IRCX built-in properties for a `user` entity. GET-only (computed,
-    /// not stored), consulted ahead of the generic store:
-    ///   - MEMBER_OF (aka MEMBEROF): the channels the target is in, space-
-    ///     separated, with the WHOIS visibility filter (secret/private channels
-    ///     omitted unless the requester is the target, an operator, or a member).
-    ///   - ACCOUNT: the target's logged-in services account. Public (mirrors
-    ///     WHOIS 330 / `account-tag`), so no visibility gate. Local target only.
-    ///   - USER_PROFILE: a joined view of stored profile fields.
-    ///   - COUNTRY/REGION/CITY/ASN/ASORG: read-only GeoIP fields from the target
-    ///     connection, visible only to the target user or an operator. Missing
-    ///     GeoIP data renders as an empty value.
-    fn userBuiltinGet(self: *LinuxServer, entity: ircx_prop_store.Entity, key: []const u8, buf: []u8, requester_id: client_model.ClientId, conn: *const ConnState) ?[]const u8 {
-        if (entity.kind != .user) return null;
-        const provider = userBuiltinProviderForKey(key) orelse return null;
-        const is_member_of = std.ascii.eqlIgnoreCase(provider.name, "member_of");
-        const is_account = std.ascii.eqlIgnoreCase(provider.name, "account");
-        const is_geo = isGeoUserProviderName(provider.name);
-        const is_profile = std.ascii.eqlIgnoreCase(provider.name, "user_profile");
-        if (!is_member_of and !is_account and !is_geo and !is_profile) return null;
-
-        var snapshot = ircx_prop_providers.Snapshot{};
-        var memberships: [64][]const u8 = undefined;
-        var country_buf: [4]u8 = undefined;
-
-        if (is_profile) {
-            if (!self.fillUserProfileSnapshot(entity, &snapshot)) return null;
-        } else if (is_member_of) {
-            const target_wid = self.world.findNick(entity.id) orelse return null;
-            const requester_wid = worldIdFromClient(requester_id);
-            const sees_all = conn.session.isOper() or requester_wid.eql(target_wid);
-            var names: [64][]const u8 = undefined;
-            const n = self.world.channelsOf(target_wid, &names);
-            var visible: usize = 0;
-            for (names[0..n]) |cn| {
-                if (!sees_all and self.channelHiddenFromWhois(cn, requester_wid)) continue;
-                memberships[visible] = cn;
-                visible += 1;
-            }
-            snapshot.member_of = memberships[0..visible];
-        } else {
-            const target_wid = self.world.findNick(entity.id) orelse return null;
-            const requester_wid = worldIdFromClient(requester_id);
-            const target_cid = client_model.ClientId{ .shard = target_wid.shard, .slot = target_wid.slot, .gen = target_wid.gen };
-            const tconn = self.connFor(target_cid) orelse return null;
-            if (is_account) {
-                const acct = tconn.session.account() orelse return null;
-                if (acct.len == 0) return null;
-                snapshot.account_name = acct;
-            } else {
-                if (!(conn.session.isOper() or requester_wid.eql(target_wid))) return null;
-                self.fillUserGeoSnapshot(tconn.session.displayName(), tconn, &snapshot, &country_buf);
-            }
-        }
-
-        const value = provider.read(&snapshot, buf) catch return null;
-        return renderUserProviderValue(value, buf);
-    }
-
-    /// Computed/linked IRCX channel built-in property writes. MEMBERKEY <-> +k
-    /// channel key; MEMBERLIMIT <-> +l limit. Returns true if the key is a linked
-    /// built-in (and was applied), false to fall through to the generic store.
-    /// Access is gated by the caller (propAccess == channel-op/owner).
-    const BuiltinSet = enum { not_handled, applied, bad_value };
-
-    fn channelBuiltinSet(self: *LinuxServer, entity: ircx_prop_store.Entity, key: []const u8, value: []const u8, deleting: bool) BuiltinSet {
-        if (entity.kind != .channel) return .not_handled;
-        if (std.ascii.eqlIgnoreCase(key, "MEMBERKEY")) {
-            // MEMBERKEY is a live +k set-path, so it honors the advertised KEYLEN
-            // cap too — bounded by the stricter of the 31-byte draft cap and the
-            // configured keylen, keeping enforce-then-advertise honest when an
-            // operator lowers keylen below 31.
-            const member_key_cap: usize = @min(@as(usize, 31), self.config.keylen);
-            if (!deleting and value.len > member_key_cap) return .bad_value;
-            self.world.setChannelKey(entity.id, if (deleting) null else value) catch return .bad_value;
-            return .applied;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "MEMBERLIMIT")) {
-            if (deleting) {
-                self.world.setChannelLimit(entity.id, null) catch return .bad_value;
-            } else {
-                const limit = std.fmt.parseInt(u32, value, 10) catch return .bad_value;
-                self.world.setChannelLimit(entity.id, limit) catch return .bad_value;
-            }
-            return .applied;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "EPHEMERAL")) {
-            // Ephemeral-room message TTL, in whole seconds. Validate here but
-            // return `.not_handled` so the value PERSISTS + PROPAGATES through
-            // the generic (signed, mesh-replicated) channel-prop store; the
-            // history-replay filter reads it back per request. 0 = disable.
-            if (deleting) return .not_handled;
-            const secs = std.fmt.parseInt(u64, value, 10) catch return .bad_value;
-            if (secs != 0 and (secs < ephemeral_min_secs or secs > ephemeral_max_secs)) return .bad_value;
-            return .not_handled;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "SLOWMODE")) {
-            // Minimum gap between one member's channel messages, in whole seconds.
-            // 0 or delete clears. The value stays in the generic prop store so the
-            // property checkpoint restores it across USR2.
-            if (deleting) return .not_handled;
-            const secs = std.fmt.parseInt(u64, value, 10) catch return .bad_value;
-            if (secs > slowmode_max_secs) return .bad_value;
-            return .not_handled;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "LAG")) {
-            // Draft LAG: 0, 1, or 2 seconds between one member's channel messages.
-            // Delete clears. The value stays in the generic prop store. Unlike
-            // SLOWMODE, the delay applies to voice and channel operators too.
-            if (deleting) return .not_handled;
-            if (ircx_prop_store.lagSeconds(value) == null) return .bad_value;
-            return .not_handled;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "SLOWVOICE")) {
-            // "0" makes voice and channel operators wait out the gap. "1" or
-            // delete keeps them exempt. Network operators are always exempt.
-            if (deleting) return .not_handled;
-            if (!std.mem.eql(u8, value, "0") and !std.mem.eql(u8, value, "1")) return .bad_value;
-            return .not_handled;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "RETAIN")) {
-            // How long this channel keeps a history row, in whole seconds.
-            // 0 or delete turns expiry off. The value stays in the generic
-            // prop store. Expiry deletes the row; EPHEMERAL only hides replay.
-            if (deleting) return .not_handled;
-            const secs = std.fmt.parseInt(u64, value, 10) catch return .bad_value;
-            if (secs != 0 and (secs < retain_min_secs or secs > retain_max_secs)) return .bad_value;
-            return .not_handled;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "PINS")) {
-            // Pinned messages: a comma-separated list of msgids. Op-gated (all
-            // channel prop writes are), bounded here, then persisted+propagated
-            // as a plain prop (`.not_handled`). Clients render a pins drawer and
-            // resolve each msgid against their history. 0-length = no pins.
-            if (deleting) return .not_handled;
-            if (!validPinsValueWithLimits(value, self.config.media_pins_max_per_channel, self.config.media_pins_max_msgid_bytes)) return .bad_value;
-            return .not_handled;
-        }
-        if (std.ascii.eqlIgnoreCase(key, topic_tag.registry_key)) {
-            // Per-channel topic registry: a comma-separated bounded set of
-            // conversation labels. Auto-added by the daemon on first use and
-            // op-manageable via PROP; validated here, then persisted+propagated
-            // as a plain prop (`.not_handled`), like PINS/EPHEMERAL. Empty clears.
-            if (deleting) return .not_handled;
-            if (!topic_tag.validRegistryValue(value)) return .bad_value;
-            return .not_handled;
-        }
-        if (isAiPolicyProp(key)) {
-            // Room-level AI consent policy. Persist + mesh-propagate through the
-            // ordinary channel PROP CRDT; validate here so later AI/plugin
-            // paths can trust the values as boolean flags.
-            if (deleting) return .not_handled;
-            if (!validAiPolicyValue(value)) return .bad_value;
-            return .not_handled;
-        }
-        if (std.ascii.eqlIgnoreCase(key, e2ee_policy.policy_prop)) {
-            // Room-level E2EE policy. Persist + mesh-propagate through the
-            // ordinary signed channel PROP CRDT; delivery reads it at send time.
-            if (deleting) return .not_handled;
-            if (!e2ee_policy.validPolicyValue(value)) return .bad_value;
-            return .not_handled;
-        }
-        if (std.ascii.eqlIgnoreCase(key, sealed_room.prop_key)) {
-            // Sealed rooms refuse a clear roster. Absent stays ordinary.
-            // Delete clears the prop. Any other value is rejected.
-            if (deleting) return .not_handled;
-            if (sealed_room.visibilityValue(value) == null) return .bad_value;
-            return .not_handled;
-        }
-        if (std.ascii.eqlIgnoreCase(key, "history-policy")) {
-            // Aegis-lite room policy for history visibility. Persist as a normal
-            // signed channel PROP; CHATHISTORY reads the value at request time.
-            if (deleting) return .not_handled;
-            if (!validHistoryPolicyValue(value)) return .bad_value;
-            return .not_handled;
-        }
-        return .not_handled;
-    }
-
-    pub const AiPolicy = enum { unspecified, no_ai, local_only, server_ai_ok };
-    pub const AiPolicyUse = enum { local_inference, server_plaintext };
-    pub const AiPolicyDeny = enum { no_ai, local_only, server_ai_not_enabled };
-    pub const AiPolicyDecision = struct {
-        policy: AiPolicy,
-        allowed: bool,
-        deny: ?AiPolicyDeny = null,
-    };
-
-    fn isAiPolicyProp(key: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(key, "no-ai") or
-            std.ascii.eqlIgnoreCase(key, "local-only") or
-            std.ascii.eqlIgnoreCase(key, "server-ai-ok");
-    }
-
-    fn validAiPolicyValue(value: []const u8) bool {
-        return std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "1");
-    }
-
-    pub const HistoryPolicy = enum { public, members, opers };
-    pub const ChannelEncryptionPolicy = e2ee_policy.Policy;
-
-    fn validHistoryPolicyValue(value: []const u8) bool {
-        return std.ascii.eqlIgnoreCase(value, "public") or
-            std.ascii.eqlIgnoreCase(value, "members") or
-            std.ascii.eqlIgnoreCase(value, "opers");
-    }
-
+    pub const AiPolicy = ircx_cmd.AiPolicy;
+    pub const AiPolicyUse = ircx_cmd.AiPolicyUse;
+    pub const AiPolicyDeny = ircx_cmd.AiPolicyDeny;
+    pub const AiPolicyDecision = ircx_cmd.AiPolicyDecision;
+    pub const HistoryPolicy = ircx_cmd.HistoryPolicy;
+    pub const ChannelEncryptionPolicy = ircx_cmd.ChannelEncryptionPolicy;
     pub fn channelHistoryPolicy(self: *LinuxServer, channel: []const u8) HistoryPolicy {
-        if (channel.len == 0 or (channel[0] != '#' and channel[0] != '&')) return .public;
-        const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
-        const ev = self.props.getProp(entity, "history-policy") catch return .public;
-        if (std.ascii.eqlIgnoreCase(ev.value, "public")) return .public;
-        if (std.ascii.eqlIgnoreCase(ev.value, "members")) return .members;
-        if (std.ascii.eqlIgnoreCase(ev.value, "opers")) return .opers;
-        return .members;
+        return ircx_cmd.channelHistoryPolicy(self, channel);
     }
 
     pub fn channelEncryptionPolicy(self: *LinuxServer, channel: []const u8) ChannelEncryptionPolicy {
-        if (channel.len == 0 or (channel[0] != '#' and channel[0] != '&')) return .off;
-        const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
-        const ev = self.props.getProp(entity, e2ee_policy.policy_prop) catch return .off;
-        return e2ee_policy.policyValue(ev.value) orelse .off;
+        return ircx_cmd.channelEncryptionPolicy(self, channel);
     }
 
     pub fn channelMembershipVisibility(self: *LinuxServer, channel: []const u8) sealed_room.Visibility {
-        if (channel.len == 0 or (channel[0] != '#' and channel[0] != '&')) return .ordinary;
-        const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
-        const ev = self.props.getProp(entity, sealed_room.prop_key) catch return .ordinary;
-        // A stored value this server does not understand refuses the roster.
-        return sealed_room.visibilityValue(ev.value) orelse .sealed;
+        return ircx_cmd.channelMembershipVisibility(self, channel);
     }
 
     fn rosterRefused(self: *LinuxServer, channel: []const u8) bool {
-        return sealed_room.rosterDisclosure(self.channelMembershipVisibility(channel)) == .refuse;
+        return ircx_cmd.rosterRefused(self, channel);
     }
 
     fn messageSatisfiesEncryptionPolicy(
@@ -52703,829 +47776,82 @@ pub const LinuxServer = struct {
         body: []const u8,
         tag_only: bool,
     ) bool {
-        return switch (self.channelEncryptionPolicy(channel)) {
-            .off, .optional => true,
-            .required => e2ee_policy.requiredRoomCommandAdmitted(raw_tags, body, tag_only),
-        };
+        return ircx_cmd.messageSatisfiesEncryptionPolicy(self, channel, raw_tags, body, tag_only);
     }
 
     fn historyPolicyAllows(self: *LinuxServer, channel: []const u8, is_member: bool, is_oper: bool) bool {
-        return switch (self.channelHistoryPolicy(channel)) {
-            .public => true,
-            .members => is_member or is_oper,
-            .opers => is_oper,
-        };
+        return ircx_cmd.historyPolicyAllows(self, channel, is_member, is_oper);
     }
 
     pub fn channelAiPolicy(self: *LinuxServer, channel: []const u8) AiPolicy {
-        if (channel.len == 0 or (channel[0] != '#' and channel[0] != '&')) return .unspecified;
-        const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
-        if (propEnabled(self.props.getProp(entity, "no-ai") catch null)) return .no_ai;
-        if (propEnabled(self.props.getProp(entity, "local-only") catch null)) return .local_only;
-        if (propEnabled(self.props.getProp(entity, "server-ai-ok") catch null)) return .server_ai_ok;
-        return .unspecified;
+        return ircx_cmd.channelAiPolicy(self, channel);
     }
 
-    /// Server-side AI policy hook for future bot/plugin/WASM control paths. The
-    /// room flags are intentionally stored as ordinary public channel PROP values,
-    /// but all server-side plaintext processing must ask this helper so
-    /// precedence and fail-closed defaults stay centralized.
     pub fn checkChannelAiPolicy(self: *LinuxServer, channel: []const u8, use: AiPolicyUse) AiPolicyDecision {
-        const policy = self.channelAiPolicy(channel);
-        return switch (use) {
-            .local_inference => switch (policy) {
-                .no_ai => .{ .policy = policy, .allowed = false, .deny = .no_ai },
-                .unspecified, .local_only, .server_ai_ok => .{ .policy = policy, .allowed = true },
-            },
-            .server_plaintext => switch (policy) {
-                .server_ai_ok => .{ .policy = policy, .allowed = true },
-                .no_ai => .{ .policy = policy, .allowed = false, .deny = .no_ai },
-                .local_only => .{ .policy = policy, .allowed = false, .deny = .local_only },
-                .unspecified => .{ .policy = policy, .allowed = false, .deny = .server_ai_not_enabled },
-            },
-        };
+        return ircx_cmd.checkChannelAiPolicy(self, channel, use);
     }
 
-    fn propEnabled(entry: ?ircx_prop_store.EntryView) bool {
-        const ev = entry orelse return false;
-        return std.mem.eql(u8, ev.value, "1");
-    }
-
-    /// EPHEMERAL TTL bounds: at least a minute (below that, history is useless),
-    /// at most 30 days (beyond that, just leave it non-ephemeral).
-    const ephemeral_min_secs: u64 = 60;
-    const ephemeral_max_secs: u64 = 30 * 24 * 60 * 60;
-    /// SLOWMODE upper bound: one day. Zero disables. Not a table-size cap.
-    const slowmode_max_secs: u64 = 24 * 60 * 60;
-    /// RETAIN bounds match EPHEMERAL: at least a minute, at most 30 days.
-    /// Zero disables. Not a table-size cap.
-    const retain_min_secs: u64 = 60;
-    const retain_max_secs: u64 = 30 * 24 * 60 * 60;
-    /// Folded channel, a separator, and the nick. Protocol name limits fit;
-    /// a longer pair fails closed instead of truncating into another member.
-    const slowmode_key_max: usize = 512;
-
-    /// A PINS value is a comma-separated list of msgid tokens: each printable,
-    /// non-empty, bounded, no whitespace/commas.
+    const slowmode_max_secs = ircx_cmd.slowmode_max_secs;
+    const retain_min_secs = ircx_cmd.retain_min_secs;
+    const retain_max_secs = ircx_cmd.retain_max_secs;
+    const slowmode_key_max = ircx_cmd.slowmode_key_max;
     fn validPinsValue(value: []const u8) bool {
-        return validPinsValueWithLimits(value, 50, 64);
+        return ircx_cmd.validPinsValue(value);
     }
 
     fn validPinsValueWithLimits(value: []const u8, max_count: usize, max_msgid_bytes: usize) bool {
-        if (value.len == 0) return true;
-        var count: usize = 0;
-        var it = std.mem.splitScalar(u8, value, ',');
-        while (it.next()) |tok| {
-            if (tok.len == 0 or tok.len > max_msgid_bytes) return false;
-            count += 1;
-            if (count > max_count) return false;
-            for (tok) |c| {
-                if (c <= 0x20 or c == 0x7f or c == ',') return false;
-            }
-        }
-        return true;
+        return ircx_cmd.validPinsValueWithLimits(value, max_count, max_msgid_bytes);
     }
 
-    const PinsMutation = struct {
-        value: []const u8,
-        changed: bool,
-    };
-
-    fn validPinToken(msgid: []const u8, max_msgid_bytes: usize) bool {
-        return msgid.len != 0 and validPinsValueWithLimits(msgid, 1, max_msgid_bytes);
-    }
-
-    fn pinsContainsValue(value: []const u8, msgid: []const u8) bool {
-        var it = std.mem.splitScalar(u8, value, ',');
-        while (it.next()) |tok| {
-            if (std.mem.eql(u8, tok, msgid)) return true;
-        }
-        return false;
-    }
-
-    fn pinsAddValue(
+    pub const PinsMutation = ircx_cmd.PinsMutation;
+    pub fn pinsAddValue(
         current: []const u8,
         msgid: []const u8,
         out: []u8,
         max_count: usize,
         max_msgid_bytes: usize,
     ) ?PinsMutation {
-        if (!validPinToken(msgid, max_msgid_bytes)) return null;
-        if (pinsContainsValue(current, msgid)) return .{ .value = current, .changed = false };
-
-        const next_len = current.len + msgid.len + @as(usize, if (current.len == 0) 0 else 1);
-        if (next_len > out.len) return null;
-        if (current.len != 0) {
-            std.mem.copyForwards(u8, out[0..current.len], current);
-            out[current.len] = ',';
-            @memcpy(out[current.len + 1 .. next_len], msgid);
-        } else {
-            @memcpy(out[0..msgid.len], msgid);
-        }
-        const next = out[0..next_len];
-        if (!validPinsValueWithLimits(next, max_count, max_msgid_bytes)) return null;
-        return .{ .value = next, .changed = true };
+        return ircx_cmd.pinsAddValue(current, msgid, out, max_count, max_msgid_bytes);
     }
 
-    fn pinsDeleteValue(current: []const u8, msgid: []const u8, out: []u8, max_msgid_bytes: usize) ?PinsMutation {
-        if (!validPinToken(msgid, max_msgid_bytes)) return null;
-        var len: usize = 0;
-        var removed = false;
-        var it = std.mem.splitScalar(u8, current, ',');
-        while (it.next()) |tok| {
-            if (std.mem.eql(u8, tok, msgid)) {
-                removed = true;
-                continue;
-            }
-            const need = tok.len + @as(usize, if (len == 0) 0 else 1);
-            if (len + need > out.len) return null;
-            if (len != 0) {
-                out[len] = ',';
-                len += 1;
-            }
-            std.mem.copyForwards(u8, out[len .. len + tok.len], tok);
-            len += tok.len;
-        }
-        return .{ .value = if (removed) out[0..len] else current, .changed = removed };
+    pub fn pinsDeleteValue(current: []const u8, msgid: []const u8, out: []u8, max_msgid_bytes: usize) ?PinsMutation {
+        return ircx_cmd.pinsDeleteValue(current, msgid, out, max_msgid_bytes);
     }
 
-    /// Record a conversation label into a channel's browsable topic registry (the
-    /// `onyx_server.topics` channel PROP). Best-effort and bounded: no-op if the label
-    /// is already registered or the registry is full. A change is written through
-    /// the generic channel-prop store and mesh-propagated with the same signed
-    /// CRDT sequence a local PROP SET uses, so the registry converges across the
-    /// mesh and survives a peer relink/USR2 via the channel-prop burst.
-    ///
-    /// The registry is a comma-string under LWW-per-value (like PINS): concurrent
-    /// first-uses of two distinct labels on two nodes resolve by HLC, transiently
-    /// dropping one until its next message re-adds it — self-healing, and messages
-    /// are never lost. We deliberately do NOT emit a live `notifyLocalPropChange`
-    /// here: auto-registration fires per first-use message and a push per message
-    /// would be a storm; clients pick up new labels on their next PROP query.
     fn registerChannelTopic(self: *LinuxServer, channel: []const u8, label: []const u8) void {
-        const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
-        const current: []const u8 = if (self.props.getProp(entity, topic_tag.registry_key)) |ev| ev.value else |_| "";
-        var next_buf: [topic_tag.registry_max_bytes]u8 = undefined;
-        const next = topic_tag.addToRegistry(current, label, &next_buf) orelse return;
-
-        // Server-authored write: the owner is this node's server name so the mesh
-        // origin is consistent; `.server` access clears the generic host gate.
-        const setter = ircx_prop_store.Setter{ .id = self.serverName(), .access = .server };
-        const ev = self.props.setProp(entity, topic_tag.registry_key, next, setter) catch return;
-        const hlc = self.nextChannelPropHlc();
-        var pk_buf: [channel_prop_event.pubkey_len]u8 = undefined;
-        var sig_buf: [channel_prop_event.sig_len]u8 = undefined;
-        const ps = self.signLocalChannelProp(true, ev.entity.id, ev.key, ev.value, ev.owner, hlc, &pk_buf, &sig_buf);
-        if (self.recordChannelPropClock(ev.entity.id, ev.key, ev.owner, hlc, true, ps.node, ps.pubkey, ps.sig)) {
-            self.announceChannelProp(ev.entity.id, ev.key, ev.value, ev.owner, hlc, true, .{ .node = ps.node, .pubkey = ps.pubkey, .sig = ps.sig });
-        }
+        ircx_cmd.registerChannelTopic(self, channel, label);
     }
 
-    /// Broadcast the equivalent MODE change after a PROP built-in linked to a
-    /// channel mode, so every member's mode view stays in sync (MEMBERKEY→+k,
-    /// MEMBERLIMIT→+l). Cleared values broadcast the `-` form.
-    fn broadcastBuiltinMode(self: *LinuxServer, conn: *ConnState, channel: []const u8, key: []const u8, value: []const u8, deleting: bool) !void {
-        const letter: u8 = if (std.ascii.eqlIgnoreCase(key, "MEMBERKEY")) 'k' else 'l';
-        var sign_buf = [_]u8{ if (deleting) '-' else '+', letter };
-        var prefix_buf: ClientPrefixBuffer = undefined;
-        var msg_buf: [default_reply_bytes]u8 = undefined;
-        const params: []const []const u8 = if (deleting)
-            &.{ channel, sign_buf[0..] }
-        else
-            &.{ channel, sign_buf[0..], value };
-        const msg = try formatMessage(&msg_buf, clientPrefix(conn, &prefix_buf), "MODE", params, null);
-        try self.broadcastChannel(channel, msg, null);
-    }
-
-    fn propEmitBuiltin(conn: *ConnState, entity: ircx_prop_store.Entity, key: []const u8, value: []const u8) !void {
-        var buf: [default_reply_bytes]u8 = undefined;
-        const ev = ircx_prop_store.EntryView{ .entity = entity, .key = key, .value = value, .owner = "*", .access = .user };
-        const line = ircx_prop_store.buildPropListReply(protocol_inventory.currentServerName(), conn.session.displayName(), ev, &buf) catch return;
-        try appendToConn(conn, line);
-        try appendToConn(conn, "\r\n");
-    }
-
-    fn propEmitEntry(conn: *ConnState, entry: ircx_prop_store.EntryView) !void {
-        var buf: [default_reply_bytes]u8 = undefined;
-        const line = ircx_prop_store.buildPropListReply(protocol_inventory.currentServerName(), conn.session.displayName(), entry, &buf) catch return;
-        try appendToConn(conn, line);
-        try appendToConn(conn, "\r\n");
-    }
-
-    fn propEmitEnd(conn: *ConnState, entity: ircx_prop_store.Entity) !void {
-        var buf: [default_reply_bytes]u8 = undefined;
-        const line = ircx_prop_store.buildPropEndReply(protocol_inventory.currentServerName(), conn.session.displayName(), entity, &buf) catch return;
-        try appendToConn(conn, line);
-        try appendToConn(conn, "\r\n");
-    }
-
-    /// PROP <entity> [<key[,key]> [:<value>]] — IRCX property get/list/set/delete.
-    /// One param lists all; two gets keys; three sets (empty trailing deletes).
-    /// Replies are RPL_PROPLIST 818 + RPL_PROPEND 819. Writes are gated by
-    /// channel-operator (channel/member entities) or self (user entities).
     pub fn handleProp(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        // The daemon's LineView keeps only folded params, so preserve the
-        // historical PROP behavior: an empty final param means delete.
-        const req = ircx_prop_store.parseParamsBounded(.{}, parsed.paramSlice(), true) catch {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"PROP"}, "Invalid PROP");
-            return;
-        };
-        switch (req) {
-            .list => |entity| {
-                // Secret props (channel keys) use the per-tier read gate: each key
-                // is visible only to members at/above its tier (FOUNDERKEY→founder,
-                // OWNERKEY→owner, HOSTKEY→op, VOICEKEY→voice, MEMBERKEY→member; opers
-                // always). The store's plain listProps hides ALL secrets, so list
-                // RAW and apply the daemon's per-tier gate per entry — an authorized
-                // requester sees their tier's keys, everyone else sees none.
-                var user_views: [ircx_prop_store.user_max_props_per_entity]ircx_prop_store.EntryView = undefined;
-                var default_views: [ircx_prop_store.default_max_props_per_entity]ircx_prop_store.EntryView = undefined;
-                const rows = switch (entity.kind) {
-                    .user => self.props.listPropsRaw(entity, &user_views),
-                    .channel, .member => self.props.listPropsRaw(entity, &default_views),
-                } catch {
-                    try queueNumeric(conn, .ERR_RESOURCE, &.{entity.id}, "Could not inspect complete property list");
-                    return;
-                };
-                for (rows) |ev| {
-                    if (isReadMarkerPropKey(ev.key)) continue;
-                    if (propIsSecret(entity, ev.key) and !self.maySeeSecretKey(id, conn, entity, ev.key)) continue;
-                    try propEmitEntry(conn, ev);
-                }
-                try propEmitEnd(conn, entity);
-            },
-            .get => |q| {
-                var it = std.mem.splitScalar(u8, q.keys, ',');
-                while (it.next()) |key| {
-                    if (key.len == 0) continue;
-                    if (isReadMarkerPropKey(key)) continue;
-                    const is_secret = propIsSecret(q.entity, key);
-                    if (is_secret and !self.maySeeSecretKey(id, conn, q.entity, key)) continue;
-                    // Computed/linked built-ins (NAME/MEMBERCOUNT/MEMBERLIMIT and
-                    // the linked +k MEMBERKEY) reflect live channel state, ahead of
-                    // the generic store.
-                    var bbuf: [64]u8 = undefined;
-                    if (self.channelBuiltinGet(q.entity, key, &bbuf)) |val| {
-                        try propEmitBuiltin(conn, q.entity, key, val);
-                        continue;
-                    }
-                    // Computed user built-ins need the requester context for
-                    // visibility and enough room for joined profile fields.
-                    var ubuf: [default_reply_bytes]u8 = undefined;
-                    if (self.userBuiltinGet(q.entity, key, &ubuf, id, conn)) |val| {
-                        try propEmitBuiltin(conn, q.entity, key, val);
-                        continue;
-                    }
-                    // A secret key that passed the per-tier gate is read RAW: the
-                    // store's `getProp` hides secrets unconditionally, so the gated
-                    // value must come from `getPropRaw` (the gate is the daemon's,
-                    // not the store's).
-                    const stored = if (is_secret)
-                        self.props.getPropRaw(q.entity, key)
-                    else
-                        self.props.getProp(q.entity, key);
-                    if (stored) |ev| {
-                        try propEmitEntry(conn, ev);
-                    } else |_| {}
-                }
-                try propEmitEnd(conn, q.entity);
-            },
-            .set => |m| {
-                if (isReadMarkerPropKey(m.key)) {
-                    try queueNumeric(conn, .ERR_SECURITY, &.{m.entity.id}, "Read markers are managed through MARKREAD");
-                    return;
-                }
-                var device_key_buf: [e2ee_policy.device_prop_prefix.len + e2ee_policy.max_device_id_len]u8 = undefined;
-                if (m.entity.kind == .user and isReservedDevicePropPrefix(m.key)) {
-                    const device_key = canonicalDevicePropKey(m.key, &device_key_buf) orelse {
-                        try queueNumeric(conn, .ERR_BADPROPERTY, &.{ m.entity.id, m.key }, "Invalid device property");
-                        return;
-                    };
-                    if (!validDurableDeviceValue(device_key, m.value)) {
-                        try queueNumeric(conn, .ERR_BADVALUE, &.{ m.entity.id, m.key }, "Invalid device property value");
-                        return;
-                    }
-                    const outcome = self.commitLocalDurableDeviceProp(conn, m.entity, device_key, m.value, true);
-                    if (outcome != .committed) {
-                        try self.durableDeviceNumericReply(conn, m.entity, outcome);
-                        return;
-                    }
-                    const canonical_account = services_mod.canonicalAccount(conn.session.account().?) catch unreachable;
-                    const entity = ircx_prop_store.Entity{ .kind = .user, .id = canonical_account.asSlice() };
-                    const ev = self.props.getPropRaw(entity, device_key) catch unreachable;
-                    try propEmitEntry(conn, ev);
-                    try propEmitEnd(conn, entity);
-                    return;
-                }
-                const access = self.propAccess(id, conn, m.entity) orelse {
-                    try queueNumeric(conn, .ERR_NOACCESS, &.{m.entity.id}, "Insufficient access to set property");
-                    return;
-                };
-                if (overrideActive(conn) and self.propOverrideWouldBypass(id, m.entity)) {
-                    var detail_buf: [192]u8 = undefined;
-                    const detail = std.fmt.bufPrint(&detail_buf, "SET {s}", .{m.key}) catch "SET";
-                    self.auditOverrideUse(conn, "PROP", m.entity.id, detail);
-                }
-                // Linked built-ins (MEMBERKEY<->+k, MEMBERLIMIT<->+l) write through
-                // to live channel state instead of the generic store, and broadcast
-                // the equivalent MODE so member mode views stay in sync.
-                switch (self.channelBuiltinSet(m.entity, m.key, m.value, false)) {
-                    .applied => {
-                        try self.broadcastBuiltinMode(conn, m.entity.id, m.key, m.value, false);
-                        try propEmitBuiltin(conn, m.entity, m.key, m.value);
-                        try propEmitEnd(conn, m.entity);
-                        return;
-                    },
-                    .bad_value => {
-                        try queueNumeric(conn, .ERR_BADVALUE, &.{ m.entity.id, m.key }, "Invalid property value");
-                        return;
-                    },
-                    .not_handled => {},
-                }
-                if (m.entity.kind == .user and isReadOnlyGeoUserBuiltinKey(m.key)) {
-                    try queueNumeric(conn, .ERR_NOACCESS, &.{m.entity.id}, "Cannot set that property");
-                    return;
-                }
-                const setter = ircx_prop_store.Setter{ .id = conn.session.displayName(), .access = access };
-                const ev = self.props.setProp(m.entity, m.key, m.value, setter) catch {
-                    try queueNumeric(conn, .ERR_NOACCESS, &.{m.entity.id}, "Cannot set that property");
-                    return;
-                };
-                if (m.entity.kind == .channel) {
-                    const hlc = self.nextChannelPropHlc();
-                    // LOCAL origin: sign the fact ONCE so every re-broadcast/burst
-                    // re-emits THIS node's signature and any hop self-certifies it.
-                    var pk_buf: [channel_prop_event.pubkey_len]u8 = undefined;
-                    var sig_buf: [channel_prop_event.sig_len]u8 = undefined;
-                    const ps = self.signLocalChannelProp(true, ev.entity.id, ev.key, ev.value, ev.owner, hlc, &pk_buf, &sig_buf);
-                    if (self.recordChannelPropClock(ev.entity.id, ev.key, ev.owner, hlc, true, ps.node, ps.pubkey, ps.sig)) {
-                        self.announceChannelProp(ev.entity.id, ev.key, ev.value, ev.owner, hlc, true, .{ .node = ps.node, .pubkey = ps.pubkey, .sig = ps.sig });
-                    }
-                } else {
-                    // user/member props propagate over ENTITY_PROP with the same
-                    // signed multi-hop LWW guarantees. Exact credential keys
-                    // share the observation helper with E2EEKEY/IDENTITY.
-                    const hlc = self.nextChannelPropHlc();
-                    self.observeLocalUserCredentialProp(true, ev.entity.kind, ev.entity.id, ev.key, ev.value, hlc);
-                    self.propagateLocalEntityPropAt(true, ev.entity.kind, ev.entity.id, ev.key, ev.value, ev.owner, hlc);
-                }
-                // Notify local IRCX clients that may see this entity (per-tier
-                // for secret channel keys); the setter's own echo follows.
-                self.notifyLocalPropChange(conn, ev.entity, ev.key, ev.value);
-                try propEmitEntry(conn, ev);
-                try propEmitEnd(conn, m.entity);
-            },
-            .delete => |k| {
-                if (isReadMarkerPropKey(k.key)) {
-                    try queueNumeric(conn, .ERR_SECURITY, &.{k.entity.id}, "Read markers are managed through MARKREAD");
-                    return;
-                }
-                var device_key_buf: [e2ee_policy.device_prop_prefix.len + e2ee_policy.max_device_id_len]u8 = undefined;
-                if (k.entity.kind == .user and k.key.len != 0 and isReservedDevicePropPrefix(k.key)) {
-                    const device_key = canonicalDevicePropKey(k.key, &device_key_buf) orelse {
-                        try queueNumeric(conn, .ERR_BADPROPERTY, &.{ k.entity.id, k.key }, "Invalid device property");
-                        return;
-                    };
-                    const outcome = self.commitLocalDurableDeviceProp(conn, k.entity, device_key, "", false);
-                    if (outcome != .committed) {
-                        try self.durableDeviceNumericReply(conn, k.entity, outcome);
-                        return;
-                    }
-                    const canonical_account = services_mod.canonicalAccount(conn.session.account().?) catch unreachable;
-                    try propEmitEnd(conn, .{ .kind = .user, .id = canonical_account.asSlice() });
-                    return;
-                }
-                if (self.propAccess(id, conn, k.entity) == null) {
-                    try queueNumeric(conn, .ERR_NOACCESS, &.{k.entity.id}, "Insufficient access to delete property");
-                    return;
-                }
-                if (overrideActive(conn) and self.propOverrideWouldBypass(id, k.entity)) {
-                    var detail_buf: [192]u8 = undefined;
-                    const detail = if (k.key.len == 0)
-                        "DELETE *"
-                    else
-                        (std.fmt.bufPrint(&detail_buf, "DELETE {s}", .{k.key}) catch "DELETE");
-                    self.auditOverrideUse(conn, "PROP", k.entity.id, detail);
-                }
-                if (k.entity.kind == .user and k.key.len != 0 and isReadOnlyGeoUserBuiltinKey(k.key)) {
-                    try queueNumeric(conn, .ERR_NOACCESS, &.{k.entity.id}, "Cannot delete that property");
-                    return;
-                }
-                if (k.key.len == 0) {
-                    var views: [ircx_prop_store.user_max_props_per_entity]ircx_prop_store.EntryView = undefined;
-                    const rows = self.props.listPropsRaw(k.entity, &views) catch {
-                        try queueNumeric(conn, .ERR_RESOURCE, &.{k.entity.id}, "Could not inspect properties before clear");
-                        return;
-                    };
-                    if (k.entity.kind == .user) {
-                        for (rows) |ev| {
-                            if (isReservedDevicePropPrefix(ev.key) or isReadMarkerPropKey(ev.key)) {
-                                try queueNumeric(conn, .ERR_SECURITY, &.{k.entity.id}, "Delete device properties individually through durable authority");
-                                return;
-                            }
-                        }
-                    }
-                    const owner = conn.session.displayName();
-                    // Sign + announce each deletion while the rows (which borrow the
-                    // store's key bytes) are still live, THEN clear the store —
-                    // clearing first would free `ev.key` out from under the loop.
-                    if (k.entity.kind == .channel) {
-                        for (rows) |ev| {
-                            const hlc = self.nextChannelPropHlc();
-                            var pk_buf: [channel_prop_event.pubkey_len]u8 = undefined;
-                            var sig_buf: [channel_prop_event.sig_len]u8 = undefined;
-                            const ps = self.signLocalChannelProp(false, k.entity.id, ev.key, "", owner, hlc, &pk_buf, &sig_buf);
-                            if (self.recordChannelPropClock(k.entity.id, ev.key, owner, hlc, false, ps.node, ps.pubkey, ps.sig)) {
-                                self.announceChannelProp(k.entity.id, ev.key, "", owner, hlc, false, .{ .node = ps.node, .pubkey = ps.pubkey, .sig = ps.sig });
-                            }
-                            self.notifyLocalPropChange(conn, k.entity, ev.key, "");
-                        }
-                    } else {
-                        for (rows) |ev| {
-                            const hlc = self.nextChannelPropHlc();
-                            self.observeLocalUserCredentialProp(false, k.entity.kind, k.entity.id, ev.key, "", hlc);
-                            self.propagateLocalEntityPropAt(false, k.entity.kind, k.entity.id, ev.key, "", owner, hlc);
-                            self.notifyLocalPropChange(conn, k.entity, ev.key, "");
-                        }
-                    }
-                    self.props.clearEntity(k.entity) catch {};
-                    try propEmitEnd(conn, k.entity);
-                    return;
-                }
-                const existed = if (self.props.getProp(k.entity, k.key)) |_| true else |_| false;
-                self.props.deleteProp(k.entity, k.key) catch {};
-                if (k.entity.kind == .channel) {
-                    const hlc = self.nextChannelPropHlc();
-                    const owner = conn.session.displayName();
-                    var pk_buf: [channel_prop_event.pubkey_len]u8 = undefined;
-                    var sig_buf: [channel_prop_event.sig_len]u8 = undefined;
-                    const ps = self.signLocalChannelProp(false, k.entity.id, k.key, "", owner, hlc, &pk_buf, &sig_buf);
-                    if (self.recordChannelPropClock(k.entity.id, k.key, owner, hlc, false, ps.node, ps.pubkey, ps.sig)) {
-                        self.announceChannelProp(k.entity.id, k.key, "", owner, hlc, false, .{ .node = ps.node, .pubkey = ps.pubkey, .sig = ps.sig });
-                    }
-                } else {
-                    const hlc = self.nextChannelPropHlc();
-                    if (existed) {
-                        self.observeLocalUserCredentialProp(false, k.entity.kind, k.entity.id, k.key, "", hlc);
-                    }
-                    self.propagateLocalEntityPropAt(false, k.entity.kind, k.entity.id, k.key, "", conn.session.displayName(), hlc);
-                }
-                self.notifyLocalPropChange(conn, k.entity, k.key, "");
-                try propEmitEnd(conn, k.entity);
-            },
-        }
+        return ircx_cmd.handleProp(self, id, conn, parsed);
     }
 
     fn ircxAuthPackageList(conn: *ConnState, out: []u8) []const u8 {
-        var len: usize = 0;
-        const password_ok = conn.session.password_sasl_allowed;
-        if (password_ok and conn.session.sasl_plain != null) appendSaslInfoMech(out, &len, "PLAIN") catch return out[0..len];
-        if (password_ok and conn.session.sasl_scram256 != null and conn.session.sasl_server_nonce.len != 0) appendSaslInfoMech(out, &len, "SCRAM-SHA-256") catch return out[0..len];
-        if (password_ok and conn.session.sasl_scram512 != null and conn.session.sasl_server_nonce.len != 0) appendSaslInfoMech(out, &len, "SCRAM-SHA-512") catch return out[0..len];
-        if (password_ok and conn.session.sasl_scram512 != null and conn.session.sasl_server_nonce.len != 0 and conn.session.tls_exporter != null) appendSaslInfoMech(out, &len, "SCRAM-SHA-512-PLUS") catch return out[0..len];
-        if (conn.session.sasl_external != null) appendSaslInfoMech(out, &len, "EXTERNAL") catch return out[0..len];
-        if (conn.session.sasl_session_token != null) appendSaslInfoMech(out, &len, "SESSION-TOKEN") catch return out[0..len];
-        if (conn.session.sasl_oauthbearer != null) appendSaslInfoMech(out, &len, "OAUTHBEARER") catch return out[0..len];
-        if (conn.session.sasl_allow_anonymous) appendSaslInfoMech(out, &len, "ANONYMOUS") catch return out[0..len];
-        if (len == 0) return "*";
-        return out[0..len];
+        return ircx_cmd.ircxAuthPackageList(conn, out);
     }
 
-    fn ircxAuthMechName(package: ircx_auth.Package) ?[]const u8 {
-        return ircx_auth.saslMechanism(package);
-    }
-
-    fn ircxSessionAuthFactor(package: ircx_auth.Package) dispatch.SessionAuthFactor {
-        return switch (package) {
-            .plain => .password,
-            .scram_sha_256, .scram_sha_512, .scram_sha_512_plus => .scram,
-            .external => .external,
-            .session_token => .token,
-            .oauthbearer => .oauth,
-            .anonymous, .anon, .gatekeeper, .gatekeeper_passport => .none,
-        };
-    }
-
-    fn ircxAuthAllowsOperElevation(package: ircx_auth.Package) bool {
-        return switch (package) {
-            .plain,
-            .external,
-            .scram_sha_256,
-            .scram_sha_512,
-            .scram_sha_512_plus,
-            .session_token,
-            => true,
-            .oauthbearer,
-            .anonymous,
-            .anon,
-            .gatekeeper,
-            .gatekeeper_passport,
-            => false,
-        };
-    }
-
-    fn ircxPlainAdapter(session: *dispatch.ClientSession) ?sasl_mechrouter.PlainLookup {
-        if (session.sasl_plain == null) return null;
-        return .{ .ptr = session, .verifyFn = ircxPlainVerify };
-    }
-
-    fn ircxPlainVerify(ptr: *anyopaque, creds: sasl.PlainCredentials) ?[]const u8 {
-        const session: *dispatch.ClientSession = @ptrCast(@alignCast(ptr));
-        const checker = session.sasl_plain orelse return null;
-        if (!checker.verify(creds)) return null;
-        return creds.authcid;
-    }
-
-    fn ircxAuthFailed(self: *LinuxServer, conn: *ConnState, package: []const u8) !void {
-        var buf: [default_reply_bytes]u8 = undefined;
-        const line = ircx_auth.buildAuthenticationFailedReply(&buf, .{
-            .server_name = self.serverName(),
-            .recipient_nick = conn.session.displayName(),
-        }, package) catch return;
-        try appendToConn(conn, line);
-    }
-
-    fn ircxAuthUnknownPackage(self: *LinuxServer, conn: *ConnState, package: []const u8) !void {
-        var buf: [default_reply_bytes]u8 = undefined;
-        const line = ircx_auth.buildUnknownPackageReply(&buf, .{
-            .server_name = self.serverName(),
-            .recipient_nick = conn.session.displayName(),
-        }, package) catch return;
-        try appendToConn(conn, line);
-    }
-
-    fn ircxAuthChallenge(conn: *ConnState, package: ircx_auth.Package, payload: []const u8) !void {
-        var buf: [default_reply_bytes]u8 = undefined;
-        const challenge = if (payload.len == 0) "+" else payload;
-        const line = ircx_auth.buildChallenge(&buf, package, challenge) catch return;
-        try appendToConn(conn, line);
-    }
-
-    /// Whether an IRCX AUTH package authenticates by a knowledge factor (password
-    /// or password-derived) and so requires a TOTP second factor for a 2FA
-    /// account. EXTERNAL (cert), OAUTHBEARER (IdP), SESSION-TOKEN (continuation),
-    /// and ANON(YMOUS) are not knowledge factors.
     fn ircxAuthIsKnowledgeFactor(package: ircx_auth.Package) bool {
-        return switch (package) {
-            .plain, .scram_sha_256, .scram_sha_512, .scram_sha_512_plus, .gatekeeper, .gatekeeper_passport => true,
-            .external, .oauthbearer, .session_token, .anon, .anonymous => false,
-        };
+        return ircx_cmd.ircxAuthIsKnowledgeFactor(package);
     }
 
-    fn completeIrcxAuth(
+    pub fn completeIrcxAuth(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
         package: ircx_auth.Package,
         result: sasl_mechrouter.Success,
     ) !void {
-        if (!self.authenticationAvailable()) {
-            conn.session.sasl_router = null;
-            conn.session.sasl_pending = null;
-            conn.session.sasl_issue_session_token = false;
-            try self.ircxAuthFailed(conn, "*");
-            return;
-        }
-        if (result.account.len > account_register.MAX_ACCOUNT_BYTES) {
-            try self.ircxAuthFailed(conn, package.token());
-            return;
-        }
-        var account_buf: [account_register.MAX_ACCOUNT_BYTES]u8 = undefined;
-        const account = std.ascii.lowerString(account_buf[0..result.account.len], result.account);
-
-        // TOTP second factor over IRCX AUTH: a knowledge-factor package (PLAIN,
-        // SCRAM-*, GateKeeper) for a 2FA-active account is refused — IRCX AUTH
-        // carries no second factor, so the user must complete 2FA via IDENTIFY.
-        // EXTERNAL/OAUTHBEARER/SESSION-TOKEN/ANON(YMOUS) are other/continuation
-        // factors and pass.
-        if (!result.guest and ircxAuthIsKnowledgeFactor(package) and self.totpRequired(account)) {
-            conn.session.sasl_router = null;
-            conn.session.sasl_pending = null;
-            self.noticeTo(conn, "Two-factor authentication required: log in with IDENTIFY <account> <password> <code>") catch {};
-            try self.ircxAuthFailed(conn, package.token());
-            return;
-        }
-
-        // Account-status chokepoint (IRCX AUTH): a SUSPENDED or FORBIDDEN account
-        // must never bind, even though the mechanism verified — a SCRAM proof /
-        // OAUTHBEARER token never consults account status. Same failure surface
-        // as a bad credential (no enumeration of suspended vs forbidden).
-        if (!result.guest) {
-            if (self.account_services) |svc| {
-                if (svc.accountAuthBlocked(account)) {
-                    conn.session.sasl_router = null;
-                    conn.session.sasl_pending = null;
-                    try self.ircxAuthFailed(conn, package.token());
-                    return;
-                }
-            }
-        }
-
-        // OAUTHBEARER binds a session only for an account that already
-        // REGISTER'd, unless the operator set sasl.oauth_auto_provision.
-        // Missing services fail closed. The reply stays the generic
-        // authentication failure so the nick is not told "unknown".
-        if (!result.guest and package == .oauthbearer and !conn.session.sasl_oauth_auto_provision) {
-            const registered = if (self.account_services) |svc| svc.accountIsRegistered(account) else false;
-            if (!registered) {
-                conn.session.sasl_router = null;
-                conn.session.sasl_pending = null;
-                try self.ircxAuthFailed(conn, package.token());
-                return;
-            }
-        }
-
-        var final_buf: [sasl_mechrouter.MAX_B64_MESSAGE]u8 = undefined;
-        const final_copy: ?[]const u8 = if (result.final_data) |final| blk: {
-            if (final.len > final_buf.len) break :blk null;
-            @memcpy(final_buf[0..final.len], final);
-            break :blk final_buf[0..final.len];
-        } else null;
-
-        const oper_elevation_allowed = ircxAuthAllowsOperElevation(package);
-        conn.session.sasl_router = null;
-        conn.session.sasl_pending = null;
-        const was_account_bound = conn.session.account() != null;
-        if ((!result.guest or was_account_bound) and !self.retireOrdinaryGuestForAccountBind(conn))
-            return self.failReply(conn, "AUTH", "TEMPORARILY_UNAVAILABLE", "Could not retire the previous guest route");
-        self.retireMediaBeforeAccountMutation(id, conn, if (result.guest) null else account);
-        _ = self.clearOperAuthorityTransition(
-            id,
-            conn,
-            true,
-            if (result.guest) "anonymous authentication replaced operator authority" else "account authentication replaced operator authority",
-        );
-        if (result.guest) {
-            // ANONYMOUS is an account transition too: it clears account() and
-            // therefore must retire the previous tracked portable authority.
-            if (conn.session.account()) |old| _ = self.removeTrackedSession(old, monitorIdFromClient(id));
-            conn.session_list_cache.reset();
-            conn.session_mesh_page_cache.reset();
-            conn.session.loginGuest(account);
-            if (was_account_bound) self.publishOrdinaryGuest(conn, true);
-        } else {
-            if (conn.session.account()) |old| {
-                if (!std.ascii.eqlIgnoreCase(old, account)) _ = self.removeTrackedSession(old, monitorIdFromClient(id));
-            }
-            loginSession(conn, account);
-            self.publishWhoisProfile(conn, true);
-            if (loginMechanismFromIrcx(package)) |mech|
-                self.recordAccountLogin(conn, account, mech, conn.session.tls_certfp orelse "");
-            conn.session.sasl_oper_elevation_allowed = oper_elevation_allowed;
-            conn.session.auth_factor = ircxSessionAuthFactor(package);
-            self.restoreAccountMetadata(conn, account);
-            self.restoreAccountSilence(conn, account);
-        }
-        if (!result.guest or was_account_bound) self.reannounceVisibleHost(conn);
-        conn.session.client.registration.sasl = .succeeded;
-        if (conn.session.account()) |acct| self.emitAccountChange(id, conn, acct);
-        if (final_copy) |final| try ircxAuthChallenge(conn, package, final);
-        var ack_buf: [default_reply_bytes]u8 = undefined;
-        const ack = ircx_auth.buildAck(&ack_buf, package, account, "0") catch return;
-        try appendToConn(conn, ack);
-        if (result.issue_session_token and !result.guest) self.issueSessionTokenNotice(conn, "AUTH") catch {};
-        if (result.guest) {
-            if (!try self.enforceE2eeSessionEligibility(id, conn)) return;
-            self.deliverWelcome(conn);
-            self.emitClientRegistered(id, conn);
-            self.evaluateNickProtection(conn);
-            return;
-        }
-        if (oper_elevation_allowed) try self.elevateOperFromAccount(conn);
-        self.trackSession(id, conn);
-        self.armBoundedExactResumeHoldIfNeeded(id, conn);
-        if (!try self.enforceE2eeSessionEligibility(id, conn)) return;
-        try self.deliverMemo(conn);
-        self.applyLoginJoinState(id, conn);
-        self.deliverWelcome(conn);
-        self.emitClientRegistered(id, conn);
-        self.evaluateNickProtection(conn);
+        return ircx_cmd.completeIrcxAuth(self, id, conn, package, result);
     }
 
-    fn handleIrcxAuthOutcome(
-        self: *LinuxServer,
-        id: client_model.ClientId,
-        conn: *ConnState,
-        package: ircx_auth.Package,
-        outcome: sasl_mechrouter.Outcome,
-    ) !void {
-        switch (outcome) {
-            .continue_ => |challenge| try ircxAuthChallenge(conn, package, challenge),
-            .success => |result| try self.completeIrcxAuth(id, conn, package, result),
-            .fail => {
-                conn.session.sasl_router = null;
-                conn.session.sasl_pending = null;
-                try self.ircxAuthFailed(conn, package.token());
-            },
-        }
-    }
-
-    /// IRCX / ISIRCX — IRCX discovery + opt-in (draft-pfenning §IRCX). `IRCX`
-    /// enables IRCX mode for the session; `ISIRCX` only queries. Both reply with
-    /// RPL_IRCX (800): `<state> <version> <package-list> <maxmsg> <option-list>`.
-    /// Onyx Server advertises live SASL-backed IRCX AUTH packages for this session.
-    /// The option list is `OID=visible` because JOIN accepts a visibility-safe object id.
     pub fn handleIrcx(self: *LinuxServer, conn: *ConnState, enable: bool) !void {
-        _ = self;
-        if (enable) conn.ircx = true;
-        const state: []const u8 = if (conn.ircx) "1" else "0";
-        var packages_buf: [128]u8 = undefined;
-        const packages = ircxAuthPackageList(conn, &packages_buf);
-        // version 0; package-list = advertised SASL-backed AUTH packages; maxmsg 512.
-        try queueNumeric(conn, .RPL_IRCX, &.{ state, "0", packages, "512" }, "OID=visible");
+        return ircx_cmd.handleIrcx(self, conn, enable);
     }
 
     pub fn handleIrcxAuth(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!self.authenticationAvailable()) {
-            conn.session.sasl_router = null;
-            conn.session.sasl_pending = null;
-            conn.session.sasl_issue_session_token = false;
-            try self.ircxAuthFailed(conn, "*");
-            return;
-        }
-        const req = ircx_auth.parseParams(parsed.paramSlice()) catch |err| {
-            if (err == error.UnknownPackage and parsed.param_count >= 1) {
-                try self.ircxAuthUnknownPackage(conn, parsed.paramSlice()[0]);
-                return;
-            }
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"AUTH"}, "Invalid AUTH");
-            return;
-        };
-        const mech = ircxAuthMechName(req.package) orelse {
-            try self.ircxAuthUnknownPackage(conn, req.package_raw);
-            return;
-        };
-        if (ircxAuthIsKnowledgeFactor(req.package) and !conn.session.password_sasl_allowed) {
-            conn.session.sasl_router = null;
-            conn.session.sasl_pending = null;
-            try self.ircxAuthFailed(conn, req.package.token());
-            return;
-        }
-        if (req.sequence == .abort) {
-            conn.session.sasl_router = null;
-            conn.session.sasl_pending = null;
-            try self.ircxAuthFailed(conn, req.package.token());
-            return;
-        }
-        if (conn.session.sasl_router == null) {
-            if (conn.session.account()) |acct| {
-                var ack_buf: [default_reply_bytes]u8 = undefined;
-                const ack = ircx_auth.buildAck(&ack_buf, req.package, acct, "0") catch return;
-                try appendToConn(conn, ack);
-                return;
-            }
-            var router = sasl_mechrouter.Router.initWithLimit(.{
-                .plain = ircxPlainAdapter(&conn.session),
-                .external = conn.session.sasl_external,
-                .scram256 = conn.session.sasl_scram256,
-                .scram512 = conn.session.sasl_scram512,
-                .session_token = conn.session.sasl_session_token,
-                .oauthbearer = conn.session.sasl_oauthbearer,
-                .anonymous = conn.session.sasl_allow_anonymous,
-            }, conn.session.sasl_server_nonce, conn.session.sasl_decode_max_bytes);
-            router.tls_certfp = conn.session.tls_certfp;
-            router.tls_exporter = conn.session.tls_exporter;
-            switch (router.start(mech)) {
-                .continue_ => |challenge| {
-                    conn.session.sasl_pending = sasl.Mechanism.parse(mech);
-                    conn.session.sasl_router = router;
-                    conn.session.client.registration.sasl = .authenticating;
-                    if (req.data) |payload| {
-                        var out_buf: [sasl_mechrouter.MAX_B64_MESSAGE]u8 = undefined;
-                        try self.handleIrcxAuthOutcome(id, conn, req.package, conn.session.sasl_router.?.receive(payload, &out_buf));
-                    } else {
-                        try ircxAuthChallenge(conn, req.package, challenge);
-                    }
-                    return;
-                },
-                else => {
-                    try self.ircxAuthFailed(conn, req.package.token());
-                    return;
-                },
-            }
-        }
-        const payload = req.data orelse {
-            try self.ircxAuthFailed(conn, req.package.token());
-            return;
-        };
-        var out_buf: [sasl_mechrouter.MAX_B64_MESSAGE]u8 = undefined;
-        try self.handleIrcxAuthOutcome(id, conn, req.package, conn.session.sasl_router.?.receive(payload, &out_buf));
+        return ircx_cmd.handleIrcxAuth(self, id, conn, parsed);
     }
 
-    /// Validate an IRCX DATA tag: first char [A-Za-z], rest [A-Za-z0-9.], ≤15.
-    fn validDataTag(tag: []const u8) bool {
-        if (tag.len == 0 or tag.len > 15) return false;
-        if (!std.ascii.isAlphabetic(tag[0])) return false;
-        for (tag) |c| {
-            if (!std.ascii.isAlphanumeric(c) and c != '.') return false;
-        }
-        return true;
-    }
-
-    /// Resolve remote DATA reserved-prefix authority from receiver-owned state.
-    /// During Step 5 no remote operator authority is active: OCG1 records are
-    /// compatibility telemetry only and OCG2 has no runtime consumer. OWN/HST
-    /// therefore require authenticated channel rank; SYS/ADM fail closed.
     fn remoteDataTagAuthorized(
         self: *LinuxServer,
         tag: []const u8,
@@ -53533,1182 +47859,50 @@ pub const LinuxServer = struct {
         sender_modes: ?world_model.MemberModes,
         policy_account: []const u8,
     ) bool {
-        if (tag.len < 3) return true;
-        const prefix = tag[0..3];
-        _ = self;
-        _ = policy_account;
-        const policy_is_oper = false;
-        if (std.ascii.eqlIgnoreCase(prefix, "SYS") or
-            std.ascii.eqlIgnoreCase(prefix, "ADM")) return policy_is_oper;
-        if (std.ascii.eqlIgnoreCase(prefix, "OWN") or
-            std.ascii.eqlIgnoreCase(prefix, "HST"))
-        {
-            return policy_is_oper or
-                (is_channel and (sender_modes orelse world_model.MemberModes.empty()).isOperator());
-        }
-        return true;
+        return ircx_cmd.remoteDataTagAuthorized(self, tag, is_channel, sender_modes, policy_account);
     }
 
-    /// A client DATA prefix is always `nick!user@host`. The bare server name
-    /// has no `!` and is reserved for a line this process authors.
-    fn clientShapedDataPrefix(prefix: []const u8) bool {
-        return std.mem.indexOfScalar(u8, prefix, '!') != null;
-    }
-
-    /// Bare server name safe to place in an IRC prefix. A separator would let
-    /// the origin be parsed as a client, or split the line.
-    fn serverDataOrigin(self: *const LinuxServer) ?[]const u8 {
-        const name = self.serverName();
-        if (name.len == 0) return null;
-        for (name) |byte| {
-            if (byte <= 0x20 or byte == 0x7f or byte == '!' or byte == '@' or byte == ':') return null;
-        }
-        return name;
-    }
-
-    /// Deliver a DATA line this server authored. The prefix is the bare server
-    /// name. Client DATA, REQUEST, and REPLY keep `nick!user@host` in
-    /// `handleData`. This path does not relay: a mesh DATA prefix must stay
-    /// `nick!user@host`, and copying the server name into that shape would
-    /// forge a client.
     fn deliverServerOriginData(
         self: *LinuxServer,
         target: []const u8,
         tag: []const u8,
         message: []const u8,
     ) void {
-        const origin = self.serverDataOrigin() orelse return;
-        if (!validDataTag(tag) or message.len == 0) return;
-        if (dispatch.hasControlByte(message)) return;
-        for (target) |byte| {
-            if (byte <= 0x20 or byte == 0x7f or byte == ':') return;
-        }
-        var msg_buf: [default_reply_bytes]u8 = undefined;
-        const line = formatMessage(&msg_buf, origin, "DATA", &.{ target, tag }, message) catch return;
-        if (world_model.isChannelName(target)) {
-            if (!self.world.channelExists(target)) return;
-            self.broadcastChannel(target, line, null) catch {};
-            return;
-        }
-        const rwid = self.world.findNick(target) orelse return;
-        self.deliver(clientIdFromWorld(rwid), line) catch {};
+        ircx_cmd.deliverServerOriginData(self, target, tag, message);
     }
 
-    /// DATA / REQUEST / REPLY <target> <tag> :<message> — IRCX typed directed
-    /// messaging. Tag rules: [A-z][A-z0-9.]{0,14}; reserved prefixes SYS/ADM need
-    /// operator, OWN/HST need channel owner/host on a channel target. The
-    /// rendered prefix is the client's `nick!user@host`. A server-authored DATA
-    /// line uses the bare server name instead, from `deliverServerOriginData`.
     pub fn handleData(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (self.senderSilenced(conn)) return;
-        if (parsed.param_count < 3) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{parsed.command}, "Not enough parameters");
-            return;
-        }
-        const target = parsed.paramSlice()[0];
-        const tag = parsed.paramSlice()[1];
-        const message = parsed.paramSlice()[2];
-        if (!validDataTag(tag)) {
-            try queueNumeric(conn, .ERR_BADTAG, &.{tag}, "Invalid DATA tag");
-            return;
-        }
-        var chan = target;
-        var min_rank: u8 = 0;
-        if (target.len >= 2) {
-            const r = statusPrefixRank(target[0]);
-            if (r > 0 and world_model.isChannelName(target[1..])) {
-                min_rank = r;
-                chan = target[1..];
-            }
-        }
-        // Reserved-prefix authorization (case-insensitive 3-letter prefix).
-        const is_chan = world_model.isChannelName(chan);
-        if (tag.len >= 3) {
-            const p = tag[0..3];
-            if (std.ascii.eqlIgnoreCase(p, "SYS") or std.ascii.eqlIgnoreCase(p, "ADM")) {
-                if (!conn.session.isOper()) {
-                    try queueNumeric(conn, .ERR_NOACCESS, &.{tag}, "Reserved DATA tag (operator only)");
-                    return;
-                }
-            } else if (std.ascii.eqlIgnoreCase(p, "OWN") or std.ascii.eqlIgnoreCase(p, "HST")) {
-                const ok = is_chan and blk: {
-                    const mm = self.world.memberModes(chan, worldIdFromClient(id)) orelse break :blk false;
-                    break :blk mm.isOperator();
-                };
-                if (!ok and !conn.session.isOper()) {
-                    try queueNumeric(conn, .ERR_NOACCESS, &.{tag}, "Reserved DATA tag (channel owner/host only)");
-                    return;
-                }
-            }
-        }
-        var prefix_buf: ClientPrefixBuffer = undefined;
-        var msg_buf: [default_reply_bytes]u8 = undefined;
-        const speaker = clientPrefix(conn, &prefix_buf);
-        // A client cannot occupy the server origin. That prefix has no `!`.
-        if (!clientShapedDataPrefix(speaker)) return;
-        const line = formatMessage(&msg_buf, speaker, parsed.command, &.{ target, tag }, message) catch return;
-        if (is_chan) {
-            if (!self.world.channelExists(chan)) {
-                try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{target}, "You're not on that channel");
-                return;
-            }
-            if (!self.world.isMember(chan, worldIdFromClient(id)) and !overrideActive(conn)) {
-                try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{target}, "You're not on that channel");
-                return;
-            }
-            // +V NOCOMICDATA: the channel has comic-chat DATA disabled. Members
-            // below channel-operator are refused with ERR_NOCOMICDATA (531);
-            // channel ops/founder and network opers bypass (they manage the
-            // channel / hold oper_override), mirroring moderation semantics.
-            if (self.world.channelHasExtFlag(chan, .nocomicdata)) {
-                const is_chan_op = if (self.world.memberModes(chan, worldIdFromClient(id))) |mm| mm.isOperator() else false;
-                if (!is_chan_op and !conn.session.isOper()) {
-                    try queueNumeric(conn, .ERR_NOCOMICDATA, &.{target}, "Channel does not allow comic-chat DATA (+V)");
-                    return;
-                }
-            }
-            const speech = try self.channelSpeechGate(id, conn, target, chan, message, false, min_rank, true);
-            if (speech == .deny) return;
-            if (speech == .opmoderate) {
-                // Held for ops only: no cross-node relay (mirrors the PRIVMSG
-                // opmoderate path), so a muted remote member is never reached.
-                var time_buf: [40]u8 = undefined;
-                const tags = MsgTags{ .time_value = serverTimeValue(&time_buf), .account = conn.session.account() };
-                try self.broadcastChannelMinRank(chan, tags, line, null, 2, .ordinary);
-                self.publishModerationHeld(chan, conn, message);
-                return;
-            }
-            const event_hlc = self.nextMeshHlc();
-            var delivery_ids: std.ArrayList(client_model.ClientId) = .empty;
-            defer delivery_ids.deinit(self.allocator);
-            var accepted_v2: ?AcceptedAuthoredRelayV2 = null;
-            defer if (accepted_v2) |*accepted| accepted.deinit(self.allocator);
-            if (self.authoredRelayV2Configured()) {
-                self.collectChannelDeliveryIds(chan, min_rank, null, null, &delivery_ids, .none) catch {
-                    try self.failReply(conn, parsed.command, "TEMPORARILY_UNAVAILABLE", "Could not resolve the complete attachment delivery set");
-                    return;
-                };
-                accepted_v2 = self.admitAuthoredRelayV2(
-                    dataVerbV2(parsed.command) orelse return,
-                    chan,
-                    min_rank,
-                    clientPrefix(conn, &prefix_buf),
-                    conn.session.account() orelse "",
-                    "",
-                    tag,
-                    message,
-                    .channel,
-                    "",
-                    self.portableSessionTokenForClient(id, conn),
-                    (self.world.memberModes(chan, worldIdFromClient(id)) orelse
-                        world_model.MemberModes.empty()).bits,
-                    null,
-                    event_hlc,
-                    null,
-                    .{ .recipients = delivery_ids.items, .line = line },
-                ) catch {
-                    try self.failReply(conn, parsed.command, "TEMPORARILY_UNAVAILABLE", "Mesh durable admit failed; event not sent — check mesh peers and retry");
-                    return;
-                };
-                if (accepted_v2 == null) {
-                    try self.failReply(conn, parsed.command, "TEMPORARILY_UNAVAILABLE", "Mesh authority rejected the event; not delivered — retry or contact opers");
-                    return;
-                }
-            }
-            var msgid_buf: [msgid_mod.id_len]u8 = undefined;
-            var time_buf: [40]u8 = undefined;
-            const stable_msgid = if (accepted_v2) |accepted|
-                msgid_mod.fromStableId(accepted.relay_id, &msgid_buf)
-            else
-                msgid_mod.fromMeshEvent(self.config.node_id, event_hlc, &msgid_buf);
-            const event_tags = MsgTags{
-                .time_value = serverTimeValueAt(
-                    &time_buf,
-                    mesh_clock_mod.MeshClock.physicalOf(event_hlc),
-                ),
-                .account = conn.session.account(),
-                .msgid = stable_msgid,
-            };
-            if (min_rank > 0)
-                try self.broadcastChannelMinRank(
-                    chan,
-                    event_tags,
-                    line,
-                    null,
-                    min_rank,
-                    if (accepted_v2) |accepted| accepted.deliveryMode() else .ordinary,
-                )
-            else
-                try self.broadcastChannelTagged(
-                    chan,
-                    event_tags,
-                    line,
-                    null,
-                    if (accepted_v2) |accepted| accepted.deliveryMode() else .ordinary,
-                );
-            // Cross-node relay: forward this typed DATA/REQUEST/REPLY to mesh
-            // peers that have members of `chan` so remote co-members receive it.
-            // Loop-guarded; the far side delivers only to its own local members.
-            self.relayChannelData(
-                conn,
-                parsed.command,
-                chan,
-                tag,
-                message,
-                min_rank,
-                event_hlc,
-                if (accepted_v2) |accepted| accepted.wire else null,
-            );
-        } else {
-            const rwid = self.world.findNick(target) orelse {
-                // Not local: relay to the peer that owns this nick (route_table
-                // narrowed; an unknown route fails closed with ERR_NOSUCHNICK
-                // instead of flooding the mesh, mirroring the PRIVMSG nick path).
-                if (self.relayNickData(id, conn, parsed.command, target, tag, message)) return;
-                try queueNumeric(conn, .ERR_NOSUCHNICK, &.{target}, "No such nick");
-                return;
-            };
-            const recipient_id = clientIdFromWorld(rwid);
-            const recipient_conn = self.connFor(recipient_id) orelse return;
-            var recipient_ids: std.ArrayList(client_model.ClientId) = .empty;
-            defer recipient_ids.deinit(self.allocator);
-            self.collectAttachedExactTokenClients(recipient_id, recipient_conn, &recipient_ids) catch {
-                try self.failReply(conn, parsed.command, "TEMPORARILY_UNAVAILABLE", "Could not resolve the complete session recipient set");
-                return;
-            };
-            var sender_ids: std.ArrayList(client_model.ClientId) = .empty;
-            defer sender_ids.deinit(self.allocator);
-            if (!self.clientsShareExactToken(id, conn, recipient_id, recipient_conn)) {
-                self.collectAttachedExactTokenClients(id, conn, &sender_ids) catch {
-                    try self.failReply(conn, parsed.command, "TEMPORARILY_UNAVAILABLE", "Could not resolve the complete session sender set");
-                    return;
-                };
-            }
-
-            const event_hlc = self.nextMeshHlc();
-            const sender_token = self.portableSessionTokenForClient(id, conn);
-            const recipient_token = self.portableSessionTokenForClient(recipient_id, recipient_conn);
-            var delivery_ids: std.ArrayList(client_model.ClientId) = .empty;
-            defer delivery_ids.deinit(self.allocator);
-            self.collectDirectDeliveryIds(
-                recipient_ids.items,
-                sender_ids.items,
-                id,
-                false,
-                null,
-                &delivery_ids,
-            ) catch {
-                try self.failReply(conn, parsed.command, "TEMPORARILY_UNAVAILABLE", "Could not resolve the complete attachment delivery set");
-                return;
-            };
-            var accepted_v2: ?AcceptedAuthoredRelayV2 = null;
-            defer if (accepted_v2) |*accepted| accepted.deinit(self.allocator);
-            if (recipient_token != null and self.authoredRelayV2Configured()) {
-                accepted_v2 = self.admitAuthoredRelayV2(
-                    dataVerbV2(parsed.command) orelse return,
-                    target,
-                    0,
-                    clientPrefix(conn, &prefix_buf),
-                    conn.session.account() orelse "",
-                    "",
-                    tag,
-                    message,
-                    .direct,
-                    "",
-                    sender_token,
-                    null,
-                    recipient_token,
-                    event_hlc,
-                    null,
-                    .{ .recipients = delivery_ids.items, .line = line },
-                ) catch {
-                    try self.failReply(conn, parsed.command, "TEMPORARILY_UNAVAILABLE", "Mesh durable admit failed; event not sent — check mesh peers and retry");
-                    return;
-                };
-                if (accepted_v2 == null) {
-                    try self.failReply(conn, parsed.command, "TEMPORARILY_UNAVAILABLE", "Mesh authority rejected the event; not delivered — retry or contact opers");
-                    return;
-                }
-            }
-
-            var msgid_buf: [msgid_mod.id_len]u8 = undefined;
-            var time_buf: [40]u8 = undefined;
-            const stable_msgid = if (accepted_v2) |accepted|
-                msgid_mod.fromStableId(accepted.relay_id, &msgid_buf)
-            else
-                msgid_mod.fromMeshEvent(self.config.node_id, event_hlc, &msgid_buf);
-            const event_tags = MsgTags{
-                .time_value = serverTimeValueAt(
-                    &time_buf,
-                    mesh_clock_mod.MeshClock.physicalOf(event_hlc),
-                ),
-                .account = conn.session.account(),
-                .msgid = stable_msgid,
-            };
-            for (recipient_ids.items) |recipient_attachment|
-                self.deliverTaggedMode(
-                    recipient_attachment,
-                    event_tags,
-                    line,
-                    if (accepted_v2) |accepted| accepted.deliveryMode() else .ordinary,
-                ) catch {};
-            for (sender_ids.items) |sender_attachment| {
-                if (sender_attachment.eql(id)) continue;
-                var is_recipient = false;
-                for (recipient_ids.items) |recipient_attachment| if (sender_attachment.eql(recipient_attachment)) {
-                    is_recipient = true;
-                    break;
-                };
-                if (!is_recipient) self.deliverTaggedMode(
-                    sender_attachment,
-                    event_tags,
-                    line,
-                    if (accepted_v2) |accepted| accepted.deliveryMode() else .ordinary,
-                ) catch {};
-            }
-            if (accepted_v2) |accepted| {
-                self.forwardAcceptedRelayV2(accepted.wire);
-                var relay_msg = s2s_link.RelayMessage{
-                    .verb = dataVerb(parsed.command) orelse return,
-                    .target = target,
-                    .source_nick = conn.session.displayName(),
-                    .source_prefix = clientPrefix(conn, &prefix_buf),
-                    .account = conn.session.account() orelse "",
-                    .text = message,
-                    .data_tag = tag,
-                    .origin_node = self.config.node_id,
-                    .hlc = event_hlc,
-                };
-                var pk_buf: [message_relay.pubkey_len]u8 = undefined;
-                var sig_buf: [message_relay.sig_len]u8 = undefined;
-                self.signRelayOrigin(&relay_msg, &pk_buf, &sig_buf);
-                _ = self.relayLegacyToPeers(relay_msg, .{ .session_nick = .{
-                    .nick = target,
-                    .token = recipient_token.?,
-                    .also_token = sender_token,
-                } }, true);
-            }
-        }
+        return ircx_cmd.handleData(self, id, conn, parsed);
     }
 
-    /// Map an IRCX typed-message command word to its relay `Verb`. Returns null
-    /// for anything that is not a relayable typed verb.
-    fn dataVerb(command: []const u8) ?message_relay.Verb {
-        const eqi = std.ascii.eqlIgnoreCase;
-        if (eqi(command, "DATA")) return .data;
-        if (eqi(command, "REQUEST")) return .request;
-        if (eqi(command, "REPLY")) return .reply;
-        return null;
-    }
-
-    fn dataVerbV2(command: []const u8) ?message_relay_v2.Verb {
-        const eqi = std.ascii.eqlIgnoreCase;
-        if (eqi(command, "DATA")) return .data;
-        if (eqi(command, "REQUEST")) return .request;
-        if (eqi(command, "REPLY")) return .reply;
-        return null;
-    }
-
-    /// Relay a channel-targeted DATA/REQUEST/REPLY to mesh peers with members of
-    /// `chan`. Best-effort and loop-guarded (records own origin/hlc in the
-    /// seen-set so the echo back is dropped).
-    fn relayChannelData(
-        self: *LinuxServer,
-        conn: *ConnState,
-        command: []const u8,
-        chan: []const u8,
-        data_tag: []const u8,
-        message: []const u8,
-        min_rank: u8,
-        hlc: u64,
-        accepted_v2_wire: ?[]const u8,
-    ) void {
-        if (!self.hasEstablishedPeer() and accepted_v2_wire == null) return;
-        const verb = dataVerb(command) orelse return;
-        var pbuf: ClientPrefixBuffer = undefined;
-        const prefix = clientPrefix(conn, &pbuf);
-        _ = self.relay_seen.observe(self.config.node_id, hlc);
-        var relay_msg = s2s_link.RelayMessage{
-            .verb = verb,
-            .target = chan,
-            .min_rank = min_rank,
-            .source_nick = conn.session.displayName(),
-            .source_prefix = prefix,
-            .account = conn.session.account() orelse "",
-            .text = message,
-            .data_tag = data_tag,
-            .origin_node = self.config.node_id,
-            .hlc = hlc,
-        };
-        var pk_buf: [message_relay.pubkey_len]u8 = undefined;
-        var sig_buf: [message_relay.sig_len]u8 = undefined;
-        self.signRelayOrigin(&relay_msg, &pk_buf, &sig_buf);
-        if (accepted_v2_wire) |wire| self.forwardAcceptedRelayV2(wire);
-        _ = self.relayLegacyToPeers(relay_msg, .{ .channel = chan }, accepted_v2_wire != null);
-    }
-
-    /// Relay a nick-targeted DATA/REQUEST/REPLY to the peer that owns `nick`.
-    /// Returns true when at least one peer link accepted the relay (the nick is
-    /// reachable across the mesh); false when no route is known (caller then
-    /// emits ERR_NOSUCHNICK rather than flooding the mesh).
-    fn relayNickData(
-        self: *LinuxServer,
-        id: client_model.ClientId,
-        conn: *ConnState,
-        command: []const u8,
-        nick: []const u8,
-        data_tag: []const u8,
-        message: []const u8,
-    ) bool {
-        const recipient_token = self.detachedReplicaTokenForNick(nick);
-        if (!self.hasEstablishedPeer() and recipient_token == null) return false;
-        const verb = dataVerb(command) orelse return false;
-        var pbuf: ClientPrefixBuffer = undefined;
-        const prefix = clientPrefix(conn, &pbuf);
-        const hlc = self.nextMeshHlc();
-        var accepted_v2: ?AcceptedAuthoredRelayV2 = null;
-        defer if (accepted_v2) |*accepted| accepted.deinit(self.allocator);
-        const sender_token = self.portableSessionTokenForClient(id, conn);
-        var sender_ids: std.ArrayList(client_model.ClientId) = .empty;
-        defer sender_ids.deinit(self.allocator);
-        self.collectAttachedExactTokenClients(id, conn, &sender_ids) catch return false;
-        var delivery_ids: std.ArrayList(client_model.ClientId) = .empty;
-        defer delivery_ids.deinit(self.allocator);
-        self.collectDirectDeliveryIds(
-            &.{},
-            sender_ids.items,
-            id,
-            false,
-            null,
-            &delivery_ids,
-        ) catch return false;
-        var msg_buf: [default_reply_bytes]u8 = undefined;
-        const rendered = formatMessage(&msg_buf, prefix, command, &.{ nick, data_tag }, message) catch return false;
-        if (recipient_token != null and self.authoredRelayV2Configured()) {
-            accepted_v2 = self.admitAuthoredRelayV2(
-                dataVerbV2(command) orelse return false,
-                nick,
-                0,
-                prefix,
-                conn.session.account() orelse "",
-                "",
-                data_tag,
-                message,
-                .direct,
-                "",
-                sender_token,
-                null,
-                recipient_token,
-                hlc,
-                null,
-                .{ .recipients = delivery_ids.items, .line = rendered },
-            ) catch return false;
-            if (accepted_v2 == null) return false;
-        }
-        _ = self.relay_seen.observe(self.config.node_id, hlc);
-        var relay_msg = s2s_link.RelayMessage{
-            .verb = verb,
-            .target = nick,
-            .source_nick = conn.session.displayName(),
-            .source_prefix = prefix,
-            .account = conn.session.account() orelse "",
-            .text = message,
-            .data_tag = data_tag,
-            .origin_node = self.config.node_id,
-            .hlc = hlc,
-        };
-        var pk_buf: [message_relay.pubkey_len]u8 = undefined;
-        var sig_buf: [message_relay.sig_len]u8 = undefined;
-        self.signRelayOrigin(&relay_msg, &pk_buf, &sig_buf);
-        if (accepted_v2) |accepted| self.forwardAcceptedRelayV2(accepted.wire);
-        const scope: RelayScope = if (recipient_token) |token| .{ .session_nick = .{
-            .nick = nick,
-            .token = token,
-            .also_token = sender_token,
-        } } else .{ .nick = nick };
-        const legacy_count = self.relayLegacyToPeers(relay_msg, scope, accepted_v2 != null);
-        if (accepted_v2) |accepted| {
-            var msgid_buf: [msgid_mod.id_len]u8 = undefined;
-            var time_buf: [40]u8 = undefined;
-            const event_tags = MsgTags{
-                .time_value = serverTimeValueAt(&time_buf, mesh_clock_mod.MeshClock.physicalOf(hlc)),
-                .account = conn.session.account(),
-                .msgid = msgid_mod.fromStableId(accepted.relay_id, &msgid_buf),
-            };
-            for (sender_ids.items) |sender_attachment| {
-                if (sender_attachment.eql(id)) continue;
-                self.deliverPreparedTagged(sender_attachment, event_tags, rendered) catch {};
-            }
-        }
-        return legacy_count > 0 or accepted_v2 != null;
-    }
-
-    /// WHISPER <channel> <nick[,nick...]> :<text> — IRCX channel-scoped private
-    /// message. The sender must be on the channel. A local recipient who is not
-    /// a member, or whom +x hides from this sender, gets 441. A remote nick the
-    /// sender cannot see gets the same 401 as a nick the roster does not list.
     pub fn handleWhisper(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        var recipient_storage: [whisper.DEFAULT_MAX_RECIPIENTS][]const u8 = undefined;
-        const args = whisper.parseWhisperArgs(parsed.paramSlice(), &recipient_storage) catch {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"WHISPER"}, "Not enough parameters");
-            return;
-        };
-        if (self.channelConcealedOrMissing(id, args.channel, false)) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{args.channel}, "No such channel");
-            return;
-        }
-        if (!self.world.isMember(args.channel, worldIdFromClient(id))) {
-            try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{args.channel}, "You're not on that channel");
-            return;
-        }
-        // +w NOWHISPER blocks channel whispers (IRCX ERR_NOWHISPER 923).
-        if (self.world.channelHasExtFlag(args.channel, .nowhisper)) {
-            try queueNumeric(conn, .ERR_NOWHISPER, &.{args.channel}, "Channel does not allow whispers (+w)");
-            return;
-        }
-        const sender = whisper.Prefix{
-            .nick = conn.session.displayName(),
-            .user = conn.session.username(),
-            .host = hostOf(conn),
-        };
-        for (args.recipients) |nick| {
-            const rwid = self.world.findNick(nick) orelse {
-                // Not a local nick: try the mesh. The recipient must be a member
-                // of THIS shared channel on a remote node (WHISPER's invariant).
-                // A +x member this sender cannot see gets the same 401 as a nick
-                // the roster does not list, and the relay is not attempted.
-                // 441 here would admit that the nick is in the channel.
-                if (self.auditoriumHidesWhisper(args.channel, sender.nick, nick) or
-                    !self.relayWhisperRemote(id, conn, args.channel, nick, args.text))
-                {
-                    try queueNumeric(conn, .ERR_NOSUCHNICK, &.{nick}, "No such nick");
-                }
-                continue;
-            };
-            if (!self.world.isMember(args.channel, rwid) or
-                self.auditoriumHidesWhisper(args.channel, sender.nick, nick))
-            {
-                try queueNumeric(conn, .ERR_USERNOTINCHANNEL, &.{ nick, args.channel }, "They aren't on that channel");
-                continue;
-            }
-            var line_buf: [default_reply_bytes]u8 = undefined;
-            const line = whisper.buildWhisperLine(&line_buf, sender, args.channel, nick, args.text) catch continue;
-            var crlf_buf: [default_reply_bytes]u8 = undefined;
-            const out = std.fmt.bufPrint(&crlf_buf, "{s}\r\n", .{line}) catch continue;
-            const recipient_id = clientIdFromWorld(rwid);
-            const recipient_conn = self.connFor(recipient_id) orelse continue;
-            var recipient_ids: std.ArrayList(client_model.ClientId) = .empty;
-            defer recipient_ids.deinit(self.allocator);
-            self.collectAttachedExactTokenClients(recipient_id, recipient_conn, &recipient_ids) catch {
-                try self.failReply(conn, "WHISPER", "TEMPORARILY_UNAVAILABLE", "Could not resolve the complete session recipient set");
-                return;
-            };
-            var sender_ids: std.ArrayList(client_model.ClientId) = .empty;
-            defer sender_ids.deinit(self.allocator);
-            if (!self.clientsShareExactToken(id, conn, recipient_id, recipient_conn)) {
-                self.collectAttachedExactTokenClients(id, conn, &sender_ids) catch {
-                    try self.failReply(conn, "WHISPER", "TEMPORARILY_UNAVAILABLE", "Could not resolve the complete session sender set");
-                    return;
-                };
-            }
-            const event_hlc = self.nextMeshHlc();
-            const sender_token = self.portableSessionTokenForClient(id, conn);
-            const recipient_token = self.portableSessionTokenForClient(recipient_id, recipient_conn);
-            var delivery_ids: std.ArrayList(client_model.ClientId) = .empty;
-            defer delivery_ids.deinit(self.allocator);
-            self.collectDirectDeliveryIds(
-                recipient_ids.items,
-                sender_ids.items,
-                id,
-                false,
-                null,
-                &delivery_ids,
-            ) catch {
-                try self.failReply(conn, "WHISPER", "TEMPORARILY_UNAVAILABLE", "Could not resolve the complete attachment delivery set");
-                return;
-            };
-            var accepted_v2: ?AcceptedAuthoredRelayV2 = null;
-            defer if (accepted_v2) |*accepted| accepted.deinit(self.allocator);
-            if (recipient_token != null and self.authoredRelayV2Configured()) {
-                var source_prefix_buf: ClientPrefixBuffer = undefined;
-                accepted_v2 = self.admitAuthoredRelayV2(
-                    .whisper,
-                    args.channel,
-                    0,
-                    clientPrefix(conn, &source_prefix_buf),
-                    conn.session.account() orelse "",
-                    "",
-                    "",
-                    args.text,
-                    .channel_whisper,
-                    nick,
-                    sender_token,
-                    (self.world.memberModes(args.channel, worldIdFromClient(id)) orelse
-                        world_model.MemberModes.empty()).bits,
-                    recipient_token,
-                    event_hlc,
-                    null,
-                    .{ .recipients = delivery_ids.items, .line = out },
-                ) catch {
-                    try self.failReply(conn, "WHISPER", "TEMPORARILY_UNAVAILABLE", "Mesh durable admit failed; event not sent — check mesh peers and retry");
-                    return;
-                };
-                if (accepted_v2 == null) {
-                    try self.failReply(conn, "WHISPER", "TEMPORARILY_UNAVAILABLE", "Mesh authority rejected the event; not delivered — retry or contact opers");
-                    return;
-                }
-            }
-            var msgid_buf: [msgid_mod.id_len]u8 = undefined;
-            var time_buf: [40]u8 = undefined;
-            const stable_msgid = if (accepted_v2) |accepted|
-                msgid_mod.fromStableId(accepted.relay_id, &msgid_buf)
-            else
-                msgid_mod.fromMeshEvent(self.config.node_id, event_hlc, &msgid_buf);
-            const event_tags = MsgTags{
-                .time_value = serverTimeValueAt(
-                    &time_buf,
-                    mesh_clock_mod.MeshClock.physicalOf(event_hlc),
-                ),
-                .account = conn.session.account(),
-                .msgid = stable_msgid,
-            };
-            // A single failed physical recipient must not abort healthy exact-token
-            // siblings; every attachment remains an independent transport.
-            for (recipient_ids.items) |recipient_attachment|
-                self.deliverTaggedMode(
-                    recipient_attachment,
-                    event_tags,
-                    out,
-                    if (accepted_v2) |accepted| accepted.deliveryMode() else .ordinary,
-                ) catch {};
-            for (sender_ids.items) |sender_attachment| {
-                if (sender_attachment.eql(id)) continue;
-                var already_recipient = false;
-                for (recipient_ids.items) |recipient_attachment| if (sender_attachment.eql(recipient_attachment)) {
-                    already_recipient = true;
-                    break;
-                };
-                if (!already_recipient) self.deliverTaggedMode(
-                    sender_attachment,
-                    event_tags,
-                    out,
-                    if (accepted_v2) |accepted| accepted.deliveryMode() else .ordinary,
-                ) catch {};
-            }
-            if (accepted_v2) |accepted| {
-                self.forwardAcceptedRelayV2(accepted.wire);
-                var source_prefix_buf: ClientPrefixBuffer = undefined;
-                var relay_msg = s2s_link.RelayMessage{
-                    .verb = .whisper,
-                    .target = args.channel,
-                    .source_nick = conn.session.displayName(),
-                    .source_prefix = clientPrefix(conn, &source_prefix_buf),
-                    .account = conn.session.account() orelse "",
-                    .text = args.text,
-                    .recipient = nick,
-                    .origin_node = self.config.node_id,
-                    .hlc = event_hlc,
-                };
-                var pk_buf: [message_relay.pubkey_len]u8 = undefined;
-                var sig_buf: [message_relay.sig_len]u8 = undefined;
-                self.signRelayOrigin(&relay_msg, &pk_buf, &sig_buf);
-                _ = self.relayLegacyToPeers(relay_msg, .{ .session_nick = .{
-                    .nick = nick,
-                    .token = recipient_token.?,
-                    .also_token = sender_token,
-                } }, true);
-            }
-        }
+        return ircx_cmd.handleWhisper(self, id, conn, parsed);
     }
 
-    /// True if `nick` is a remote member of `channel` per any peer's converged
-    /// route roster — the cross-shard form of `world.isMember` used to satisfy
-    /// WHISPER's "recipient shares the channel" invariant for remote recipients.
-    fn remoteMemberOfChannel(self: *LinuxServer, channel: []const u8, nick: []const u8) bool {
-        for (self.reactors) |*reactor| {
-            for (reactor.clients.slots.items) |*slot| {
-                if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
-                if (slot.value.s2s_secured) |link| {
-                    if (link.established() and linkChannelHasMember(link, channel, nick)) return true;
-                } else if (slot.value.s2s) |link| {
-                    if (link.established() and linkChannelHasMember(link, channel, nick)) return true;
-                }
-            }
-        }
-        return false;
+    pub fn remoteMemberOfChannel(self: *LinuxServer, channel: []const u8, nick: []const u8) bool {
+        return ircx_cmd.remoteMemberOfChannel(self, channel, nick);
     }
 
-    /// True only when the converged remote roster binds `nick`'s membership in
-    /// `channel` to this exact authenticated origin. This is the receiver-side
-    /// sender-membership proof for WHISPER; nick-only membership is insufficient
-    /// because a different node may legitimately (or maliciously) claim it.
     pub fn remoteMemberOfChannelAtNode(self: *LinuxServer, channel: []const u8, nick: []const u8, origin_node: u64) bool {
-        for (self.reactors) |*reactor| {
-            for (reactor.clients.slots.items) |*slot| {
-                if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
-                const members = if (slot.value.s2s_secured) |link| blk: {
-                    if (!link.established()) continue;
-                    break :blk link.channelMembers(channel);
-                } else if (slot.value.s2s) |link| blk: {
-                    if (!link.established()) continue;
-                    break :blk link.channelMembers(channel);
-                } else continue;
-                for (members) |member| {
-                    if (member.node == origin_node and std.ascii.eqlIgnoreCase(member.nick, nick)) return true;
-                }
-            }
-        }
-        return false;
+        return ircx_cmd.remoteMemberOfChannelAtNode(self, channel, nick, origin_node);
     }
 
-    /// Per-link roster probe: does `link`'s converged roster list `nick` as a
-    /// member of `channel`? (ASCII case-insensitive, matching nick comparison.)
-    fn linkChannelHasMember(link: anytype, channel: []const u8, nick: []const u8) bool {
-        for (link.channelMembers(channel)) |m| {
-            if (std.ascii.eqlIgnoreCase(m.nick, nick)) return true;
-        }
-        return false;
+    pub fn clonePublicChannelProps(self: *LinuxServer, src: []const u8, dst: []const u8) void {
+        ircx_cmd.clonePublicChannelProps(self, src, dst);
     }
 
-    /// Relay a WHISPER to a remote recipient that shares `channel`. Returns true
-    /// when the recipient is a known remote co-member AND at least one peer link
-    /// (route_table-narrowed to the owning node) accepted the relay; false
-    /// otherwise so the caller can emit ERR_NOSUCHNICK. Loop-guarded.
-    fn relayWhisperRemote(
-        self: *LinuxServer,
-        id: client_model.ClientId,
-        conn: *ConnState,
-        channel: []const u8,
-        nick: []const u8,
-        text: []const u8,
-    ) bool {
-        const recipient_token = self.detachedReplicaTokenForNick(nick);
-        if (!self.hasEstablishedPeer() and recipient_token == null) return false;
-        // Enforce the channel-membership invariant against the remote roster
-        // before relaying so an off-channel nick yields ERR_NOSUCHNICK, not a leak.
-        if (!self.remoteMemberOfChannel(channel, nick)) return false;
-        var pbuf: ClientPrefixBuffer = undefined;
-        const prefix = clientPrefix(conn, &pbuf);
-        const hlc = self.nextMeshHlc();
-        const sender_token = self.portableSessionTokenForClient(id, conn);
-        var sender_ids: std.ArrayList(client_model.ClientId) = .empty;
-        defer sender_ids.deinit(self.allocator);
-        self.collectAttachedExactTokenClients(id, conn, &sender_ids) catch return false;
-        var delivery_ids: std.ArrayList(client_model.ClientId) = .empty;
-        defer delivery_ids.deinit(self.allocator);
-        self.collectDirectDeliveryIds(
-            &.{},
-            sender_ids.items,
-            id,
-            false,
-            null,
-            &delivery_ids,
-        ) catch return false;
-        const sender = whisper.Prefix{
-            .nick = conn.session.displayName(),
-            .user = conn.session.username(),
-            .host = hostOf(conn),
-        };
-        var line_buf: [default_reply_bytes]u8 = undefined;
-        const line = whisper.buildWhisperLine(&line_buf, sender, channel, nick, text) catch return false;
-        var crlf_buf: [default_reply_bytes]u8 = undefined;
-        const out = std.fmt.bufPrint(&crlf_buf, "{s}\r\n", .{line}) catch return false;
-        var accepted_v2: ?AcceptedAuthoredRelayV2 = null;
-        defer if (accepted_v2) |*accepted| accepted.deinit(self.allocator);
-        if (recipient_token != null and self.authoredRelayV2Configured()) {
-            accepted_v2 = self.admitAuthoredRelayV2(
-                .whisper,
-                channel,
-                0,
-                prefix,
-                conn.session.account() orelse "",
-                "",
-                "",
-                text,
-                .channel_whisper,
-                nick,
-                sender_token,
-                (self.world.memberModes(channel, worldIdFromClient(id)) orelse
-                    world_model.MemberModes.empty()).bits,
-                recipient_token,
-                hlc,
-                null,
-                .{ .recipients = delivery_ids.items, .line = out },
-            ) catch return false;
-            if (accepted_v2 == null) return false;
-        }
-        _ = self.relay_seen.observe(self.config.node_id, hlc);
-        // Scope to peers that have members of the SHARED channel. WHISPER's
-        // recipient is known only via channel membership (the per-nick route
-        // map tracks server names, not arbitrary user nicks), so `.channel`
-        // narrowing is both correct and never floods the wider mesh.
-        var relay_msg = s2s_link.RelayMessage{
-            .verb = .whisper,
-            .target = channel,
-            .source_nick = conn.session.displayName(),
-            .source_prefix = prefix,
-            .account = conn.session.account() orelse "",
-            .text = text,
-            .recipient = nick,
-            .origin_node = self.config.node_id,
-            .hlc = hlc,
-        };
-        var pk_buf: [message_relay.pubkey_len]u8 = undefined;
-        var sig_buf: [message_relay.sig_len]u8 = undefined;
-        self.signRelayOrigin(&relay_msg, &pk_buf, &sig_buf);
-        if (accepted_v2) |accepted| self.forwardAcceptedRelayV2(accepted.wire);
-        const scope: RelayScope = if (recipient_token) |token| .{ .session_nick = .{
-            .nick = nick,
-            .token = token,
-            .also_token = sender_token,
-        } } else .{ .channel = channel };
-        const legacy_count = self.relayLegacyToPeers(relay_msg, scope, accepted_v2 != null);
-        if (accepted_v2) |accepted| {
-            var msgid_buf: [msgid_mod.id_len]u8 = undefined;
-            var time_buf: [40]u8 = undefined;
-            const event_tags = MsgTags{
-                .time_value = serverTimeValueAt(
-                    &time_buf,
-                    mesh_clock_mod.MeshClock.physicalOf(hlc),
-                ),
-                .account = conn.session.account(),
-                .msgid = msgid_mod.fromStableId(accepted.relay_id, &msgid_buf),
-            };
-            for (sender_ids.items) |sender_attachment| {
-                if (sender_attachment.eql(id)) continue;
-                self.deliverPreparedTagged(sender_attachment, event_tags, out) catch {};
-            }
-        }
-        return legacy_count > 0 or accepted_v2 != null;
-    }
-
-    fn clonePublicChannelProps(self: *LinuxServer, src: []const u8, dst: []const u8) void {
-        const src_entity = ircx_prop_store.Entity{ .kind = .channel, .id = src };
-        const dst_entity = ircx_prop_store.Entity{ .kind = .channel, .id = dst };
-        var views: [ircx_prop_store.default_max_props_per_entity]ircx_prop_store.EntryView = undefined;
-        const rows = self.props.listProps(src_entity, &views) catch return;
-        for (rows) |entry| {
-            const ev = self.props.setProp(dst_entity, entry.key, entry.value, .{ .id = entry.owner, .access = entry.access }) catch continue;
-            const hlc = self.nextChannelPropHlc();
-            var pk_buf: [channel_prop_event.pubkey_len]u8 = undefined;
-            var sig_buf: [channel_prop_event.sig_len]u8 = undefined;
-            const ps = self.signLocalChannelProp(true, ev.entity.id, ev.key, ev.value, ev.owner, hlc, &pk_buf, &sig_buf);
-            if (self.recordChannelPropClock(ev.entity.id, ev.key, ev.owner, hlc, true, ps.node, ps.pubkey, ps.sig)) {
-                self.announceChannelProp(ev.entity.id, ev.key, ev.value, ev.owner, hlc, true, .{ .node = ps.node, .pubkey = ps.pubkey, .sig = ps.sig });
-            }
-        }
-    }
-
-    /// CREATE <channel> [modes] [clone-source] — IRCX channel creation
-    /// (create-or-join as founder). Delegates to the JOIN path after parsing the
-    /// IRCX form. With a clone source, the source channel's channel-level modes
-    /// and portable room metadata are copied onto the new channel before the
-    /// requested `modes` are applied on top as an override.
     pub fn handleCreate(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const req = ircx_create_cmd.parseParams(parsed.paramSlice()) catch {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"CREATE"}, "Invalid CREATE");
-            return;
-        };
-        _ = self.ircxAccessJoinEntry(req.channel, conn) catch {
-            try queueNumeric(conn, .ERR_BANNEDFROMCHAN, &.{req.channel}, "Cannot evaluate channel access");
-            return;
-        };
-        if (self.world.channelExists(req.channel)) {
-            try queueNumeric(conn, .ERR_CHANNELEXIST, &.{req.channel}, "Channel already exists");
-            return;
-        }
-        if (req.clone_from) |source| {
-            // Clone materialization is the first irreversible CREATE side effect,
-            // so duplicate joinOneWith's target-only denial gates while the
-            // target is still absent. Pre-seating the founder would otherwise
-            // bypass CHANLIMIT and a later SACCESS return would orphan the clone.
-            if (self.saccess.matchChannel(req.channel)) |entry| {
-                try queueNumeric(conn, .ERR_UNAVAILRESOURCE, &.{req.channel}, serverAccessReason(entry, "Channel blocked by SACCESS"));
-                return;
-            }
-            const chan_cap = if (conn.class_policy.max_channels != 0) conn.class_policy.max_channels else self.config.chanlimit;
-            if (!conn.session.isOper() and
-                self.world.channelCountOf(worldIdFromClient(id)) >= chan_cap)
-            {
-                try queueNumeric(conn, .ERR_TOOMANYCHANNELS, &.{req.channel}, "You have joined too many channels");
-                return;
-            }
-            // Clone the template's channel-level modes/limit/key/ext into the new
-            // (empty) target. A missing source, or one concealed from this
-            // non-member (Q01), is reported like any other missing channel and
-            // the target is NOT created.
-            if (self.channelConcealedOrMissing(id, source, false)) {
-                try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{source}, "No such channel");
-                return;
-            }
-            if (try self.akickDenied(conn, req.channel, null, false)) return;
-            var prepared_clone = (self.world.prepareCloneTemplate(source, req.channel) catch |err| switch (err) {
-                error.NoSuchChannel => {
-                    try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{source}, "No such channel");
-                    return;
-                },
-                else => return err,
-            }) orelse {
-                try queueNumeric(conn, .ERR_CHANNELEXIST, &.{req.channel}, "Channel already exists");
-                return;
-            };
-            defer prepared_clone.abort();
-            const reversible_arm = self.armReversibleLocalChannelProjectionForClient(
-                id,
-                conn,
-                req.channel,
-                false,
-                0,
-            ) catch {
-                try self.failReply(conn, "CREATE", "TEMPORARILY_UNAVAILABLE", "Session channel state is busy; retry CREATE");
-                return;
-            };
-            prepared_clone.commitSeated(
-                worldIdFromClient(id),
-                world_model.MemberModes.fromModes(&.{.founder}),
-            ) catch {
-                self.rollbackReversibleLocalChannelProjection(reversible_arm);
-                try self.failReply(conn, "CREATE", "TEMPORARILY_UNAVAILABLE", "Channel state is busy; retry CREATE");
-                return;
-            };
-            self.clonePublicChannelProps(source, req.channel);
-            try self.joinOneWith(id, conn, req.channel, null, 0, true, reversible_arm.work);
-        } else {
-            try self.joinOneWith(id, conn, req.channel, null, 0, false, null);
-        }
-        // Creator only, and only after CREATE's join path returns. A null OID
-        // skips the line. Ordinary JOIN never reaches this call.
-        self.emitCreateOidReply(conn, req.channel);
-        if (req.clone_from != null) {
-            // joinOne suppresses the founder-MODE broadcast on a pre-existing
-            // (cloned) channel; announce the inherited channel modes explicitly so
-            // members see the clone's flags.
-            var flags_buf: [16]u8 = undefined;
-            const flags = self.world.channelModeString(req.channel, &flags_buf);
-            if (flags.len > 1) {
-                var line_buf: [default_reply_bytes]u8 = undefined;
-                if (formatMessage(&line_buf, self.serverName(), "MODE", &.{ req.channel, flags }, null)) |msg|
-                    self.broadcastChannel(req.channel, msg, null) catch {}
-                else |_| {}
-            }
-        }
-        if (req.initial_modes) |modes| {
-            var synth = irc_line.LineView{ .raw = "", .command = "MODE" };
-            synth.params[0] = req.channel;
-            synth.params[1] = modes.raw;
-            synth.param_count = 2;
-            self.handleMode(id, conn, &synth) catch {};
-        }
+        return ircx_cmd.handleCreate(self, id, conn, parsed);
     }
 
-    /// `:{server} CREATE <channel> <oid>` to the creating connection only.
-    /// OID spelling matches PROP OID (`0` + 8 lowercase hex). Null or unset skips.
-    fn emitCreateOidReply(self: *LinuxServer, conn: *ConnState, channel: []const u8) void {
-        const oid = self.world.channelOid(channel) orelse return;
-        if (oid == 0) return;
-        var oid_buf: [9]u8 = undefined;
-        const oid_text = std.fmt.bufPrint(&oid_buf, "0{x:0>8}", .{oid}) catch return;
-        var line_buf: [default_reply_bytes]u8 = undefined;
-        const msg = formatMessage(&line_buf, self.serverName(), "CREATE", &.{ channel, oid_text }, null) catch return;
-        emitReplyLine(conn, msg) catch {};
-    }
-
-    /// Whether `conn` may mutate metadata on `target`: own nick (case-insensitive)
-    /// or a channel where the client holds operator status. Opers may write anywhere.
-    fn metadataCanWrite(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, target: []const u8) bool {
-        if (conn.session.isOper()) return true;
-        // `*` is the IRCv3 metadata-2 alias for the requesting client itself.
-        if (std.mem.eql(u8, target, "*")) return true;
-        if (world_model.isChannelName(target)) {
-            const mm = self.world.memberModes(target, worldIdFromClient(id)) orelse return false;
-            return mm.isOperator();
-        }
-        return std.ascii.eqlIgnoreCase(target, conn.session.displayName());
-    }
-
-    fn metadataCanRead(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, target: []const u8, visibility: metadata_store.Visibility) bool {
-        if (visibility == .public) return true;
-        if (visibility == .secret) return false;
-        if (conn.session.isOper()) return true;
-        if (std.mem.eql(u8, target, "*") or std.ascii.eqlIgnoreCase(target, conn.session.displayName())) return true;
-        if (world_model.isChannelName(target)) {
-            const mm = self.world.memberModes(target, worldIdFromClient(id)) orelse return false;
-            return switch (visibility) {
-                .members => true,
-                .admins => mm.isOperator(),
-                .server => false,
-                .public, .secret => unreachable,
-            };
-        }
-        return false;
-    }
-
-    fn metadataTargetConn(self: *LinuxServer, actor: *ConnState, store_target: []const u8) ?*ConnState {
-        if (std.ascii.eqlIgnoreCase(store_target, actor.session.displayName())) return actor;
-        const wid = self.world.findNick(store_target) orelse return null;
-        return self.connFor(clientIdFromWorld(wid));
-    }
-
-    fn metadataNotifyVisibility(visibility: metadata_store.Visibility) metadata_proto.Visibility {
-        return switch (visibility) {
-            .public => .public,
-            .members => .members,
-            .admins => .admins,
-            .server => .server,
-            .secret => .secret,
-        };
-    }
-
-    fn notifyMetadataWatchers(
-        self: *LinuxServer,
-        actor: *ConnState,
-        store_target: []const u8,
-        key: []const u8,
-        value: ?[]const u8,
-        visibility: metadata_store.Visibility,
-    ) void {
-        if (world_model.isChannelName(store_target)) return;
-        const target_conn = self.metadataTargetConn(actor, store_target) orelse return;
-        const watcher_count = self.monitor.watcherCount(store_target);
-        if (watcher_count == 0) return;
-
-        var ids_buf: [128]monitor.ClientId = undefined;
-        var allocated_ids: ?[]monitor.ClientId = null;
-        defer if (allocated_ids) |buf| self.allocator.free(buf);
-        const ids = if (watcher_count <= ids_buf.len) ids_buf[0..watcher_count] else blk: {
-            const buf = self.allocator.alloc(monitor.ClientId, watcher_count) catch return;
-            allocated_ids = buf;
-            break :blk buf;
-        };
-        const n = self.monitor.watchersOf(store_target, ids);
-
-        const event = extended_monitor_store.Event{
-            .prefix = .{
-                .nick = target_conn.session.displayName(),
-                .user = target_conn.session.username(),
-                .host = hostOf(target_conn),
-            },
-            .change = .{ .metadata = .{ .key = key, .value = value, .visibility = metadataNotifyVisibility(visibility) } },
-        };
-        var line_buf: [default_reply_bytes]u8 = undefined;
-        const line = extended_monitor_store.buildEventLine(&line_buf, event) catch return;
-        var out_buf: [default_reply_bytes]u8 = undefined;
-        const out = std.fmt.bufPrint(&out_buf, "{s}\r\n", .{line}) catch return;
-
-        for (ids[0..n]) |watcher| {
-            const wid = clientIdFromMonitor(watcher);
-            const wconn = self.connFor(wid) orelse continue;
-            if (!wconn.session.hasCap(.extended_monitor) or !wconn.session.hasCap(.metadata_2)) continue;
-            if (!self.metadataCanRead(wid, wconn, store_target, visibility)) continue;
-            self.deliver(wid, out) catch continue;
-        }
-    }
-
-    /// METADATA <target> <GET|LIST|SET|CLEAR> [key [:value]] — IRCv3 metadata-2.
-    /// Per-target key/value store; RPL_KEYVALUE (761) + RPL_METADATAEND (762).
     pub fn handleMetadata(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!conn.session.hasCap(.metadata_2)) {
-            try queueNumeric(conn, .ERR_UNKNOWNCOMMAND, &.{"METADATA"}, "Unknown command");
-            return;
-        }
-        if (parsed.param_count < 2) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"METADATA"}, "Not enough parameters");
-            return;
-        }
-        const target = parsed.paramSlice()[0];
-        const sub = parsed.paramSlice()[1];
-        // '*' is the IRCv3 metadata-2 alias for the requesting client. Key the
-        // store by the resolved nick so each client has its own namespace, while
-        // replies still echo the literal `target` the client sent.
-        const store_target = if (std.mem.eql(u8, target, "*")) conn.session.displayName() else target;
-
-        if (std.ascii.eqlIgnoreCase(sub, "GET")) {
-            var i: usize = 2;
-            while (i < parsed.param_count) : (i += 1) {
-                const key = parsed.paramSlice()[i];
-                if (self.metadata.get(store_target, key)) |ev| {
-                    if (!self.metadataCanRead(id, conn, store_target, ev.visibility)) {
-                        try queueNumeric(conn, .ERR_KEYNOPERMISSION, &.{ target, key }, "permission denied");
-                        continue;
-                    }
-                    try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, key, ev.ircv3VisibilityToken() }, ev.value);
-                } else |_| {
-                    try queueNumeric(conn, .ERR_KEYNOTSET, &.{ target, key }, "key not set");
-                }
-            }
-        } else if (std.ascii.eqlIgnoreCase(sub, "LIST")) {
-            var views: [64]metadata_store.EntryView = undefined;
-            const all = self.metadata.list(store_target, &views) catch views[0..0];
-            for (all) |ev| {
-                if (!self.metadataCanRead(id, conn, store_target, ev.visibility)) continue;
-                try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, ev.key, ev.ircv3VisibilityToken() }, ev.value);
-            }
-        } else if (std.ascii.eqlIgnoreCase(sub, "SET")) {
-            if (parsed.param_count < 3) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"METADATA"}, "Not enough parameters");
-                return;
-            }
-            // Permission gate: a client may only mutate metadata on its own nick
-            // or on a channel where it holds operator status.
-            if (!self.metadataCanWrite(id, conn, target)) {
-                try queueNumeric(conn, .ERR_KEYNOPERMISSION, &.{ target, parsed.paramSlice()[2] }, "permission denied");
-                try queueNumeric(conn, .RPL_METADATAEND, &.{}, "end of metadata");
-                return;
-            }
-            const key = parsed.paramSlice()[2];
-            if (parsed.param_count >= 4 and parsed.paramSlice()[3].len != 0) {
-                var visibility: metadata_store.Visibility = .public;
-                var value_index: usize = 3;
-                if (parsed.param_count >= 5) {
-                    visibility = metadata_store.Visibility.fromToken(parsed.paramSlice()[3]) orelse {
-                        try queueNumeric(conn, .ERR_KEYINVALID, &.{ target, key }, "invalid visibility");
-                        return;
-                    };
-                    value_index = 4;
-                }
-                const value = parsed.paramSlice()[value_index];
-                const ev = self.metadata.setWithVisibility(store_target, key, value, visibility) catch {
-                    try queueNumeric(conn, .ERR_KEYINVALID, &.{ target, key }, "invalid key");
-                    return;
-                };
-                try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, key, ev.ircv3VisibilityToken() }, value);
-                self.notifyMetadataWatchers(conn, store_target, key, value, ev.visibility);
-                self.persistMetadata(conn, store_target, key, value, ev.visibility);
-            } else {
-                const old = self.metadata.get(store_target, key) catch null;
-                const visibility = if (old) |ev| ev.visibility else .public;
-                self.metadata.delete(store_target, key) catch {};
-                try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, key, visibility.token() }, "");
-                self.notifyMetadataWatchers(conn, store_target, key, null, visibility);
-                self.persistMetadataDelete(conn, store_target, key);
-            }
-        } else if (std.ascii.eqlIgnoreCase(sub, "CLEAR")) {
-            if (!self.metadataCanWrite(id, conn, target)) {
-                try queueNumeric(conn, .ERR_KEYNOPERMISSION, &.{ target, "*" }, "permission denied");
-                try queueNumeric(conn, .RPL_METADATAEND, &.{}, "end of metadata");
-                return;
-            }
-            var views: [64]metadata_store.EntryView = undefined;
-            const all = self.metadata.list(store_target, &views) catch views[0..0];
-            for (all) |ev| {
-                var key_buf: [128]u8 = undefined;
-                if (ev.key.len > key_buf.len) continue;
-                @memcpy(key_buf[0..ev.key.len], ev.key);
-                const key = key_buf[0..ev.key.len];
-                const visibility = ev.ircv3VisibilityToken();
-                self.metadata.delete(store_target, key) catch {};
-                try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, key, visibility }, "");
-                self.notifyMetadataWatchers(conn, store_target, key, null, ev.visibility);
-                self.persistMetadataDelete(conn, store_target, key);
-            }
-        }
-        try queueNumeric(conn, .RPL_METADATAEND, &.{}, "end of metadata");
+        return ircx_cmd.handleMetadata(self, id, conn, parsed);
     }
 
     /// Persist a logged-in user's OWN metadata to their account (durable profile),
     /// so it survives a cold restart and is restored at next login. Channel and
     /// other-target metadata are not account-scoped and are skipped here.
-    fn persistMetadata(self: *LinuxServer, conn: *ConnState, store_target: []const u8, key: []const u8, value: []const u8, visibility: metadata_store.Visibility) void {
+    pub fn persistMetadata(self: *LinuxServer, conn: *ConnState, store_target: []const u8, key: []const u8, value: []const u8, visibility: metadata_store.Visibility) void {
         if (store_target.len != 0 and (store_target[0] == '#' or store_target[0] == '&' or store_target[0] == '%')) return;
         const acct = conn.session.account() orelse return;
         if (!std.ascii.eqlIgnoreCase(store_target, conn.session.displayName())) return;
@@ -54716,7 +47910,7 @@ pub const LinuxServer = struct {
         svc.metadataPut(acct, key, value, visibility.token()) catch {};
     }
 
-    fn persistMetadataDelete(self: *LinuxServer, conn: *ConnState, store_target: []const u8, key: []const u8) void {
+    pub fn persistMetadataDelete(self: *LinuxServer, conn: *ConnState, store_target: []const u8, key: []const u8) void {
         if (store_target.len != 0 and (store_target[0] == '#' or store_target[0] == '&' or store_target[0] == '%')) return;
         const acct = conn.session.account() orelse return;
         if (!std.ascii.eqlIgnoreCase(store_target, conn.session.displayName())) return;
@@ -54727,7 +47921,7 @@ pub const LinuxServer = struct {
     /// Restore an account's durable metadata into the live store under the user's
     /// current nick at login, so a reconnecting/identifying user (and clients that
     /// query them) see their saved profile keys immediately.
-    fn restoreAccountMetadata(self: *LinuxServer, conn: *ConnState, account: []const u8) void {
+    pub fn restoreAccountMetadata(self: *LinuxServer, conn: *ConnState, account: []const u8) void {
         if (self.account_services == null) return;
         const Ctx = struct { srv: *LinuxServer, nick: []const u8 };
         self.account_services.?.metadataForEach(account, Ctx{ .srv = self, .nick = conn.session.displayName() }, struct {
@@ -54740,7 +47934,7 @@ pub const LinuxServer = struct {
 
     /// Restore an account's persisted SILENCE masks into the live per-nick store at
     /// login, so a reconnecting user's ignore list is immediately back in effect.
-    fn restoreAccountSilence(self: *LinuxServer, conn: *ConnState, account: []const u8) void {
+    pub fn restoreAccountSilence(self: *LinuxServer, conn: *ConnState, account: []const u8) void {
         if (self.account_services == null) return;
         const cap: usize = if (conn.class_policy.silence != 0) conn.class_policy.silence else self.silence.params.max_masks_per_owner;
         const Ctx = struct { srv: *LinuxServer, owner: []const u8, cap: usize };
@@ -54921,7 +48115,7 @@ pub const LinuxServer = struct {
     /// Count registered local user clients (excludes S2S links and connections
     /// still in registration). Shared by LUSERS and MAP so their user totals
     /// agree and never include peer links or half-open sockets.
-    fn countRegisteredUsers(self: *LinuxServer) u64 {
+    pub fn countRegisteredUsers(self: *LinuxServer) u64 {
         // Shared world nick registry (local clients only, consistent across
         // shards) — not this reactor's connection slice. See world.localNickCount.
         return @intCast(self.world.localNickCount());
@@ -54951,7 +48145,7 @@ pub const LinuxServer = struct {
 
     /// Operators registered on this node, across every reactor. Mesh peers are
     /// not included; a remote operator is counted by the node they are on.
-    fn localOperCount(self: *LinuxServer) u64 {
+    pub fn localOperCount(self: *LinuxServer) u64 {
         var total: u64 = 0;
         for (self.reactors) |*reactor| {
             for (reactor.clients.slots.items) |*slot| {
@@ -54963,364 +48157,26 @@ pub const LinuxServer = struct {
         return total;
     }
 
+    const info_query_cmd = @import("server/info_query_cmd.zig");
+
     pub fn handleLusers(self: *LinuxServer, conn: *ConnState) !void {
-        // Classify connections: registered local users vs unknown (still in
-        // registration) vs established S2S peers (counted as servers, never
-        // users). Previously every connection — S2S links and half-registered
-        // sockets included — was lumped into `users`, and `unknown` was always 0.
-        // Local registered users come from the shared world (the nick registry
-        // holds only local clients and is consistent across reactor shards) —
-        // iterating `self.rx().clients` would only see THIS shard's clients and
-        // report a fraction of the node's users under multithreading.
-        const users: u64 = @intCast(self.world.localNickCount());
-        // opers/unknown remain best-effort per-shard: both are almost always 0
-        // (their 252/253 lines only emit when >0), and there is no shared source
-        // for half-registered sockets. A more exact cross-shard tally is not
-        // worth the lifecycle bookkeeping for these rarely-nonzero fields.
-        var unknown: u64 = 0;
-        var opers: u64 = 0;
-        var invisible: u64 = 0;
-        var it = self.rx().clients.iterator();
-        while (it.next()) |entry| {
-            const c = entry.value;
-            if (c.s2s != null or c.s2s_secured != null) continue;
-            if (c.session.registered()) {
-                if (c.session.isOper()) opers += 1;
-                if (c.session.umodes.contains(.invisible)) invisible += 1;
-            } else {
-                unknown += 1;
-            }
-        }
-        // Distinct peers + this node. Dedup collapses a transient duplicate link
-        // to the same peer so the count never double-reports a neighbour.
-        const servers: u64 = 1 + self.distinctPeerCount();
-        // Network-wide user total for the global (251/266) figures. `users` stays
-        // local for the 255/265 "Current local users" lines.
-        const mesh: u64 = self.meshUserCount();
-        const counts = lusers.Counts{
-            .users = mesh,
-            .invisible = invisible,
-            .servers = servers,
-            .opers = opers,
-            .unknown = unknown,
-            .channels = @intCast(self.world.channelCount()),
-            .local_clients = users,
-            .local_max = @max(users, self.stats_peak_clients),
-            .global_clients = mesh,
-            .global_max = @max(mesh, self.stats_peak_clients),
-            // RPL_STATSCONN (250): the running peak client count and the
-            // cumulative number of connections this node has accepted.
-            .highest_connections = @max(users, self.stats_peak_clients),
-            .total_connections = self.stats.connections_total.load(.monotonic),
-        };
-        var scratch: [default_reply_bytes]u8 = undefined;
-        var sink = ConnLineSink{ .conn = conn };
-        lusers.emit(.{ .server_name = self.serverName(), .requester = conn.session.displayName() }, counts, &scratch, &sink) catch return;
-    }
-
-    /// MOTD (375/372/376).
-    /// Read + localize the configured weather source into `out` for the MOTD
-    /// `{weather}` placeholder; empty on disabled/missing/unreadable source.
-    /// Build the MOTD `{weather}` line for the connecting client. A configured
-    /// `[weather] source` file (refreshed by an external updater) takes
-    /// precedence; otherwise the line is served from the live geo cache,
-    /// personalized to the user's `location` metadata, `[weather] location`,
-    /// `[geo] default_location`, or — last resort — their GeoIP country, and
-    /// localized to their `country`. Empty when nothing resolves (the
-    /// `{if:weather}` block hides it).
-    fn motdWeatherLine(self: *LinuxServer, conn: *ConnState, io: std.Io, out: []u8) []const u8 {
-        // 1) File-based source (external updater) wins when configured.
-        if (self.config.weather_enabled and self.config.weather_source.len != 0) {
-            const content = std.Io.Dir.cwd().readFileAlloc(io, self.config.weather_source, self.allocator, .limited(4096)) catch return "";
-            defer self.allocator.free(content);
-            const f = weather_units.parseForecast(content);
-            const country = if (self.config.weather_country.len != 0) self.config.weather_country else f.country;
-            const loc = if (self.config.weather_location.len != 0) self.config.weather_location else f.location;
-            const sys = weather_units.resolveSystem(self.config.weather_units, country);
-            return motdWeatherText(out, loc, f.reading, sys);
-        }
-        // 2) Live geo cache, personalized to the connecting user.
-        if (!self.config.geo_enabled) return "";
-        const nick = conn.session.displayName();
-        const country = self.metaValue(nick, "country");
-        var location = self.metaValue(nick, "location");
-        if (location.len == 0) location = self.config.weather_location;
-        if (location.len == 0) location = self.config.geo_default_location;
-        if (location.len == 0) location = country; // GeoIP country geolocates on the source
-        if (location.len == 0) return "";
-        const sys = weather_units.resolveSystem(self.config.weather_units, country);
-        var scratch = geo_services.WeatherScratch{};
-        if (self.geo.getWeather(location, &scratch)) |view| {
-            return motdWeatherText(out, view.location, view.reading, sys);
-        }
-        return "";
-    }
-
-    /// Build the MOTD `{news}` line for the connecting client (first two
-    /// headlines joined with " | "). A configured `[news] source` file wins;
-    /// otherwise headlines come from the live geo cache, keyed by the user's
-    /// GeoIP country feed when one exists, else the default wire. Empty hides the
-    /// `{if:news}` block.
-    fn motdNewsLine(self: *LinuxServer, conn: *ConnState, io: std.Io, out: []u8) []const u8 {
-        // 1) File-based source (external updater) wins when configured.
-        if (self.config.news_enabled and self.config.news_source.len != 0) {
-            const content = std.Io.Dir.cwd().readFileAlloc(io, self.config.news_source, self.allocator, .limited(8192)) catch return "";
-            defer self.allocator.free(content);
-            var n: u32 = 0;
-            var w: usize = 0;
-            var it = std.mem.splitScalar(u8, content, '\n');
-            while (it.next()) |raw| {
-                if (n >= self.config.news_count) break;
-                const line = std.mem.trim(u8, raw, " \t\r");
-                if (line.len == 0 or line[0] == '#') continue;
-                const title = geo_fetch.unpackHeadline(line).title;
-                if (title.len == 0) continue;
-                const sep: []const u8 = if (n == 0) "" else " | ";
-                if (w + sep.len + title.len > out.len) break;
-                @memcpy(out[w..][0..sep.len], sep);
-                w += sep.len;
-                @memcpy(out[w..][0..title.len], title);
-                w += title.len;
-                n += 1;
-            }
-            return out[0..w];
-        }
-        // 2) Live geo cache. Prefer the user's localized country feed; otherwise
-        //    a RANDOM verified general source, varied per connect for variety.
-        if (!self.config.geo_enabled) return "";
-        const nick = conn.session.displayName();
-        const cc = self.metaValue(nick, "country");
-        var nbuf: [512]u8 = undefined;
-        var lines: [5][]const u8 = undefined;
-        var keybuf: [80]u8 = undefined;
-        if (cc.len >= 2 and news_sources.countryFeed(cc[0..2]) != null) {
-            const key = std.fmt.bufPrint(&keybuf, "cc:{s}", .{cc[0..2]}) catch return "";
-            if (self.geo.getNews(key, &nbuf, &lines)) |got| return motdJoinHeadlines(got, out);
-        }
-        // Random general source, seeded by the clock mixed with the nick so each
-        // connect varies. A cold pick enqueues a background fetch (warming the
-        // pool); we try several and use the first warm one.
-        const seed = self.nowU64() ^ std.hash.Wyhash.hash(0, nick);
-        var attempt: usize = 0;
-        while (attempt < 6) : (attempt += 1) {
-            const src = news_sources.randomSource(seed +% attempt *% 0x9E3779B97F4A7C15);
-            const key = std.fmt.bufPrint(&keybuf, "src:{s}", .{src.key}) catch return "";
-            if (self.geo.getNews(key, &nbuf, &lines)) |got| return motdJoinHeadlines(got, out);
-        }
-        return "";
-    }
-
-    /// Join up to two cached headlines with " | " into `out` for the MOTD `{news}`
-    /// placeholder. Returns the written slice (borrows `out`).
-    fn motdJoinHeadlines(got: [][]const u8, out: []u8) []const u8 {
-        var w: usize = 0;
-        var n: usize = 0;
-        for (got) |headline| {
-            if (n >= 2) break;
-            const title = geo_fetch.unpackHeadline(headline).title;
-            if (title.len == 0) continue;
-            const sep: []const u8 = if (n == 0) "" else " | ";
-            if (w + sep.len + title.len > out.len) break;
-            @memcpy(out[w..][0..sep.len], sep);
-            w += sep.len;
-            @memcpy(out[w..][0..title.len], title);
-            w += title.len;
-            n += 1;
-        }
-        return out[0..w];
-    }
-
-    /// One MOTD weather line. A classic reading stays the `renderLine` text.
-    /// A rich reading appends the detail when it fits.
-    fn motdWeatherText(out: []u8, location: []const u8, reading: weather_units.Reading, sys: weather_units.UnitSystem) []const u8 {
-        var detail: [160]u8 = undefined;
-        const report = weather_units.renderReport(out, &detail, location, reading, sys);
-        if (report.detail.len == 0 or report.primary.len + 3 + report.detail.len > out.len) return report.primary;
-        const n = report.primary.len;
-        @memcpy(out[n..][0..3], " | ");
-        @memcpy(out[n + 3 ..][0..report.detail.len], report.detail);
-        return out[0 .. n + 3 + report.detail.len];
+        return info_query_cmd.handleLusers(self, conn);
     }
 
     pub fn handleMotd(self: *LinuxServer, conn: *ConnState) !void {
-        // The MOTD is a personalized template: the configured [motd] text, or
-        // the built-in default. It is expanded per connection (greeting by time
-        // of day, the client's nick/account/host, live figures, and oper/login/
-        // TLS conditionals) before being split into numeric reply lines.
-        const template = if (self.config.motd_text_raw.len != 0)
-            self.config.motd_text_raw
-        else
-            default_motd_template;
-
-        const now_ms = platform.realtimeMillis();
-        const epoch_s: u64 = @intCast(@max(@as(i64, 0), @divFloor(now_ms, 1000)));
-
-        // Optional localized weather + news, read fresh from their source files.
-        var weather_buf: [256]u8 = undefined;
-        var news_buf: [512]u8 = undefined;
-        var weather_line: []const u8 = "";
-        var news_line: []const u8 = "";
-        if (self.config.crypto_io) |io| {
-            // Ensure the background fetcher is running so the geo cache fills
-            // (idempotent; the MOTD reads cache only, never blocks on network).
-            if (self.config.geo_enabled) self.geo.start();
-            weather_line = self.motdWeatherLine(conn, io, &weather_buf);
-            news_line = self.motdNewsLine(conn, io, &news_buf);
-        }
-
-        var date_buf: [16]u8 = undefined;
-        var clock_buf: [16]u8 = undefined;
-        var uptime_buf: [32]u8 = undefined;
-        var online_buf: [32]u8 = undefined;
-        const now_unix = @as(i64, @intCast(epoch_s));
-        const uptime_s: u64 = @intCast(@max(@as(i64, 0), now_unix - self.boot_unix));
-        const now_mono = self.nowMs();
-        const online_s: u64 = if (conn.connected_at_ms > 0 and now_mono >= conn.connected_at_ms)
-            @intCast(@divFloor(now_mono - conn.connected_at_ms, 1000))
-        else
-            0;
-        const channels_here: u64 = if (self.world.findNick(conn.session.displayName())) |wid|
-            @intCast(self.world.channelCountOf(wid))
-        else
-            0;
-
-        // Place is shown only to this connection. The address itself is not.
-        var city: []const u8 = "";
-        var region: []const u8 = "";
-        var country: []const u8 = "";
-        var longitude: ?f64 = null;
-        if (parseGeoIp(conn.session.realHost())) |ip| {
-            const place = self.lookupGeoPlace(ip);
-            city = place.city orelse "";
-            region = place.region orelse "";
-            country = place.country orelse "";
-            if (place.info) |info| longitude = info.longitude;
-        }
-
-        const vars = motd_template.Vars{
-            .nick = conn.session.displayName(),
-            .account = conn.session.account(),
-            .host = conn.session.host(),
-            .username = conn.session.username(),
-            .realname = conn.session.realname(),
-            .away = conn.session.awayMessage() orelse "",
-            .network = protocol_inventory.currentNetworkName(),
-            .server = self.serverName(),
-            .version = server_version,
-            .time = motd_template.formatClock(epoch_s, &clock_buf),
-            .date = motd_template.formatDate(epoch_s, &date_buf),
-            .weekday = motd_template.weekdayName(epoch_s),
-            .uptime = motd_template.formatSpan(uptime_s, &uptime_buf),
-            .online = motd_template.formatSpan(online_s, &online_buf),
-            // Network-wide total so a MOTD that says "users online" / "across the
-            // mesh" reflects the whole mesh, not just this node's local clients.
-            .users = self.meshUserCount(),
-            .local_users = @intCast(self.world.localNickCount()),
-            .opers = self.localOperCount(),
-            .channels = @intCast(self.world.channelCount()),
-            .channels_here = channels_here,
-            .servers = 1 + self.distinctPeerCount(),
-            .city = city,
-            .region = region,
-            .country = country,
-            .is_oper = conn.session.isOper(),
-            .secure = conn.is_tls,
-            .hour = motd_template.solarHour(epoch_s, longitude),
-            .weather = weather_line,
-            .news = news_line,
-        };
-
-        var expanded_buf: [8192]u8 = undefined;
-        // On overflow/malformed template, fall back to serving the raw text.
-        const expanded = motd_template.expand(template, vars, &expanded_buf) catch template;
-
-        var line_slices: [64][]const u8 = undefined;
-        var n: usize = 0;
-        var it = std.mem.splitScalar(u8, expanded, '\n');
-        while (it.next()) |l| {
-            if (n == line_slices.len) break;
-            line_slices[n] = std.mem.trimEnd(u8, l, "\r");
-            n += 1;
-        }
-
-        var out_buf: [8192]u8 = undefined;
-        var lines_buf: [64]motd.MotdLine = undefined;
-        var sink = motd.MotdLineSink{ .lines = &lines_buf };
-        motd.writeMotdRepliesForRequester(&out_buf, self.serverName(), conn.session.displayName(), line_slices[0..n], &sink) catch return;
-        for (sink.slice()) |line| {
-            try appendToConn(conn, line.bytes);
-            try appendToConn(conn, "\r\n");
-        }
+        return info_query_cmd.handleMotd(self, conn);
     }
 
-    /// TIME (391) — current wall-clock server time.
     pub fn handleTime(self: *LinuxServer, conn: *ConnState) !void {
-        var tbuf: [64]u8 = undefined;
-        const tstr = formatServerTime(&tbuf);
-        var out_buf: [default_reply_bytes]u8 = undefined;
-        const line = serverinfo.writeTimeReply(&out_buf, .{ .server_name = self.serverName(), .requester = conn.session.displayName() }, self.serverName(), tstr) catch return;
-        try appendToConn(conn, line);
+        return info_query_cmd.handleTime(self, conn);
     }
 
-    /// ADMIN (256/257/258/259).
     pub fn handleAdmin(self: *LinuxServer, conn: *ConnState) !void {
-        var out_buf: [default_reply_bytes]u8 = undefined;
-        var lines_buf: [4]serverinfo.ReplyLine = undefined;
-        var sink = serverinfo.ReplyLineSink{ .lines = &lines_buf };
-        serverinfo.writeAdminReplies(&out_buf, .{ .server_name = self.serverName(), .requester = conn.session.displayName() }, .{
-            .reply_server = protocol_inventory.currentServerName(),
-            .location1 = self.config.admin_location,
-            .email = self.config.admin_email,
-        }, &sink) catch return;
-        for (sink.slice()) |line| try appendToConn(conn, line.bytes);
+        return info_query_cmd.handleAdmin(self, conn);
     }
 
-    /// VERSION (351).
     pub fn handleVersion(self: *LinuxServer, conn: *ConnState) !void {
-        const isupport = @import("../proto/irc_isupport.zig");
-        const tokens = protocol_inventory.currentIsupport();
-        // queueNumeric uses the inventory's actual prefix, which can differ
-        // from the configured name used by the VERSION reply itself. Validate
-        // every chunk before emitting any part of this response.
-        const numeric_server = protocol_inventory.currentServerName();
-        const target = conn.session.displayName();
-        if (tokens.len == 0) {
-            if (numeric_server.len == 0 or target.len == 0) return error.LineTooLong;
-            for (numeric_server) |b| if (b <= ' ' or b == 127) return error.LineTooLong;
-            for (target) |b| if (b <= ' ' or b == 127) return error.LineTooLong;
-            var empty_line: [512]u8 = undefined;
-            _ = formatNumericLine(&empty_line, target, .RPL_ISUPPORT, &.{}, isupport.TRAILING_TEXT) catch return error.LineTooLong;
-        }
-        var cursor: usize = 0;
-        while (cursor < tokens.len) {
-            cursor = isupport.rawChunkEnd(numeric_server, target, tokens, cursor) catch return error.LineTooLong;
-        }
-        var out_buf: [default_reply_bytes]u8 = undefined;
-        const info = serverinfo.VersionInfo{
-            .version = server_version,
-            // build token: compile target + git revision so opers can tell
-            // binaries apart and pin the exact source commit.
-            .build = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag) ++ "-" ++ build_info.git_commit,
-            .branding = @tagName(builtin.mode),
-            .reply_server = self.serverName(),
-            .description = self.config.server_description,
-        };
-        const line = serverinfo.writeVersionReply(&out_buf, .{ .server_name = self.serverName(), .requester = conn.session.displayName() }, info) catch return;
-        try appendToConn(conn, line);
-
-        // Conventional ircd behaviour: VERSION re-advertises ISUPPORT (005) so a
-        // client can refresh feature support without reconnecting. Each line
-        // respects both the IRC wire limit and the 005 token-count limit.
-        if (tokens.len == 0) {
-            try queueNumeric(conn, .RPL_ISUPPORT, &.{}, isupport.TRAILING_TEXT);
-            return;
-        }
-        cursor = 0;
-        while (cursor < tokens.len) {
-            const end = isupport.rawChunkEnd(numeric_server, target, tokens, cursor) catch return error.LineTooLong;
-            try queueNumeric(conn, .RPL_ISUPPORT, tokens[cursor..end], isupport.TRAILING_TEXT);
-            cursor = end;
-        }
+        return info_query_cmd.handleVersion(self, conn);
     }
 
     /// NICK <newnick> — registered nick change. Validates, rejects collisions
@@ -55416,7 +48272,7 @@ pub const LinuxServer = struct {
         for (recipients) |recipient| self.deliver(recipient, msg) catch {};
     }
 
-    fn forceRenameTo(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, newnick: []const u8) void {
+    pub fn forceRenameTo(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, newnick: []const u8) void {
         var logical_ids: std.ArrayList(client_model.ClientId) = .empty;
         defer logical_ids.deinit(self.allocator);
         self.collectExactLogicalClients(id, conn, &logical_ids) catch return;
@@ -55513,7 +48369,7 @@ pub const LinuxServer = struct {
     /// Re-evaluate nick protection after a connection (re)sets its nick: if the
     /// nick maps to a registered account this connection is NOT authenticated to,
     /// start the grace timer and warn; otherwise clear it. The sweep enforces.
-    fn evaluateNickProtection(self: *LinuxServer, conn: *ConnState) void {
+    pub fn evaluateNickProtection(self: *LinuxServer, conn: *ConnState) void {
         conn.nick_claimed_at_ms = 0;
         if (self.config.nick_grace_ms <= 0) return;
         const svc = self.account_services orelse return;
@@ -55790,7 +48646,7 @@ pub const LinuxServer = struct {
         try self.monitorOccupancyTransition(old, new, false, false);
     }
 
-    fn monitorOccupancyTransition(
+    pub fn monitorOccupancyTransition(
         self: *LinuxServer,
         old: []const u8,
         new: []const u8,
@@ -56412,7 +49268,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn elevateOperFromAccount(self: *LinuxServer, conn: *ConnState) !void {
+    pub fn elevateOperFromAccount(self: *LinuxServer, conn: *ConnState) !void {
         try self.elevateOperFromAccountWithPrefix(conn, true);
     }
 
@@ -56554,7 +49410,7 @@ pub const LinuxServer = struct {
     /// and derived +Y facts long enough to retract them from clients. The
     /// actual authority cut happens first; all wire/event publication is
     /// best-effort and can never keep privilege alive on delivery failure.
-    fn clearOperAuthorityTransition(
+    pub fn clearOperAuthorityTransition(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -56841,7 +49697,7 @@ pub const LinuxServer = struct {
     }
 
     /// Mark `conn` logged in as the canonical (lowercased) `account`.
-    fn loginSession(conn: *ConnState, account: []const u8) void {
+    pub fn loginSession(conn: *ConnState, account: []const u8) void {
         conn.session_list_cache.reset();
         conn.session_mesh_page_cache.reset();
         var buf: [account_register.MAX_ACCOUNT_BYTES]u8 = undefined;
@@ -56932,7 +49788,7 @@ pub const LinuxServer = struct {
     /// Retire the old account's physical publisher while its nick, membership,
     /// and account route are still intact. Failed authentication never reaches
     /// this helper, and a case-insensitive same-account refresh is a no-op.
-    fn retireMediaBeforeAccountMutation(
+    pub fn retireMediaBeforeAccountMutation(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -56965,7 +49821,7 @@ pub const LinuxServer = struct {
     /// each caller can print its own success line. `factor` is recorded after
     /// `loginAs` clears the previous one, and it is what the operator step-up
     /// gate reads.
-    fn finishLoginWithFactor(
+    pub fn finishLoginWithFactor(
         self: *LinuxServer,
         conn: *ConnState,
         account: []const u8,
@@ -57092,7 +49948,7 @@ pub const LinuxServer = struct {
     /// Retry-after (ms) if password auth for `account` on `conn` is currently
     /// locked out by the brute-force throttle (account OR source-IP namespace),
     /// else null. Pure read — never records.
-    fn loginLockedFor(self: *LinuxServer, conn: *const ConnState, account: []const u8) ?i64 {
+    pub fn loginLockedFor(self: *LinuxServer, conn: *const ConnState, account: []const u8) ?i64 {
         const now = self.nowMs();
         if (self.login_throttle.isLocked(.account, account, now)) |ms| return ms;
         if (loginThrottleIp(conn)) |ip| {
@@ -57102,7 +49958,7 @@ pub const LinuxServer = struct {
     }
 
     /// Record one failed password attempt against `account` + the source IP.
-    fn loginRecordFailure(self: *LinuxServer, conn: *const ConnState, account: []const u8) void {
+    pub fn loginRecordFailure(self: *LinuxServer, conn: *const ConnState, account: []const u8) void {
         const now = self.nowMs();
         _ = self.login_throttle.recordFailure(.account, account, now);
         if (loginThrottleIp(conn)) |ip| _ = self.login_throttle.recordFailure(.ip, ip, now);
@@ -57114,14 +49970,14 @@ pub const LinuxServer = struct {
     }
 
     /// Clear throttle state for `account` + the source IP after a success.
-    fn loginRecordSuccess(self: *LinuxServer, conn: *const ConnState, account: []const u8) void {
+    pub fn loginRecordSuccess(self: *LinuxServer, conn: *const ConnState, account: []const u8) void {
         self.login_throttle.recordSuccess(.account, account);
         if (loginThrottleIp(conn)) |ip| self.login_throttle.recordSuccess(.ip, ip);
     }
 
     /// Reject `cmd` (IDENTIFY/DROP) with ERR_PASSWDMISMATCH carrying the lockout
     /// retry-after. Shared by the password-auth brute-force guard.
-    fn rejectLoginLocked(self: *LinuxServer, conn: *ConnState, retry_ms: i64) !void {
+    pub fn rejectLoginLocked(self: *LinuxServer, conn: *ConnState, retry_ms: i64) !void {
         _ = self;
         var rb: [192]u8 = undefined;
         const secs = @divFloor(retry_ms + 999, 1000); // ceil to whole seconds
@@ -57134,7 +49990,7 @@ pub const LinuxServer = struct {
     /// `at_ms == 0` is stamped by the services clock. A new certificate prefix
     /// or passkey tells the account's other live sessions. Notice failure
     /// does not fail the login, and the full certificate is never stored.
-    fn recordAccountLogin(
+    pub fn recordAccountLogin(
         self: *LinuxServer,
         conn: *ConnState,
         account: []const u8,
@@ -57165,7 +50021,7 @@ pub const LinuxServer = struct {
         self.auditLogin(session, account, loginEntry(tls_on, mapped, fingerprint));
     }
 
-    fn loginMechanismFromIrcx(package: ircx_auth.Package) ?services_mod.LoginMechanism {
+    pub fn loginMechanismFromIrcx(package: ircx_auth.Package) ?services_mod.LoginMechanism {
         return switch (package) {
             .plain, .gatekeeper, .gatekeeper_passport => .password,
             .scram_sha_256, .scram_sha_512, .scram_sha_512_plus => .scram,
@@ -57939,7 +50795,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    fn parseOnOff(value: []const u8) ?bool {
+    pub fn parseOnOff(value: []const u8) ?bool {
         if (std.ascii.eqlIgnoreCase(value, "on")) return true;
         if (std.ascii.eqlIgnoreCase(value, "off")) return false;
         return null;
@@ -57993,7 +50849,7 @@ pub const LinuxServer = struct {
         try emitReplyLine(conn, status);
     }
 
-    fn issueSessionTokenNotice(self: *LinuxServer, conn: *ConnState, command: []const u8) !void {
+    pub fn issueSessionTokenNotice(self: *LinuxServer, conn: *ConnState, command: []const u8) !void {
         conn.session.sasl_issue_session_token = false;
         if (!conn.is_tls) {
             if (std.ascii.eqlIgnoreCase(command, "SESSIONTOKEN")) {
@@ -58111,7 +50967,7 @@ pub const LinuxServer = struct {
         try emitReplyLine(conn, m);
     }
 
-    fn keyTransReply(self: *LinuxServer, conn: *ConnState, body: []const u8) !void {
+    pub fn keyTransReply(self: *LinuxServer, conn: *ConnState, body: []const u8) !void {
         var buf: [default_reply_bytes]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "KEYTRANS {s}", .{body}) catch return;
         try self.noticeTo(conn, text);
@@ -58192,7 +51048,7 @@ pub const LinuxServer = struct {
         );
     }
 
-    fn observeLocalUserCredentialProp(
+    pub fn observeLocalUserCredentialProp(
         self: *LinuxServer,
         present: bool,
         store_kind: ircx_prop_store.EntityKind,
@@ -58802,1485 +51658,54 @@ pub const LinuxServer = struct {
         return e2ee_cmd.handleE2eeKey(self, conn, parsed);
     }
 
-    fn identityReply(self: *LinuxServer, conn: *ConnState, body: []const u8) !void {
-        var buf: [default_reply_bytes]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "IDENTITY {s}", .{body}) catch return;
-        try self.noticeTo(conn, text);
-    }
-
-    fn identityKeyCount(self: *LinuxServer, account: []const u8) usize {
-        const entity = ircx_prop_store.Entity{ .kind = .user, .id = account };
-        var views: [ircx_prop_store.default_max_props_per_entity]ircx_prop_store.EntryView = undefined;
-        const rows = self.props.listProps(entity, &views) catch return 0;
-        var count: usize = 0;
-        for (rows) |ev| {
-            if (account_identity.isPropKey(ev.key)) count += 1;
-        }
-        return count;
-    }
+    const account_auth_cmd = @import("server/account_auth_cmd.zig");
 
     pub fn handleIdentity(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const p = parsed.paramSlice();
-        const sub = if (p.len == 0) "STATUS" else p[0];
-
-        if (std.ascii.eqlIgnoreCase(sub, "VERIFY")) {
-            if (p.len < 5) return self.failReply(conn, "IDENTITY", "NEED_MORE_PARAMS", "Usage: IDENTITY VERIFY <account> <label> <public-key-hex> <signature-hex>");
-            const ok = account_identity.verifyClaim(p[1], p[2], p[3], p[4]);
-            var b: [160]u8 = undefined;
-            const body = std.fmt.bufPrint(&b, "VERIFY account={s} label={s} result={s}", .{ p[1], p[2], if (ok) "valid" else "invalid" }) catch return;
-            return self.identityReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "STATUS")) {
-            const account = conn.session.account() orelse
-                return self.failReply(conn, "IDENTITY", "NOT_LOGGED_IN", "Log in before managing portable identity keys");
-            var b: [128]u8 = undefined;
-            const body = std.fmt.bufPrint(&b, "STATUS account={s} keys={d}", .{ account, self.identityKeyCount(account) }) catch return;
-            return self.identityReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "LIST")) {
-            const account = if (p.len >= 2) p[1] else (conn.session.account() orelse
-                return self.failReply(conn, "IDENTITY", "NOT_LOGGED_IN", "Log in before listing your portable identity keys"));
-            const entity = ircx_prop_store.Entity{ .kind = .user, .id = account };
-            var views: [ircx_prop_store.default_max_props_per_entity]ircx_prop_store.EntryView = undefined;
-            const rows = self.props.listProps(entity, &views) catch rows: {
-                break :rows views[0..0];
-            };
-            var count: usize = 0;
-            for (rows) |ev| {
-                if (!account_identity.isPropKey(ev.key)) continue;
-                if (account_identity.parseClaimValue(ev.value) == null) continue;
-                const label = ev.key[account_identity.prop_prefix.len..];
-                var b: [default_reply_bytes]u8 = undefined;
-                const body = std.fmt.bufPrint(
-                    &b,
-                    "KEY account={s} label={s} pub={s} sig={s}",
-                    .{ account, label, ev.value[0..account_identity.public_key_hex_len], ev.value[account_identity.public_key_hex_len + 1 ..] },
-                ) catch continue;
-                try self.identityReply(conn, body);
-                count += 1;
-            }
-            var end_buf: [128]u8 = undefined;
-            const end = std.fmt.bufPrint(&end_buf, "END account={s} keys={d}", .{ account, count }) catch return;
-            return self.identityReply(conn, end);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "ADD")) {
-            const account = conn.session.account() orelse
-                return self.failReply(conn, "IDENTITY", "NOT_LOGGED_IN", "Log in before adding portable identity keys");
-            if (p.len < 4) return self.failReply(conn, "IDENTITY", "NEED_MORE_PARAMS", "Usage: IDENTITY ADD <label> <public-key-hex> <signature-hex>");
-            if (!account_identity.verifyClaim(account, p[1], p[2], p[3]))
-                return self.failReply(conn, "IDENTITY", "BAD_ASSERTION", "Identity key assertion did not verify for this account and label");
-            var key_buf: [account_identity.prop_prefix.len + account_identity.max_label_len]u8 = undefined;
-            const key = account_identity.propKey(p[1], &key_buf) orelse
-                return self.failReply(conn, "IDENTITY", "BAD_LABEL", "Identity label must use A-Z, a-z, 0-9, dot, dash, or underscore");
-            var value_buf: [account_identity.max_value_len]u8 = undefined;
-            const value = account_identity.claimValue(p[2], p[3], &value_buf) orelse
-                return self.failReply(conn, "IDENTITY", "BAD_ASSERTION", "Identity public key or signature is invalid");
-            const entity = ircx_prop_store.Entity{ .kind = .user, .id = account };
-            const ev = self.props.setProp(entity, key, value, .{ .id = account, .access = .member }) catch
-                return self.failReply(conn, "IDENTITY", "STORE_FAILED", "Could not store portable identity key");
-            const hlc = self.nextChannelPropHlc();
-            self.observeLocalUserCredentialProp(true, ev.entity.kind, ev.entity.id, ev.key, ev.value, hlc);
-            self.propagateLocalEntityPropAt(true, ev.entity.kind, ev.entity.id, ev.key, ev.value, ev.owner, hlc);
-            self.notifyLocalPropChange(conn, ev.entity, ev.key, ev.value);
-            var b: [128]u8 = undefined;
-            const body = std.fmt.bufPrint(&b, "ADDED label={s}", .{p[1]}) catch return;
-            return self.identityReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "RESIDENCE")) {
-            // Design C (F1): publish/refresh this account's signed residence
-            // proof for THIS node as the replicated `identity.residence.<node>`
-            // user prop. The CLIENT signs (the daemon never holds account keys);
-            // the daemon verifies the binding against the caller's own enrolled
-            // identity keys before storing — fail-closed at every step, so an
-            // account with no proof simply stays on the conservative UID path.
-            const account = conn.session.account() orelse
-                return self.failReply(conn, "IDENTITY", "NOT_LOGGED_IN", "Log in before publishing a residence proof");
-            if (p.len < 5) return self.failReply(conn, "IDENTITY", "NEED_MORE_PARAMS", "Usage: IDENTITY RESIDENCE <node-shortid-hex> <epoch> <expiry-ms> <signature-hex>");
-            const ident = self.config.node_identity orelse
-                return self.failReply(conn, "IDENTITY", "TEMPORARILY_UNAVAILABLE", "This server has no mesh identity; residence proofs are unavailable");
-            const local_node = ident.shortId();
-            const node = std.fmt.parseUnsigned(u64, p[1], 16) catch
-                return self.failReply(conn, "IDENTITY", "BAD_NODE", "Node must be this server's 16-hex mesh shortId (see ISUPPORT ACCOUNTRESIDENCE)");
-            // A proof binds the node the client is actually logged in to. This
-            // node never publishes (or relays as its own) a residence claim for
-            // a DIFFERENT node — that is exactly the forgery the proof exists to
-            // prevent.
-            if (node != local_node)
-                return self.failReply(conn, "IDENTITY", "WRONG_NODE", "A residence proof must bind the server you are connected to");
-            const epoch = std.fmt.parseUnsigned(u64, p[2], 10) catch
-                return self.failReply(conn, "IDENTITY", "BAD_EPOCH", "Epoch must be an unsigned integer");
-            const expiry_ms = std.fmt.parseUnsigned(u64, p[3], 10) catch
-                return self.failReply(conn, "IDENTITY", "BAD_EXPIRY", "Expiry must be wall-clock unix milliseconds");
-            const sig = account_identity.parseSignatureHex(p[4]) orelse
-                return self.failReply(conn, "IDENTITY", "BAD_ASSERTION", "Residence signature must be 128 hex chars");
-            var wire_buf: [account_identity.max_residence_len]u8 = undefined;
-            const wire = account_identity.encodeResidence(
-                .{ .account = account, .node = node, .epoch = epoch, .expiry_ms = expiry_ms },
-                sig,
-                &wire_buf,
-            ) orelse return self.failReply(conn, "IDENTITY", "BAD_ASSERTION", "Residence binding is malformed");
-            // Verify against ANY of the caller's own enrolled identity keys —
-            // the same replicated `identity.key.*` props every mesh node holds.
-            // verifyResidence also enforces freshness and the hard max window.
-            const entity = ircx_prop_store.Entity{ .kind = .user, .id = account };
-            const now_ms = self.grantNowU64();
-            const verified = blk: {
-                var views: [ircx_prop_store.default_max_props_per_entity]ircx_prop_store.EntryView = undefined;
-                const rows = self.props.listProps(entity, &views) catch break :blk false;
-                for (rows) |kv| {
-                    if (!account_identity.isPropKey(kv.key)) continue;
-                    const claim = account_identity.parseClaimValue(kv.value) orelse continue;
-                    _ = account_identity.verifyResidence(wire, claim.public_key, account, node, now_ms) catch continue;
-                    break :blk true;
-                }
-                break :blk false;
-            };
-            if (!verified)
-                return self.failReply(conn, "IDENTITY", "BAD_ASSERTION", "Residence proof did not verify against any enrolled identity key (check enrollment, node binding, epoch/expiry)");
-            var rkey_buf: [account_identity.residence_prop_prefix.len + account_identity.residence_node_hex_len]u8 = undefined;
-            const rkey = account_identity.residencePropKey(node, &rkey_buf) orelse
-                return self.failReply(conn, "IDENTITY", "BAD_NODE", "Residence prop key overflow");
-            // Per-(account, node) monotonic epoch floor: the CURRENTLY stored
-            // proof IS the floor (state = the replicated prop itself, so the
-            // supersede rule survives USR2 for free). A non-increasing epoch is
-            // a stale re-publish / replay and is rejected.
-            if (self.props.getProp(entity, rkey)) |prev| {
-                var prev_buf: [account_identity.max_residence_len]u8 = undefined;
-                if (decodeResidenceHex(prev.value, &prev_buf)) |prev_wire| {
-                    if (account_identity.parseResidence(prev_wire)) |prev_parsed| {
-                        if (epoch <= prev_parsed.res.epoch)
-                            return self.failReply(conn, "IDENTITY", "STALE_EPOCH", "Residence epoch must exceed the currently-published epoch");
-                    }
-                }
-            } else |_| {}
-            var value_buf: [account_identity.max_residence_hex_len]u8 = undefined;
-            const value = encodeResidenceHex(wire, &value_buf) orelse
-                return self.failReply(conn, "IDENTITY", "STORE_FAILED", "Could not encode residence proof");
-            const ev = self.props.setProp(entity, rkey, value, .{ .id = account, .access = .member }) catch
-                return self.failReply(conn, "IDENTITY", "STORE_FAILED", "Could not store residence proof");
-            self.propagateLocalEntityProp(true, ev.entity.kind, ev.entity.id, ev.key, ev.value, ev.owner);
-            self.notifyLocalPropChange(conn, ev.entity, ev.key, ev.value);
-            var b: [160]u8 = undefined;
-            const body = std.fmt.bufPrint(&b, "RESIDENCE PUBLISHED node={x:0>16} epoch={d} expiry={d}", .{ node, epoch, expiry_ms }) catch return;
-            return self.identityReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "DEL") or std.ascii.eqlIgnoreCase(sub, "DELETE")) {
-            const account = conn.session.account() orelse
-                return self.failReply(conn, "IDENTITY", "NOT_LOGGED_IN", "Log in before deleting portable identity keys");
-            if (p.len < 2) return self.failReply(conn, "IDENTITY", "NEED_MORE_PARAMS", "Usage: IDENTITY DEL <label>");
-            var key_buf: [account_identity.prop_prefix.len + account_identity.max_label_len]u8 = undefined;
-            const key = account_identity.propKey(p[1], &key_buf) orelse
-                return self.failReply(conn, "IDENTITY", "BAD_LABEL", "Identity label must use A-Z, a-z, 0-9, dot, dash, or underscore");
-            const entity = ircx_prop_store.Entity{ .kind = .user, .id = account };
-            const existed = if (self.props.getProp(entity, key)) |_| true else |_| false;
-            self.props.deleteProp(entity, key) catch {};
-            const hlc = self.nextChannelPropHlc();
-            if (existed) {
-                self.observeLocalUserCredentialProp(false, entity.kind, entity.id, key, "", hlc);
-            }
-            self.propagateLocalEntityPropAt(false, entity.kind, entity.id, key, "", account, hlc);
-            self.notifyLocalPropChange(conn, entity, key, "");
-            var b: [96]u8 = undefined;
-            const body = std.fmt.bufPrint(&b, "DELETED label={s}", .{p[1]}) catch return;
-            return self.identityReply(conn, body);
-        }
-
-        return self.failReply(conn, "IDENTITY", "INVALID_SUBCOMMAND", "Usage: IDENTITY [STATUS|LIST [account]|ADD <label> <public-key-hex> <signature-hex>|DEL <label>|RESIDENCE <node-shortid-hex> <epoch> <expiry-ms> <signature-hex>|VERIFY <account> <label> <public-key-hex> <signature-hex>]");
+        return account_auth_cmd.handleIdentity(self, conn, parsed);
     }
 
-    /// Hex-decode a stored `identity.residence.*` prop value into `out`,
-    /// returning the raw wire bytes, or null on any malformation (odd length,
-    /// non-hex, oversize) — fail-closed, the caller treats null as "no proof".
     pub fn decodeResidenceHex(value: []const u8, out: *[account_identity.max_residence_len]u8) ?[]const u8 {
-        if (value.len == 0 or value.len % 2 != 0 or value.len / 2 > out.len) return null;
-        return std.fmt.hexToBytes(out[0 .. value.len / 2], value) catch null;
-    }
-
-    /// Lowercase-hex encode a residence wire into `out` (the replicated prop
-    /// VALUE is text). Null when `wire` exceeds the codec's bound.
-    fn encodeResidenceHex(wire: []const u8, out: *[account_identity.max_residence_hex_len]u8) ?[]const u8 {
-        if (wire.len * 2 > out.len) return null;
-        const alphabet = "0123456789abcdef";
-        for (wire, 0..) |byte, i| {
-            out[i * 2] = alphabet[byte >> 4];
-            out[i * 2 + 1] = alphabet[byte & 0xF];
-        }
-        return out[0 .. wire.len * 2];
+        return account_auth_cmd.decodeResidenceHex(value, out);
     }
 
     pub fn handleKeyTrans(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const p = parsed.paramSlice();
-        const sub = if (p.len == 0) "STATUS" else p[0];
-        if (std.ascii.eqlIgnoreCase(sub, "REQUIRE")) {
-            if (p.len < 2) return self.failReply(conn, "KEYTRANS", "NEED_MORE_PARAMS", "Usage: KEYTRANS REQUIRE <on|off>");
-            if (std.ascii.eqlIgnoreCase(p[1], "on")) {
-                conn.keytrans_require = true;
-            } else if (std.ascii.eqlIgnoreCase(p[1], "off")) {
-                conn.keytrans_require = false;
-            } else return self.failReply(conn, "KEYTRANS", "BAD_VALUE", "REQUIRE must be on or off");
-            return self.keyTransReply(conn, if (conn.keytrans_require) "REQUIRE on" else "REQUIRE off");
-        }
-        const svc = self.account_services orelse {
-            if (conn.keytrans_require) return self.failReply(conn, "KEYTRANS", "MISSING_LOG", "Key transparency log is missing");
-            return self.failReply(conn, "KEYTRANS", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
-        };
-
-        if (std.ascii.eqlIgnoreCase(sub, "STATUS") or std.ascii.eqlIgnoreCase(sub, "ROOT")) {
-            const status = svc.keyTransparencyStatus();
-            if (conn.keytrans_require and (!status.enabled or !status.available)) {
-                return self.failReply(conn, "KEYTRANS", "MISSING_LOG", "Key transparency log is missing");
-            }
-            if (!status.enabled) return self.keyTransReply(conn, "STATUS disabled semantics=observational scope=node-local");
-            if (!status.available) return self.keyTransReply(conn, "STATUS unavailable semantics=observational scope=node-local");
-            const root_hex = std.fmt.bytesToHex(status.root, .lower);
-            var b: [220]u8 = undefined;
-            const body = std.fmt.bufPrint(
-                &b,
-                "STATUS enabled semantics=observational scope=node-local entries={d} root={s}",
-                .{ status.entries, &root_hex },
-            ) catch return;
-            return self.keyTransReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "PROOF")) {
-            if (p.len < 2) return self.failReply(conn, "KEYTRANS", "NEED_MORE_PARAMS", "Usage: KEYTRANS PROOF <position>");
-            const position = std.fmt.parseInt(usize, p[1], 10) catch
-                return self.failReply(conn, "KEYTRANS", "BAD_POSITION", "Proof position must be a decimal leaf index");
-            var proof = svc.keyTransparencyProof(self.allocator, position) catch |err| {
-                const code: []const u8 = switch (err) {
-                    error.Disabled => "DISABLED",
-                    error.Unavailable => "TEMPORARILY_UNAVAILABLE",
-                    error.IndexOutOfRange => "NO_SUCH_LEAF",
-                    error.OutOfMemory => "INTERNAL_ERROR",
-                };
-                const reason: []const u8 = switch (err) {
-                    error.Disabled => "Key transparency log is not enabled",
-                    error.Unavailable => "Key transparency log is unavailable",
-                    error.IndexOutOfRange => "No key transparency leaf exists at that position",
-                    error.OutOfMemory => "Could not allocate proof snapshot",
-                };
-                return self.failReply(conn, "KEYTRANS", code, reason);
-            };
-            defer proof.deinit(self.allocator);
-
-            const root_hex = std.fmt.bytesToHex(proof.root, .lower);
-            var hb: [192]u8 = undefined;
-            const header = std.fmt.bufPrint(
-                &hb,
-                "PROOF position={d} size={d} root={s} path={d} peaks={d}",
-                .{ proof.position, proof.size, &root_hex, proof.path.len, proof.peaks.len },
-            ) catch return;
-            try self.keyTransReply(conn, header);
-
-            for (proof.path, 0..) |step, i| {
-                const hash_hex = std.fmt.bytesToHex(step.hash, .lower);
-                const side: []const u8 = switch (step.side) {
-                    .left => "left",
-                    .right => "right",
-                };
-                var lb: [160]u8 = undefined;
-                const line = std.fmt.bufPrint(&lb, "PATH {d} {s} {s}", .{ i, side, &hash_hex }) catch continue;
-                try self.keyTransReply(conn, line);
-            }
-
-            for (proof.peaks, 0..) |peak, i| {
-                const hash_hex = std.fmt.bytesToHex(peak, .lower);
-                var lb: [160]u8 = undefined;
-                const line = std.fmt.bufPrint(&lb, "PEAK {d} {s}", .{ i, &hash_hex }) catch continue;
-                try self.keyTransReply(conn, line);
-            }
-
-            var eb: [80]u8 = undefined;
-            const end = std.fmt.bufPrint(&eb, "PROOF-END position={d}", .{proof.position}) catch return;
-            return self.keyTransReply(conn, end);
-        }
-
-        // EVENT/DEVICE are a public transparency surface: they reveal the
-        // canonical account, kind, action, key id, material hash, timestamp,
-        // and leaf. They never emit raw COSE keys, identity signatures, or
-        // passwords. Anyone who can walk positions can audit the log; that is
-        // the point, not a directory of live credentials.
-        if (std.ascii.eqlIgnoreCase(sub, "EVENT")) {
-            if (p.len < 2) return self.failReply(conn, "KEYTRANS", "NEED_MORE_PARAMS", "Usage: KEYTRANS EVENT <position>");
-            const position = std.fmt.parseInt(usize, p[1], 10) catch
-                return self.failReply(conn, "KEYTRANS", "BAD_POSITION", "Event position must be a decimal leaf index");
-            const snapshot = svc.keyTransparencyEvent(position) catch |err| {
-                const code: []const u8 = switch (err) {
-                    error.Disabled => "DISABLED",
-                    error.Unavailable => "TEMPORARILY_UNAVAILABLE",
-                    error.IndexOutOfRange => "NO_SUCH_LEAF",
-                };
-                const reason: []const u8 = switch (err) {
-                    error.Disabled => "Key transparency log is not enabled",
-                    error.Unavailable => "Key transparency log is unavailable",
-                    error.IndexOutOfRange => "No key transparency event exists at that position",
-                };
-                return self.failReply(conn, "KEYTRANS", code, reason);
-            };
-            const key_hash_hex = std.fmt.bytesToHex(snapshot.event.key_hash, .lower);
-            const leaf_hex = std.fmt.bytesToHex(snapshot.event.leaf, .lower);
-            var b: [default_reply_bytes]u8 = undefined;
-            const body = std.fmt.bufPrint(
-                &b,
-                "EVENT position={d} size={d} account={s} kind={s} action={s} key_id={s} key_hash={s} time={d} leaf={s}",
-                .{
-                    snapshot.position,
-                    snapshot.size,
-                    snapshot.event.account(),
-                    snapshot.event.kind.wireName(),
-                    snapshot.event.action.wireName(),
-                    snapshot.event.keyId(),
-                    &key_hash_hex,
-                    snapshot.event.timestamp_ms,
-                    &leaf_hex,
-                },
-            ) catch return;
-            return self.keyTransReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "DEVICE")) {
-            if (p.len < 3) return self.failReply(conn, "KEYTRANS", "NEED_MORE_PARAMS", "Usage: KEYTRANS DEVICE <account> <device-id>");
-            const snapshot = svc.keyTransparencyDevice(p[1], p[2]) catch |err| {
-                const code: []const u8 = switch (err) {
-                    error.Disabled => "DISABLED",
-                    error.Unavailable => "TEMPORARILY_UNAVAILABLE",
-                    error.InvalidName => "BAD_ACCOUNT",
-                    error.InvalidKeyId => "BAD_DEVICE",
-                    error.NotFound => "NO_SUCH_DEVICE",
-                };
-                const reason: []const u8 = switch (err) {
-                    error.Disabled => "Key transparency log is not enabled",
-                    error.Unavailable => "Key transparency log is unavailable",
-                    error.InvalidName => "Account must be a canonical services name",
-                    error.InvalidKeyId => "Device id contains unsupported bytes",
-                    error.NotFound => "No key transparency event exists for that account and device",
-                };
-                return self.failReply(conn, "KEYTRANS", code, reason);
-            };
-            const key_hash_hex = std.fmt.bytesToHex(snapshot.event.key_hash, .lower);
-            const leaf_hex = std.fmt.bytesToHex(snapshot.event.leaf, .lower);
-            var b: [default_reply_bytes]u8 = undefined;
-            const body = std.fmt.bufPrint(
-                &b,
-                "DEVICE account={s} id={s} observation={s} scope=node-local position={d} size={d} key_hash={s} time={d} leaf={s}",
-                .{
-                    snapshot.event.account(),
-                    snapshot.event.keyId(),
-                    snapshot.observation.wireName(),
-                    snapshot.position,
-                    snapshot.size,
-                    &key_hash_hex,
-                    snapshot.event.timestamp_ms,
-                    &leaf_hex,
-                },
-            ) catch return;
-            return self.keyTransReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "CONSISTENCY")) {
-            if (p.len < 2) return self.failReply(conn, "KEYTRANS", "NEED_MORE_PARAMS", "Usage: KEYTRANS CONSISTENCY <old-size>");
-            const old_size = std.fmt.parseInt(usize, p[1], 10) catch
-                return self.failReply(conn, "KEYTRANS", "BAD_SIZE", "Consistency size must be a decimal prefix length");
-            const cmp = svc.keyTransparencyConsistency(old_size) catch |err| {
-                const code: []const u8 = switch (err) {
-                    error.Disabled => "DISABLED",
-                    error.Unavailable => "TEMPORARILY_UNAVAILABLE",
-                    error.SizeAhead => "BAD_SIZE",
-                    error.UnknownCheckpoint => "UNKNOWN_CHECKPOINT",
-                    error.Corrupt => "CORRUPT",
-                    error.OutOfMemory => "INTERNAL_ERROR",
-                };
-                const reason: []const u8 = switch (err) {
-                    error.Disabled => "Observational key log is not enabled",
-                    error.Unavailable => "Observational key log is unavailable",
-                    error.SizeAhead => "Requested size is ahead of the current log",
-                    error.UnknownCheckpoint => "No durable checkpoint exists at that size",
-                    error.Corrupt => "Durable checkpoint is corrupt or does not match this log",
-                    error.OutOfMemory => "Could not compare checkpoint",
-                };
-                return self.failReply(conn, "KEYTRANS", code, reason);
-            };
-            const prefix: []const u8 = switch (cmp.prefix) {
-                .match => "match",
-                .mismatch => "mismatch",
-            };
-            const old_root_hex = std.fmt.bytesToHex(cmp.old_root, .lower);
-            const root_hex = std.fmt.bytesToHex(cmp.root, .lower);
-            var b: [360]u8 = undefined;
-            const body = std.fmt.bufPrint(
-                &b,
-                "CONSISTENCY old_size={d} old_root={s} size={d} root={s} prefix={s} scheme=checkpoint-comparison",
-                .{ cmp.old_size, &old_root_hex, cmp.size, &root_hex, prefix },
-            ) catch return;
-            return self.keyTransReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "STORE")) {
-            if (p.len < 7) return self.failReply(conn, "KEYTRANS", "NEED_MORE_PARAMS", "Usage: KEYTRANS STORE <node> <entries> <root-hex> <sig-hex> <pubkey-hex> <action> [key-id]");
-            const node_id = std.fmt.parseInt(u64, p[1], 10) catch
-                return self.failReply(conn, "KEYTRANS", "BAD_NODE", "Node id must be a decimal integer");
-            const entries = std.fmt.parseInt(u64, p[2], 10) catch
-                return self.failReply(conn, "KEYTRANS", "BAD_SIZE", "Entry count must be a decimal integer");
-            const key_id = if (p.len >= 8) p[7] else "";
-            const head = key_transparency.parseSignedHead(node_id, entries, p[3], p[4], p[5], p[6], key_id) catch
-                return self.failReply(conn, "KEYTRANS", "BAD_HEAD", "Signed head fields are not canonical");
-            svc.storeKeyTransparencyHead(head) catch |err| {
-                const code: []const u8 = switch (err) {
-                    error.Disabled => "DISABLED",
-                    error.Unavailable => "TEMPORARILY_UNAVAILABLE",
-                    error.BadSignature => "BAD_SIGNATURE",
-                    error.KeyMismatch => "KEY_MISMATCH",
-                    error.BadHead => "BAD_HEAD",
-                    error.StaleHead => "STALE_HEAD",
-                    error.OutOfMemory => "INTERNAL_ERROR",
-                };
-                const reason: []const u8 = switch (err) {
-                    error.Disabled => "Key transparency log is not enabled",
-                    error.Unavailable => "Key transparency log is unavailable",
-                    error.BadSignature => "Signed head did not verify",
-                    error.KeyMismatch => "That node id is already pinned to a different key",
-                    error.BadHead => "Signed head fields are not canonical",
-                    error.StaleHead => "A newer signed head is already stored",
-                    error.OutOfMemory => "Could not store the signed head",
-                };
-                return self.failReply(conn, "KEYTRANS", code, reason);
-            };
-            var b: [160]u8 = undefined;
-            const body = std.fmt.bufPrint(&b, "STORE node={d} entries={d} action={s}", .{
-                head.node_id,
-                head.entries,
-                head.action.wireName(),
-            }) catch return;
-            return self.keyTransReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "PEER")) {
-            if (p.len < 2) return self.failReply(conn, "KEYTRANS", "NEED_MORE_PARAMS", "Usage: KEYTRANS PEER <node>");
-            const node_id = std.fmt.parseInt(u64, p[1], 10) catch
-                return self.failReply(conn, "KEYTRANS", "BAD_NODE", "Node id must be a decimal integer");
-            const stored = svc.keyTransparencyPeerHead(node_id) catch |err| {
-                const code: []const u8 = switch (err) {
-                    error.Disabled => "DISABLED",
-                    error.Unavailable => "TEMPORARILY_UNAVAILABLE",
-                };
-                const reason: []const u8 = switch (err) {
-                    error.Disabled => "Key transparency log is not enabled",
-                    error.Unavailable => "Key transparency log is unavailable",
-                };
-                if (conn.keytrans_require and err == error.Disabled) {
-                    return self.failReply(conn, "KEYTRANS", "MISSING_LOG", "Key transparency log is missing");
-                }
-                return self.failReply(conn, "KEYTRANS", code, reason);
-            };
-            if (stored) |head| {
-                const root_hex = std.fmt.bytesToHex(head.root, .lower);
-                var b: [320]u8 = undefined;
-                const body = std.fmt.bufPrint(
-                    &b,
-                    "PEER node={d} entries={d} root={s} action={s} key_id={s} scheme=signed-head",
-                    .{ head.node_id, head.entries, &root_hex, head.action.wireName(), head.keyId() },
-                ) catch return;
-                return self.keyTransReply(conn, body);
-            }
-            if (conn.keytrans_require) {
-                return self.failReply(conn, "KEYTRANS", "MISSING_LOG", "No signed head is stored for that node");
-            }
-            var absent: [64]u8 = undefined;
-            const body = std.fmt.bufPrint(&absent, "PEER node={d} present=no", .{node_id}) catch return;
-            return self.keyTransReply(conn, body);
-        }
-
-        return self.failReply(conn, "KEYTRANS", "INVALID_SUBCOMMAND", "Usage: KEYTRANS [STATUS|ROOT|PROOF <position>|EVENT <position>|DEVICE <account> <device-id>|CONSISTENCY <old-size>|STORE <node> <entries> <root-hex> <sig-hex> <pubkey-hex> <action> [key-id]|PEER <node>|REQUIRE <on|off>]");
+        return account_auth_cmd.handleKeyTrans(self, conn, parsed);
     }
 
-    // ── WEBAUTHN: passkey (FIDO2) registration + passwordless login ──────────
-    //
-    // Ceremony state lives in `conn.webauthn_pending` (per-connection, single-
-    // use, TTL-bounded). Durable credential records live in the account store
-    // (`services.webauthn*`, mirroring certfp). Signature/COSE/attested-data
-    // verification lives in `crypto/webauthn.zig`; this handler orchestrates the
-    // challenge issue, clientDataJSON binding (type/challenge/origin), and login.
-
-    /// Resolved `[webauthn]` config, or null when the feature is inert (missing
-    /// rp_id or origins). WEBAUTHN fails closed until both are set.
-    const WebauthnRp = struct {
-        rp_id: []const u8,
-        origins: []const []const u8,
-        require_uv: bool,
-        require_attestation: bool,
-    };
-    fn webauthnRp(self: *const LinuxServer) ?WebauthnRp {
-        const rp_id = self.config.webauthn_rp_id orelse return null;
-        if (rp_id.len == 0 or self.config.webauthn_origins.len == 0) return null;
-        return .{
-            .rp_id = rp_id,
-            .origins = self.config.webauthn_origins,
-            .require_uv = self.config.webauthn_require_uv,
-            .require_attestation = self.config.webauthn_require_attestation,
-        };
-    }
-
-    /// Emit a WEBAUTHN service reply as a caller-targeted Event Spine line:
-    /// `:<server> EVENT <caller-nick> WEBAUTHN <body>`. `body` is a preformatted,
-    /// CRLF-free `<SUBTYPE> <args>` payload. This mirrors the MEDIA EVENT plane
-    /// (`sendMediaEventReply`) — the result is targeted to the requesting
-    /// connection, never published to subscribers. The Event Spine renderer
-    /// validates every message byte (rejecting CR/LF/control), so a hostile
-    /// label can never smuggle a forged line; a render failure drops the reply,
-    /// fail-closed, exactly like the old NOTICE control-byte guard did.
     pub fn webauthnReply(self: *LinuxServer, conn: *ConnState, body: []const u8) !void {
-        var msg_buf: [event_spine.max_event_line_len]u8 = undefined;
-        const message = std.fmt.bufPrint(&msg_buf, "WEBAUTHN {s}", .{body}) catch return;
-        var tag_buf: [128]u8 = undefined;
-        const tags = if (conn.session.hasCap(.message_tags))
-            event_spine.buildEventTags(&tag_buf, .service, .notice) catch ""
-        else
-            "";
-        var line_buf: [event_spine.max_event_line_len]u8 = undefined;
-        const line = event_spine.renderEventTagged(tags, self.serverName(), conn.session.displayName(), message, &line_buf) catch return;
-        try appendToConn(conn, line);
+        return account_auth_cmd.webauthnReply(self, conn, body);
     }
 
     pub fn handleWebauthn(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!self.authenticationAvailable())
-            return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
-        const svc = self.account_services orelse
-            return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
-        const rp = self.webauthnRp() orelse
-            return self.failReply(conn, "WEBAUTHN", "NOT_CONFIGURED", "Passkey login is not configured on this network");
-        const p = parsed.paramSlice();
-        if (p.len == 0)
-            return self.failReply(conn, "WEBAUTHN", "NEED_MORE_PARAMS", "Usage: WEBAUTHN <REGISTER|REGISTER-FINISH|AUTH|AUTH-FINISH|LIST|REMOVE|RENAME|STATUS|LOCK>");
-        const sub = p[0];
-
-        if (std.ascii.eqlIgnoreCase(sub, "STATUS")) return self.webauthnStatus(conn, svc);
-        if (std.ascii.eqlIgnoreCase(sub, "REGISTER")) return self.webauthnRegister(conn, rp, p);
-        if (std.ascii.eqlIgnoreCase(sub, "REGISTER-FINISH")) return self.webauthnRegisterFinish(conn, svc, rp, p);
-        if (std.ascii.eqlIgnoreCase(sub, "AUTH")) return self.webauthnAuth(conn, svc, rp, p);
-        if (std.ascii.eqlIgnoreCase(sub, "AUTH-FINISH")) return self.webauthnAuthFinish(conn, svc, rp, p);
-        if (std.ascii.eqlIgnoreCase(sub, "LIST")) return self.webauthnListCmd(conn, svc);
-        if (std.ascii.eqlIgnoreCase(sub, "REMOVE")) return self.webauthnRemove(conn, svc, p);
-        if (std.ascii.eqlIgnoreCase(sub, "RENAME")) return self.webauthnRename(conn, svc, p);
-        if (std.ascii.eqlIgnoreCase(sub, "LOCK")) return self.webauthnLock(conn, svc);
-        return self.failReply(conn, "WEBAUTHN", "INVALID_SUBCOMMAND", "Usage: WEBAUTHN <REGISTER|REGISTER-FINISH|AUTH|AUTH-FINISH|LIST|REMOVE|RENAME|STATUS|LOCK>");
+        return account_auth_cmd.handleWebauthn(self, conn, parsed);
     }
 
-    /// `WEBAUTHN LOCK` — refuse password, PLAIN, and SCRAM until a recovery
-    /// code replaces the password. Requires a passkey that is already stored.
-    /// The same cut arms the operator step-up latch and revokes session tokens.
-    fn webauthnLock(self: *LinuxServer, conn: *ConnState, svc: *services_mod.Services) !void {
-        const account = conn.session.account() orelse
-            return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in before locking out password login");
-        var scratch: [1024]u8 = undefined;
-        svc.enablePasskeyOnly(account, &scratch) catch |err| switch (err) {
-            error.Forbidden => return self.failReply(conn, "WEBAUTHN", "PASSKEY_REQUIRED", "Bind a passkey before locking out password login"),
-            else => return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "Could not lock password login"),
-        };
-        try self.webauthnReply(conn, "LOCKED :password login disabled");
-    }
-
-    /// Fill `out` with a fresh CSPRNG challenge. Returns false (fail-closed) when
-    /// no randomness source is configured.
-    fn webauthnChallenge(self: *LinuxServer, out: *[webauthn_creds_mod.challenge_len]u8) bool {
-        const io = self.config.crypto_io orelse return false;
-        io.random(out);
-        return true;
-    }
-
-    fn webauthnStatus(self: *LinuxServer, conn: *ConnState, svc: *services_mod.Services) !void {
-        const account = conn.session.account() orelse
-            return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in to see your passkeys");
-        var entries: [webauthn_creds_mod.max_creds_per_account]services_mod.Services.WebauthnListEntry = undefined;
-        const listed = svc.webauthnList(account, entries[0..]) catch
-            return self.failReply(conn, "WEBAUTHN", "INTERNAL_ERROR", "Could not read passkeys");
-        var b: [128]u8 = undefined;
-        const body = std.fmt.bufPrint(&b, "STATUS :{d} passkey(s) registered", .{listed.len}) catch return;
-        try self.webauthnReply(conn, body);
-    }
-
-    /// `WEBAUTHN REGISTER [label]` — issue a registration challenge to the
-    /// caller's own logged-in account.
-    fn webauthnRegister(self: *LinuxServer, conn: *ConnState, rp: WebauthnRp, p: []const []const u8) !void {
-        const account = conn.session.account() orelse
-            return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in before registering a passkey");
-        const label = if (p.len >= 2) p[1] else "";
-        if (label.len > webauthn_creds_mod.max_label_bytes)
-            return self.failReply(conn, "WEBAUTHN", "LABEL_TOO_LONG", "Passkey label is too long");
-        if (!webauthn_creds_mod.validLabel(label))
-            return self.failReply(conn, "WEBAUTHN", "BAD_LABEL", "Passkey label contains control characters");
-        var challenge: [webauthn_creds_mod.challenge_len]u8 = undefined;
-        if (!self.webauthnChallenge(&challenge))
-            return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "No randomness source configured");
-        conn.webauthn_pending.arm(.register, challenge, label, self.nowMs());
-
-        var cb: [base64url.encodedLen(webauthn_creds_mod.challenge_len)]u8 = undefined;
-        const chal_b64 = base64url.encode(&cb, &challenge) catch return;
-        var b: [512]u8 = undefined;
-        const body = std.fmt.bufPrint(&b, "REGISTER-CHALLENGE {s} {s} :{s}", .{ chal_b64, rp.rp_id, account }) catch return;
-        try self.webauthnReply(conn, body);
-    }
-
-    /// `WEBAUTHN REGISTER-FINISH <cred_id_b64> <client_data_json_b64> <authdata_b64> [attestation_object_b64]`
-    /// — verify the ceremony and store the credential.
-    ///
-    /// When the optional 4th arg (`attestationObject`, CBOR {fmt, attStmt,
-    /// authData}) is present, the attestation statement is cryptographically
-    /// verified (packed self/basic, fido-u2f; `none` accepted as unattested
-    /// unless `[webauthn] require_attestation`). When absent, the legacy
-    /// trust-on-first-use path runs over the raw `authData` (3-arg form) — this
-    /// keeps existing clients byte-identical. `[webauthn] require_uv` (when set)
-    /// additionally requires the UV flag on either path.
-    fn webauthnRegisterFinish(self: *LinuxServer, conn: *ConnState, svc: *services_mod.Services, rp: WebauthnRp, p: []const []const u8) !void {
-        const account = conn.session.account() orelse
-            return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in before registering a passkey");
-        if (p.len < 4)
-            return self.failReply(conn, "WEBAUTHN", "NEED_MORE_PARAMS", "Usage: WEBAUTHN REGISTER-FINISH <cred_id> <client_data_json> <authdata> [attestation_object]");
-        const cred_id_b64 = p[1];
-        // Consume the single-use challenge FIRST (cleared regardless of outcome).
-        const taken = conn.webauthn_pending.take(.register, self.nowMs()) orelse
-            return self.failReply(conn, "WEBAUTHN", "NO_PENDING", "No pending registration challenge (expired or never issued)");
-        const label = taken.aux();
-
-        if (!webauthn_creds_mod.validCredIdB64(cred_id_b64))
-            return self.failReply(conn, "WEBAUTHN", "BAD_CREDENTIAL_ID", "Malformed credential id");
-
-        // Decode clientDataJSON.
-        var cdj_buf: [webauthn_creds_mod.max_client_data_bytes]u8 = undefined;
-        const client_data_json = base64url.decode(&cdj_buf, p[2]) catch
-            return self.failReply(conn, "WEBAUTHN", "BAD_CLIENT_DATA", "clientDataJSON is not valid base64url");
-
-        // Bind clientDataJSON: type == webauthn.create, challenge, origin.
-        var json_scratch: [16384]u8 = undefined;
-        const cd = webauthn_creds_mod.parseClientData(client_data_json, &json_scratch) catch
-            return self.failReply(conn, "WEBAUTHN", "BAD_CLIENT_DATA", "clientDataJSON did not parse");
-        if (!std.mem.eql(u8, cd.type_str, webauthn_creds_mod.type_create))
-            return self.failReply(conn, "WEBAUTHN", "WRONG_TYPE", "clientDataJSON type is not webauthn.create");
-        if (!webauthn_creds_mod.challengeMatchesB64(&taken.challenge, cd.challenge_b64))
-            return self.failReply(conn, "WEBAUTHN", "CHALLENGE_MISMATCH", "clientDataJSON challenge does not match");
-        if (!webauthn_creds_mod.originAllowed(cd.origin, rp.origins))
-            return self.failReply(conn, "WEBAUTHN", "BAD_ORIGIN", "clientDataJSON origin is not allowed");
-
-        // clientDataHash binds the attestation signature (attestation path).
-        var client_data_hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(client_data_json, &client_data_hash, .{});
-
-        const has_attestation = p.len >= 5;
-        if (rp.require_attestation and !has_attestation)
-            return self.failReply(conn, "WEBAUTHN", "ATTESTATION_REQUIRED", "This network requires a passkey attestation object");
-
-        // Decode buffers live at function scope: `att` borrows whichever buffer
-        // the taken branch fills, and that borrow must survive through
-        // webauthnBind in the common tail below.
-        var ao_buf: [webauthn_attobj_max]u8 = undefined;
-        var ad_buf: [webauthn_authdata_max]u8 = undefined;
-        var att: webauthn.AttestedCredential = undefined;
-        var reg_sign_count: u32 = undefined;
-
-        if (has_attestation) {
-            const att_obj = base64url.decode(&ao_buf, p[4]) catch
-                return self.failReply(conn, "WEBAUTHN", "BAD_ATTESTATION", "attestationObject is not valid base64url");
-            const verified = webauthn.verifyAttestation(att_obj, .{
-                .rp_id = rp.rp_id,
-                .client_data_hash = client_data_hash,
-                .require_uv = rp.require_uv,
-                .require_attestation = rp.require_attestation,
-            }) catch |err|
-                return self.failReply(conn, "WEBAUTHN", webauthnAttestationFailCode(err), "Attestation verification failed");
-            att = verified.credential;
-            reg_sign_count = verified.sign_count;
-        } else {
-            // Legacy trust-on-first-use: verify authData binding only. Behaviour
-            // is byte-identical to the pre-attestation command unless require_uv
-            // is set (the sole added check on this path).
-            const auth_data = base64url.decode(&ad_buf, p[3]) catch
-                return self.failReply(conn, "WEBAUTHN", "BAD_AUTHDATA", "authenticatorData is not valid base64url");
-            const ad = webauthn.parseAuthData(auth_data) catch
-                return self.failReply(conn, "WEBAUTHN", "BAD_AUTHDATA", "authenticatorData did not parse");
-            var rp_hash: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(rp.rp_id, &rp_hash, .{});
-            if (!std.mem.eql(u8, &ad.rp_id_hash, &rp_hash))
-                return self.failReply(conn, "WEBAUTHN", "RP_MISMATCH", "authenticatorData rpIdHash does not match rp_id");
-            // User Presence is mandatory at registration (WebAuthn §7.1), matching
-            // the attestation path (webauthn.verifyAttestation checks UP always).
-            if (!webauthn.userPresent(ad))
-                return self.failReply(conn, "WEBAUTHN", "USER_PRESENCE_REQUIRED", "authenticatorData has no user-presence (UP) flag");
-            if (rp.require_uv and !webauthn.userVerified(ad))
-                return self.failReply(conn, "WEBAUTHN", "USER_VERIFICATION_REQUIRED", "This network requires user verification (UV)");
-            if (!webauthn.hasAttestedCredentialData(auth_data))
-                return self.failReply(conn, "WEBAUTHN", "NO_CREDENTIAL", "authenticatorData carries no attested credential");
-            att = webauthn.parseAttestedCredentialData(auth_data) catch
-                return self.failReply(conn, "WEBAUTHN", "BAD_CREDENTIAL", "Could not parse attested credential data");
-            reg_sign_count = ad.sign_count;
-        }
-
-        // Cross-check the embedded credential id against the presented id.
-        var cred_id_raw: [webauthn_creds_mod.max_cred_id_bytes]u8 = undefined;
-        const cred_id = base64url.decode(&cred_id_raw, cred_id_b64) catch
-            return self.failReply(conn, "WEBAUTHN", "BAD_CREDENTIAL_ID", "Malformed credential id");
-        if (!std.mem.eql(u8, cred_id, att.credential_id))
-            return self.failReply(conn, "WEBAUTHN", "CREDENTIAL_ID_MISMATCH", "credential id does not match authenticatorData");
-
-        // Validate the COSE key is a supported public key we can verify later.
-        _ = webauthn.parseCoseKey(att.cose_public_key) catch
-            return self.failReply(conn, "WEBAUTHN", "UNSUPPORTED_KEY", "Unsupported credential public key (need ES256 or Ed25519)");
-
-        // Store, keyed by credential id, bound to the account. The registration
-        // signCount seeds the stored monotonic counter.
-        svc.webauthnBind(account, cred_id_b64, att.cose_public_key, reg_sign_count, label, @divTrunc(platform.realtimeMillis(), 1000)) catch |err| {
-            const code: []const u8 = switch (err) {
-                error.AlreadyExists => "ALREADY_REGISTERED",
-                error.InvalidValue => "BAD_CREDENTIAL",
-                else => "STORE_FAILED",
-            };
-            return self.failReply(conn, "WEBAUTHN", code, "Could not store the passkey");
-        };
-
-        var b: [512]u8 = undefined;
-        const body = std.fmt.bufPrint(&b, "REGISTERED {s} :{s}", .{ cred_id_b64, label }) catch return;
-        try self.webauthnReply(conn, body);
-    }
-
-    /// Map a `webauthn.verifyAttestation` error to a stable FAIL code. The
-    /// `else` default covers the folded
-    /// signature/encoding failure sets (all render as a generic verify failure).
-    fn webauthnAttestationFailCode(err: webauthn.AttestationError) []const u8 {
-        return switch (err) {
-            error.RpIdHashMismatch => "RP_MISMATCH",
-            error.UserPresenceRequired => "USER_PRESENCE_REQUIRED",
-            error.UserVerificationRequired => "USER_VERIFICATION_REQUIRED",
-            error.AttestationRequired => "ATTESTATION_REQUIRED",
-            error.UnsupportedFormat => "UNSUPPORTED_ATTESTATION",
-            error.AttestationAlgMismatch => "ATTESTATION_ALG_MISMATCH",
-            error.UnsupportedAttestationKey => "UNSUPPORTED_ATTESTATION_KEY",
-            error.InvalidCredentialData => "NO_CREDENTIAL",
-            error.TooShort => "BAD_AUTHDATA",
-            error.MalformedAttestation, error.MissingAttestationField => "BAD_ATTESTATION",
-            error.Overflow, error.InvalidEncoding, error.UnexpectedType, error.MapKeyNotFound => "BAD_ATTESTATION",
-            error.UnsupportedAlgorithm, error.MissingField, error.InvalidKeyType, error.InvalidCurve, error.InvalidKeyLength => "UNSUPPORTED_KEY",
-            else => "ATTESTATION_VERIFY_FAILED",
-        };
-    }
-
-    /// `WEBAUTHN AUTH <account>` — issue an authentication challenge + the
-    /// account's allowed credential ids (caller not yet identified).
-    fn webauthnAuth(self: *LinuxServer, conn: *ConnState, svc: *services_mod.Services, rp: WebauthnRp, p: []const []const u8) !void {
-        if (p.len < 2)
-            return self.failReply(conn, "WEBAUTHN", "NEED_MORE_PARAMS", "Usage: WEBAUTHN AUTH <account>");
-        const account = p[1];
-        if (account.len == 0 or account.len > account_register.MAX_ACCOUNT_BYTES)
-            return self.failReply(conn, "WEBAUTHN", "BAD_ACCOUNT", "Invalid account name");
-
-        // Gate challenge issuance behind the shared login lockout: once an
-        // account/IP is throttled by failed AUTH-FINISH (or password) attempts,
-        // refuse to mint further challenges or disclose credential ids — this
-        // ties the passkey allow-list oracle to the same brute-force backpressure
-        // as every other login surface. (AUTH itself records no failure, so a
-        // legitimate user who abandons a ceremony is never penalised.)
-        if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
-
-        var challenge: [webauthn_creds_mod.challenge_len]u8 = undefined;
-        if (!self.webauthnChallenge(&challenge))
-            return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "No randomness source configured");
-        conn.webauthn_pending.arm(.auth, challenge, account, self.nowMs());
-
-        var cb: [base64url.encodedLen(webauthn_creds_mod.challenge_len)]u8 = undefined;
-        const chal_b64 = base64url.encode(&cb, &challenge) catch return;
-        var b: [512]u8 = undefined;
-        const body = std.fmt.bufPrint(&b, "AUTH-CHALLENGE {s} {s} :{s}", .{ chal_b64, rp.rp_id, account }) catch return;
-        try self.webauthnReply(conn, body);
-
-        // Advertise the account's allowed credential ids (for non-discoverable
-        // authenticators). A malformed account or none registered simply yields
-        // an empty allow-list — the ceremony still fails closed at AUTH-FINISH.
-        var entries: [webauthn_creds_mod.max_creds_per_account]services_mod.Services.WebauthnListEntry = undefined;
-        const listed = svc.webauthnList(account, entries[0..]) catch entries[0..0];
-        for (listed) |*e| {
-            var lb: [webauthn_creds_mod.max_cred_id_b64 + 32]u8 = undefined;
-            const line = std.fmt.bufPrint(&lb, "ALLOW-CRED {s}", .{e.credId()}) catch continue;
-            try self.webauthnReply(conn, line);
-        }
-    }
-
-    /// `WEBAUTHN AUTH-FINISH <cred_id> <client_data_json_b64> <authdata_b64> <sig_b64>`
-    /// — verify the assertion and, on success, log the caller into the bound
-    /// account via the shared IDENTIFY login path (`finishLogin`).
-    fn webauthnAuthFinish(self: *LinuxServer, conn: *ConnState, svc: *services_mod.Services, rp: WebauthnRp, p: []const []const u8) !void {
-        if (p.len < 5)
-            return self.failReply(conn, "WEBAUTHN", "NEED_MORE_PARAMS", "Usage: WEBAUTHN AUTH-FINISH <cred_id> <client_data_json> <authdata> <signature>");
-        const cred_id_b64 = p[1];
-        // Consume the single-use challenge FIRST (cleared regardless of outcome).
-        const taken = conn.webauthn_pending.take(.auth, self.nowMs()) orelse
-            return self.failReply(conn, "WEBAUTHN", "NO_PENDING", "No pending authentication challenge (expired or never issued)");
-        const target_account = taken.aux();
-
-        // Brute-force guard: a failed passkey assertion counts against the same
-        // login throttle as a password attempt.
-        if (self.loginLockedFor(conn, target_account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
-
-        if (!webauthn_creds_mod.validCredIdB64(cred_id_b64))
-            return self.webauthnAuthFail(conn, target_account, "BAD_CREDENTIAL_ID", "Malformed credential id");
-
-        // Decode the base64url wire args.
-        var cdj_buf: [webauthn_creds_mod.max_client_data_bytes]u8 = undefined;
-        const client_data_json = base64url.decode(&cdj_buf, p[2]) catch
-            return self.webauthnAuthFail(conn, target_account, "BAD_CLIENT_DATA", "clientDataJSON is not valid base64url");
-        var ad_buf: [webauthn_authdata_max]u8 = undefined;
-        const auth_data = base64url.decode(&ad_buf, p[3]) catch
-            return self.webauthnAuthFail(conn, target_account, "BAD_AUTHDATA", "authenticatorData is not valid base64url");
-        var sig_buf: [256]u8 = undefined;
-        const signature = base64url.decode(&sig_buf, p[4]) catch
-            return self.webauthnAuthFail(conn, target_account, "BAD_SIGNATURE", "signature is not valid base64url");
-
-        // Bind clientDataJSON: type == webauthn.get, challenge, origin.
-        var json_scratch: [16384]u8 = undefined;
-        const cd = webauthn_creds_mod.parseClientData(client_data_json, &json_scratch) catch
-            return self.webauthnAuthFail(conn, target_account, "BAD_CLIENT_DATA", "clientDataJSON did not parse");
-        if (!std.mem.eql(u8, cd.type_str, webauthn_creds_mod.type_get))
-            return self.webauthnAuthFail(conn, target_account, "WRONG_TYPE", "clientDataJSON type is not webauthn.get");
-        if (!webauthn_creds_mod.challengeMatchesB64(&taken.challenge, cd.challenge_b64))
-            return self.webauthnAuthFail(conn, target_account, "CHALLENGE_MISMATCH", "clientDataJSON challenge does not match");
-        if (!webauthn_creds_mod.originAllowed(cd.origin, rp.origins))
-            return self.webauthnAuthFail(conn, target_account, "BAD_ORIGIN", "clientDataJSON origin is not allowed");
-
-        // Look up the stored credential. It MUST be bound to the target account.
-        var cred: services_mod.Services.WebauthnCredential = .{};
-        svc.webauthnLookup(cred_id_b64, &cred) catch
-            return self.webauthnAuthFail(conn, target_account, "UNKNOWN_CREDENTIAL", "No such passkey");
-        if (!std.ascii.eqlIgnoreCase(cred.account(), target_account))
-            return self.webauthnAuthFail(conn, target_account, "CREDENTIAL_ACCOUNT_MISMATCH", "Passkey is not bound to that account");
-
-        const cose_key = webauthn.parseCoseKey(cred.coseKey()) catch
-            return self.webauthnAuthFail(conn, target_account, "STORED_KEY_INVALID", "Stored credential key is unreadable");
-
-        // Verify the assertion: signature + rpIdHash + UP flag + sign_count
-        // monotonic regression (clone detection). verifyAssertion returns the
-        // authenticator's counter on success.
-        const new_count = webauthn.verifyAssertion(auth_data, client_data_json, signature, .{
-            .rp_id = rp.rp_id,
-            .credential_public_key = cose_key,
-            .stored_sign_count = cred.sign_count,
-            .require_uv = rp.require_uv,
-        }) catch |err| {
-            const code: []const u8 = switch (err) {
-                error.CounterRegression => "SIGN_COUNT_REGRESSION",
-                error.RpIdHashMismatch => "RP_MISMATCH",
-                error.UserPresenceRequired => "USER_PRESENCE_REQUIRED",
-                error.UserVerificationRequired => "USER_VERIFICATION_REQUIRED",
-                else => "ASSERTION_FAILED",
-            };
-            return self.webauthnAuthFail(conn, target_account, code, "Passkey assertion rejected");
-        };
-
-        // Persist the advanced counter (best-effort; a store hiccup must not
-        // fail an already-verified login, but a monotonic counter is important
-        // for clone detection, so surface nothing and continue on error).
-        if (new_count > cred.sign_count) svc.webauthnUpdateSignCount(cred_id_b64, new_count) catch {};
-
-        // Success: clear the throttle and log the caller in via the shared path.
-        // Log in as the CANONICAL stored owner (cred.account(), already lowercased
-        // at bind time), not the client-echoed AUTH argument case-variant — the
-        // eqlIgnoreCase gate above already proved they name the same account, and
-        // downstream account keying (metadata/silence restore) is case-sensitive.
-        // A verified passkey retires the post-recovery operator latch before
-        // elevation. A store failure does not log the session in.
-        self.loginRecordSuccess(conn, target_account);
-        var step_scratch: [1024]u8 = undefined;
-        svc.notePasskeyAuthentication(cred.account(), &step_scratch) catch
-            return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
-        self.finishLoginWithFactor(conn, cred.account(), .passkey) catch |err| switch (err) {
-            error.StorePoisoned => return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery"),
-            error.GuestPresenceUnavailable => return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "Could not retire the previous guest route"),
-            else => return err,
-        };
-        self.recordAccountLogin(conn, cred.account(), .passkey, cred_id_b64);
-        var b: [default_reply_bytes]u8 = undefined;
-        const line = std.fmt.bufPrint(&b, ":{s} NOTICE {s} :You are now identified as {s}\r\n", .{ self.serverName(), conn.session.displayName(), conn.session.account() orelse target_account }) catch return;
-        try emitReplyLine(conn, line);
-    }
-
-    /// Record a failed passkey assertion against the brute-force throttle and
-    /// send a FAIL reply. Shared by every AUTH-FINISH rejection path so a probe
-    /// can't distinguish "wrong account" from "bad signature" by throttle state.
-    fn webauthnAuthFail(self: *LinuxServer, conn: *ConnState, account: []const u8, code: []const u8, reason: []const u8) !void {
-        self.loginRecordFailure(conn, account);
-        return self.failReply(conn, "WEBAUTHN", code, reason);
-    }
-
-    fn webauthnListCmd(self: *LinuxServer, conn: *ConnState, svc: *services_mod.Services) !void {
-        const account = conn.session.account() orelse
-            return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in to list your passkeys");
-        var entries: [webauthn_creds_mod.max_creds_per_account]services_mod.Services.WebauthnListEntry = undefined;
-        const listed = svc.webauthnList(account, entries[0..]) catch
-            return self.failReply(conn, "WEBAUTHN", "INTERNAL_ERROR", "Could not list passkeys");
-        for (listed) |*e| {
-            var b: [webauthn_creds_mod.max_cred_id_b64 + 128]u8 = undefined;
-            // `CRED <credId> <sign_count> <created_unix> :<label>` — the 3rd
-            // numeric column is backward-compatible (older clients parse it as
-            // an optional field).
-            const body = std.fmt.bufPrint(&b, "CRED {s} {d} {d} :{s}", .{ e.credId(), e.sign_count, e.created_unix, e.label() }) catch continue;
-            try self.webauthnReply(conn, body);
-        }
-        var eb: [64]u8 = undefined;
-        const end = std.fmt.bufPrint(&eb, "LIST :end ({d})", .{listed.len}) catch return;
-        try self.webauthnReply(conn, end);
-    }
-
-    fn webauthnRemove(self: *LinuxServer, conn: *ConnState, svc: *services_mod.Services, p: []const []const u8) !void {
-        const account = conn.session.account() orelse
-            return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in before removing a passkey");
-        if (p.len < 2)
-            return self.failReply(conn, "WEBAUTHN", "NEED_MORE_PARAMS", "Usage: WEBAUTHN REMOVE <cred_id|label>");
-        const target = p[1];
-        svc.webauthnDelete(account, target) catch |err| {
-            const code: []const u8 = switch (err) {
-                error.Forbidden => "NOT_OWNED",
-                error.NotFound => "NOT_FOUND",
-                else => "REMOVE_FAILED",
-            };
-            return self.failReply(conn, "WEBAUTHN", code, "No matching passkey bound to your account");
-        };
-        var b: [256]u8 = undefined;
-        const body = std.fmt.bufPrint(&b, "REMOVED :{s}", .{target}) catch return;
-        try self.webauthnReply(conn, body);
-    }
-
-    /// `WEBAUTHN RENAME <cred_id> :<label>` — update the stored label of a
-    /// passkey the caller owns, keyed by credential id. Replies
-    /// `WEBAUTHN RENAMED <cred_id> :<label>` through the Event Spine.
-    fn webauthnRename(self: *LinuxServer, conn: *ConnState, svc: *services_mod.Services, p: []const []const u8) !void {
-        const account = conn.session.account() orelse
-            return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in before renaming a passkey");
-        if (p.len < 3)
-            return self.failReply(conn, "WEBAUTHN", "NEED_MORE_PARAMS", "Usage: WEBAUTHN RENAME <cred_id> :<label>");
-        const cred_id = p[1];
-        const label = p[2];
-        if (label.len > webauthn_creds_mod.max_label_bytes)
-            return self.failReply(conn, "WEBAUTHN", "LABEL_TOO_LONG", "Passkey label is too long");
-        if (!webauthn_creds_mod.validLabel(label))
-            return self.failReply(conn, "WEBAUTHN", "BAD_LABEL", "Passkey label contains control characters");
-        svc.webauthnRename(account, cred_id, label) catch |err| {
-            const code: []const u8 = switch (err) {
-                error.Forbidden => "NOT_OWNED",
-                error.NotFound => "NOT_FOUND",
-                error.InvalidValue => "BAD_CREDENTIAL_ID",
-                else => "RENAME_FAILED",
-            };
-            return self.failReply(conn, "WEBAUTHN", code, "No matching passkey bound to your account");
-        };
-        var b: [256]u8 = undefined;
-        const body = std.fmt.bufPrint(&b, "RENAMED {s} :{s}", .{ cred_id, label }) catch return;
-        try self.webauthnReply(conn, body);
-    }
-
-    /// `ACCOUNTSET <account> <password> <field> <value>` — update an account
-    /// setting (field = `email` or `flags`). Backed by services.setAccount.
     pub fn handleAccountSet(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const svc = self.account_services orelse return self.failReply(conn, "ACCOUNTSET", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
-        if (parsed.param_count < 4) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"ACCOUNTSET"}, "Usage: ACCOUNTSET <account> <password> <email|flags|secure|enforce> <value>");
-            return;
-        }
-        const p = parsed.paramSlice();
-        const account = p[0];
-        const field: services_mod.AccountSetField = blk: {
-            if (std.ascii.eqlIgnoreCase(p[2], "email")) break :blk .{ .email = p[3] };
-            if (std.ascii.eqlIgnoreCase(p[2], "flags")) {
-                const flags = std.fmt.parseInt(u32, p[3], 10) catch {
-                    try self.failReply(conn, "ACCOUNTSET", "INVALID_VALUE", "flags must be a number");
-                    return;
-                };
-                break :blk .{ .flags = flags };
-            }
-            // SECURE: recognize this account only via identify. ENFORCE: protect
-            // the registered nick from unauthenticated holders (on by default).
-            if (std.ascii.eqlIgnoreCase(p[2], "secure")) {
-                const on = parseOnOff(p[3]) orelse {
-                    try self.failReply(conn, "ACCOUNTSET", "INVALID_VALUE", "secure must be on or off");
-                    return;
-                };
-                break :blk .{ .secure = on };
-            }
-            if (std.ascii.eqlIgnoreCase(p[2], "enforce")) {
-                const on = parseOnOff(p[3]) orelse {
-                    try self.failReply(conn, "ACCOUNTSET", "INVALID_VALUE", "enforce must be on or off");
-                    return;
-                };
-                break :blk .{ .enforce = on };
-            }
-            try self.failReply(conn, "ACCOUNTSET", "INVALID_FIELD", "Unknown field (use email, flags, secure, or enforce)");
-            return;
-        };
-        var scratch: [512]u8 = undefined;
-        _ = svc.setAccount(account, p[1], field, &scratch) catch |err| {
-            if (err == error.Forbidden) {
-                try self.failReply(conn, "ACCOUNTSET", "PRIVILEGED_FLAGS", "Lifecycle flags require service_admin");
-                return;
-            }
-            try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account or password");
-            return;
-        };
-        var buf: [default_reply_bytes]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :Account {s} updated ({s})\r\n", .{ self.serverName(), conn.session.displayName(), account, p[2] }) catch return;
-        try emitReplyLine(conn, line);
+        return account_auth_cmd.handleAccountSet(self, conn, parsed);
     }
 
-    /// `GHOST <nick> <password>` — disconnect a stale session occupying a nick
-    /// that belongs to the caller's account (password-verified). The victim is
-    /// torn down via the standard drain-close path.
     pub fn handleGhost(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const svc = self.account_services orelse return self.failReply(conn, "GHOST", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
-        if (parsed.param_count < 2) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"GHOST"}, "Usage: GHOST <nick> <password>");
-            return;
-        }
-        const target = parsed.paramSlice()[0];
-        const account = conn.session.account() orelse {
-            try self.failReply(conn, "GHOST", "ACCOUNT_REQUIRED", "Log in before ghosting a nick");
-            return;
-        };
-        _ = svc.ghostAccount(account, parsed.paramSlice()[1], target) catch {
-            try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account or password");
-            return;
-        };
-        const victim_wid = self.world.findNick(target) orelse {
-            try self.failReply(conn, "GHOST", "NICK_NOT_OWNED", "Nick is not logged in to your account");
-            return;
-        };
-        const victim_id = clientIdFromWorld(victim_wid);
-        const victim = self.connFor(victim_id) orelse {
-            try self.failReply(conn, "GHOST", "NICK_NOT_OWNED", "Nick is not logged in to your account");
-            return;
-        };
-        if (victim == conn) {
-            try self.failReply(conn, "GHOST", "NICK_NOT_OWNED", "Cannot ghost your own session");
-            return;
-        }
-        const victim_account = victim.session.account() orelse {
-            try self.failReply(conn, "GHOST", "NICK_NOT_OWNED", "Nick is not logged in to your account");
-            return;
-        };
-        if (!std.ascii.eqlIgnoreCase(victim_account, account)) {
-            try self.failReply(conn, "GHOST", "NICK_NOT_OWNED", "Nick is not logged in to your account");
-            return;
-        }
-        var buf: [default_reply_bytes]u8 = undefined;
-        const ln = std.fmt.bufPrint(&buf, ":{s} ERROR :Ghosted by {s}\r\n", .{ self.serverName(), conn.session.displayName() }) catch return;
-        try self.enqueueDeliveryThenClose(victim_id, ln, "Ghosted");
-        const line = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :Ghost session for {s} removed\r\n", .{ self.serverName(), conn.session.displayName(), target }) catch return;
-        try emitReplyLine(conn, line);
+        return account_auth_cmd.handleGhost(self, conn, parsed);
     }
 
-    /// Shared RECOVER/RELEASE gate: whether `nick` maps to a registered account,
-    /// and whether the requester is identified to (owns) that account. Both feed
-    /// `svc_recover.decide`; kept in one place so the two commands never drift.
-    fn recoverOwnership(svc: *services_mod.Services, conn: *ConnState, nick: []const u8) struct { registered: bool, owns: bool } {
-        const registered = blk: {
-            _ = svc.accountInfo(nick) catch break :blk false;
-            break :blk true;
-        };
-        const owns = if (conn.session.account()) |a| svc_recover.namesEqual(a, nick) else false;
-        return .{ .registered = registered, .owns = owns };
-    }
-
-    /// `RECOVER <nick>` — the account owner forces an unauthenticated holder off
-    /// their registered nick immediately (instead of waiting out the protection
-    /// grace), then briefly holds the nick (nick-delay) so the owner can reclaim
-    /// it. The requester MUST be identified to the account that owns the nick.
-    /// Real server command; decision logic is the pure `svc_recover`.
     pub fn handleRecover(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const svc = self.account_services orelse return self.failReply(conn, "RECOVER", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
-        if (parsed.param_count < 1) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"RECOVER"}, "Usage: RECOVER <nick>");
-            return;
-        }
-        const nick = parsed.paramSlice()[0];
-        const gate = recoverOwnership(svc, conn, nick);
-
-        // Holder state: is some OTHER live connection sitting on the nick, and is
-        // it the owner's own authed session (which must never be ejected)?
-        var holder_present = false;
-        var holder_authed = false;
-        var holder_wid: ?world_model.ClientId = null;
-        if (self.world.findNick(nick)) |wid| {
-            const id = clientIdFromWorld(wid);
-            if (self.connFor(id)) |hc| {
-                if (hc != conn) {
-                    holder_present = true;
-                    holder_wid = wid;
-                    if (hc.session.account()) |ha| holder_authed = svc_recover.namesEqual(ha, nick);
-                }
-            }
-        }
-
-        switch (svc_recover.decide(.{
-            .command = .recover,
-            .nick_is_registered = gate.registered,
-            .requester_owns_account = gate.owns,
-            .holder_present = holder_present,
-            .holder_authenticated_to_owner = holder_authed,
-            .reservation_held = false,
-        })) {
-            .no_such_account => try self.failReply(conn, "RECOVER", "NICK_NOT_REGISTERED", "That nick is not registered"),
-            .not_owner => try self.failReply(conn, "RECOVER", "ACCESS_DENIED", "You must be identified to that account to recover its nick"),
-            .nothing_to_recover => try self.noticeTo(conn, "RECOVER: nobody else is holding that nick"),
-            .recover_holder => {
-                const wid = holder_wid.?;
-                const id = clientIdFromWorld(wid);
-                if (self.connFor(id)) |hc| {
-                    var gbuf: [32]u8 = undefined;
-                    const seed: u64 = @as(u64, @bitCast(id)) & 0xFFFFFF;
-                    if (nick_enforcement.guestNick(&gbuf, seed)) |guest| {
-                        self.forceRenameTo(id, hc, guest);
-                        self.armSendIfNeeded(hc) catch {};
-                    } else |_| {}
-                }
-                // Briefly hold the freed nick for the owner to reclaim.
-                if (self.config.nick_delay_ms != 0) {
-                    const expires = self.nowMs() + @as(i64, @intCast(self.config.nick_delay_ms));
-                    self.nick_delay.hold(nick, expires, conn.session.account()) catch {};
-                }
-                var b: [default_reply_bytes]u8 = undefined;
-                const note = std.fmt.bufPrint(&b, "RECOVER: forced the holder off {s}; reclaim it now", .{nick}) catch return;
-                try self.noticeTo(conn, note);
-            },
-            .release_reservation => {},
-        }
+        return account_auth_cmd.handleRecover(self, conn, parsed);
     }
 
-    /// `RELEASE <nick>` — the account owner drops a server-held nick reservation
-    /// (nick-delay) on their own registered nick ahead of its window, making the
-    /// nick immediately available again. Requires identification to the account.
     pub fn handleRelease(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const svc = self.account_services orelse return self.failReply(conn, "RELEASE", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
-        if (parsed.param_count < 1) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"RELEASE"}, "Usage: RELEASE <nick>");
-            return;
-        }
-        const nick = parsed.paramSlice()[0];
-        const gate = recoverOwnership(svc, conn, nick);
-        const reservation_held = self.config.nick_delay_ms != 0 and self.nick_delay.check(nick, self.nowMs()) != null;
-
-        switch (svc_recover.decide(.{
-            .command = .release,
-            .nick_is_registered = gate.registered,
-            .requester_owns_account = gate.owns,
-            .holder_present = false,
-            .holder_authenticated_to_owner = false,
-            .reservation_held = reservation_held,
-        })) {
-            .no_such_account => try self.failReply(conn, "RELEASE", "NICK_NOT_REGISTERED", "That nick is not registered"),
-            .not_owner => try self.failReply(conn, "RELEASE", "ACCESS_DENIED", "You must be identified to that account to release its nick"),
-            .nothing_to_recover => try self.noticeTo(conn, "RELEASE: there is no server hold on that nick"),
-            .release_reservation => {
-                self.nick_delay.release(nick);
-                var b: [default_reply_bytes]u8 = undefined;
-                const note = std.fmt.bufPrint(&b, "RELEASE: dropped the server hold on {s}", .{nick}) catch return;
-                try self.noticeTo(conn, note);
-            },
-            .recover_holder => {},
-        }
+        return account_auth_cmd.handleRelease(self, conn, parsed);
     }
 
-    /// Emit a `NOTICE` from the server to this connection (services replies use
-    /// real server NOTICEs — Onyx Server has NO pseudo-clients).
-    fn channelNotice(conn: *ConnState, comptime fmt: []const u8, args: anytype) !void {
-        // Assemble the header and the (reflected-args) body into ONE contiguous
-        // line so the whole thing routes through the emitReplyLine guard —
-        // otherwise a control byte in `args` would smuggle a forged line
-        // (CWE-93). The header carries only the server name + the caller's own
-        // (validated) nick; the guard covers the body's reflected fields.
-        var buf: [default_reply_bytes]u8 = undefined;
-        const head = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :", .{ protocol_inventory.currentServerName(), conn.session.displayName() }) catch return;
-        const body = std.fmt.bufPrint(buf[head.len..], fmt ++ "\r\n", args) catch return;
-        try emitReplyLine(conn, buf[0 .. head.len + body.len]);
+    pub fn channelNotice(conn: *ConnState, comptime fmt: []const u8, args: anytype) !void {
+        return account_auth_cmd.channelNotice(conn, fmt, args);
     }
 
-    /// `CHANNEL <subcommand> …` (alias `CS`) — channel registration services as a
-    /// real server command (no pseudo-client). REGISTER/DROP/INFO are backed by
-    /// `services.zig`; REGISTER/DROP additionally reflect into the live `+r`
-    /// REGISTERED flag via the installed state hook. Founder/actor identity is the
-    /// caller's logged-in account.
     pub fn handleChannel(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const svc = self.account_services orelse return self.failReply(conn, "CHANNEL", "TEMPORARILY_UNAVAILABLE", "Channel services are unavailable");
-        if (parsed.param_count < 1) {
-            try self.failReply(conn, "CHANNEL", "NEED_MORE_PARAMS", "Usage: CHANNEL <REGISTER|DROP|INFO|ACCESS|AKICK|SET|TRANSFER> <#channel> …");
-            return;
-        }
-        const account = conn.session.account() orelse {
-            try self.failReply(conn, "CHANNEL", "ACCOUNT_REQUIRED", "You must be logged in to use channel services");
-            return;
-        };
-        // The CHANNEL parser expects argv[0] to be the command verb; paramSlice()
-        // holds only the trailing params, so prepend the command token.
-        var argv: [16][]const u8 = undefined;
-        argv[0] = parsed.command;
-        const params = parsed.paramSlice();
-        const take = @min(params.len, argv.len - 1);
-        for (params[0..take], 0..) |p, i| argv[1 + i] = p;
-        const req = chanserv_cmd.parse(argv[0 .. 1 + take]) catch {
-            try self.failReply(conn, "CHANNEL", "INVALID_PARAMS", "Bad CHANNEL syntax");
-            return;
-        };
-        var scratch: [2048]u8 = undefined;
-        switch (req) {
-            .register => |r| {
-                _ = svc.registerChannel(r.channel, account, &scratch) catch |err| {
-                    try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel registration failed");
-                    return;
-                };
-                try channelNotice(conn, "Channel {s} registered to {s}", .{ r.channel, account });
-            },
-            .drop => |r| {
-                _ = svc.dropChannel(r.channel, account) catch |err| {
-                    try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel drop failed");
-                    return;
-                };
-                try channelNotice(conn, "Channel {s} dropped", .{r.channel});
-            },
-            .info => |r| {
-                const result = svc.channelInfo(r.channel) catch |err| {
-                    try self.failReply(conn, "CHANNEL", channelFailCode(err), "No such registered channel");
-                    return;
-                };
-                const ci = result.channel_info;
-                const mlock = ci.mlock.asSlice();
-                const topiclock = (ci.flags & services_mod.channel_flag_topiclock) != 0;
-                const guard = (ci.flags & services_mod.channel_flag_guard) != 0;
-                const private = (ci.flags & services_mod.channel_flag_private) != 0;
-                try channelNotice(conn, "channel={s} founder={s} flags={d} mlock={s} topiclock={} guard={} private={}", .{ ci.name.asSlice(), ci.founder.asSlice(), ci.flags, mlock, topiclock, guard, private });
-                var meta_buf: [512]u8 = undefined;
-                if (svc.chanDescGet(r.channel, &meta_buf)) |desc| {
-                    try channelNotice(conn, "  desc: {s}", .{desc});
-                }
-                if (svc.chanUrlGet(r.channel, &meta_buf)) |url| {
-                    try channelNotice(conn, "  url: {s}", .{url});
-                }
-            },
-            .set => |r| {
-                // Only the registered founder may SET channel properties.
-                const info = svc.channelInfo(r.channel) catch |err| {
-                    try self.failReply(conn, "CHANNEL", channelFailCode(err), "No such registered channel");
-                    return;
-                };
-                if (!std.ascii.eqlIgnoreCase(info.channel_info.founder.asSlice(), account)) {
-                    try self.failReply(conn, "CHANNEL", "ACCESS_DENIED", "Only the founder may SET channel properties");
-                    return;
-                }
-                if (r.field == .mlock) {
-                    _ = mode_lock_mod.LockSpec.parse(r.value) catch {
-                        try self.failReply(conn, "CHANNEL", "INVALID_PARAMS", "Bad MLOCK spec (e.g. +nt-k)");
-                        return;
-                    };
-                    _ = svc.setChannel(r.channel, account, .{ .mlock = r.value }, &scratch) catch |err| {
-                        try self.failReply(conn, "CHANNEL", channelFailCode(err), "Could not persist MLOCK");
-                        return;
-                    };
-                    self.setMlock(r.channel, r.value) catch {
-                        try self.failReply(conn, "CHANNEL", "TEMPORARILY_UNAVAILABLE", "Could not store MLOCK");
-                        return;
-                    };
-                    try channelNotice(conn, "Channel {s} MLOCK set to {s}", .{ r.channel, r.value });
-                } else if (r.field == .keeptopic) {
-                    const on = std.ascii.eqlIgnoreCase(r.value, "on") or std.ascii.eqlIgnoreCase(r.value, "true") or std.ascii.eqlIgnoreCase(r.value, "yes") or std.mem.eql(u8, r.value, "1");
-                    svc.chanKeepTopicEnable(r.channel, on) catch {
-                        try self.failReply(conn, "CHANNEL", "TEMPORARILY_UNAVAILABLE", "Could not store KEEPTOPIC");
-                        return;
-                    };
-                    // On enable, snapshot the current live topic — with its setter
-                    // and set-time — so recreation restores all three, not a fake
-                    // serverName()/now.
-                    if (on) {
-                        if (self.world.topicInfo(r.channel)) |cur| {
-                            if (cur.text.len != 0) svc.chanKeepTopicSave(r.channel, cur.text, cur.setter, cur.set_at) catch {};
-                        }
-                    }
-                    try channelNotice(conn, "Channel {s} KEEPTOPIC {s}", .{ r.channel, if (on) "on" else "off" });
-                } else if (r.field == .topiclock or r.field == .guard or r.field == .private) {
-                    // Boolean settings persisted as channel-record flags. GUARD and
-                    // PRIVATE also take immediate live effect (see below).
-                    const on = setFieldBoolOn(r.value);
-                    const flag: u32 = switch (r.field) {
-                        .topiclock => services_mod.channel_flag_topiclock,
-                        .guard => services_mod.channel_flag_guard,
-                        .private => services_mod.channel_flag_private,
-                        else => unreachable,
-                    };
-                    svc.setChannelFlag(r.channel, account, flag, on, &scratch) catch |err| {
-                        try self.failReply(conn, "CHANNEL", channelFailCode(err), "Could not store channel setting");
-                        return;
-                    };
-                    // PRIVATE flips the live channel's secret flag so it drops out of
-                    // public LIST/NAMES enumeration immediately, not just on recreate.
-                    if (r.field == .private and self.world.channelExists(r.channel)) {
-                        _ = self.world.setChannelFlag(r.channel, .secret, on) catch {};
-                    }
-                    try channelNotice(conn, "Channel {s} {s} {s}", .{ r.channel, @tagName(r.field), if (on) "on" else "off" });
-                } else if (r.field == .desc) {
-                    svc.chanDescSet(r.channel, r.value) catch |err| {
-                        try self.failReply(conn, "CHANNEL", channelFailCode(err), "Could not store DESC");
-                        return;
-                    };
-                    if (r.value.len == 0) {
-                        try channelNotice(conn, "Channel {s} DESC cleared", .{r.channel});
-                    } else {
-                        try channelNotice(conn, "Channel {s} DESC set", .{r.channel});
-                    }
-                } else if (r.field == .url) {
-                    svc.chanUrlSet(r.channel, r.value) catch |err| {
-                        try self.failReply(conn, "CHANNEL", channelFailCode(err), "Could not store URL");
-                        return;
-                    };
-                    if (r.value.len == 0) {
-                        try channelNotice(conn, "Channel {s} URL cleared", .{r.channel});
-                    } else {
-                        try channelNotice(conn, "Channel {s} URL set to {s}", .{ r.channel, r.value });
-                    }
-                } else {
-                    try channelNotice(conn, "CHANNEL SET {s} is not available yet", .{@tagName(r.field)});
-                }
-            },
-            .access => |r| {
-                if (r.action == .list and r.account == null) {
-                    var entries_buf: [64]services_mod.AccessInfo = undefined;
-                    const entries = svc.channelAccessList(r.channel, account, &entries_buf) catch |err| {
-                        try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel access list failed");
-                        return;
-                    };
-                    for (entries) |access| {
-                        try channelNotice(conn, "ACCESS {s} {s} {s}", .{ access.channel.asSlice(), access.account.asSlice(), channelAccessLevelName(access.level) });
-                    }
-                    try channelNotice(conn, "End of ACCESS list for {s}", .{r.channel});
-                    return;
-                }
-
-                const target = r.account orelse {
-                    try self.failReply(conn, "CHANNEL", "NEED_MORE_PARAMS", "Usage: CHANNEL ACCESS <#channel> <ADD|DEL|LIST> <account> <FOUNDER|OP|VOICE>");
-                    return;
-                };
-                const level = channelAccessLevel(r.level orelse .voice) orelse {
-                    try self.failReply(conn, "CHANNEL", "INVALID_PARAMS", "ACCESS level AKICK belongs under CHANNEL AKICK");
-                    return;
-                };
-                const action: services_mod.AccessAction = switch (r.action) {
-                    .add => .grant,
-                    .del => .revoke,
-                    .list => .query,
-                };
-                const result = svc.channelAccess(r.channel, account, target, action, level, &scratch) catch |err| {
-                    try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel access operation failed");
-                    return;
-                };
-                switch (result) {
-                    .access => |access| try channelNotice(conn, "ACCESS {s} {s} {s}", .{ access.channel.asSlice(), access.account.asSlice(), channelAccessLevelName(access.level) }),
-                    .access_revoked => |access| try channelNotice(conn, "ACCESS removed {s} {s} {s}", .{ access.channel.asSlice(), access.account.asSlice(), channelAccessLevelName(access.level) }),
-                    else => try channelNotice(conn, "ACCESS updated {s}", .{r.channel}),
-                }
-            },
-            .akick => |r| {
-                switch (r.action) {
-                    .list => {
-                        if (r.mask) |mask| {
-                            const result = svc.channelAkick(r.channel, account, mask, .query, "", &scratch) catch |err| {
-                                try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel AKICK query failed");
-                                return;
-                            };
-                            if (result == .akick) {
-                                const ak = result.akick;
-                                try channelNotice(conn, "AKICK {s} {s} :{s}", .{ ak.channel.asSlice(), ak.mask.asSlice(), ak.reason.asSlice() });
-                            }
-                        } else {
-                            var entries_buf: [64]services_mod.AkickInfo = undefined;
-                            const entries = svc.channelAkickList(r.channel, account, &entries_buf) catch |err| {
-                                try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel AKICK list failed");
-                                return;
-                            };
-                            for (entries) |ak| {
-                                try channelNotice(conn, "AKICK {s} {s} :{s}", .{ ak.channel.asSlice(), ak.mask.asSlice(), ak.reason.asSlice() });
-                            }
-                            try channelNotice(conn, "End of AKICK list for {s}", .{r.channel});
-                        }
-                    },
-                    .add => {
-                        const mask = r.mask orelse {
-                            try self.failReply(conn, "CHANNEL", "NEED_MORE_PARAMS", "Usage: CHANNEL AKICK <#channel> ADD <mask> [reason...]");
-                            return;
-                        };
-                        const reason = try joinChannelAkickReason(r.reason, &scratch);
-                        // Authorize against canonical Services before staging
-                        // any victim journal; the atomic writer rechecks it.
-                        var auth_rows: [svc_akick.default_max_per_channel]services_mod.AkickInfo = undefined;
-                        _ = svc.channelAkickList(r.channel, account, &auth_rows) catch |err| {
-                            try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel AKICK add failed");
-                            return;
-                        };
-                        const info = svc.channelInfo(r.channel) catch |err| {
-                            try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel AKICK add failed");
-                            return;
-                        };
-                        const canonical_channel = info.channel_info.name.asSlice();
-                        const clean_mask = svc_akick.validateAddMask(mask) catch |err| {
-                            try self.failReply(conn, "CHANNEL", akickLiveFailCode(err), "Channel AKICK add failed");
-                            return;
-                        };
-                        var accepted_buf: [default_reply_bytes]u8 = undefined;
-                        const accepted = std.fmt.bufPrint(&accepted_buf, ":{s} NOTICE {s} :AKICK added on {s}: {s}\r\n", .{
-                            protocol_inventory.currentServerName(), conn.session.displayName(), canonical_channel, clean_mask,
-                        }) catch {
-                            try self.failReply(conn, "CHANNEL", "TEMPORARILY_UNAVAILABLE", "Could not stage AKICK completion");
-                            return;
-                        };
-                        var reaper = PreparedAkickReap.prepare(self, canonical_channel, clean_mask, reason) catch |err| {
-                            try self.failReply(conn, "CHANNEL", akickLiveFailCode(err), "Could not stage AKICK enforcement");
-                            return;
-                        };
-                        defer reaper.deinit();
-                        _ = svc.channelAkickAdd(&self.chan_akick, canonical_channel, account, clean_mask, reason, self.nowMs(), &scratch) catch |err| {
-                            const code = switch (err) {
-                                error.Duplicate, error.ListFull, error.InvalidMask => akickLiveFailCode(err),
-                                else => channelFailCode(err),
-                            };
-                            try self.failReply(conn, "CHANNEL", code, "Channel AKICK add failed");
-                            return;
-                        };
-                        reaper.commit();
-                        emitReplyLine(conn, accepted) catch self.poisonOwnedDelivery(conn);
-                    },
-                    .del => {
-                        const mask = r.mask orelse {
-                            try self.failReply(conn, "CHANNEL", "NEED_MORE_PARAMS", "Usage: CHANNEL AKICK <#channel> DEL <mask>");
-                            return;
-                        };
-                        const result = svc.channelAkick(r.channel, account, mask, .remove, "", &scratch) catch |err| {
-                            try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel AKICK delete failed");
-                            return;
-                        };
-                        if (result == .akick_removed) {
-                            const ak = result.akick_removed;
-                            _ = self.chan_akick.remove(ak.channel.asSlice(), ak.mask.asSlice());
-                            try channelNotice(conn, "AKICK removed on {s}: {s}", .{ ak.channel.asSlice(), ak.mask.asSlice() });
-                        }
-                    },
-                }
-            },
-            .transfer => |r| {
-                const result = svc.transferChannel(r.channel, account, r.account, &scratch) catch |err| {
-                    try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel TRANSFER failed");
-                    return;
-                };
-                if (result == .registered_channel) {
-                    try channelNotice(conn, "Channel {s} founder transferred to {s}", .{ result.registered_channel.name.asSlice(), result.registered_channel.founder.asSlice() });
-                }
-            },
-        }
+        return account_auth_cmd.handleChannel(self, conn, parsed);
     }
 
     /// Store (replace) a channel's services MLOCK spec, owning both strings.
-    fn setMlock(self: *LinuxServer, channel: []const u8, spec: []const u8) !void {
+    pub fn setMlock(self: *LinuxServer, channel: []const u8, spec: []const u8) !void {
         if (self.mlocks.getEntry(channel)) |e| {
             const new_spec = try self.allocator.dupe(u8, spec);
             self.allocator.free(e.value_ptr.*);
@@ -60295,7 +51720,7 @@ pub const LinuxServer = struct {
     }
 
     /// Map a services channel error to an IRCv3 standard-reply FAIL code.
-    fn channelFailCode(err: anyerror) []const u8 {
+    pub fn channelFailCode(err: anyerror) []const u8 {
         return switch (err) {
             error.AlreadyExists => "CHANNEL_EXISTS",
             error.NotFound => "CHANNEL_UNKNOWN",
@@ -60308,7 +51733,7 @@ pub const LinuxServer = struct {
 
     /// Interpret a CHANNEL SET boolean value. Truthy: on/true/yes/1/enable/+.
     /// Everything else (including empty) is "off", so `SET <flag> off` clears it.
-    fn setFieldBoolOn(value: []const u8) bool {
+    pub fn setFieldBoolOn(value: []const u8) bool {
         return std.ascii.eqlIgnoreCase(value, "on") or
             std.ascii.eqlIgnoreCase(value, "true") or
             std.ascii.eqlIgnoreCase(value, "yes") or
@@ -60339,7 +51764,7 @@ pub const LinuxServer = struct {
         return std.mem.allEqual(u8, &t, 0);
     }
 
-    fn portableSessionTokenForClient(
+    pub fn portableSessionTokenForClient(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *const ConnState,
@@ -60802,7 +52227,7 @@ pub const LinuxServer = struct {
     /// final local row for the exact portable token. All explicit logout/account-
     /// rebind/ghost-replacement paths use this chokepoint; transport detach does
     /// not, because it retains the row for resume.
-    fn removeTrackedSession(self: *LinuxServer, account: []const u8, client: sessions_mod.ClientId) bool {
+    pub fn removeTrackedSession(self: *LinuxServer, account: []const u8, client: sessions_mod.ClientId) bool {
         const handle = self.sessions.resumeHandleForClient(account, client);
         const removed = self.sessions.remove(account, client);
         if (removed) {
@@ -60867,7 +52292,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn trackSession(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) void {
+    pub fn trackSession(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) void {
         _ = self.trackSessionChecked(id, conn);
     }
 
@@ -60925,7 +52350,7 @@ pub const LinuxServer = struct {
     /// Close at registration/login/CAP boundaries before autojoin or further
     /// participation; the delivery collector keeps its own defensive row check
     /// for inherited or manually-constructed legacy state.
-    fn enforceE2eeSessionEligibility(
+    pub fn enforceE2eeSessionEligibility(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -63454,7 +54879,7 @@ pub const LinuxServer = struct {
     /// The case-folded primary index makes attacker-controlled misses O(1) and
     /// validates at most two matching current snapshots. More candidates are an
     /// explicit ambiguity marker and fail closed.
-    fn detachedReplicaTokenForNick(self: *LinuxServer, nick: []const u8) ?session_migrate.Token {
+    pub fn detachedReplicaTokenForNick(self: *LinuxServer, nick: []const u8) ?session_migrate.Token {
         const key = SessionReplicaNickKey.init(nick) orelse return null;
         const candidates = self.session_replica_nicks.get(key) orelse return null;
         if (candidates.ambiguous) return null;
@@ -67069,364 +58494,23 @@ pub const LinuxServer = struct {
         };
     }
 
-    /// `MEMO <SEND <account> :<msg> | LIST | CLEAR | FORWARD <account>|OFF |
-    /// IGNORE ADD|DEL|LIST <account>>` — Onyx Server offline mail. SEND stores a message
-    /// for an account (delivered when it next logs in, following the recipient's
-    /// forward chain, unless that account ignores the sender — then it is silently
-    /// dropped); LIST shows the caller's own pending mail; CLEAR discards it;
-    /// FORWARD sets/clears/queries the caller's auto-forward target; IGNORE manages
-    /// the caller's blocked-sender list. SEND/FORWARD/IGNORE require login.
     pub fn handleMemo(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const sub = if (parsed.param_count >= 1) parsed.paramSlice()[0] else "LIST";
-        const me = conn.session.account();
-
-        if (std.ascii.eqlIgnoreCase(sub, "LIST")) {
-            const acct = me orelse {
-                try self.failReply(conn, "MEMO", "ACCOUNT_REQUIRED", "Log in to read your offline memos");
-                return;
-            };
-            try self.memoList(conn, acct);
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(sub, "CLEAR")) {
-            const acct = me orelse {
-                try self.failReply(conn, "MEMO", "ACCOUNT_REQUIRED", "Log in to clear your offline memos");
-                return;
-            };
-            const n = self.clearOfflineMemo(acct);
-            var buf: [default_reply_bytes]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "MEMO: Cleared {d} message(s)", .{n}) catch return;
-            try self.noticeTo(conn, line);
-            const event = std.fmt.bufPrint(&buf, "MEMO cleared account={s} count={d}", .{ acct, n }) catch return;
-            self.publishOperEvent(.service, .notice, event) catch {};
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(sub, "FORWARD")) {
-            const acct = me orelse {
-                try self.failReply(conn, "MEMO", "ACCOUNT_REQUIRED", "Log in to manage memo forwarding");
-                return;
-            };
-            // No target: report the current forward (or none).
-            if (parsed.param_count < 2 or parsed.paramSlice()[1].len == 0) {
-                var buf: [192]u8 = undefined;
-                const line = if (self.memo_forward.forwardTarget(acct) catch null) |t|
-                    std.fmt.bufPrint(&buf, "MEMO: Forwarding your offline memos to {s}", .{t}) catch return
-                else
-                    std.fmt.bufPrint(&buf, "MEMO: No forward set", .{}) catch return;
-                try self.noticeTo(conn, line);
-                return;
-            }
-            const target = parsed.paramSlice()[1];
-            if (std.ascii.eqlIgnoreCase(target, "OFF") or std.ascii.eqlIgnoreCase(target, "NONE")) {
-                _ = self.memo_forward.clearForward(acct) catch {};
-                try self.noticeTo(conn, "MEMO: forwarding disabled");
-                return;
-            }
-            // Set: the target must be a known account (and never the caller itself).
-            if (self.account_services) |svc| {
-                _ = svc.accountInfo(target) catch {
-                    try self.failReply(conn, "MEMO", "ACCOUNT_UNKNOWN", "No such account");
-                    return;
-                };
-            }
-            self.memo_forward.setForward(acct, target) catch |err| {
-                const code: []const u8 = switch (err) {
-                    error.ForwardCycle => "FORWARD_CYCLE",
-                    error.TooManyAccounts => "TEMPORARILY_UNAVAILABLE",
-                    else => "INVALID_ACCOUNT",
-                };
-                try self.failReply(conn, "MEMO", code, "Could not set forwarding");
-                return;
-            };
-            var buf: [192]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "MEMO: Forwarding your offline memos to {s}", .{target}) catch return;
-            try self.noticeTo(conn, line);
-            const event = std.fmt.bufPrint(&buf, "MEMO forward account={s} target={s}", .{ acct, target }) catch return;
-            self.publishOperEvent(.service, .notice, event) catch {};
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(sub, "IGNORE")) {
-            const acct = me orelse {
-                try self.failReply(conn, "MEMO", "ACCOUNT_REQUIRED", "Log in to manage memo ignores");
-                return;
-            };
-            const action = if (parsed.param_count >= 2) parsed.paramSlice()[1] else "LIST";
-            if (std.ascii.eqlIgnoreCase(action, "LIST")) {
-                var out: [svc_memo_ignore.DEFAULT_MAX_ENTRIES_PER_ACCOUNT]svc_memo_ignore.Entry = undefined;
-                const entries = self.memo_ignore.list(acct, &out) catch out[0..0];
-                for (entries) |e| {
-                    var lb: [192]u8 = undefined;
-                    const ln = std.fmt.bufPrint(&lb, "MEMO: ignoring {s}", .{e.sender}) catch continue;
-                    try self.noticeTo(conn, ln);
-                }
-                var eb: [128]u8 = undefined;
-                const end = std.fmt.bufPrint(&eb, "MEMO: End of ignore list ({d})", .{entries.len}) catch return;
-                try self.noticeTo(conn, end);
-                return;
-            }
-            const is_add = std.ascii.eqlIgnoreCase(action, "ADD");
-            const is_del = std.ascii.eqlIgnoreCase(action, "DEL") or std.ascii.eqlIgnoreCase(action, "REMOVE");
-            if (!is_add and !is_del) {
-                try self.failReply(conn, "MEMO", "INVALID_SUBCOMMAND", "Use MEMO IGNORE ADD|DEL|LIST <account>");
-                return;
-            }
-            if (parsed.param_count < 3 or parsed.paramSlice()[2].len == 0) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"MEMO"}, "Usage: MEMO IGNORE ADD|DEL <account>");
-                return;
-            }
-            const blocked_sender = parsed.paramSlice()[2];
-            if (is_add) {
-                const added = self.memo_ignore.add(acct, blocked_sender) catch {
-                    try self.failReply(conn, "MEMO", "INVALID_ACCOUNT", "Could not add ignore");
-                    return;
-                };
-                var nb: [192]u8 = undefined;
-                const msg = if (added)
-                    std.fmt.bufPrint(&nb, "MEMO: now ignoring memos from {s}", .{blocked_sender}) catch "MEMO: ignore updated"
-                else
-                    std.fmt.bufPrint(&nb, "MEMO: {s} was already ignored", .{blocked_sender}) catch "MEMO: ignore updated";
-                try self.noticeTo(conn, msg);
-            } else {
-                const removed = self.memo_ignore.remove(acct, blocked_sender) catch false;
-                var nb: [192]u8 = undefined;
-                const msg = if (removed)
-                    std.fmt.bufPrint(&nb, "MEMO: no longer ignoring {s}", .{blocked_sender}) catch "MEMO: ignore updated"
-                else
-                    std.fmt.bufPrint(&nb, "MEMO: {s} was not ignored", .{blocked_sender}) catch "MEMO: ignore updated";
-                try self.noticeTo(conn, msg);
-            }
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(sub, "SEND")) {
-            const from = me orelse {
-                try self.failReply(conn, "MEMO", "ACCOUNT_REQUIRED", "Log in to send an offline memo");
-                return;
-            };
-            if (parsed.param_count < 3 or parsed.paramSlice()[2].len == 0) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"MEMO"}, "Usage: MEMO SEND <account> :<message>");
-                return;
-            }
-            const to = parsed.paramSlice()[1];
-            const text = parsed.paramSlice()[2];
-            // The recipient must be a known account (delivery is account-scoped).
-            if (self.account_services) |svc| {
-                _ = svc.accountInfo(to) catch {
-                    try self.failReply(conn, "MEMO", "ACCOUNT_UNKNOWN", "No such account");
-                    return;
-                };
-            }
-            // Recipient memo-ignore: if the addressed account blocks this sender,
-            // silently drop — the success reply is unchanged so the block cannot be
-            // probed (fail-open if the check itself errors).
-            if (!(self.memo_ignore.shouldAccept(to, from) catch true)) {
-                try self.noticeTo(conn, "MEMO: message stored for delivery");
-                return;
-            }
-            // Resolve the recipient's forward chain (hop/cycle-bounded). A broken
-            // chain falls back to direct delivery rather than refusing the memo.
-            const decision = self.memo_forward.resolveDelivery(to) catch svc_memo_forward.ForwardDecision{
-                .original_account = to,
-                .delivery_account = to,
-                .forwarded = false,
-                .hops = 0,
-            };
-            // Direct delivery borrows `to`; a forwarded account borrows the
-            // forwarding store. Consume either before changing its owner.
-            const delivery = if (decision.forwarded) decision.delivery_account else to;
-            // A forward target must itself be a known account.
-            if (decision.forwarded) {
-                if (self.account_services) |svc| {
-                    _ = svc.accountInfo(delivery) catch {
-                        try self.failReply(conn, "MEMO", "ACCOUNT_UNKNOWN", "Forward target account is unknown");
-                        return;
-                    };
-                }
-            }
-            _ = self.storeOfflineMemo(delivery, from, text, platform.realtimeMillis()) catch |err| {
-                const code: []const u8 = switch (err) {
-                    error.MailboxFull => "MAILBOX_FULL",
-                    error.MessageInvalid => "INVALID_MESSAGE",
-                    else => "TEMPORARILY_UNAVAILABLE",
-                };
-                try self.failReply(conn, "MEMO", code, "Could not deliver offline memo");
-                return;
-            };
-            // Reach: the recipient has no attached session — nudge their
-            // browser(s) through Web Push (best-effort; memo holds the DM).
-            self.webpushNotify(delivery, from, text);
-            self.meshBroadcastMemoPush(delivery, from, text);
-            if (decision.forwarded) {
-                var fb: [192]u8 = undefined;
-                const msg = std.fmt.bufPrint(&fb, "MEMO: message stored (forwarded to {s})", .{delivery}) catch "MEMO: message stored for delivery";
-                try self.noticeTo(conn, msg);
-            } else {
-                try self.noticeTo(conn, "MEMO: message stored for delivery");
-            }
-            return;
-        }
-        try self.failReply(conn, "MEMO", "INVALID_SUBCOMMAND", "Use SEND, LIST, CLEAR, FORWARD, or IGNORE");
+        return channel_util_cmd.handleMemo(self, conn, parsed);
     }
 
-    /// WEBPUSH — browser push subscriptions (Onyx "reach you with the tab
-    /// closed"). The server VAPID key is discovered via ISUPPORT `VAPID=`;
-    /// lifecycle lands on the Event Spine.
-    ///   SUBSCRIBE <endpoint> <p256dh> <auth>     → store (account-scoped, max 3)
-    ///   UNSUBSCRIBE <endpoint>                   → remove one
-    ///   LIST                                     → NOTICE per stored endpoint
-    /// Keys are base64url-unpadded exactly as PushSubscription.getKey() gives
-    /// them. Disabled (no worker) → FAIL, so clients can probe safely.
     pub fn handleWebpush(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (self.webpush_worker == null) {
-            try self.failReply(conn, "WEBPUSH", "DISABLED", "Web push is not enabled on this server");
-            return;
-        }
-        const sub = if (parsed.param_count >= 1) parsed.paramSlice()[0] else "LIST";
-
-        const acct = conn.session.account() orelse {
-            try self.failReply(conn, "WEBPUSH", "ACCOUNT_REQUIRED", "Log in to manage push subscriptions");
-            return;
-        };
-        const svc = self.account_services orelse {
-            try self.failReply(conn, "WEBPUSH", "TEMPORARILY_UNAVAILABLE", "Account services are unavailable");
-            return;
-        };
-
-        if (std.ascii.eqlIgnoreCase(sub, "SUBSCRIBE")) {
-            if (parsed.param_count < 4) {
-                try self.failReply(conn, "WEBPUSH", "NEED_MORE_PARAMS", "WEBPUSH SUBSCRIBE <endpoint> <p256dh> <auth>");
-                return;
-            }
-            const endpoint = parsed.paramSlice()[1];
-            if (!webpush_mod.validEndpoint(endpoint)) {
-                try self.failReply(conn, "WEBPUSH", "INVALID_ENDPOINT", "Endpoint must be a well-formed https URL");
-                return;
-            }
-            const ua_public = webpush_mod.decodeKey65(parsed.paramSlice()[2]) catch {
-                try self.failReply(conn, "WEBPUSH", "INVALID_KEY", "p256dh must be a base64url P-256 public key");
-                return;
-            };
-            const auth = webpush_mod.decodeAuth16(parsed.paramSlice()[3]) catch {
-                try self.failReply(conn, "WEBPUSH", "INVALID_KEY", "auth must be a 16-byte base64url secret");
-                return;
-            };
-
-            const subs = self.webpushLoadStrict(svc, acct) catch
-                return self.failReply(conn, "WEBPUSH", "TEMPORARILY_UNAVAILABLE", "Could not load push subscriptions");
-            defer webpush_mod.freeList(self.allocator, subs);
-            // Re-subscribing an existing endpoint refreshes its keys in place.
-            var replaced = false;
-            for (subs) |*existing| {
-                if (std.mem.eql(u8, existing.endpoint, endpoint)) {
-                    existing.ua_public = ua_public;
-                    existing.auth = auth;
-                    replaced = true;
-                    break;
-                }
-            }
-            if (!replaced and subs.len >= webpush_mod.max_subscriptions_per_account) {
-                try self.failReply(conn, "WEBPUSH", "TOO_MANY_SUBSCRIPTIONS", "Subscription limit reached — UNSUBSCRIBE one first");
-                return;
-            }
-            if (replaced) {
-                self.webpushStore(svc, acct, subs) catch
-                    return self.failReply(conn, "WEBPUSH", "TEMPORARILY_UNAVAILABLE", "Could not store push subscription");
-            } else {
-                const ep_owned = self.allocator.dupe(u8, endpoint) catch
-                    return self.failReply(conn, "WEBPUSH", "TEMPORARILY_UNAVAILABLE", "Could not store push subscription");
-                defer self.allocator.free(ep_owned);
-                const grown = std.mem.concat(self.allocator, webpush_mod.Subscription, &.{ subs, &.{.{ .endpoint = ep_owned, .ua_public = ua_public, .auth = auth }} }) catch {
-                    return self.failReply(conn, "WEBPUSH", "TEMPORARILY_UNAVAILABLE", "Could not store push subscription");
-                };
-                defer self.allocator.free(grown);
-                self.webpushStore(svc, acct, grown) catch
-                    return self.failReply(conn, "WEBPUSH", "TEMPORARILY_UNAVAILABLE", "Could not store push subscription");
-            }
-            try self.noticeTo(conn, "WEBPUSH: subscription stored");
-            // Subscription lifecycle rides the Event Spine (oper-observable).
-            var eb: [192]u8 = undefined;
-            const ev = std.fmt.bufPrint(&eb, "WEBPUSH: {s} subscribed a push endpoint", .{acct}) catch "WEBPUSH: subscription stored";
-            self.publishOperEventSubject(.service, .notice, ev, acct) catch {};
-            return;
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "UNSUBSCRIBE")) {
-            if (parsed.param_count < 2) {
-                try self.failReply(conn, "WEBPUSH", "NEED_MORE_PARAMS", "WEBPUSH UNSUBSCRIBE <endpoint>");
-                return;
-            }
-            const endpoint = parsed.paramSlice()[1];
-            const subs = self.webpushLoadStrict(svc, acct) catch
-                return self.failReply(conn, "WEBPUSH", "TEMPORARILY_UNAVAILABLE", "Could not load push subscriptions");
-            defer webpush_mod.freeList(self.allocator, subs);
-            var kept: [webpush_mod.max_subscriptions_per_account]webpush_mod.Subscription = undefined;
-            var n: usize = 0;
-            for (subs) |existing| {
-                if (std.mem.eql(u8, existing.endpoint, endpoint)) continue;
-                if (n < kept.len) {
-                    kept[n] = existing;
-                    n += 1;
-                }
-            }
-            if (n == subs.len) {
-                try self.failReply(conn, "WEBPUSH", "NOT_SUBSCRIBED", "No such subscription");
-                return;
-            }
-            self.webpushStore(svc, acct, kept[0..n]) catch
-                return self.failReply(conn, "WEBPUSH", "TEMPORARILY_UNAVAILABLE", "Could not remove push subscription");
-            try self.noticeTo(conn, "WEBPUSH: subscription removed");
-            var eb: [192]u8 = undefined;
-            const ev = std.fmt.bufPrint(&eb, "WEBPUSH: {s} removed a push endpoint", .{acct}) catch "WEBPUSH: subscription removed";
-            self.publishOperEventSubject(.service, .notice, ev, acct) catch {};
-            return;
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "LIST")) {
-            const subs = self.webpushLoad(svc, acct);
-            defer webpush_mod.freeList(self.allocator, subs);
-            for (subs) |existing| {
-                var buf: [default_reply_bytes]u8 = undefined;
-                const msg = std.fmt.bufPrint(&buf, "WEBPUSH: {s}", .{existing.endpoint}) catch continue;
-                try self.noticeTo(conn, msg);
-            }
-            var buf: [default_reply_bytes]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "WEBPUSH: {d} subscription(s)", .{subs.len}) catch return;
-            try self.noticeTo(conn, msg);
-            return;
-        }
-
-        try self.failReply(conn, "WEBPUSH", "INVALID_SUBCOMMAND", "Use SUBSCRIBE, UNSUBSCRIBE, or LIST");
+        return channel_util_cmd.handleWebpush(self, conn, parsed);
     }
 
-    /// Load an account's stored subscriptions (empty on any failure).
-    fn webpushLoad(self: *LinuxServer, svc: *services_mod.Services, account: []const u8) []webpush_mod.Subscription {
-        const blob = svc.webpushGetAlloc(self.allocator, account) orelse return &.{};
-        defer self.allocator.free(blob);
-        return webpush_mod.decodeList(self.allocator, blob) catch &.{};
+    pub fn webpushLoad(self: *LinuxServer, svc: *services_mod.Services, account: []const u8) []webpush_mod.Subscription {
+        return channel_util_cmd.webpushLoad(self, svc, account);
     }
 
-    /// Mutation reads must distinguish absence from failed or malformed state.
-    fn webpushLoadStrict(self: *LinuxServer, svc: *services_mod.Services, account: []const u8) ![]webpush_mod.Subscription {
-        const blob = (try svc.webpushGetAllocStrict(self.allocator, account)) orelse return &.{};
-        defer {
-            std.crypto.secureZero(u8, blob);
-            self.allocator.free(blob);
-        }
-        if (blob.len == 0 or blob.len > services_mod.Services.webpush_value_max) return error.InvalidRecord;
-        const subs = try webpush_mod.decodeList(self.allocator, blob);
-        errdefer {
-            for (subs) |*sub| std.crypto.secureZero(u8, &sub.auth);
-            webpush_mod.freeList(self.allocator, subs);
-        }
-        if (subs.len == 0 or subs.len > webpush_mod.max_subscriptions_per_account) return error.InvalidRecord;
-        for (subs, 0..) |sub, index| {
-            if (!webpush_mod.validEndpoint(sub.endpoint)) return error.InvalidRecord;
-            for (subs[0..index]) |previous| if (std.mem.eql(u8, previous.endpoint, sub.endpoint)) return error.InvalidRecord;
-        }
-        return subs;
+    pub fn webpushLoadStrict(self: *LinuxServer, svc: *services_mod.Services, account: []const u8) ![]webpush_mod.Subscription {
+        return channel_util_cmd.webpushLoadStrict(self, svc, account);
     }
 
-    /// Success follows the accepted durable replacement, including an empty list.
-    fn webpushStore(self: *LinuxServer, svc: *services_mod.Services, account: []const u8, subs: []const webpush_mod.Subscription) !void {
+    pub fn webpushStore(self: *LinuxServer, svc: *services_mod.Services, account: []const u8, subs: []const webpush_mod.Subscription) !void {
         const blob = try webpush_mod.encodeList(self.allocator, subs);
         defer self.allocator.free(blob);
         try svc.webpushPutStrict(account, blob);
@@ -67652,7 +58736,7 @@ pub const LinuxServer = struct {
     /// sealed to the push subscription:
     ///   `{"type":"dm|mention|call","from":…,"text":…[,"channel":…]}`
     /// Also prunes endpoints the push service reported gone (404/410).
-    fn webpushNotify(self: *LinuxServer, account: []const u8, from: []const u8, text: []const u8) void {
+    pub fn webpushNotify(self: *LinuxServer, account: []const u8, from: []const u8, text: []const u8) void {
         self.webpushNotifyKind(account, "dm", from, text, null);
     }
 
@@ -67749,7 +58833,7 @@ pub const LinuxServer = struct {
     /// for a stored offline memo/DM. This intentionally does NOT copy memo
     /// storage or push subscriptions; the peer only delivers if it already owns a
     /// local subscription for `account`.
-    fn meshBroadcastMemoPush(self: *LinuxServer, account: []const u8, from: []const u8, text: []const u8) void {
+    pub fn meshBroadcastMemoPush(self: *LinuxServer, account: []const u8, from: []const u8, text: []const u8) void {
         for (self.reactors) |*reactor| {
             for (reactor.clients.slots.items, 0..) |*slot, i| {
                 if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
@@ -67817,7 +58901,7 @@ pub const LinuxServer = struct {
     }
 
     /// Emit the caller's pending memos as server notices (without clearing).
-    fn memoList(self: *LinuxServer, conn: *ConnState, account: []const u8) !void {
+    pub fn memoList(self: *LinuxServer, conn: *ConnState, account: []const u8) !void {
         for (self.memo.pending(account)) |m| {
             var buf: [default_reply_bytes]u8 = undefined;
             const line = std.fmt.bufPrint(&buf, "MEMO from {s} :{s}", .{ m.from, m.text }) catch continue;
@@ -67829,7 +58913,7 @@ pub const LinuxServer = struct {
     }
 
     /// Deliver and clear any pending memos for the freshly-logged-in account.
-    fn deliverMemo(self: *LinuxServer, conn: *ConnState) !void {
+    pub fn deliverMemo(self: *LinuxServer, conn: *ConnState) !void {
         const account = conn.session.account() orelse return;
         const msgs = self.memo.pending(account);
         if (msgs.len == 0) return;
@@ -69303,7 +60387,7 @@ pub const LinuxServer = struct {
         } };
     }
 
-    fn snapshotFilter(self: *LinuxServer) !PolicyUndo {
+    pub fn snapshotFilter(self: *LinuxServer) !PolicyUndo {
         return .{ .filter = .{
             .generation = self.policy_gen_filter,
             .patterns = try self.content_filter.clonedPatterns(),
@@ -69398,7 +60482,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn rollbackPolicy(self: *LinuxServer) !void {
+    pub fn rollbackPolicy(self: *LinuxServer) !void {
         if (self.policy_undo == null) return error.NothingToRollback;
         const kind = std.meta.activeTag(self.policy_undo.?);
         const generation = self.policy_undo.?.generation();
@@ -69446,145 +60530,20 @@ pub const LinuxServer = struct {
         replacement = undefined;
     }
 
-    /// `POLICY` lists ward, filter, class, and ban generations.
-    /// `POLICY ROLLBACK` restores the last of those changes. The ProofMark
-    /// version is the generation that is live after the command.
     pub fn handlePolicy(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!conn.session.isOper()) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied- You're not an IRC operator");
-            return;
-        }
-        const sub = if (parsed.param_count >= 1) parsed.paramSlice()[0] else "LIST";
-        if (std.ascii.eqlIgnoreCase(sub, "ROLLBACK")) {
-            if (self.policy_undo == null) {
-                try self.noticeTo(conn, "POLICY: nothing to roll back");
-                return;
-            }
-            const kind = std.meta.activeTag(self.policy_undo.?);
-            self.rollbackPolicy() catch {
-                try self.noticeTo(conn, "POLICY: rollback failed");
-                return;
-            };
-            _ = self.recordOperAudit(conn.session.displayName(), .other, @tagName(kind), "policy rollback");
-            var buf: [default_reply_bytes]u8 = undefined;
-            const note = std.fmt.bufPrint(&buf, "POLICY: rolled {s} back to generation {d}", .{
-                @tagName(kind),
-                self.proof_policy_version,
-            }) catch "POLICY: rolled back";
-            try self.noticeTo(conn, note);
-            return;
-        }
-        var buf: [default_reply_bytes]u8 = undefined;
-        const note = std.fmt.bufPrint(&buf, "POLICY: ward={d} filter={d} class={d} ban={d}", .{
-            self.policy_gen_ward,
-            self.policy_gen_filter,
-            self.policy_gen_class,
-            self.policy_gen_ban,
-        }) catch return;
-        try self.noticeTo(conn, note);
+        return oper_control_cmd.handlePolicy(self, conn, parsed);
     }
 
-    /// `FILTER ADD|DEL|LIST [pattern]` — oper-only content-filter control.
-    /// ADD/DEL manage case-insensitive substring patterns; LIST reports them.
-    /// Matching messages from non-opers are blocked in the message path.
     pub fn handleFilter(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!conn.session.isOper()) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied- You're not an IRC operator");
-            return;
-        }
-        const sub = if (parsed.param_count >= 1) parsed.paramSlice()[0] else "LIST";
-        if (std.ascii.eqlIgnoreCase(sub, "LIST")) {
-            var buf: [default_reply_bytes]u8 = undefined;
-            for (self.content_filter.list(), 0..) |p, i| {
-                const line = std.fmt.bufPrint(&buf, "FILTER LIST #{d} {s}", .{ i + 1, p }) catch continue;
-                try self.noticeTo(conn, line);
-            }
-            var end_buf: [default_reply_bytes]u8 = undefined;
-            const end = std.fmt.bufPrint(&end_buf, "FILTER: End of filter list ({d})", .{self.content_filter.list().len}) catch return;
-            try self.noticeTo(conn, end);
-            return;
-        }
-        if (parsed.param_count < 2 or parsed.paramSlice()[1].len == 0) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"FILTER"}, "Usage: FILTER <ADD|DEL|LIST> [pattern]");
-            return;
-        }
-        const pattern = parsed.paramSlice()[1];
-        if (std.ascii.eqlIgnoreCase(sub, "ADD")) {
-            var policy_snap: ?PolicyUndo = self.snapshotFilter() catch null;
-            defer if (policy_snap) |*snap| self.destroyPolicyUndo(snap);
-            const ok = self.content_filter.add(pattern) catch {
-                try self.failReply(conn, "FILTER", "TEMPORARILY_UNAVAILABLE", "Filter store error");
-                return;
-            };
-            if (!ok) {
-                try self.failReply(conn, "FILTER", "INVALID_PATTERN", "Pattern empty, too long, full, or duplicate");
-                return;
-            }
-            if (policy_snap) |snap| {
-                self.commitPolicy(snap);
-                policy_snap = null;
-            }
-            _ = self.recordOperAudit(conn.session.displayName(), .other, pattern, "filter add");
-            self.snapshotContentFilter();
-            try self.noticeTo(conn, "FILTER: pattern added");
-        } else if (std.ascii.eqlIgnoreCase(sub, "DEL")) {
-            var policy_snap: ?PolicyUndo = self.snapshotFilter() catch null;
-            defer if (policy_snap) |*snap| self.destroyPolicyUndo(snap);
-            const removed = self.content_filter.remove(pattern) catch false;
-            if (!removed) {
-                try self.failReply(conn, "FILTER", "NO_SUCH_PATTERN", "No such filter pattern");
-                return;
-            }
-            if (policy_snap) |snap| {
-                self.commitPolicy(snap);
-                policy_snap = null;
-            }
-            _ = self.recordOperAudit(conn.session.displayName(), .other, pattern, "filter del");
-            self.snapshotContentFilter();
-            try self.noticeTo(conn, "FILTER: pattern removed");
-        } else {
-            try self.failReply(conn, "FILTER", "INVALID_SUBCOMMAND", "Use ADD, DEL, or LIST");
-        }
+        return oper_control_cmd.handleFilter(self, conn, parsed);
     }
 
-    /// `PRIVS` — report the caller's operator class and privilege set
-    /// (RPL_PRIVS 270). Re-derived from the oper registry by account, so it
-    /// always reflects the current config binding.
-    /// Require a specific operator privilege for a sensitive action. On failure
-    /// emits ERR_NOPRIVILEGES and returns false. The coarse oper gate is already
-    /// enforced by the registry (access=.oper); this refines it per-action.
     pub fn requirePriv(self: *LinuxServer, conn: *ConnState, privilege: oper_mod.Privilege) bool {
-        _ = self;
-        if (conn.session.hasPriv(privilege)) return true;
-        var nb: [128]u8 = undefined;
-        const msg = std.fmt.bufPrint(&nb, "Permission denied: requires the '{s}' operator privilege", .{@tagName(privilege)}) catch "Permission denied";
-        queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, msg) catch {};
-        return false;
+        return oper_control_cmd.requirePriv(self, conn, privilege);
     }
 
     pub fn handlePrivs(self: *LinuxServer, conn: *ConnState) !void {
-        _ = self;
-        if (!conn.session.isOper()) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied- You're not an IRC operator");
-            return;
-        }
-        // Report the reconciled projection stored on the session.
-        var buf: [default_reply_bytes]u8 = undefined;
-        var n: usize = 0;
-        var it = conn.session.oper_priv.set.iterator();
-        while (it.next()) |p| {
-            const name = @tagName(p);
-            if (n != 0 and n < buf.len) {
-                buf[n] = ' ';
-                n += 1;
-            }
-            if (n + name.len <= buf.len) {
-                @memcpy(buf[n .. n + name.len], name);
-                n += name.len;
-            }
-        }
-        const class = conn.session.operClass();
-        try queueNumeric(conn, .RPL_PRIVS, &.{ conn.session.displayName(), if (class.len > 0) class else "operator" }, buf[0..n]);
+        return oper_control_cmd.handlePrivs(self, conn);
     }
 
     /// `VHOST` command family — delegated to `vhost_cmd.zig`.
@@ -69798,7 +60757,7 @@ pub const LinuxServer = struct {
     /// Emit an advisory IRCv3 `NOTE` standard reply. `NOTE` carries information
     /// about an operation that SUCCEEDED, so it must never be the only signal a
     /// client needs to act on. Same CWE-93 fail-closed guard as `failReply`.
-    fn noteReply(self: *LinuxServer, conn: *ConnState, command: []const u8, code: []const u8, reason: []const u8) !void {
+    pub fn noteReply(self: *LinuxServer, conn: *ConnState, command: []const u8, code: []const u8, reason: []const u8) !void {
         if (dispatch.hasControlByte(command) or dispatch.hasControlByte(code) or dispatch.hasControlByte(reason)) return;
         if (!conn.session.hasCap(.standard_replies)) {
             var notice_buf: [default_reply_bytes]u8 = undefined;
@@ -70209,7 +61168,7 @@ pub const LinuxServer = struct {
     /// Core publish path with an explicit `subject` used for per-category subject
     /// filtering (distinct from the displayed `message`). Delivery to a subscriber
     /// requires both the category bit and a subject glob match (default scope `*`).
-    fn publishOperEventSubject(
+    pub fn publishOperEventSubject(
         self: *LinuxServer,
         category: event_spine.EventCategory,
         severity: event_spine.EventSeverity,
@@ -70277,7 +61236,7 @@ pub const LinuxServer = struct {
         accepted_v2: oper_event.EventId,
     };
 
-    fn acceptMediaLifecycleEvent(self: *LinuxServer, message: []const u8, subject: []const u8) !MediaLifecycleAcceptance {
+    pub fn acceptMediaLifecycleEvent(self: *LinuxServer, message: []const u8, subject: []const u8) !MediaLifecycleAcceptance {
         const category = event_spine.EventCategory.service;
         const severity = event_spine.EventSeverity.notice;
         if (self.config.node_identity) |identity| {
@@ -71020,7 +61979,7 @@ pub const LinuxServer = struct {
         _ = auth.admit(encoded, roots, now, 0, true) catch {};
     }
 
-    fn publishOrdinaryGuest(self: *LinuxServer, conn: *ConnState, drive: bool) void {
+    pub fn publishOrdinaryGuest(self: *LinuxServer, conn: *ConnState, drive: bool) void {
         if (!self.ordinaryGuestEligible(conn)) return;
         const ident = self.config.node_identity orelse return;
         const auth = self.ensureGuestAuthority() catch return;
@@ -71203,7 +62162,7 @@ pub const LinuxServer = struct {
     /// Account binding retires the guest route before the authenticated session
     /// becomes visible. Keep the old incarnation on any failed tombstone admit so
     /// callers can retry without leaving an unrevokable route behind.
-    fn retireOrdinaryGuestForAccountBind(self: *LinuxServer, conn: *ConnState) bool {
+    pub fn retireOrdinaryGuestForAccountBind(self: *LinuxServer, conn: *ConnState) bool {
         if (std.mem.allEqual(u8, &conn.guest_id, 0)) return true;
         // An unpublished incarnation (e.g. carried from a 0.11.0 predecessor)
         // has no record of ours to retire; retireOrdinaryGuest returns true.
@@ -71514,7 +62473,7 @@ pub const LinuxServer = struct {
     /// replication carry `local_node = 0`; without this refresh their writes
     /// could never be origin-signed (0 never equals the self-certifying
     /// short id) and would silently stay node-local.
-    fn syncAccessLocalNode(self: *LinuxServer) void {
+    pub fn syncAccessLocalNode(self: *LinuxServer) void {
         if (self.config.node_identity) |identity| self.access.local_node = identity.shortId();
     }
 
@@ -71589,7 +62548,7 @@ pub const LinuxServer = struct {
     /// adds and tombstones alike, including the multi-row clear/copy stamps,
     /// without each call site enumerating rows. `channel_filter` scopes the
     /// scan to the mutated channel when one is known.
-    fn broadcastAccessChangesSince(self: *LinuxServer, before_hlc: u64, channel_filter: ?[]const u8) void {
+    pub fn broadcastAccessChangesSince(self: *LinuxServer, before_hlc: u64, channel_filter: ?[]const u8) void {
         const identity = self.config.node_identity orelse return;
         const local_node = identity.shortId();
         if (local_node == 0) return;
@@ -71872,7 +62831,7 @@ pub const LinuxServer = struct {
     /// the network-oper monitoring audience (channel-op raw delivery is unchanged).
     /// Best-effort; reaches opers on the publishing reactor, the same caveat as
     /// every other publishOperEvent caller.
-    fn publishModerationHeld(self: *LinuxServer, channel: []const u8, conn: *ConnState, text: []const u8) void {
+    pub fn publishModerationHeld(self: *LinuxServer, channel: []const u8, conn: *ConnState, text: []const u8) void {
         var buf: [default_reply_bytes]u8 = undefined;
         const held = if (text.len > 200) text[0..200] else text;
         const msg = std.fmt.bufPrint(&buf, "{s} held message from {s}: {s}", .{ channel, conn.session.displayName(), held }) catch return;
@@ -72905,313 +63864,24 @@ pub const LinuxServer = struct {
         return .reloaded;
     }
 
-    /// CHANSTATS — ophion m_chanstats subset over the native ChanStats engine.
-    /// Registered members may query: TOPUSERS | WORDS | ACTIVITY | RECORD | HELP [#channel]
     pub fn handleChanstats(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (self.config.chanstats_dir.len == 0) {
-            try self.noticeTo(conn, "CHANSTATS: channel statistics are disabled on this node");
-            return;
-        }
-        if (!conn.session.registered()) {
-            try queueNumeric(conn, .ERR_NOTREGISTERED, &.{}, "You have not registered");
-            return;
-        }
-        const params = parsed.paramSlice();
-        const sub = if (params.len >= 1) params[0] else "HELP";
-        const chan_arg = if (params.len >= 2) params[1] else "";
-
-        if (std.ascii.eqlIgnoreCase(sub, "HELP") or std.ascii.eqlIgnoreCase(sub, "USAGE")) {
-            try self.noticeTo(conn, "CHANSTATS TOPUSERS|WORDS|ACTIVITY|RECORD [#channel] — live channel stats");
-            try self.noticeTo(conn, "  TOPUSERS  top speakers by line count");
-            try self.noticeTo(conn, "  WORDS     top words (length ≥ 4)");
-            try self.noticeTo(conn, "  ACTIVITY  hourly UTC message totals");
-            try self.noticeTo(conn, "  RECORD    busiest day, peak hour, peak members, actions");
-            return;
-        }
-
-        if (chan_arg.len == 0 or !world_model.isChannelName(chan_arg)) {
-            try self.noticeTo(conn, "CHANSTATS: usage — CHANSTATS TOPUSERS|WORDS|ACTIVITY|RECORD #channel");
-            return;
-        }
-        const channel = chan_arg;
-
-        const agg: *chanstats_mod.ChannelAgg = blk: {
-            if (self.chanstats.channels.get(channel)) |a| break :blk a;
-            var it = self.chanstats.channels.iterator();
-            while (it.next()) |e| {
-                if (std.ascii.eqlIgnoreCase(e.key_ptr.*, channel)) break :blk e.value_ptr.*;
-            }
-            var nb: [default_reply_bytes]u8 = undefined;
-            try self.noticeTo(conn, std.fmt.bufPrint(&nb, "CHANSTATS: no data for {s} yet", .{channel}) catch "CHANSTATS: no data");
-            return;
-        };
-
-        var line: [default_reply_bytes]u8 = undefined;
-        if (std.ascii.eqlIgnoreCase(sub, "TOPUSERS") or std.ascii.eqlIgnoreCase(sub, "TOP")) {
-            try self.noticeTo(conn, std.fmt.bufPrint(&line, "CHANSTATS TOPUSERS for {s} ({d} lines, {d} speakers):", .{
-                agg.name, agg.messages, agg.users.count(),
-            }) catch "CHANSTATS TOPUSERS:");
-            // Partial sort into a small stack buffer of pointers.
-            const max_show = 15;
-            var ptrs: [64]*chanstats_mod.UserAgg = undefined;
-            var n: usize = 0;
-            var uit = agg.users.valueIterator();
-            while (uit.next()) |v| {
-                if (n == ptrs.len) break;
-                ptrs[n] = v.*;
-                n += 1;
-            }
-            // Selection sort by messages desc, limited.
-            var i: usize = 0;
-            while (i < n and i < max_show) : (i += 1) {
-                var best = i;
-                var j = i + 1;
-                while (j < n) : (j += 1) {
-                    if (ptrs[j].messages > ptrs[best].messages) best = j;
-                }
-                if (best != i) {
-                    const tmp = ptrs[i];
-                    ptrs[i] = ptrs[best];
-                    ptrs[best] = tmp;
-                }
-                try self.noticeTo(conn, std.fmt.bufPrint(&line, "  #{d}  {s}  {d} lines  {d} words  {d} actions", .{
-                    i + 1, ptrs[i].nick, ptrs[i].messages, ptrs[i].words, ptrs[i].actions,
-                }) catch continue);
-            }
-            if (n == 0) try self.noticeTo(conn, "  (no speakers yet)");
-            return;
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "WORDS")) {
-            try self.noticeTo(conn, std.fmt.bufPrint(&line, "CHANSTATS WORDS for {s}:", .{agg.name}) catch "CHANSTATS WORDS:");
-            const Word = struct { w: []const u8, c: u64 };
-            var words: [40]Word = undefined;
-            var wn: usize = 0;
-            var wit = agg.word_freq.iterator();
-            while (wit.next()) |e| {
-                if (wn == words.len) break;
-                words[wn] = .{ .w = e.key_ptr.*, .c = e.value_ptr.* };
-                wn += 1;
-            }
-            var i: usize = 0;
-            const show = @min(wn, @as(usize, 15));
-            while (i < show) : (i += 1) {
-                var best = i;
-                var j = i + 1;
-                while (j < wn) : (j += 1) {
-                    if (words[j].c > words[best].c) best = j;
-                }
-                if (best != i) {
-                    const tmp = words[i];
-                    words[i] = words[best];
-                    words[best] = tmp;
-                }
-                try self.noticeTo(conn, std.fmt.bufPrint(&line, "  {s} ×{d}", .{ words[i].w, words[i].c }) catch continue);
-            }
-            if (wn == 0) try self.noticeTo(conn, "  (no words yet)");
-            return;
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "ACTIVITY") or std.ascii.eqlIgnoreCase(sub, "HOURS")) {
-            try self.noticeTo(conn, std.fmt.bufPrint(&line, "CHANSTATS ACTIVITY for {s} (UTC hour → messages):", .{agg.name}) catch "CHANSTATS ACTIVITY:");
-            var hour: usize = 0;
-            while (hour < 24) : (hour += 1) {
-                if (agg.hours[hour] == 0) continue;
-                try self.noticeTo(conn, std.fmt.bufPrint(&line, "  {d:0>2}:00  {d}", .{ hour, agg.hours[hour] }) catch continue);
-            }
-            return;
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "RECORD") or std.ascii.eqlIgnoreCase(sub, "RECORDS")) {
-            var best_msgs: u64 = 0;
-            for (agg.days.items) |d| {
-                if (d.messages >= best_msgs) best_msgs = d.messages;
-            }
-            var peak_h: usize = 0;
-            var peak_c: u64 = 0;
-            for (agg.hours, 0..) |h, hi| {
-                if (h > peak_c) {
-                    peak_c = h;
-                    peak_h = hi;
-                }
-            }
-            try self.noticeTo(conn, std.fmt.bufPrint(&line, "CHANSTATS RECORD for {s}:", .{agg.name}) catch "CHANSTATS RECORD:");
-            try self.noticeTo(conn, std.fmt.bufPrint(&line, "  messages={d} words={d} actions={d} joins={d} kicks={d}", .{
-                agg.messages, agg.words, agg.actions, agg.joins, agg.kicks,
-            }) catch "CHANSTATS RECORD");
-            try self.noticeTo(conn, std.fmt.bufPrint(&line, "  busiest_day_msgs={d}  peak_hour={d:0>2}:00 UTC ({d} msgs)  peak_members={d}", .{
-                best_msgs, peak_h, peak_c, agg.peak_members,
-            }) catch "CHANSTATS RECORD");
-            return;
-        }
-
-        try self.noticeTo(conn, "CHANSTATS: unknown subcommand — try CHANSTATS HELP");
+        return info_query_cmd.handleChanstats(self, conn, parsed);
     }
 
-    /// INFO — RPL_INFO (371) lines bracketed by RPL_INFOSTART/RPL_ENDOFINFO.
     pub fn handleInfo(self: *LinuxServer, conn: *ConnState) !void {
-        const now = self.nowMs();
-        const uptime_secs: u64 = @intCast(@max(@as(i64, 0), @divTrunc(now - self.start_ms, 1000)));
-        const online_since: i64 = @divTrunc(platform.realtimeMillis(), 1000) - @as(i64, @intCast(uptime_secs));
-        const about = server_about.AboutInfo{
-            .version = server_version,
-            .zig_version = builtin.zig_version_string,
-            .target = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag),
-            .optimize = @tagName(builtin.mode),
-            .network = protocol_inventory.currentNetworkName(),
-            .online_since_unix = online_since,
-            .uptime_secs = uptime_secs,
-        };
-
-        var body_buf: [1024]u8 = undefined;
-        var w = std.Io.Writer.fixed(&body_buf);
-        server_about.renderInfo(about, &w) catch {};
-        const body = w.buffered();
-
-        try queueNumeric(conn, .RPL_INFOSTART, &.{}, self.serverName());
-        var it = std.mem.splitScalar(u8, body, '\n');
-        while (it.next()) |line| {
-            // splitScalar yields a trailing empty segment after the final '\n';
-            // emit blank separators as a single space so the numeric stays valid.
-            const text = if (line.len == 0) " " else line;
-            if (it.peek() == null and line.len == 0) break;
-            try queueNumeric(conn, .RPL_INFO, &.{}, text);
-        }
-        try self.infoRuntimeLines(conn);
-        try queueNumeric(conn, .RPL_ENDOFINFO, &.{}, "End of /INFO list");
+        return info_query_cmd.handleInfo(self, conn);
     }
 
-    /// Append the runtime-detail INFO block: advertised limits, connection-class
-    /// count, established mesh peers, and the active subsystem inventory.
-    fn infoRuntimeLines(self: *LinuxServer, conn: *ConnState) !void {
-        try queueNumeric(conn, .RPL_INFO, &.{}, " ");
-        var b: [480]u8 = undefined;
-        if (std.fmt.bufPrint(&b, "Limits: NICKLEN={d} CHANNELLEN={d} TOPICLEN={d} AWAYLEN={d} KICKLEN={d} CHANLIMIT={d} MAXTARGETS={d} MONITOR={d} SILENCE={d} MAXLIST={d}", .{
-            self.config.nicklen,    self.config.channellen,   self.config.topiclen,
-            self.config.awaylen,    self.config.kicklen,      self.config.chanlimit,
-            self.config.maxtargets, self.config.monitorlimit, self.config.silencelimit,
-            self.config.maxlist,
-        })) |t| try queueNumeric(conn, .RPL_INFO, &.{}, t) else |_| {}
-
-        const nclasses = if (self.config.class_registry) |*r| r.classes.len else 0;
-        if (std.fmt.bufPrint(&b, "Connection classes: {d} active (see STATS Y for per-class sendq/recvq/limits/match)", .{nclasses})) |t| try queueNumeric(conn, .RPL_INFO, &.{}, t) else |_| {}
-
-        if (self.config.nick_delay_ms != 0) {
-            if (std.fmt.bufPrint(&b, "Nick delay: {d}ms hold on release - {d} nick(s) currently held", .{ self.config.nick_delay_ms, self.nick_delay.count() })) |t| try queueNumeric(conn, .RPL_INFO, &.{}, t) else |_| {}
-        }
-
-        var peers: usize = 0;
-        for (self.reactors) |*reactor| {
-            for (reactor.clients.slots.items) |*slot| {
-                if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
-                const c = &slot.value;
-                const up = if (c.s2s_secured) |l| l.established() else if (c.s2s) |l| l.established() else false;
-                if (up) peers += 1;
-            }
-        }
-        if (std.fmt.bufPrint(&b, "Mesh: {d} established S2S peer link(s) - Undertow CRDT routing over Mooring forward-secret transport", .{peers})) |t| try queueNumeric(conn, .RPL_INFO, &.{}, t) else |_| {}
-
-        try queueNumeric(conn, .RPL_INFO, &.{}, "Subsystems: IRCX + IRCv3, Armor TLS 1.3 (+ hardened 1.2), connection classes, Event Spine, CHATHISTORY + bouncer, native voice/video (CadenceVox/CadenceVis)");
-    }
-
-    /// DIRECTORY — registered-client view of the public discovery-directory
-    /// entry this node would publish. Mirrors the aggregate-only status.json
-    /// directory block: opt-in flag, liveness score, public activity, and mesh
-    /// peer health counts. It deliberately does not list channel names.
     pub fn handleDirectory(self: *LinuxServer, conn: *ConnState) !void {
-        const public_activity = self.chanstats.publicSummary(platform.realtimeMillis());
-        var peers_total: u32 = 0;
-        var peers_up: u32 = 0;
-        for (self.peer_health.entries.items) |*slot| {
-            peers_total += 1;
-            if (slot.health.state == .established) peers_up += 1;
-        }
-
-        try queueNumeric(conn, .RPL_INFOSTART, &.{}, "Onyx Server discovery directory");
-        var b: [640]u8 = undefined;
-        if (std.fmt.bufPrint(&b, "listed={s} network={s} node={s} description={s}", .{
-            if (self.config.network_discoverable) "true" else "false",
-            self.config.network_name,
-            self.serverName(),
-            self.config.server_description,
-        })) |line| try queueNumeric(conn, .RPL_INFO, &.{}, line) else |_| {}
-
-        if (std.fmt.bufPrint(&b, "rank_score={d} users_online={d} channels={d} messages={d} active_channels_24h={d}", .{
-            directoryRankScore(public_activity),
-            self.meshUserCount(),
-            public_activity.channels,
-            public_activity.messages,
-            public_activity.active_channels_24h,
-        })) |line| try queueNumeric(conn, .RPL_INFO, &.{}, line) else |_| {}
-
-        if (public_activity.last_active_ms) |last| {
-            if (std.fmt.bufPrint(&b, "last_active={d} heatline_days={d}", .{ @divFloor(last, 1000), public_activity.heatline_len })) |line| try queueNumeric(conn, .RPL_INFO, &.{}, line) else |_| {}
-        } else {
-            try queueNumeric(conn, .RPL_INFO, &.{}, "last_active=null heatline_days=0");
-        }
-
-        if (std.fmt.bufPrint(&b, "mesh_peers_up={d} mesh_peers_total={d}", .{ peers_up, peers_total })) |line| try queueNumeric(conn, .RPL_INFO, &.{}, line) else |_| {}
-        if (!self.config.network_discoverable) {
-            try queueNumeric(conn, .RPL_INFO, &.{}, "private: set [network] discoverable=true to opt into public directory crawlers");
-        }
-        try queueNumeric(conn, .RPL_ENDOFINFO, &.{}, "End of /DIRECTORY");
+        return info_query_cmd.handleDirectory(self, conn);
     }
 
-    /// USERS — local user listing (RPL_USERSSTART/RPL_USERS/RPL_ENDOFUSERS).
     pub fn handleUsers(self: *LinuxServer, conn: *ConnState) !void {
-        try queueNumeric(conn, .RPL_USERSSTART, &.{}, "UserID   Terminal  Host");
-        var any = false;
-        var it = self.rx().clients.iterator();
-        while (it.next()) |entry| {
-            if (!entry.value.session.registered()) continue;
-            any = true;
-            var line_buf: [128]u8 = undefined;
-            const detail = std.fmt.bufPrint(&line_buf, "{s} {s} {s}", .{
-                entry.value.session.username(),
-                entry.value.session.displayName(),
-                default_host,
-            }) catch continue;
-            try queueNumeric(conn, .RPL_USERS, &.{}, detail);
-        }
-        if (!any) try queueNumeric(conn, .RPL_NOUSERS, &.{}, "Nobody logged in");
-        try queueNumeric(conn, .RPL_ENDOFUSERS, &.{}, "End of users");
+        return info_query_cmd.handleUsers(self, conn);
     }
 
-    /// LINKS — Undertow mesh view: this server plus every established S2S peer as
-    /// a 1-hop neighbour (RPL_LINKS 364 / RPL_ENDOFLINKS 365). Reflects both
-    /// plaintext and PQ-secured links, matching the MESH peer view.
     pub fn handleLinks(self: *LinuxServer, conn: *ConnState) !void {
-        var line_buf: [256]u8 = undefined;
-        // This server's own line carries its CONFIGURED description.
-        const own_desc = if (self.config.server_description.len != 0) self.config.server_description else "Onyx Server IRC daemon";
-        const detail = std.fmt.bufPrint(&line_buf, "0 {s}", .{own_desc}) catch return;
-        try queueNumeric(conn, .RPL_LINKS, &.{ self.serverName(), protocol_inventory.currentServerName() }, detail);
-        var seen: [32][]const u8 = undefined;
-        var seen_n: usize = 0;
-        // S2S peer links live ONLY on reactor 0; iterate it directly (under the
-        // world lock) so LINKS finds every peer regardless of which shard answered
-        // this query — previously `self.rx()` missed peers on shards 1..N.
-        var it = self.reactors[0].clients.iterator();
-        outer: while (it.next()) |entry| {
-            const c = entry.value;
-            if (!c.isActiveMeshPeer()) continue;
-            const rname = establishedPeerName(c) orelse continue;
-            // One line per distinct peer: a transient duplicate link to the same
-            // server must not appear twice.
-            for (seen[0..seen_n]) |s| {
-                if (std.mem.eql(u8, s, rname)) continue :outer;
-            }
-            if (seen_n < seen.len) {
-                seen[seen_n] = rname;
-                seen_n += 1;
-            }
-            // The peer's REAL handshake-gossiped description (not a generic).
-            const pdesc = peerDescription(c) orelse "Undertow peer";
-            var lbuf: [256]u8 = undefined;
-            const ldetail = std.fmt.bufPrint(&lbuf, "1 {s}", .{pdesc}) catch continue;
-            try queueNumeric(conn, .RPL_LINKS, &.{ rname, protocol_inventory.currentServerName() }, ldetail);
-        }
-        try queueNumeric(conn, .RPL_ENDOFLINKS, &.{"*"}, "End of /LINKS list");
+        return info_query_cmd.handleLinks(self, conn);
     }
 
     /// The handshake-gossiped description of the established S2S peer on `conn`,
@@ -73223,7 +63893,7 @@ pub const LinuxServer = struct {
     /// returns the authenticated Ed25519 shortId, which is a different u64 than
     /// the peer's advertised registry node id, so `nodeDescription` missed and
     /// LINKS fell back to the generic "Undertow peer" placeholder.
-    fn peerDescription(conn: *const ConnState) ?[]const u8 {
+    pub fn peerDescription(conn: *const ConnState) ?[]const u8 {
         if (conn.s2s) |l| {
             if (l.established()) if (l.remoteDescription()) |d| if (d.len != 0) return d;
         } else if (conn.s2s_secured) |l| {
@@ -73240,7 +63910,7 @@ pub const LinuxServer = struct {
         return establishedPeerName(conn);
     }
 
-    fn establishedPeerName(conn: *const ConnState) ?[]const u8 {
+    pub fn establishedPeerName(conn: *const ConnState) ?[]const u8 {
         if (conn.s2s) |l| {
             if (l.established() and l.remoteName().len != 0) return l.remoteName();
         } else if (conn.s2s_secured) |l| {
@@ -73605,7 +64275,7 @@ pub const LinuxServer = struct {
     /// Distinct established peers, read from the cross-shard published count.
     /// Safe on any reactor (LUSERS may run on any shard); reactor 0 keeps it
     /// fresh via `publishPeerCount`.
-    fn distinctPeerCount(self: *LinuxServer) u64 {
+    pub fn distinctPeerCount(self: *LinuxServer) u64 {
         return self.net_peer_count.load(.acquire);
     }
 
@@ -73857,11 +64527,11 @@ pub const LinuxServer = struct {
         allocator: std.mem.Allocator,
         owned: bool,
 
-        fn name(self: *const PeerNameSnapshot, index: usize) []const u8 {
+        pub fn name(self: *const PeerNameSnapshot, index: usize) []const u8 {
             return self.names[index];
         }
 
-        fn deinit(self: PeerNameSnapshot) void {
+        pub fn deinit(self: PeerNameSnapshot) void {
             if (!self.owned) return;
             for (self.names) |peer_name| self.allocator.free(peer_name);
             self.allocator.free(self.names);
@@ -73871,7 +64541,7 @@ pub const LinuxServer = struct {
     /// Return a caller-owned, internally consistent copy of the published peer
     /// names. The copy stays valid after a later publication replaces the
     /// shared list. `deinit` frees it.
-    fn readPeerNames(self: *LinuxServer) !PeerNameSnapshot {
+    pub fn readPeerNames(self: *LinuxServer) !PeerNameSnapshot {
         lockSpin(&self.mesh_peer_identity_mu);
         defer self.mesh_peer_identity_mu.unlock();
         const count = @min(
@@ -73894,35 +64564,13 @@ pub const LinuxServer = struct {
         };
     }
 
-    /// MAP — network topology: this server with each established S2S peer (both
-    /// plaintext and secured) as a child node (RPL_MAP 015 / RPL_MAPEND 017).
     pub fn handleMap(self: *LinuxServer, conn: *ConnState) !void {
-        var line_buf: [160]u8 = undefined;
-        const detail = std.fmt.bufPrint(&line_buf, "{s} [Users: {d}]", .{
-            protocol_inventory.currentServerName(),
-            self.countRegisteredUsers(),
-        }) catch return;
-        try queueNumeric(conn, .RPL_MAP, &.{}, detail);
-        // Peer names come from the reactor-0-published snapshot, not this shard's
-        // own connection set — otherwise MAP run on a non-zero shard (the peer
-        // links live only on reactor 0) would list no peers.
-        const names = self.readPeerNames() catch {
-            try queueNumeric(conn, .RPL_MAPEND, &.{}, "End of /MAP");
-            return;
-        };
-        defer names.deinit();
-        for (0..names.count) |i| {
-            const rname = names.name(i);
-            const pdetail = std.fmt.allocPrint(self.allocator, "  `- {s}", .{rname}) catch continue;
-            defer self.allocator.free(pdetail);
-            queueNumeric(conn, .RPL_MAP, &.{}, pdetail) catch continue;
-        }
-        try queueNumeric(conn, .RPL_MAPEND, &.{}, "End of /MAP");
+        return info_query_cmd.handleMap(self, conn);
     }
 
     /// Record a mesh event (peer up/down, oper grant, …) into the bounded audit
     /// ring surfaced by `MESH LOG`. Best-effort; never fails a caller.
-    fn logMeshEvent(self: *LinuxServer, kind: mesh_event_log.MeshEventKind, subject: []const u8, detail: []const u8) void {
+    pub fn logMeshEvent(self: *LinuxServer, kind: mesh_event_log.MeshEventKind, subject: []const u8, detail: []const u8) void {
         self.mesh_log.push(.{
             .kind = kind,
             .ts_unix = @divTrunc(platform.realtimeMillis(), 1000),
@@ -74288,7 +64936,7 @@ pub const LinuxServer = struct {
     /// Fan an IRCv3 `ACCOUNT` line out to common-channel members that negotiated
     /// account-notify, after this client logs in (`label` = account name) or out
     /// (`label` = "*"). Best-effort; no-op if the client shares no channels.
-    fn emitAccountChange(self: *LinuxServer, id: client_model.ClientId, conn: *const ConnState, label: []const u8) void {
+    pub fn emitAccountChange(self: *LinuxServer, id: client_model.ClientId, conn: *const ConnState, label: []const u8) void {
         // Compose via the shared account_notify builder (single source of truth
         // for the ACCOUNT line format + validation); "*" is the logout sentinel.
         const change: account_notify.AccountChange = if (std.mem.eql(u8, label, account_notify.LOGOUT_SENTINEL))
@@ -74364,7 +65012,7 @@ pub const LinuxServer = struct {
 
     const ChannelSpeechResult = enum { allow, deny, opmoderate };
 
-    fn channelSpeechGate(
+    pub fn channelSpeechGate(
         self: *LinuxServer,
         id: client_model.ClientId,
         conn: *ConnState,
@@ -75011,55 +65659,8 @@ pub const LinuxServer = struct {
         }
     }
 
-    /// ACTIVITY SUBSCRIBE|UNSUBSCRIBE <#channel> — opt in/out of a channel's
-    /// real-time activity stream (#33). A subscriber must be a channel member.
     pub fn handleActivity(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (parsed.param_count < 2) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"ACTIVITY"}, "Not enough parameters");
-            return;
-        }
-        const sub = parsed.paramSlice()[0];
-        const channel = parsed.paramSlice()[1];
-        if (!world_model.isChannelName(channel)) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
-            return;
-        }
-        const cid = monitorIdFromClient(id);
-        if (std.ascii.eqlIgnoreCase(sub, "SUBSCRIBE")) {
-            if (!self.world.isMember(channel, worldIdFromClient(id))) {
-                try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{channel}, "You're not on that channel");
-                return;
-            }
-            _ = self.activity_subs.subscribe(channel, cid) catch {
-                try self.noticeTo(conn, "ACTIVITY: subscription limit reached");
-                return;
-            };
-            var buf: [default_reply_bytes]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "Subscribed to activity on {s}", .{channel}) catch return;
-            try self.noticeTo(conn, line);
-        } else if (std.ascii.eqlIgnoreCase(sub, "UNSUBSCRIBE")) {
-            _ = self.activity_subs.unsubscribe(channel, cid);
-            var buf: [default_reply_bytes]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "Unsubscribed from activity on {s}", .{channel}) catch return;
-            try self.noticeTo(conn, line);
-        } else if (std.ascii.eqlIgnoreCase(sub, "TALLY")) {
-            if (parsed.param_count < 3) {
-                try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"ACTIVITY"}, "Not enough parameters");
-                return;
-            }
-            const target = parsed.paramSlice()[2];
-            var tally_buf: [512]u8 = undefined;
-            const tally = self.activity_subs.reactionTally(channel, cid, target, &tally_buf) catch |err| switch (err) {
-                error.NotSubscribed => {
-                    try self.noticeTo(conn, "ACTIVITY: not subscribed");
-                    return;
-                },
-                error.NoSpaceLeft => return,
-            };
-            try self.noticeTo(conn, tally);
-        } else {
-            try self.noticeTo(conn, "ACTIVITY: expected SUBSCRIBE, UNSUBSCRIBE, or TALLY");
-        }
+        return channel_util_cmd.handleActivity(self, id, conn, parsed);
     }
 
     /// Push a typing ActivityEvent to a channel's activity-stream subscribers
@@ -75136,12 +65737,12 @@ pub const LinuxServer = struct {
     ///   * Warden quarantine (network silence set by a WARD quarantine action)
     ///   * SHUN (network-wide silence; matches by IP, nick, or host-mask; opers
     ///     exempt)
-    fn senderSilenced(self: *LinuxServer, conn: *ConnState) bool {
+    pub fn senderSilenced(self: *LinuxServer, conn: *ConnState) bool {
         return self.senderSilenceKind(conn) != .none;
     }
 
     /// Which network silence drops this sender's messages, in check order.
-    fn senderSilenceKind(self: *LinuxServer, conn: *ConnState) permission_explain.Silence {
+    pub fn senderSilenceKind(self: *LinuxServer, conn: *ConnState) permission_explain.Silence {
         if (conn.gagged) return .gag;
         const real_ip = conn.session.realHost();
         if (real_ip.len > 0 and self.gags.count() > 0 and self.gags.contains(real_ip)) return .gag;
@@ -76689,7 +67290,7 @@ pub const LinuxServer = struct {
     /// nick is visible to the sender. An unknown rank counts as regular, so a
     /// missing roster row cannot reveal a hidden member. A channel that is not
     /// an auditorium returns false.
-    fn auditoriumHidesWhisper(self: *LinuxServer, channel: []const u8, sender_nick: []const u8, recipient_nick: []const u8) bool {
+    pub fn auditoriumHidesWhisper(self: *LinuxServer, channel: []const u8, sender_nick: []const u8, recipient_nick: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(sender_nick, recipient_nick)) return false;
         if (!self.world.channelHasExtFlag(channel, .auditorium)) return false;
         const viewer = self.channelRankForNick(channel, sender_nick) orelse .regular;
@@ -81381,7 +71982,7 @@ pub fn clientIdFromWorld(id: world_model.ClientId) client_model.ClientId {
 }
 
 /// MonitorStore keys clients by a flat u64; convert to/from the packed ClientId.
-fn monitorIdFromClient(id: client_model.ClientId) u64 {
+pub fn monitorIdFromClient(id: client_model.ClientId) u64 {
     return @bitCast(id);
 }
 
@@ -81410,7 +72011,7 @@ fn allowsSessionSyncSibling(
 }
 
 /// Map a MonitorStore numeric to the live server's numeric enum.
-fn monitorNumeric(n: monitor.MonitorNumeric) Numeric {
+pub fn monitorNumeric(n: monitor.MonitorNumeric) Numeric {
     return switch (n) {
         .RPL_MONONLINE => .RPL_MONONLINE,
         .RPL_MONOFFLINE => .RPL_MONOFFLINE,
@@ -81437,23 +72038,23 @@ fn wasmNowCb(_: *anyopaque) i64 {
     return platform.monotonicMillis();
 }
 
-const Buf = struct {
+pub const Buf = struct {
     storage: []u8,
     len: usize = 0,
 
-    fn append(self: *Buf, bytes: []const u8) ServerError!void {
+    pub fn append(self: *Buf, bytes: []const u8) ServerError!void {
         if (self.len + bytes.len > self.storage.len) return error.OutputTooSmall;
         @memcpy(self.storage[self.len .. self.len + bytes.len], bytes);
         self.len += bytes.len;
     }
 
-    fn appendByte(self: *Buf, byte: u8) ServerError!void {
+    pub fn appendByte(self: *Buf, byte: u8) ServerError!void {
         if (self.len == self.storage.len) return error.OutputTooSmall;
         self.storage[self.len] = byte;
         self.len += 1;
     }
 
-    fn written(self: *const Buf) []const u8 {
+    pub fn written(self: *const Buf) []const u8 {
         return self.storage[0..self.len];
     }
 };
@@ -82910,7 +73511,7 @@ const PreparedMediaBrowserJoin = struct {
 /// byte-identically to `appendToConn`. This is the single point every inline
 /// NOTICE builder is routed through so no reflection path can smuggle a raw
 /// CR/LF onto the wire; `appendToConn`'s own full-line contract is untouched.
-fn emitReplyLine(conn: *ConnState, line: []const u8) ServerError!void {
+pub fn emitReplyLine(conn: *ConnState, line: []const u8) ServerError!void {
     if (line.len < 2 or line[line.len - 2] != '\r' or line[line.len - 1] != '\n') return;
     if (dispatch.hasControlByte(line[0 .. line.len - 2])) return;
     return appendToConn(conn, line);
@@ -89102,7 +79703,7 @@ test "RecvQ: a line past the inline buffer spills to a contiguous heap overflow"
 /// into `line_buf`, returning the written slice. Factored out of `queueNumeric`
 /// so a cross-shard delivery can build the recipient's numeric from a serialized
 /// read of its display name without touching its send buffer.
-fn formatNumericLine(
+pub fn formatNumericLine(
     line_buf: []u8,
     nick: []const u8,
     code: Numeric,
@@ -89151,7 +79752,7 @@ fn appendParamMode(applied: *Buf, targets: *Buf, emitted_sign: *u8, sign: u8, le
 
 /// Append a bare mode letter (`-l`, `-k *`) to the MODE echo, flipping the sign
 /// prefix when the run direction changes.
-fn appendModeLetter(applied: *Buf, emitted_sign: *u8, sign: u8, letter: u8) void {
+pub fn appendModeLetter(applied: *Buf, emitted_sign: *u8, sign: u8, letter: u8) void {
     if (emitted_sign.* != sign) {
         applied.appendByte(sign) catch return;
         emitted_sign.* = sign;
@@ -89159,7 +79760,7 @@ fn appendModeLetter(applied: *Buf, emitted_sign: *u8, sign: u8, letter: u8) void
     applied.appendByte(letter) catch return;
 }
 
-fn modexDirectExtFlag(change: ircx_modex.ModeChange) ?chanmode_ext.ExtChannelFlag {
+pub fn modexDirectExtFlag(change: ircx_modex.ModeChange) ?chanmode_ext.ExtChannelFlag {
     const letter = change.letter orelse return null;
     const flag = chanmode_ext.nameToFlag(change.mode_name) orelse return null;
     if (letter == 'f') return flag;
@@ -89175,7 +79776,7 @@ fn stripFormattingPreserveNonEmpty(input: []const u8, out: []u8) []const u8 {
     return stripped;
 }
 
-fn formatMessage(
+pub fn formatMessage(
     out_storage: []u8,
     prefix: []const u8,
     command: []const u8,
@@ -89230,7 +79831,7 @@ pub fn isValidNick(nick: []const u8) bool {
 
 /// STATUSMSG prefix -> minimum member rank (founder 4 > owner 3 > op 2 > voice
 /// 1). 0 means the char is not a status prefix.
-fn statusPrefixRank(ch: u8) u8 {
+pub fn statusPrefixRank(ch: u8) u8 {
     return switch (ch) {
         '!' => 4,
         '.' => 3,
@@ -89250,7 +79851,7 @@ fn statusRankPrefix(rank: u8) ?u8 {
     };
 }
 
-fn clientPrefixParts(nick: []const u8, user: []const u8, host: []const u8, storage: *ClientPrefixBuffer) []const u8 {
+pub fn clientPrefixParts(nick: []const u8, user: []const u8, host: []const u8, storage: *ClientPrefixBuffer) []const u8 {
     var end: usize = 0;
     inline for (.{ nick, "!", user, "@", host }) |part| {
         @memcpy(storage[end..][0..part.len], part);
@@ -89283,7 +79884,7 @@ fn emitPing(conn: *ConnState) void {
 
 /// True when `s` is non-empty and all ASCII digits (a count vs. category token
 /// discriminator for EVENT REPLAY).
-fn isAsciiDigits(s: []const u8) bool {
+pub fn isAsciiDigits(s: []const u8) bool {
     if (s.len == 0) return false;
     for (s) |c| if (c < '0' or c > '9') return false;
     return true;
@@ -89291,7 +79892,7 @@ fn isAsciiDigits(s: []const u8) bool {
 
 /// Format a millisecond age as a compact relative string ("5s", "3m", "2h",
 /// "4d") into `buf`. Negative ages (clock skew) render as "0s".
-fn formatRelativeAge(buf: []u8, age_ms: i64) []const u8 {
+pub fn formatRelativeAge(buf: []u8, age_ms: i64) []const u8 {
     const secs: u64 = @intCast(@max(@as(i64, 0), @divTrunc(age_ms, 1000)));
     if (secs < 60) return std.fmt.bufPrint(buf, "{d}s", .{secs}) catch "?";
     if (secs < 3600) return std.fmt.bufPrint(buf, "{d}m", .{secs / 60}) catch "?";
@@ -89306,7 +79907,7 @@ fn formatRelativeAge(buf: []u8, age_ms: i64) []const u8 {
 /// `claimed` field (spoofable by a compromised peer); a disagreement is logged
 /// as a diagnostic but the authenticated name always wins. `link` is any peer
 /// link (plain/secured/substrate) exposing `remoteName()`.
-fn trustedOrigin(link: anytype, claimed: []const u8) []const u8 {
+pub fn trustedOrigin(link: anytype, claimed: []const u8) []const u8 {
     const authed = link.remoteName();
     if (authed.len == 0) return claimed; // pre-handshake: nothing better to trust
     if (claimed.len != 0 and !std.mem.eql(u8, claimed, authed)) {
@@ -89398,7 +79999,7 @@ fn parseIp4(s: []const u8) ?[4]u8 {
 /// nick!user@host prefix (so plain +b masks still glob against it); `chan_buf`
 /// backs the client's current channel list (for `$c:` bans). The returned
 /// context borrows `host_mask` and `chan_buf`, so both must outlive its use.
-fn banContextFor(
+pub fn banContextFor(
     self: *LinuxServer,
     conn: *const ConnState,
     wid: world_model.ClientId,
@@ -89732,7 +80333,7 @@ test "geo whois phrase joins place and ASN and omits empty parts" {
 
 /// The host to show for `conn`: its visible (cloaked/vhost) host, falling back
 /// to the placeholder when no peer address was captured (e.g. AF_UNIX tests).
-fn hostOf(conn: *const ConnState) []const u8 {
+pub fn hostOf(conn: *const ConnState) []const u8 {
     const h = conn.session.host();
     return if (h.len == 0) default_host else h;
 }
@@ -156197,7 +146798,7 @@ fn appendJsonQuoted(buf: []u8, n: *usize, text: []const u8) bool {
     return appendRaw(buf, n, "\"");
 }
 
-fn formatOutboundBody(
+pub fn formatOutboundBody(
     buf: []u8,
     category: event_spine.EventCategory,
     severity: event_spine.EventSeverity,
@@ -156217,7 +146818,7 @@ fn formatOutboundBody(
     return buf[0..n];
 }
 
-fn outboundSignature(secret: []const u8, body: []const u8, out: *[71]u8) []const u8 {
+pub fn outboundSignature(secret: []const u8, body: []const u8, out: *[71]u8) []const u8 {
     const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
     var mac: [HmacSha256.mac_length]u8 = undefined;
     HmacSha256.create(&mac, body, secret);
@@ -156231,7 +146832,7 @@ fn outboundSignature(secret: []const u8, body: []const u8, out: *[71]u8) []const
     return out;
 }
 
-fn outboundNormalizeHost(raw: []const u8, buf: []u8) []const u8 {
+pub fn outboundNormalizeHost(raw: []const u8, buf: []u8) []const u8 {
     var host = std.mem.trim(u8, raw, " \t");
     if (host.len >= 2 and host[0] == '[') {
         if (std.mem.indexOfScalar(u8, host, ']')) |end| host = host[1..end];
@@ -156242,11 +146843,11 @@ fn outboundNormalizeHost(raw: []const u8, buf: []u8) []const u8 {
     return buf[0..host.len];
 }
 
-fn outboundAddrPrivate(addr: std.Io.net.IpAddress) bool {
+pub fn outboundAddrPrivate(addr: std.Io.net.IpAddress) bool {
     return webpush_mod.isDisallowedPushAddr(addr);
 }
 
-fn outboundHostIsHostname(raw: []const u8, port: u16) bool {
+pub fn outboundHostIsHostname(raw: []const u8, port: u16) bool {
     var host_buf: [256]u8 = undefined;
     const host = outboundNormalizeHost(raw, &host_buf);
     if (host.len == 0) return false;
@@ -156254,7 +146855,7 @@ fn outboundHostIsHostname(raw: []const u8, port: u16) bool {
     return false;
 }
 
-fn shouldWindowsPinnedAAAAFallback(addr: std.Io.net.IpAddress, hostname: bool, connected: bool, err: anyerror) bool {
+pub fn shouldWindowsPinnedAAAAFallback(addr: std.Io.net.IpAddress, hostname: bool, connected: bool, err: anyerror) bool {
     return builtin.os.tag == .windows and hostname and addr == .ip4 and !connected and
         (err == error.ConnectFailed or err == error.ConnectTimeout);
 }
@@ -156263,7 +146864,7 @@ fn pinOutboundLoopbackForTest(_: []const u8, port: u16) anyerror!std.Io.net.IpAd
     return .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
 }
 
-fn outboundHostPrivate(raw: []const u8) bool {
+pub fn outboundHostPrivate(raw: []const u8) bool {
     var buf: [256]u8 = undefined;
     const host = outboundNormalizeHost(raw, &buf);
     if (host.len == 0) return true;
@@ -156272,7 +146873,7 @@ fn outboundHostPrivate(raw: []const u8) bool {
     return outboundAddrPrivate(parsed);
 }
 
-fn parseOutboundCategories(raw: []const u8) ?event_spine.CategoryMask {
+pub fn parseOutboundCategories(raw: []const u8) ?event_spine.CategoryMask {
     var mask = event_spine.CategoryMask.empty();
     var any = false;
     var it = std.mem.splitScalar(u8, raw, ',');
@@ -156292,7 +146893,7 @@ fn parseOutboundCategories(raw: []const u8) ?event_spine.CategoryMask {
     return mask;
 }
 
-fn outboundCategoryText(mask: event_spine.CategoryMask, buf: []u8) []const u8 {
+pub fn outboundCategoryText(mask: event_spine.CategoryMask, buf: []u8) []const u8 {
     var n: usize = 0;
     inline for (@typeInfo(event_spine.EventCategory).@"enum".field_names) |field_name| {
         const cat: event_spine.EventCategory = @field(event_spine.EventCategory, field_name);
@@ -156311,7 +146912,7 @@ fn outboundCategoryText(mask: event_spine.CategoryMask, buf: []u8) []const u8 {
     return buf[0..n];
 }
 
-fn httpStatus2xx(resp: []const u8) bool {
+pub fn httpStatus2xx(resp: []const u8) bool {
     const sp = std.mem.indexOfScalar(u8, resp, ' ') orelse return false;
     if (sp + 4 > resp.len) return false;
     const code = std.fmt.parseInt(u16, resp[sp + 1 .. sp + 4], 10) catch return false;
@@ -159026,10 +149627,11 @@ test "GAP-P11 IRCX screens name a handler or a divergence" {
 
     const src = try gapP11ReadSource(alloc);
     defer alloc.free(src);
+    const event_src = @embedFile("server/event_cmd.zig");
     const listx_line = gapP11HandlerLine(src, "    pub fn handleListx(", "pub fn handleListx(") orelse return error.TestUnexpectedResult;
     const auditorium_line = gapP11HandlerLine(src, "    fn sendNamesWithProjection(", "auditorium.visibleTo") orelse return error.TestUnexpectedResult;
     const hidden_line = gapP11HandlerLine(src, "    pub fn handleNames(", "isHidden(channel)") orelse return error.TestUnexpectedResult;
-    const event_line = gapP11HandlerLine(src, "    pub fn handleEvent(", "IrcxEventType.parse(params[1])") orelse return error.TestUnexpectedResult;
+    const event_line = gapP11HandlerLine(event_src, "pub fn handleEvent(", "IrcxEventType.parse(params[1])") orelse return error.TestUnexpectedResult;
     const data_line = gapP11HandlerLine(src, "    pub fn handleData(", "pub fn handleData(") orelse return error.TestUnexpectedResult;
     const created_line = gapP11HandlerLine(src, "    pub fn handleListx(", "created_unix > 0") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, src, "fn handle" ++ "Taccess") == null);
@@ -159040,7 +149642,7 @@ test "GAP-P11 IRCX screens name a handler or a divergence" {
     std.debug.print("GAP-P11 row=LISTX handler=src/daemon/server.zig:{d} test=GAP-P0c remote LISTX carries the peer topic\n", .{listx_line});
     std.debug.print("GAP-P11 row=NAMES +x handler=src/daemon/server.zig:{d} test=threaded server: +x auditorium hides regular members in NAMES\n", .{auditorium_line});
     std.debug.print("GAP-P11 row=NAMES +h handler=src/daemon/server.zig:{d} test=GAP-P11 IRCX screens name a handler or a divergence\n", .{hidden_line});
-    std.debug.print("GAP-P11 row=EVENT CHANNEL handler=src/daemon/server.zig:{d} test=GAP-P11 IRCX screens name a handler or a divergence\n", .{event_line});
+    std.debug.print("GAP-P11 row=EVENT CHANNEL handler=src/daemon/server/event_cmd.zig:{d} test=GAP-P11 IRCX screens name a handler or a divergence\n", .{event_line});
     std.debug.print("GAP-P11 row=DATA handler=src/daemon/server.zig:{d} test=threaded server: +V NOCOMICDATA refuses non-op DATA with 531\n", .{data_line});
     std.debug.print("GAP-P11 divergence=USER events stay operator-only because a connect line names every user\n", .{});
     std.debug.print("GAP-P11 divergence=remote LISTX creation time stays 0 when the peer did not replicate created_unix handler=src/daemon/server.zig:{d}\n", .{created_line});
@@ -159057,6 +149659,7 @@ fn gapP11ReadSource(allocator: std.mem.Allocator) ![]u8 {
 fn gapP11HandlerLine(text: []const u8, declaration: []const u8, needle: []const u8) ?usize {
     // Restrict each witness to its actual method, so the test's own string
     // literals cannot satisfy the contract after a handler is removed.
+    const closing = if (std.mem.startsWith(u8, declaration, "    ")) "    }" else "}";
     var lines = std.mem.splitScalar(u8, text, '\n');
     var line_no: usize = 0;
     var in_handler = false;
@@ -159066,7 +149669,7 @@ fn gapP11HandlerLine(text: []const u8, declaration: []const u8, needle: []const 
             if (!std.mem.startsWith(u8, line, declaration)) continue;
             in_handler = true;
         }
-        if (std.mem.eql(u8, line, "    }")) return null;
+        if (std.mem.eql(u8, line, closing)) return null;
         if (std.mem.indexOf(u8, line, needle) != null) return line_no;
     }
     return null;
@@ -169767,7 +160370,7 @@ const RemoteHostNotifyFixtureForTest = struct {
         std.testing.allocator.destroy(self.pair);
     }
 
-    fn deliver(self: *@This(), channel: []const u8, host: []const u8, hlc: u64) !void {
+    pub fn deliver(self: *@This(), channel: []const u8, host: []const u8, hlc: u64) !void {
         try self.pair.b.sendMembership(channel, "RemoteHost", 0, hlc, true, .{ .username = "remote", .realname = "Remote subject", .host = host }, "");
         try self.drivePending();
     }
