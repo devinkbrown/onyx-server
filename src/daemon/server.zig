@@ -7,6 +7,7 @@
 //! bytes through `Ring`, feed complete (LF-terminated) lines into the pure command core,
 //! and send queued replies back through `Ring`. The IRC core is kept separate so
 //! registration and PING behavior test without sockets or io_uring.
+const SelfFile = @This();
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
@@ -89,7 +90,7 @@ const kill_relay = @import("../proto/kill_relay.zig");
 const observe_mod = @import("observe.zig");
 const client_model = @import("client.zig");
 const client_identity_limits = @import("../proto/client_identity_limits.zig");
-const ClientPrefixBuffer = client_identity_limits.PrefixBuffer;
+pub const ClientPrefixBuffer = client_identity_limits.PrefixBuffer;
 comptime {
     if (default_host.len > client_identity_limits.max_host_bytes or
         @sizeOf(@TypeOf(@as(dispatch.ClientSession, undefined).client.identity.nick.bytes)) != client_identity_limits.max_nick_bytes or
@@ -367,7 +368,7 @@ const Bridge = media_bridge_mod.ChannelBridge(native_media_mod.max_call_particip
 
 /// Blocking acquire on the tryLock-only `std.atomic.Mutex` guarding the media
 /// bridge registry (rare register/leave vs. the native pump thread).
-fn lockSpin(m: *std.atomic.Mutex) void {
+pub fn lockSpin(m: *std.atomic.Mutex) void {
     while (!m.tryLock()) std.Thread.yield() catch {};
 }
 
@@ -812,7 +813,7 @@ fn isMultilineOpen(parsed: *const irc_line.LineView) bool {
 // The IRC version token (RPL_MYINFO 004 / RPL_VERSION 351 / INFO) carries the
 // release semver plus the build's git commit ("onyx-server-0.1.0+8fba2c5") so
 // `/version` shows the release AND traces back to the exact source revision.
-const server_version = "onyx-server-" ++ build_info.version;
+pub const server_version = "onyx-server-" ++ build_info.version;
 /// Personalized default MOTD, expanded per connection by `motd_template`
 /// (operators override the whole thing via `[motd] text`). Conditional blocks
 /// begin right after the prior line so an inactive branch leaves no blank line.
@@ -892,163 +893,7 @@ const CiNameContext = struct {
 /// enumerating handler turn.
 const CiNameSet = std.HashMap([]const u8, void, CiNameContext, std.hash_map.default_max_load_percentage);
 
-const irc_line = struct {
-    pub const MAXPARA: usize = 15;
-    pub const MAX_LINE_BODY: usize = 8191;
-
-    pub const ParseError = error{
-        EmptyLine,
-        OversizeLine,
-        EmbeddedNul,
-        EmbeddedLineBreak,
-        MissingCommand,
-        MalformedPrefix,
-        MalformedTags,
-        TooManyParams,
-    };
-
-    pub const max_client_tags_raw_len: usize = 4094;
-    pub const max_client_tag_count: usize = 32;
-    const max_client_tag_key_len: usize = 96;
-
-    pub const LineView = struct {
-        raw: []const u8,
-        prefix: ?[]const u8 = null,
-        /// IRCv3 client message-tags segment WITHOUT the leading '@' (null if
-        /// none). Relayed verbatim by TAGMSG to message-tags recipients.
-        tags_raw: ?[]const u8 = null,
-        command: []const u8,
-        params: [MAXPARA][]const u8 = @splat(""),
-        param_count: usize = 0,
-        /// True only when the parser consumed a trailing-parameter marker.
-        /// Its body (including an empty body) is the final params entry.
-        has_trailing: bool = false,
-
-        pub fn paramSlice(self: *const LineView) []const []const u8 {
-            return self.params[0..self.param_count];
-        }
-    };
-
-    pub fn parseLine(input: []const u8) ParseError!LineView {
-        const body = stripLineEnding(input);
-        if (body.len == 0) return error.EmptyLine;
-        if (body.len > MAX_LINE_BODY) return error.OversizeLine;
-
-        for (body) |ch| switch (ch) {
-            0 => return error.EmbeddedNul,
-            '\r', '\n' => return error.EmbeddedLineBreak,
-            else => {},
-        };
-
-        var view = LineView{ .raw = body, .command = "" };
-        var cursor = skipSpaces(body, 0);
-        if (cursor >= body.len) return error.MissingCommand;
-
-        if (body[cursor] == '@') {
-            const tag_end = findSpace(body, cursor) orelse return error.MissingCommand;
-            if (tag_end > cursor + 1) {
-                const tags = body[cursor + 1 .. tag_end];
-                try validateTagSegment(tags);
-                view.tags_raw = tags;
-            }
-            cursor = skipSpaces(body, tag_end);
-            if (cursor >= body.len) return error.MissingCommand;
-        }
-
-        if (body[cursor] == ':') {
-            const prefix_end = findSpace(body, cursor) orelse return error.MissingCommand;
-            if (prefix_end == cursor + 1) return error.MalformedPrefix;
-            view.prefix = body[cursor + 1 .. prefix_end];
-            cursor = skipSpaces(body, prefix_end);
-            if (cursor >= body.len) return error.MissingCommand;
-        }
-
-        const command_end = findSpace(body, cursor) orelse body.len;
-        if (command_end == cursor) return error.MissingCommand;
-        view.command = body[cursor..command_end];
-        cursor = skipSpaces(body, command_end);
-
-        while (cursor < body.len) {
-            if (view.param_count == MAXPARA) return error.TooManyParams;
-            if (body[cursor] == ':') {
-                view.params[view.param_count] = body[cursor + 1 ..];
-                view.has_trailing = true;
-                view.param_count += 1;
-                break;
-            }
-            const end = findSpace(body, cursor) orelse body.len;
-            view.params[view.param_count] = body[cursor..end];
-            view.param_count += 1;
-            cursor = skipSpaces(body, end);
-        }
-
-        return view;
-    }
-
-    fn validateTagSegment(raw: []const u8) ParseError!void {
-        if (raw.len > max_client_tags_raw_len) return error.MalformedTags;
-
-        var count: usize = 0;
-        var it = std.mem.splitScalar(u8, raw, ';');
-        while (it.next()) |tag| {
-            if (tag.len == 0) return error.MalformedTags;
-            count += 1;
-            if (count > max_client_tag_count) return error.MalformedTags;
-
-            const eq = std.mem.indexOfScalar(u8, tag, '=') orelse tag.len;
-            const key = tag[0..eq];
-            if (!validTagKey(key)) return error.MalformedTags;
-
-            if (eq < tag.len) {
-                for (tag[eq + 1 ..]) |ch| {
-                    switch (ch) {
-                        0, '\r', '\n', ' ', ';' => return error.MalformedTags,
-                        else => {},
-                    }
-                }
-            }
-        }
-    }
-
-    fn validTagKey(key: []const u8) bool {
-        if (key.len == 0 or key.len > max_client_tag_key_len) return false;
-        const start: usize = if (key[0] == '+') 1 else 0;
-        if (start == key.len) return false;
-        for (key[start..]) |ch| {
-            switch (ch) {
-                'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '/' => {},
-                else => return false,
-            }
-        }
-        return true;
-    }
-
-    fn stripLineEnding(input: []const u8) []const u8 {
-        if (input.len >= 2 and input[input.len - 2] == '\r' and input[input.len - 1] == '\n') {
-            return input[0 .. input.len - 2];
-        }
-        if (input.len >= 1 and (input[input.len - 1] == '\r' or input[input.len - 1] == '\n')) {
-            return input[0 .. input.len - 1];
-        }
-        return input;
-    }
-
-    fn skipSpaces(bytes: []const u8, start: usize) usize {
-        var cursor = start;
-        while (cursor < bytes.len and bytes[cursor] == ' ') {
-            cursor += 1;
-        }
-        return cursor;
-    }
-
-    fn findSpace(bytes: []const u8, start: usize) ?usize {
-        var cursor = start;
-        while (cursor < bytes.len) : (cursor += 1) {
-            if (bytes[cursor] == ' ') return cursor;
-        }
-        return null;
-    }
-};
+pub const irc_line = @import("server/irc_line.zig");
 
 /// Public alias of the daemon's parsed-line view so module files (module_core.zig)
 /// can name the type the live dispatch path uses.
@@ -1073,7 +918,7 @@ const kernel_linux = @import("kernel_linux.zig");
 const client_socket_policy = @import("client_socket_policy.zig");
 const kernel_other = @import("kernel_other.zig");
 
-const RingFdToken = ringlane.FdToken;
+pub const RingFdToken = ringlane.FdToken;
 
 /// One in-process mesh peer whose SEARCH frames are pumped through `sink`.
 /// Live secured links are scanned from the reactor tables; this list is how a
@@ -1689,7 +1534,7 @@ fn ignoreSigpipe() void {
 /// real servers and these banners flooded stderr, so the default `zig build test`
 /// always printed it. Suppressing operational logs in test builds keeps the
 /// output clean without changing production behavior or gating any test.
-fn srvLog(comptime fmt: []const u8, args: anytype) void {
+pub fn srvLog(comptime fmt: []const u8, args: anytype) void {
     dlog.log(fmt, args);
 }
 
@@ -1776,12 +1621,12 @@ fn logConnectionDiagnostic(conn: *const ConnState, event: ConnectionDiagnosticEv
 
 // Timeout-sweep period and IP-reputation penalty weights are operator-tunable
 // via `[limits].sweep_interval` and `[reputation]` (see Config fields).
-const default_reply_bytes: usize = 8192;
+pub const default_reply_bytes: usize = 8192;
 /// A maximum-size canonical E2EEGROUP payload plus the longest source prefix,
 /// command, channel, device, and account routing fields. Kept independently
 /// below SendQ's 8-KiB logical-record bound so the protocol's full 4096-byte
 /// opaque payload budget remains live rather than parser-only.
-const e2ee_group_max_line_bytes: usize = e2ee_group_control.max_payload_len + 1024;
+pub const e2ee_group_max_line_bytes: usize = e2ee_group_control.max_payload_len + 1024;
 
 const MediaPhysicalAttachment = struct {
     client: client_model.ClientId,
@@ -1853,49 +1698,16 @@ const server_name = server_config.server_name;
 const default_host = "localhost";
 
 /// Number of channels tracked for the fantasy-bot per-channel cooldown.
-const fantasy_cooldown_slots = 64;
-/// One tracked channel's last fantasy-bot reply time.
-const FantasyCooldown = struct { key: [64]u8 = undefined, len: usize = 0, ts_ms: i64 = 0 };
-/// Outstanding one-shot fantasy answers. A cache miss registers a slot; reactor
-/// 0 sends the channel PRIVMSG when the background fetch settles.
-const fantasy_wait_slots = 16;
-/// Connect plus receive budget, plus a little queue delay, then one failure.
-const fantasy_wait_ms: i64 = 25_000;
-/// `[limits] channellen` tops out at 200.
-const fantasy_chan_max = 200;
+const fantasy_cmd = @import("server/fantasy_cmd.zig");
+const fantasy_cooldown_slots = fantasy_cmd.fantasy_cooldown_slots;
+const FantasyCooldown = fantasy_cmd.FantasyCooldown;
+const fantasy_wait_slots = fantasy_cmd.fantasy_wait_slots;
+const fantasy_wait_ms = fantasy_cmd.fantasy_wait_ms;
+const fantasy_chan_max = fantasy_cmd.fantasy_chan_max;
+const FantasyWaitKind = fantasy_cmd.FantasyWaitKind;
+const FantasyWait = fantasy_cmd.FantasyWait;
 
-const FantasyWaitKind = enum(u8) { empty, weather, forecast, news };
-
-const FantasyWait = struct {
-    kind: FantasyWaitKind = .empty,
-    chan: [fantasy_chan_max]u8 = undefined,
-    chan_len: u8 = 0,
-    key: [geo_services.max_key]u8 = undefined,
-    key_len: u8 = 0,
-    label: [geo_services.max_key]u8 = undefined,
-    label_len: u8 = 0,
-    units: weather_units.UnitSystem = .metric,
-    count: u8 = 0,
-    topic_child: bool = false,
-    armed_ms: i64 = 0,
-
-    fn channel(self: *const FantasyWait) []const u8 {
-        return self.chan[0..self.chan_len];
-    }
-    fn keySlice(self: *const FantasyWait) []const u8 {
-        return self.key[0..self.key_len];
-    }
-    fn labelSlice(self: *const FantasyWait) []const u8 {
-        return self.label[0..self.label_len];
-    }
-};
-
-comptime {
-    if (geo_services.max_key > 255 or fantasy_chan_max > 255)
-        @compileError("fantasy wait lengths must fit in u8");
-}
-
-const Numeric = enum(u16) {
+pub const Numeric = enum(u16) {
     RPL_ISUPPORT = 5,
     RPL_MAP = 15,
     RPL_MAPEND = 17,
@@ -2083,7 +1895,7 @@ pub const ServerError = error{
 /// returned slice and its dynamic entries are owned by `allocator`; install via
 /// `protocol_inventory.setIsupportOverride` and free with `freeIsupportTokens`.
 /// Minimal JSON string emitter for webpushNotify payloads (quotes + escapes).
-fn writeJsonEscaped(w: *std.Io.Writer, text: []const u8) !void {
+pub fn writeJsonEscaped(w: *std.Io.Writer, text: []const u8) !void {
     try w.writeByte('"');
     for (text) |c| {
         switch (c) {
@@ -4063,7 +3875,7 @@ const labeled_batch_ref = "suzu-label";
 /// set, so the whole reply set can be reframed under the command's `@label`.
 /// Overflow is tracked, not faulted: a reply larger than the buffer falls back
 /// to unwrapped delivery rather than dropping or corrupting the batch.
-const ReplyCapture = struct {
+pub const ReplyCapture = struct {
     buf: []u8,
     len: usize = 0,
     overflowed: bool = false,
@@ -4081,7 +3893,7 @@ const ReplyCapture = struct {
         self.len += bytes.len;
     }
 
-    fn captured(self: *const ReplyCapture) []const u8 {
+    pub fn captured(self: *const ReplyCapture) []const u8 {
         return self.buf[0..self.len];
     }
 };
@@ -4683,20 +4495,20 @@ const ChannelPropClock = prop_checkpoint.ChannelClock;
 /// here and freed in `deinit`; the multi-hop origin `(pubkey, sig)` is stored
 /// verbatim and re-emitted on re-broadcast/burst so every hop verifies the
 /// ORIGINAL author, never this relay. Empty (`&.{}`) on the legacy unsigned path.
-const EntityPropClock = prop_checkpoint.EntityClock;
+pub const EntityPropClock = prop_checkpoint.EntityClock;
 
 const RuntimeFeatureConfig = struct {
     config: Config,
     owned_disabled_features: ?[][]const u8 = null,
 };
 
-const DurableDeviceAuthority = struct {
+pub const DurableDeviceAuthority = struct {
     state: *durable_credential_props.State,
     local_origin_node: u64,
     local_origin_pubkey: [entity_prop_event.pubkey_len]u8,
 };
 
-const DurableDevicePlan = union(enum) {
+pub const DurableDevicePlan = union(enum) {
     inactive,
     purge_only,
     authoritative: DurableDeviceAuthority,
@@ -5096,7 +4908,7 @@ const two_person_window_ms: i64 = 60_000;
 const two_person_identity_max = 64;
 const two_person_target_max = 256;
 
-const TwoPersonKind = enum { die, restart, ward_add, ward_del };
+pub const TwoPersonKind = enum { die, restart, ward_add, ward_del };
 
 const TwoPersonPending = struct {
     kind: TwoPersonKind,
@@ -5115,7 +4927,7 @@ const TwoPersonPending = struct {
     }
 };
 
-const TwoPersonAdmit = enum { proceed, waiting, confirmed };
+pub const TwoPersonAdmit = enum { proceed, waiting, confirmed };
 
 fn twoPersonCopy(dst: []u8, src: []const u8) ?u16 {
     if (src.len > dst.len or src.len > std.math.maxInt(u16)) return null;
@@ -5146,12 +4958,12 @@ fn twoPersonIdentity(conn: *const ConnState) []const u8 {
     return conn.session.displayName();
 }
 
-const PolicyKind = enum { ward, filter, class, ban };
+pub const PolicyKind = enum { ward, filter, class, ban };
 
 const PolicyBanRow = policy_checkpoint.BanRow;
 
 /// One undo step. `generation` is the number that was live before the change.
-const PolicyUndo = union(PolicyKind) {
+pub const PolicyUndo = union(PolicyKind) {
     ward: struct {
         generation: u32,
         wards: std.ArrayListUnmanaged(warden.Ward),
@@ -6770,7 +6582,7 @@ pub const LinuxServer = struct {
     /// `current_reactor` is false — a background worker or test helper must
     /// not steal shared `last_*_ms` maintenance guards. I/O handlers keep
     /// the `rx()` fallback. docs/audit/timer-guard-0.7.md P0-TG-4.
-    fn isMaintenanceReactor(self: *const LinuxServer) bool {
+    pub fn isMaintenanceReactor(self: *const LinuxServer) bool {
         return current_reactor == &self.reactors[0];
     }
 
@@ -8596,7 +8408,7 @@ pub const LinuxServer = struct {
     /// mutex-guarded snapshot. Called from the stats cadence (the only writer)
     /// and once at startup. Best-effort: a render/alloc failure leaves the prior
     /// snapshot intact so a scrape returns stale-but-valid data.
-    fn refreshMetricsSnapshot(self: *LinuxServer) void {
+    pub fn refreshMetricsSnapshot(self: *LinuxServer) void {
         self.refreshMetricsSnapshotFallible() catch return;
     }
     fn refreshMetricsSnapshotFallible(self: *LinuxServer) !void {
@@ -8847,7 +8659,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    const E2eeGroupOperationalState = struct {
+    pub const E2eeGroupOperationalState = struct {
         authoring_enabled: bool,
         custody: usize,
         receipts: usize,
@@ -8855,7 +8667,7 @@ pub const LinuxServer = struct {
         current_peers: usize,
         required_peers: usize,
 
-        fn activationReady(self: E2eeGroupOperationalState) bool {
+        pub fn activationReady(self: E2eeGroupOperationalState) bool {
             // Solo (no external-mesh expectation) is ready at 0/0. Mesh-capable
             // nodes never reach 0/0: e2eeGroupPeerReadiness synthesizes a
             // required peer so mixed-fleet re-enable stays fail-closed.
@@ -8989,7 +8801,7 @@ pub const LinuxServer = struct {
         });
     }
 
-    fn e2eeGroupOperationalState(self: *LinuxServer) E2eeGroupOperationalState {
+    pub fn e2eeGroupOperationalState(self: *LinuxServer) E2eeGroupOperationalState {
         const authoring_enabled = self.e2ee_group_local_authoring_enabled.load(.acquire);
         const peers = self.e2eeGroupPeerReadiness();
         lockSpin(&self.e2ee_group_mesh_mu);
@@ -9028,7 +8840,7 @@ pub const LinuxServer = struct {
         try writePromGauge(allocator, out, "onyx_session_replica_worst_case_retained_bytes", "Worst-case bytes of signed replica wires under the combined entry and tombstone caps", report.worst_case_bytes);
     }
 
-    fn writeE2eeGroupPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+    pub fn writeE2eeGroupPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
         const state = self.e2eeGroupOperationalState();
         try writePromGauge(allocator, out, "onyx_e2ee_group_local_authoring_enabled", "Whether this node accepts new locally authored E2EEGROUP controls (1=yes, 0=quiesced)", @as(u8, if (state.authoring_enabled) 1 else 0));
         try writePromGauge(allocator, out, "onyx_e2ee_group_current_capable_peers", "Direct mesh peers established with current E2EEGROUP support", state.current_peers);
@@ -10981,7 +10793,7 @@ pub const LinuxServer = struct {
     /// reactor that may touch these send buffers. A handoff whose target slot is
     /// gone (the connection closed before its bytes arrived) is dropped; its
     /// buffer is still released so the pool never leaks.
-    fn drainFabric(self: *LinuxServer) void {
+    pub fn drainFabric(self: *LinuxServer) void {
         _ = self.drainFabricCount();
     }
 
@@ -12178,328 +11990,17 @@ pub const LinuxServer = struct {
     /// Publish server/channel stats to the configured web directory (stats.json
     /// + index.html) for static hosting by nginx. Throttled to stats_interval_ms;
     /// best-effort — any I/O error is swallowed so it never disrupts the loop.
-    /// Increment the count for `code` in the parallel tally arrays, appending a
-    /// new bucket if unseen. When full, unknown/overflow folds into "??".
-    fn tallyCountry(codes: [][]const u8, counts: []u32, n: *usize, code: []const u8) void {
-        for (codes[0..n.*], 0..) |existing, i| {
-            if (std.ascii.eqlIgnoreCase(existing, code)) {
-                counts[i] += 1;
-                return;
-            }
-        }
-        if (n.* < codes.len) {
-            codes[n.*] = code;
-            counts[n.*] = 1;
-            n.* += 1;
-            return;
-        }
-        // Table full: fold into an existing "??" bucket if present.
-        for (codes[0..n.*], 0..) |existing, i| {
-            if (std.mem.eql(u8, existing, "??")) {
-                counts[i] += 1;
-                return;
-            }
-        }
-    }
-
-    /// Copy the tally into `out` sorted by count descending (selection sort over
-    /// a tiny fixed set); returns the number of entries written.
-    fn topCountries(codes: []const []const u8, counts: []const u32, out: []stats_report.CountryCount) usize {
-        const n = @min(codes.len, out.len);
-        for (0..n) |i| out[i] = .{ .code = codes[i], .clients = counts[i] };
-        for (0..n) |i| {
-            var max_j = i;
-            for (i + 1..n) |j| {
-                if (out[j].clients > out[max_j].clients) max_j = j;
-            }
-            if (max_j != i) {
-                const tmp = out[i];
-                out[i] = out[max_j];
-                out[max_j] = tmp;
-            }
-        }
-        return n;
-    }
+    const stats_publish_mod = @import("server/stats_publish.zig");
 
     /// Registered local (non-S2S) clients and opers across EVERY reactor.
     /// `rx().clients` is shard-local; LUSERS peaks and the public stats page
     /// must report the node total. World lock already held by the timer.
-    fn tallyRegisteredLocalClients(self: *LinuxServer) struct { clients: u64, opers: u64 } {
-        var clients: u64 = 0;
-        var opers: u64 = 0;
-        for (self.reactors) |*r| {
-            var it = r.clients.iterator();
-            while (it.next()) |e| {
-                const c = e.value;
-                if (c.s2s != null or c.s2s_secured != null) continue;
-                if (!c.session.registered()) continue;
-                clients += 1;
-                if (c.session.isOper()) opers += 1;
-            }
-        }
-        return .{ .clients = clients, .opers = opers };
+    pub fn tallyRegisteredLocalClients(self: *LinuxServer) struct { clients: u64, opers: u64 } {
+        return stats_publish_mod.tallyRegisteredLocalClients(self);
     }
 
-    fn maybeWriteStats(self: *LinuxServer) void {
-        // Per-channel statistics: flush index.json + <slug>.json into the
-        // channel-stats dir on the stats cadence. Runs under the completion-wide
-        // world.lockWrite (the timer completion holds it), so it is serialized
-        // against the recordHistory* feed even on a multi-reactor node; the
-        // throttle ensures exactly one flush per interval.
-        if (self.config.chanstats_dir.len != 0) {
-            const cnow = self.nowMs();
-            if (self.chanstats_last_write_ms == 0 or cnow - self.chanstats_last_write_ms >= self.config.stats_interval_ms) {
-                self.chanstats_last_write_ms = cnow;
-                if (self.config.crypto_io) |io| {
-                    // Presence provider: current members (local + mesh roster)
-                    // per channel, read under the same world.lockWrite the
-                    // flush already holds.
-                    const Presence = struct {
-                        fn count(ctx: *anyopaque, channel: []const u8) usize {
-                            const srv: *LinuxServer = @ptrCast(@alignCast(ctx));
-                            return srv.globalMemberCount(channel, srv.world.memberCount(channel));
-                        }
-                        // A channel STILL EXISTS if it currently has members
-                        // (local + mesh roster) OR is durably registered.
-                        // Everything else (a transient channel whose last member
-                        // left) is pruned from stats.
-                        fn exists(ctx: *anyopaque, channel: []const u8) bool {
-                            const srv: *LinuxServer = @ptrCast(@alignCast(ctx));
-                            if (srv.globalMemberCount(channel, srv.world.memberCount(channel)) > 0) return true;
-                            if (srv.account_services) |svc| return svc.channelIsRegistered(channel);
-                            return false;
-                        }
-                    };
-                    // The World is authoritative for a channel's current
-                    // topic. Reconcile it before rendering so a restart or an
-                    // older collector snapshot cannot leave the public feed
-                    // showing an obsolete wire payload. `syncTopic` only
-                    // repairs tracked channels and does not fabricate activity.
-                    var stats_channels = self.chanstats.channels.iterator();
-                    while (stats_channels.next()) |entry| {
-                        const channel = entry.key_ptr.*;
-                        if (self.world.topicInfo(channel)) |topic| {
-                            self.chanstats.syncTopic(channel, nickFromPrefix(topic.setter), topic.text, platform.realtimeMillis());
-                        } else {
-                            self.chanstats.syncTopic(channel, "", "", platform.realtimeMillis());
-                        }
-                    }
-                    self.chanstats.writeJson(io, self.config.chanstats_dir, self.config.network_name, self.serverName(), platform.realtimeMillis(), .{
-                        .users_online = self.meshUserCount(),
-                        .presence_ctx = self,
-                        .presence_fn = Presence.count,
-                        // A cold restart temporarily has no channel projection
-                        // while secured peers and resumable attachments return.
-                        // Do not erase a persisted public aggregate during that
-                        // convergence window; ordinary pruning resumes after it.
-                        .exists_fn = if (cnow >= self.chanstats_prune_ready_ms) Presence.exists else null,
-                    });
-                    // Public status page feed: this node's health + its mesh
-                    // peers, written alongside the channel stats.
-                    self.writeStatusJson(io);
-                }
-            }
-        }
-        self.maybeRunBackups();
-        self.drainMediaRecorders();
-        // Event Spine history snapshot, gated to reactor 0 (the ring is shared
-        // across reactors, so a single writer avoids N redundant concurrent
-        // snapshots racing the same target) and throttled to the stats cadence.
-        // The write itself is atomic (tmp+rename, see `saveEventHistory`), and
-        // reactor 0's snapshot captures events raised on every shard.
-        if (self.config.event_history_path.len != 0 and self.isMaintenanceReactor()) {
-            const enow = self.nowMs();
-            if (self.event_history_last_write_ms == 0 or enow - self.event_history_last_write_ms >= self.config.stats_interval_ms) {
-                self.event_history_last_write_ms = enow;
-                self.saveEventHistory();
-            }
-        }
-        // Flush any elapsed flood-collapse windows (reactor 0) into a single
-        // ".flood/.warn" summary each — published as >= warn so they bypass the
-        // collapser (no self-collapse).
-        if (self.isMaintenanceReactor()) {
-            var summaries: [16]event_collapse_mod.Summary = undefined;
-            const n = self.event_collapse.flush(platform.realtimeMillis(), &summaries);
-            for (summaries[0..n]) |*s| {
-                const cat: event_spine.EventCategory = if (s.category < @typeInfo(event_spine.EventCategory).@"enum".field_names.len)
-                    @fromBackingInt(@intCast(s.category))
-                else
-                    .flood;
-                var mb: [320]u8 = undefined;
-                const msg = std.fmt.bufPrint(&mb, "collapsed {d}x {s} ({d} suppressed in {d}s): {s}", .{
-                    s.total, cat.code(), s.suppressed, @divTrunc(s.span_ms, 1000), s.message(),
-                }) catch continue;
-                self.publishOperEvent(.flood, .warn, msg) catch {};
-            }
-        }
-
-        // Refresh the live Prometheus snapshot on the same throttled cadence as
-        // the web-stats files, even when web stats are disabled — the /metrics
-        // endpoint only needs the counters, not the GeoIP/web rendering below.
-        if (self.metrics_server != null) {
-            const now_m = self.nowMs();
-            if (self.metrics_last_refresh_ms == 0 or
-                now_m - self.metrics_last_refresh_ms >= self.config.stats_interval_ms)
-            {
-                self.metrics_last_refresh_ms = now_m;
-                self.refreshMetricsSnapshot();
-            }
-        }
-
-        const dir = self.config.stats_web_dir;
-        if (dir.len == 0) return;
-        const io = self.config.crypto_io orelse return;
-        const now = self.nowMs();
-        if (self.stats_last_write_ms != 0 and now - self.stats_last_write_ms < self.config.stats_interval_ms) return;
-        self.stats_last_write_ms = now;
-
-        const pop = self.tallyRegisteredLocalClients();
-        const clients = pop.clients;
-        const opers = pop.opers;
-        // Country tally (parallel arrays): code slice borrowed from the loaded
-        // GeoIP database bytes, which outlive this render. Bounded; overflow
-        // beyond the cap is folded into the "??" (unknown) bucket.
-        const max_countries = 24;
-        var cc_codes: [max_countries][]const u8 = undefined;
-        var cc_counts: [max_countries]u32 = undefined;
-        var cc_n: usize = 0;
-        const geodb = self.ensureGeoip();
-        // Same all-reactor walk as the population tally: GeoIP buckets must
-        // not under-count shards 1..N. docs/audit/timer-guard-0.7.md P0-TG-1.
-        for (self.reactors) |*r| {
-            var it = r.clients.iterator();
-            while (it.next()) |e| {
-                const c = e.value;
-                if (c.s2s != null or c.s2s_secured != null) continue;
-                if (!c.session.registered()) continue;
-                if (geodb) |db| {
-                    var code: []const u8 = "??";
-                    if (parseGeoIp(c.session.realHost())) |gip| {
-                        if (db.lookupInfo(gip) catch null) |gi| {
-                            if (gi.country_iso) |iso| if (iso.len > 0) {
-                                code = iso;
-                            };
-                        }
-                    }
-                    tallyCountry(&cc_codes, &cc_counts, &cc_n, code);
-                }
-            }
-        }
-        if (clients > self.stats_peak_clients) self.stats_peak_clients = clients;
-
-        // Sort the country tally descending and surface the top entries.
-        var top_countries: [max_countries]stats_report.CountryCount = undefined;
-        const nctry = topCountries(cc_codes[0..cc_n], cc_counts[0..cc_n], &top_countries);
-
-        // Append the current client count to the history ring, then materialize
-        // it oldest→newest for the sparkline.
-        self.stats_history[self.stats_hist_head] = @intCast(@min(clients, std.math.maxInt(u32)));
-        self.stats_hist_head = (self.stats_hist_head + 1) % self.stats_history.len;
-        if (self.stats_hist_count < self.stats_history.len) self.stats_hist_count += 1;
-        var hist_buf: [60]u32 = undefined;
-        const hc = self.stats_hist_count;
-        const hstart = (self.stats_hist_head + self.stats_history.len - hc) % self.stats_history.len;
-        var hi: usize = 0;
-        while (hi < hc) : (hi += 1) hist_buf[hi] = self.stats_history[(hstart + hi) % self.stats_history.len];
-
-        // Busiest public channels (skip secret/hidden), kept sorted desc, capped.
-        var tops: [20]stats_report.TopChannel = undefined;
-        var ntop: usize = 0;
-        var cit = self.world.channelIterator();
-        while (cit.next()) |cv| {
-            if (cv.secret or cv.hidden) continue;
-            const entry = stats_report.TopChannel{
-                .name = cv.name,
-                .members = @intCast(@min(cv.members, std.math.maxInt(u32))),
-                .topic = cv.topic,
-            };
-            if (ntop < tops.len) {
-                tops[ntop] = entry;
-                ntop += 1;
-            } else if (entry.members <= tops[ntop - 1].members) {
-                continue;
-            } else {
-                tops[ntop - 1] = entry;
-            }
-            // Bubble the new/replaced entry up to keep descending order.
-            var j = ntop - 1;
-            while (j > 0 and tops[j].members > tops[j - 1].members) : (j -= 1) {
-                const tmp = tops[j];
-                tops[j] = tops[j - 1];
-                tops[j - 1] = tmp;
-            }
-        }
-
-        // Assign each top channel a filename slug (post-sort, so links are stable
-        // with the rendered order) for its linked detail page.
-        var slug_store: [20][64]u8 = undefined;
-        for (tops[0..ntop], 0..) |*t, si| {
-            const slen = statsSlug(t.name, &slug_store[si]);
-            t.slug = slug_store[si][0..slen];
-        }
-
-        const snapshot = stats_report.Snapshot{
-            .server_name = self.serverName(),
-            .network = protocol_inventory.currentNetworkName(),
-            .version = server_version,
-            .generated_unix = @divTrunc(platform.realtimeMillis(), 1000),
-            .uptime_secs = @intCast(@max(@as(i64, 0), @divTrunc(now - self.start_ms, 1000))),
-            .clients = clients,
-            .opers = opers,
-            .channels = self.world.channelCount(),
-            .servers = 1,
-            .max_clients = self.stats_peak_clients,
-            .connections_total = self.stats.connections_total.load(.monotonic),
-            .messages_total = self.stats.messages_in_total.load(.monotonic),
-            .bytes_in = self.stats.bytes_in_total.load(.monotonic),
-            .bytes_out = self.stats.bytes_out_total.load(.monotonic),
-            .node_health = self.currentNodeHealth(),
-            .history = hist_buf[0..hc],
-            .top_channels = tops[0..ntop],
-            .top_countries = top_countries[0..nctry],
-        };
-
-        const buf = self.allocator.alloc(u8, 256 * 1024) catch return;
-        defer self.allocator.free(buf);
-        self.publishStatsFile(io, dir, "stats.json", stats_report.renderJson, snapshot, buf);
-        self.publishStatsFile(io, dir, "index.html", stats_report.renderHtml, snapshot, buf);
-
-        // Per-channel detail pages for each listed channel.
-        for (tops[0..ntop]) |t| {
-            var members: [128]stats_report.Member = undefined;
-            var prefix_store: [128][1]u8 = undefined;
-            var mn: usize = 0;
-            if (self.world.memberIterator(t.name)) |mit_const| {
-                var mit = mit_const;
-                while (mit.next()) |wid| {
-                    if (mn == members.len) break;
-                    const mc = self.connFor(clientIdFromWorld(wid.*)) orelse continue;
-                    const mm = self.world.memberModes(t.name, wid.*) orelse world_model.MemberModes.empty();
-                    const hp = mm.highestPrefix();
-                    var pfx: []const u8 = "";
-                    if (hp != 0) {
-                        prefix_store[mn][0] = hp;
-                        pfx = prefix_store[mn][0..1];
-                    }
-                    members[mn] = .{ .nick = mc.session.displayName(), .prefix = pfx };
-                    mn += 1;
-                }
-            }
-            var modes_buf: [40]u8 = undefined;
-            const detail = stats_report.ChannelDetail{
-                .name = t.name,
-                .topic = t.topic,
-                .modes = self.world.channelModeString(t.name, &modes_buf),
-                .member_count = t.members,
-                .members = members[0..mn],
-                .generated_unix = snapshot.generated_unix,
-            };
-            var w = std.Io.Writer.fixed(buf);
-            stats_report.renderChannelHtml(detail, &w) catch continue;
-            var name_buf: [96]u8 = undefined;
-            const name = std.fmt.bufPrint(&name_buf, "chan_{s}.html", .{t.slug}) catch continue;
-            writeStatsFileAtomic(io, dir, name, w.buffered());
-        }
+    pub fn maybeWriteStats(self: *LinuxServer) void {
+        stats_publish_mod.maybeWriteStats(self);
     }
 
     fn mediaRecordIo(self: *LinuxServer) ?std.Io {
@@ -12792,7 +12293,7 @@ pub const LinuxServer = struct {
 
     /// Maintenance is the only writer consumer. Keep recorder lifetimes until
     /// this pass ends, and perform all disk I/O outside the producer mutex.
-    fn drainMediaRecorders(self: *LinuxServer) void {
+    pub fn drainMediaRecorders(self: *LinuxServer) void {
         if (!self.isMaintenanceReactor()) return;
         lockSpin(&self.media_recorder_mu);
         var cursor = self.media_recorder_head;
@@ -12826,7 +12327,7 @@ pub const LinuxServer = struct {
         self.reapRetiredMediaRecorders();
     }
 
-    fn maybeRunBackups(self: *LinuxServer) void {
+    pub fn maybeRunBackups(self: *LinuxServer) void {
         if (self.config.backup_dir.len == 0 or !self.isMaintenanceReactor()) return;
         const io = self.config.crypto_io orelse return;
         const now = self.nowMs();
@@ -12925,40 +12426,6 @@ pub const LinuxServer = struct {
         return writeFileAtomicStatus(io, self.config.backup_dir, name, bytes);
     }
 
-    /// Sanitize a channel name into a filename slug (keep [A-Za-z0-9_-], map the
-    /// rest to '_'); returns the byte length written. Never empty.
-    fn statsSlug(name: []const u8, out: *[64]u8) usize {
-        var n: usize = 0;
-        for (name) |c| {
-            if (n == out.len) break;
-            out[n] = switch (c) {
-                'A'...'Z', 'a'...'z', '0'...'9', '-' => c,
-                else => '_',
-            };
-            n += 1;
-        }
-        if (n == 0) {
-            out[0] = 'c';
-            n = 1;
-        }
-        return n;
-    }
-
-    fn publishStatsFile(
-        self: *LinuxServer,
-        io: anytype,
-        dir: []const u8,
-        name: []const u8,
-        comptime render: anytype,
-        snapshot: stats_report.Snapshot,
-        buf: []u8,
-    ) void {
-        _ = self;
-        var w = std.Io.Writer.fixed(buf);
-        render(snapshot, &w) catch return;
-        writeStatsFileAtomic(io, dir, name, w.buffered());
-    }
-
     /// Map a mesh peer's link state to a compact public status string.
     fn peerStatusString(state: link_health_mod.PeerState) []const u8 {
         return switch (state) {
@@ -12969,7 +12436,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    fn currentNodeHealth(self: *LinuxServer) stats_report.NodeHealth {
+    pub fn currentNodeHealth(self: *LinuxServer) stats_report.NodeHealth {
         var peers_total: u32 = 0;
         var peers_up: u32 = 0;
         for (self.peer_health.entries.items) |*slot| {
@@ -12997,7 +12464,7 @@ pub const LinuxServer = struct {
     /// peer's link state, smoothed RTT and time-in-state. Read from this node's
     /// perspective (each node writes its own); best-effort, same cadence as the
     /// channel stats. Timestamps are wall-clock seconds; durations are seconds.
-    fn writeStatusJson(self: *LinuxServer, io: std.Io) void {
+    pub fn writeStatusJson(self: *LinuxServer, io: std.Io) void {
         var buf: [8192]u8 = undefined;
         const json = self.buildStatusJson(&buf);
         writeStatsFileAtomic(io, self.config.chanstats_dir, "status.json", json);
@@ -13177,7 +12644,7 @@ pub const LinuxServer = struct {
         return w.buffered();
     }
 
-    fn writeStatsFileAtomic(io: anytype, dir: []const u8, name: []const u8, data: []const u8) void {
+    pub fn writeStatsFileAtomic(io: anytype, dir: []const u8, name: []const u8, data: []const u8) void {
         _ = writeFileAtomicStatus(io, dir, name, data);
     }
 
@@ -14910,7 +14377,7 @@ pub const LinuxServer = struct {
 
     /// Apply an already-authenticated client address (kernel peer or trusted
     /// PROXY header) to the session host/cloak state.
-    fn applyAcceptedAddress(self: *LinuxServer, conn: *ConnState, accepted_addr: dns.Address) void {
+    pub fn applyAcceptedAddress(self: *LinuxServer, conn: *ConnState, accepted_addr: dns.Address) void {
         // Kernel peers and trusted PROXY v1/v2 identities share one canonical
         // address before cloaking, DNSBL, CIDR, reputation, or clone tracking.
         const addr: dns.Address = switch (accepted_addr) {
@@ -15159,7 +14626,7 @@ pub const LinuxServer = struct {
     /// keeps it shared/comparable across simulated nodes); off-reactor it is the
     /// system wall clock. NEVER `nowMs()`, whose monotonic value is per-host and
     /// not comparable across the mesh.
-    fn meshWallMs(self: *const LinuxServer) u64 {
+    pub fn meshWallMs(self: *const LinuxServer) u64 {
         const w = if (self.reactor) |r| r.wallMillis() else platform.realtimeMillis();
         return @intCast(@max(@as(i64, 0), w));
     }
@@ -16106,7 +15573,7 @@ pub const LinuxServer = struct {
         try self.closeConn(conn.token, conn.close_reason);
     }
 
-    fn retryPendingRemoteMemberships(self: *LinuxServer) void {
+    pub fn retryPendingRemoteMemberships(self: *LinuxServer) void {
         // Owner-local slots, same World cut. Exact original terminal proof is
         // required BEFORE staging/replenishing any withheld pool credit.
         for (self.rx().clients.slots.items) |*slot| {
@@ -16202,7 +15669,7 @@ pub const LinuxServer = struct {
         self.drainAttachmentSpoolForCurrentReactor();
     }
 
-    fn driveS2sSecured(self: *LinuxServer, conn: *ConnState, link: *secured_s2s_link.SecuredLink, bytes: []const u8) void {
+    pub fn driveS2sSecured(self: *LinuxServer, conn: *ConnState, link: *secured_s2s_link.SecuredLink, bytes: []const u8) void {
         if (!conn.meshAdmissionOpen() or conn.s2s_secured != link) return;
         link.setMembershipIdentityPreparer(self.remoteMembershipIdentityPreparerFor(conn, link));
         const drive_id = idFromToken(conn.token);
@@ -18225,7 +17692,7 @@ pub const LinuxServer = struct {
     /// Only rows with a real reusable credential belong in the durable spool.
     /// Anonymous/untracked sockets retain the ordinary best-effort delivery
     /// contract and cannot strand an orphan record after they disappear.
-    fn attachmentHasReusableSession(self: *LinuxServer, id: client_model.ClientId) bool {
+    pub fn attachmentHasReusableSession(self: *LinuxServer, id: client_model.ClientId) bool {
         const conn = self.connFor(id) orelse return false;
         const account = conn.session.account() orelse return false;
         const handle = self.sessions.resumeHandleForClient(account, monitorIdFromClient(id)) orelse return false;
@@ -18364,7 +17831,7 @@ pub const LinuxServer = struct {
         return progress;
     }
 
-    fn drainAttachmentSpoolForCurrentReactor(self: *LinuxServer) void {
+    pub fn drainAttachmentSpoolForCurrentReactor(self: *LinuxServer) void {
         lockSpin(&self.attachment_delivery_mu);
         defer self.attachment_delivery_mu.unlock();
         _ = self.drainAttachmentSpoolPassLocked();
@@ -18372,7 +17839,7 @@ pub const LinuxServer = struct {
 
     /// A bounded complete walk. A stuck recipient does not prevent another
     /// recipient's image or prefix from entering SendQ, and never spins here.
-    fn drainAttachmentSpoolForCurrentReactorDeep(self: *LinuxServer) void {
+    pub fn drainAttachmentSpoolForCurrentReactorDeep(self: *LinuxServer) void {
         lockSpin(&self.attachment_delivery_mu);
         defer self.attachment_delivery_mu.unlock();
         var count = self.attachment_delivery_spool.len();
@@ -18500,16 +17967,16 @@ pub const LinuxServer = struct {
         };
     }
 
-    const PreparedAttachmentDeliveryBatch = struct {
+    pub const PreparedAttachmentDeliveryBatch = struct {
         server: *LinuxServer,
         prepared: ?attachment_delivery_spool.PreparedBatch = null,
         locked: bool = false,
 
-        fn commit(self: *PreparedAttachmentDeliveryBatch) void {
+        pub fn commit(self: *PreparedAttachmentDeliveryBatch) void {
             if (self.prepared) |*prepared| _ = prepared.commit();
         }
 
-        fn release(self: *PreparedAttachmentDeliveryBatch) void {
+        pub fn release(self: *PreparedAttachmentDeliveryBatch) void {
             if (self.prepared) |*prepared| prepared.deinit();
             self.prepared = null;
             if (self.locked) {
@@ -18518,7 +17985,7 @@ pub const LinuxServer = struct {
             }
         }
 
-        fn deinit(self: *PreparedAttachmentDeliveryBatch) void {
+        pub fn deinit(self: *PreparedAttachmentDeliveryBatch) void {
             self.release();
             self.* = undefined;
         }
@@ -18577,7 +18044,7 @@ pub const LinuxServer = struct {
     /// ineligible before this point. If an eligible attachment loses that
     /// authority between collection and preparation, refuse the whole admission
     /// retryably before ACK instead of stranding an unadoptable record.
-    fn prepareE2eeGroupAttachmentDeliveryBatch(
+    pub fn prepareE2eeGroupAttachmentDeliveryBatch(
         self: *LinuxServer,
         recipients: []const client_model.ClientId,
         relay_id: e2ee_group_relay.RelayId,
@@ -18613,7 +18080,7 @@ pub const LinuxServer = struct {
     /// caller's shard synchronously. SendQ pressure leaves the exact ADS1 head
     /// retained; it is not a connection poison and never triggers a lossy
     /// fallback through the cross-shard fabric.
-    fn driveE2eeGroupAttachmentDeliveries(
+    pub fn driveE2eeGroupAttachmentDeliveries(
         self: *LinuxServer,
         recipients: []const client_model.ClientId,
     ) void {
@@ -18621,7 +18088,7 @@ pub const LinuxServer = struct {
         self.drainAttachmentSpoolForCurrentReactor();
     }
 
-    fn appendUniqueDeliveryId(
+    pub fn appendUniqueDeliveryId(
         self: *LinuxServer,
         out: *std.ArrayList(client_model.ClientId),
         id: client_model.ClientId,
@@ -18978,7 +18445,7 @@ pub const LinuxServer = struct {
         if (mode == .prepared_batch or retained) self.drainAttachmentSpoolForCurrentReactorDeep();
     }
 
-    fn broadcastChannel(
+    pub fn broadcastChannel(
         self: *LinuxServer,
         channel: []const u8,
         bytes: []const u8,
@@ -19065,7 +18532,7 @@ pub const LinuxServer = struct {
     /// link buffer never faults the local delivery that triggered it.
     /// Which peers a relayed message should go to, narrowed via route_table so we
     /// don't broadcast every message to the whole mesh.
-    const RelayScope = union(enum) {
+    pub const RelayScope = union(enum) {
         all,
         channel: []const u8, // only peers that announced members of this channel
         nick: []const u8, // only the peer whose route_table owns this nick
@@ -19092,7 +18559,7 @@ pub const LinuxServer = struct {
     /// Forward a relayed message to the peers selected by `scope`. Returns the
     /// number of peer links it was sent to (so callers can fall back to a wider
     /// scope when a targeted route is not yet known).
-    fn relayToPeers(self: *LinuxServer, msg: s2s_link.RelayMessage, scope: RelayScope) usize {
+    pub fn relayToPeers(self: *LinuxServer, msg: s2s_link.RelayMessage, scope: RelayScope) usize {
         return self.relayLegacyToPeers(msg, scope, false);
     }
 
@@ -19236,7 +18703,7 @@ pub const LinuxServer = struct {
 
     /// True if any S2S peer link (secured or plaintext) is established — used to
     /// decide whether an unknown-local nick might be reachable across the mesh.
-    fn hasEstablishedPeer(self: *LinuxServer) bool {
+    pub fn hasEstablishedPeer(self: *LinuxServer) bool {
         for (self.reactors) |*reactor| {
             for (reactor.clients.slots.items) |*slot| {
                 if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
@@ -19368,7 +18835,7 @@ pub const LinuxServer = struct {
     /// only `account_trusted` origin-matching rows are eligible here. If
     /// independently converged links disagree, fail closed instead of choosing
     /// an account and exposing another conversation's `$dm:acct` history.
-    fn trustedRemoteAccountAtNode(self: *LinuxServer, nick: []const u8, node: u64) ?[]const u8 {
+    pub fn trustedRemoteAccountAtNode(self: *LinuxServer, nick: []const u8, node: u64) ?[]const u8 {
         var found: ?[]const u8 = null;
         for (self.reactors) |*reactor| {
             for (reactor.clients.slots.items) |*slot| {
@@ -19711,7 +19178,7 @@ pub const LinuxServer = struct {
     /// origin check, so we deliberately leave the message unsigned instead.
     /// `pubkey_buf`/`sig_buf` back the stamped slices and MUST outlive the
     /// `relayToPeers` send (the encode reads them); both are caller stack buffers.
-    fn signRelayOrigin(
+    pub fn signRelayOrigin(
         self: *LinuxServer,
         msg: *s2s_link.RelayMessage,
         pubkey_buf: *[message_relay.pubkey_len]u8,
@@ -23801,7 +23268,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn processLiveLine(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, line: []const u8) !void {
+    pub fn processLiveLine(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, line: []const u8) !void {
         // Live completion already owns World and this scope. Detached command
         // drivers use the same outer budget; nested lines cannot refill it.
         const media_scope = self.beginMediaRetirementPublicationScope();
@@ -25824,7 +25291,7 @@ pub const LinuxServer = struct {
     /// Secured links page by whole outer-record boundaries and retain the exact
     /// suffix across SendQ backpressure; plaintext rolling-old links retain the
     /// complete inner buffer until its one append succeeds.
-    fn flushMeshBurstStage(self: *LinuxServer, conn: *ConnState) bool {
+    pub fn flushMeshBurstStage(self: *LinuxServer, conn: *ConnState) bool {
         if (conn.s2s_secured) |link| {
             while (link.outbound().len != 0) {
                 const inline_queued = conn.send_len - conn.send_offset;
@@ -26175,7 +25642,7 @@ pub const LinuxServer = struct {
     /// Monotonic-ish hybrid logical clock for LWW mesh facts: wall-clock millis in
     /// the high bits, a per-node sequence in the low 16 so two writes in the same
     /// millisecond still order. Shared by PROP and TOPIC propagation.
-    fn nextMeshHlc(self: *LinuxServer) u64 {
+    pub fn nextMeshHlc(self: *LinuxServer) u64 {
         lockSpin(&self.mesh_clock_lock);
         defer self.mesh_clock_lock.unlock();
         self.msg_seq +%= 1;
@@ -26376,7 +25843,7 @@ pub const LinuxServer = struct {
         return prop_checkpoint.writeEntityClockKey(out, kind, entity, key);
     }
 
-    fn entityPropClock(self: *LinuxServer, kind: entity_prop_event.EntityKind, entity: []const u8, key: []const u8) ?*EntityPropClock {
+    pub fn entityPropClock(self: *LinuxServer, kind: entity_prop_event.EntityKind, entity: []const u8, key: []const u8) ?*EntityPropClock {
         var key_buf: [1 + entity_prop_event.max_entity_len + 1 + ircx_prop_store.default_max_key]u8 = undefined;
         const map_key = writeEntityPropClockKey(&key_buf, kind, entity, key) orelse return null;
         return self.entity_prop_clocks.getPtr(map_key);
@@ -26533,7 +26000,7 @@ pub const LinuxServer = struct {
     /// `EntityPropClock.deinit`; on an LWW overwrite the previous owner + signature
     /// are freed and the new ones duped in. Staged-before-mutate so a mid-way alloc
     /// failure leaves the existing entry intact.
-    fn recordEntityPropClock(
+    pub fn recordEntityPropClock(
         self: *LinuxServer,
         kind: entity_prop_event.EntityKind,
         entity: []const u8,
@@ -26625,7 +26092,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    const DurableDeviceMutationOutcome = enum {
+    pub const DurableDeviceMutationOutcome = enum {
         committed,
         not_logged_in,
         owner_mismatch,
@@ -26688,7 +26155,7 @@ pub const LinuxServer = struct {
     /// prepared live structures, after which notification and mesh fanout reuse
     /// the exact tuple committed durably. A durable ambiguity permanently poisons
     /// this server instance; retrying could publish the opposite of WAL replay.
-    fn commitLocalDurableDeviceProp(
+    pub fn commitLocalDurableDeviceProp(
         self: *LinuxServer,
         conn: *ConnState,
         requested_entity: ?ircx_prop_store.Entity,
@@ -26796,7 +26263,7 @@ pub const LinuxServer = struct {
         return .committed;
     }
 
-    fn durableDeviceFailureReply(
+    pub fn durableDeviceFailureReply(
         self: *LinuxServer,
         conn: *ConnState,
         command: []const u8,
@@ -27002,7 +26469,7 @@ pub const LinuxServer = struct {
     /// forged fact before it is applied or re-broadcast. The entity id is validated
     /// by the store on insert; a malformed id (rejected by `Entity.fromId`) simply
     /// fails to apply.
-    fn applyRemoteEntityProp(self: *LinuxServer, ch: anytype) bool {
+    pub fn applyRemoteEntityProp(self: *LinuxServer, ch: anytype) bool {
         // This namespace has a private timestamp-max admission path. It must
         // never enter ordinary property LWW or public PROP notification.
         if (isReadMarkerPropKey(ch.key)) return false;
@@ -27304,7 +26771,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn announceChannelList(
+    pub fn announceChannelList(
         self: *LinuxServer,
         channel: []const u8,
         kind: channel_list_event.ListKind,
@@ -29317,7 +28784,7 @@ pub const LinuxServer = struct {
         self.allocator.free(changes);
     }
 
-    fn applyRemoteChannelList(self: *LinuxServer, ch: anytype) bool {
+    pub fn applyRemoteChannelList(self: *LinuxServer, ch: anytype) bool {
         const changed = self.applyRemoteChannelListFact(ch);
         // A peer's write makes earlier local changes of this entry unsafe to
         // undo (`AUDIT UNDO` refuses them as drift). An unchanged re-burst of
@@ -29949,7 +29416,7 @@ pub const LinuxServer = struct {
     /// read as smaller than its own NAMES). Iterates ALL reactors because S2S links
     /// live only on reactor 0; safe because `onCompletion` holds `world.lockWrite`
     /// around the whole completion (the same guarantee `sendNames` relies on).
-    fn globalMemberCount(self: *LinuxServer, channel: []const u8, local_count: usize) usize {
+    pub fn globalMemberCount(self: *LinuxServer, channel: []const u8, local_count: usize) usize {
         var total = local_count;
         // Bounded scratch of remote nicks already counted (dedup across links and
         // against locals); beyond the cap the count saturates rather than growing the
@@ -33400,7 +32867,7 @@ pub const LinuxServer = struct {
     /// the only mesh-wide nick replication today, so a remote user in no
     /// channels stays unfindable (full per-nick origin tracking would need a
     /// nick→origin gossip table).
-    const RemoteWhois = struct {
+    pub const RemoteWhois = struct {
         nick: []const u8,
         username: []const u8,
         realname: []const u8,
@@ -33618,15 +33085,15 @@ pub const LinuxServer = struct {
         return false;
     }
 
-    const RemoteIntroductionMode = enum { names_nick_only, public_host };
-    const PreparedRemoteHostIntroduction = struct {
+    pub const RemoteIntroductionMode = enum { names_nick_only, public_host };
+    pub const PreparedRemoteHostIntroduction = struct {
         server: *LinuxServer,
         projection: ?*RemoteVisibleProjection = null,
         new_projection: bool = false,
         physical: u64 = 0,
         next: RemotePublicHost = .{},
         committed: bool = false,
-        fn commit(self: *@This()) void {
+        pub fn commit(self: *@This()) void {
             if (self.committed) @panic("remote introduction committed twice");
             if (self.projection) |projection| {
                 if (projection.frontiers.getPtr(self.physical)) |old| {
@@ -33638,7 +33105,7 @@ pub const LinuxServer = struct {
             }
             self.committed = true;
         }
-        fn deinit(self: *@This()) void {
+        pub fn deinit(self: *@This()) void {
             if (!self.committed and self.new_projection) if (self.projection) |projection| {
                 projection.deinit(self.server.allocator);
                 self.server.allocator.destroy(projection);
@@ -33711,7 +33178,7 @@ pub const LinuxServer = struct {
         return self.prepareRemoteHostIntroductionImpl(idFromToken(conn.token), conn, remote, mode, false, null);
     }
 
-    fn prepareRemoteHostIntroductionImpl(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, remote: RemoteWhois, mode: RemoteIntroductionMode, captured: bool, staged_projection: ?*RemoteVisibleProjection) !PreparedRemoteHostIntroduction {
+    pub fn prepareRemoteHostIntroductionImpl(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, remote: RemoteWhois, mode: RemoteIntroductionMode, captured: bool, staged_projection: ?*RemoteVisibleProjection) !PreparedRemoteHostIntroduction {
         var result = PreparedRemoteHostIntroduction{ .server = self };
         if ((!captured and conn.reply_capture != null) or remote.provenance != .roster or remote.origin_node == 0 or
             remote.username.len == 0 or remote.host.len == 0 or self.nickIsLiveLocal(remote.nick)) return result;
@@ -36371,7 +35838,7 @@ pub const LinuxServer = struct {
     /// TOPIC) into the CHATHISTORY ring. Replays as `command` and is delivered
     /// only to clients that negotiated `event-playback`. A fresh msgid is minted
     /// (events carry no client msgid). `store_target` is the channel.
-    fn recordHistoryEvent(self: *LinuxServer, store_target: []const u8, conn: *const ConnState, command: []const u8, text: []const u8) void {
+    pub fn recordHistoryEvent(self: *LinuxServer, store_target: []const u8, conn: *const ConnState, command: []const u8, text: []const u8) void {
         var prefix_buf: ClientPrefixBuffer = undefined;
         const sender = clientPrefix(conn, &prefix_buf);
         self.recordHistoryEventSender(store_target, sender, command, text);
@@ -36393,7 +35860,7 @@ pub const LinuxServer = struct {
     // ── channel-stats feed (native per-channel statistics engine) ────────────
 
     /// Bare nick from a `[:]nick!user@host` prefix; "" for a server source.
-    fn nickFromPrefix(prefix: []const u8) []const u8 {
+    pub fn nickFromPrefix(prefix: []const u8) []const u8 {
         var p = prefix;
         if (p.len != 0 and p[0] == ':') p = p[1..];
         if (std.mem.indexOfScalar(u8, p, '!')) |i| return p[0..i];
@@ -37452,7 +36919,7 @@ pub const LinuxServer = struct {
     /// Sign this node's current key-transparency head, or return null when
     /// there is no identity, no log, or an empty log. Anti-entropy sends nothing
     /// in those cases.
-    fn localKeyTransHeadWire(self: *LinuxServer, out: []u8) ?[]const u8 {
+    pub fn localKeyTransHeadWire(self: *LinuxServer, out: []u8) ?[]const u8 {
         const ident = self.config.node_identity orelse return null;
         const svc = self.account_services orelse return null;
         var head = svc.keyTransparencyUnsignedLocalHead(ident.shortId()) catch return null;
@@ -37462,7 +36929,7 @@ pub const LinuxServer = struct {
 
     /// Anti-entropy carrier for one signed key-transparency head. A peer that
     /// has not answered the probe is skipped; that is not a burst failure.
-    fn sendKeyTransHeadOn(self: *LinuxServer, link: anytype) bool {
+    pub fn sendKeyTransHeadOn(self: *LinuxServer, link: anytype) bool {
         var buf: [key_transparency.head_wire_len]u8 = undefined;
         const wire = self.localKeyTransHeadWire(&buf) orelse return true;
         link.sendKeyTransHead(wire) catch |err| switch (err) {
@@ -37490,7 +36957,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn drainKeyTransPeer(self: *LinuxServer, peer: *s2s_peer_mod.S2sPeer) void {
+    pub fn drainKeyTransPeer(self: *LinuxServer, peer: *s2s_peer_mod.S2sPeer) void {
         if (comptime !builtin.is_test) return;
         const KeyTransPeerBridge = struct {
             peer: *s2s_peer_mod.S2sPeer,
@@ -38928,7 +38395,7 @@ pub const LinuxServer = struct {
         return oper_cmd.handleGlobal(self, id, conn, parsed);
     }
 
-    fn persistWardMirror(self: *LinuxServer, conn: *ConnState, ward: warden.Ward) void {
+    pub fn persistWardMirror(self: *LinuxServer, conn: *ConnState, ward: warden.Ward) void {
         const svc = self.account_services orelse return;
         var scratch: [512]u8 = undefined;
         svc.persistWard(.{
@@ -38945,7 +38412,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    fn deleteWardMirror(self: *LinuxServer, match: warden.Match, pattern: []const u8) void {
+    pub fn deleteWardMirror(self: *LinuxServer, match: warden.Match, pattern: []const u8) void {
         const svc = self.account_services orelse return;
         var scratch: [512]u8 = undefined;
         svc.deleteWard(match.token(), pattern, &scratch) catch {};
@@ -40582,7 +40049,7 @@ pub const LinuxServer = struct {
     /// so the channel metadata/member projection and the client snapshots below
     /// describe one stable logical instant. Empty stores are still encoded: an
     /// inherited arena without any one of these singletons is incomplete.
-    fn sealMandatoryStateUpgradeCheckpoints(
+    pub fn sealMandatoryStateUpgradeCheckpoints(
         self: *LinuxServer,
         pieces: *std.ArrayList(helix_live.StatePiece),
         blobs: *std.ArrayList([]u8),
@@ -50119,7 +49586,7 @@ pub const LinuxServer = struct {
     /// string for MODE, or the new name for RENAME): `"CHANNEL <action> <chan>
     /// <detail>"`. Subject stays the channel so CHANNEL subscribers' channel-glob
     /// masks match. An empty detail degrades to the bare channel form.
-    fn publishChannelEventDetail(self: *LinuxServer, action: []const u8, channel: []const u8, detail: []const u8) !void {
+    pub fn publishChannelEventDetail(self: *LinuxServer, action: []const u8, channel: []const u8, detail: []const u8) !void {
         if (detail.len == 0) return self.publishChannelEvent(action, channel);
         var msg_buf: [512]u8 = undefined;
         const message = std.fmt.bufPrint(&msg_buf, "CHANNEL {s} {s} {s}", .{ action, channel, detail }) catch return error.OutputTooSmall;
@@ -50918,7 +50385,7 @@ pub const LinuxServer = struct {
     /// only marks the connection `closing` (local) or hands off through the fabric
     /// (foreign); it NEVER frees a slot the way `closeConn` does, so applying it
     /// inline while iterating `clients.slots` cannot invalidate the iteration.
-    fn reapWardMatches(self: *LinuxServer) void {
+    pub fn reapWardMatches(self: *LinuxServer) void {
         if (self.warden.count() == 0) return;
         for (self.reactors) |*reactor| {
             for (reactor.clients.slots.items, 0..) |*slot, i| {
@@ -51790,7 +51257,7 @@ pub const LinuxServer = struct {
 
     /// Lazily load the configured MaxMind GeoIP database on first use. Returns
     /// the live database, or null when none is configured / it failed to load.
-    fn ensureGeoip(self: *LinuxServer) ?geoip.Database {
+    pub fn ensureGeoip(self: *LinuxServer) ?geoip.Database {
         if (self.geoip_db) |db| return db;
         if (self.geoip_tried) return null;
         self.geoip_tried = true;
@@ -51824,12 +51291,12 @@ pub const LinuxServer = struct {
         return db;
     }
 
-    const GeoAsnLookup = struct {
+    pub const GeoAsnLookup = struct {
         asn: ?u32 = null,
         asorg: ?[]const u8 = null,
     };
 
-    fn lookupGeoAsn(self: *LinuxServer, ip: geoip.Ip) GeoAsnLookup {
+    pub fn lookupGeoAsn(self: *LinuxServer, ip: geoip.Ip) GeoAsnLookup {
         const db = self.ensureGeoipAsn() orelse return .{};
         // A full-record decode also reads city-only fields. Those are absent in
         // an ASN database and must not discard the AS number, so a failed or
@@ -51854,7 +51321,7 @@ pub const LinuxServer = struct {
         return .{ .asn = asn, .asorg = org };
     }
 
-    const GeoPlace = struct {
+    pub const GeoPlace = struct {
         city: ?[]const u8 = null,
         region: ?[]const u8 = null,
         country: ?[]const u8 = null,
@@ -51865,7 +51332,7 @@ pub const LinuxServer = struct {
     /// and falls back to the ISO code. The rich `GeoInfo` is best-effort: a
     /// decode error there does not drop names the narrow lookups already found.
     /// Every slice borrows the loaded city database.
-    fn lookupGeoPlace(self: *LinuxServer, ip: geoip.Ip) GeoPlace {
+    pub fn lookupGeoPlace(self: *LinuxServer, ip: geoip.Ip) GeoPlace {
         const db = self.ensureGeoip() orelse return .{};
         var place = GeoPlace{};
         place.city = db.lookupName(ip, "city", "en") catch null;
@@ -51909,7 +51376,7 @@ pub const LinuxServer = struct {
     }
 
     /// Read a metadata string for `nick`/`key`, or "" if unset.
-    fn metaValue(self: *LinuxServer, nick: []const u8, key: []const u8) []const u8 {
+    pub fn metaValue(self: *LinuxServer, nick: []const u8, key: []const u8) []const u8 {
         if (self.metadata.get(nick, key)) |ev| return ev.value else |_| return "";
     }
 
@@ -51925,751 +51392,32 @@ pub const LinuxServer = struct {
     /// answer is generated exactly once: it is delivered to local members AND
     /// relayed to peers (so members on other nodes see the one reply, sourced
     /// from this node's name). No peer regenerates it — no cross-server collision.
-    fn fantasyReply(self: *LinuxServer, chan: []const u8, text: []const u8) void {
-        // Fail-closed CRLF/control-byte guard (CWE-93). `text` is external-feed
-        // content (weather/news bodies), NOT an IRC-line-parsed client field, so
-        // it never passed through the inbound `requireNoControlBytes` gate — and
-        // this sink is `broadcastChannel` + mesh relay, which bypass the
-        // `emitReplyLine` choke point. A control byte in the reflected feed value
-        // could inject a second wire line into the channel broadcast AND the S2S
-        // relay, so a hostile/compromised feed is dropped whole here (clean feed
-        // content is byte-identical). This single guard covers both sinks below.
-        if (dispatch.hasControlByte(text)) return;
-        const origin = self.serverName();
-        var buf: [default_reply_bytes]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, ":{s} PRIVMSG {s} :{s}\r\n", .{ origin, chan, text }) catch return;
-        self.broadcastChannel(chan, line, null) catch {};
-
-        // Relay across the mesh so remote members of the channel see the reply,
-        // attributed to this (the replying) server. Deduped via relay_seen.
-        if (self.hasEstablishedPeer()) {
-            const hlc = self.nextMeshHlc();
-            _ = self.relay_seen.observe(self.config.node_id, hlc);
-            var relay_msg = s2s_link.RelayMessage{
-                .verb = .privmsg,
-                .target = chan,
-                .source_nick = origin,
-                .source_prefix = origin,
-                .text = text,
-                .origin_node = self.config.node_id,
-                .hlc = hlc,
-            };
-            var pk_buf: [message_relay.pubkey_len]u8 = undefined;
-            var sig_buf: [message_relay.sig_len]u8 = undefined;
-            self.signRelayOrigin(&relay_msg, &pk_buf, &sig_buf);
-            _ = self.relayToPeers(relay_msg, .{ .channel = chan });
-        }
+    pub fn fantasyReply(self: *LinuxServer, chan: []const u8, text: []const u8) void {
+        fantasy_cmd.fantasyReply(self, chan, text);
     }
 
-    /// Channel fantasy dispatch: a member's PRIVMSG starting with `!` may invoke
-    /// the weather/news bot. The triggering message is still delivered to the
-    /// channel normally; this only posts the answer. `!news` is gated by the +W
-    /// channel mode (see handleFantasyNews).
-    fn handleFantasy(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, chan: []const u8, text: []const u8) void {
-        const sp = std.mem.indexOfScalar(u8, text, ' ');
-        const cmd = if (sp) |i| text[0..i] else text;
-        const rest = if (sp) |i| std.mem.trim(u8, text[i + 1 ..], " \t") else "";
-        const eqi = std.ascii.eqlIgnoreCase;
-        // !setweather is a chanop config command (not a bot reply): no cooldown.
-        if (eqi(cmd, "!setweather") or eqi(cmd, "!sw")) {
-            self.handleFantasySetWeather(id, conn, chan, rest);
-            return;
-        }
-        const is_weather = eqi(cmd, "!weather") or eqi(cmd, "!w") or eqi(cmd, "!wx");
-        const is_forecast = eqi(cmd, "!forecast") or eqi(cmd, "!fc") or eqi(cmd, "!fcast");
-        const is_news = eqi(cmd, "!news") or eqi(cmd, "!n");
-        const is_local = eqi(cmd, "!localnews");
-        if (!(is_weather or is_forecast or is_news or is_local)) return;
-        // Anti-flood: rate-limit bot replies per channel so a user can't spam
-        // `!weather` to flood the channel or hammer the fetcher.
-        if (!self.fantasyCooldownOk(chan)) return;
-        if (is_weather) {
-            self.handleFantasyWeather(conn, chan, rest);
-        } else if (is_forecast) {
-            self.handleFantasyForecast(conn, chan, rest);
-        } else if (is_news) {
-            self.handleFantasyNews(conn, chan, rest, false);
-        } else {
-            self.handleFantasyNews(conn, chan, rest, true);
-        }
+    pub fn handleFantasy(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, chan: []const u8, text: []const u8) void {
+        fantasy_cmd.handleFantasy(self, id, conn, chan, text);
     }
 
-    /// Per-channel fantasy-bot rate limit. Returns true (and records the time) if
-    /// the bot may reply in `chan` now; false if it is still within the cooldown
-    /// window and should stay silent. A new channel claims the oldest slot.
-    fn fantasyCooldownOk(self: *LinuxServer, chan: []const u8) bool {
-        const cd: i64 = self.config.geo_cmd_cooldown_ms;
-        if (cd == 0) return true;
-        const now = self.nowMs();
-        var oldest: *FantasyCooldown = &self.fantasy_cooldown[0];
-        for (&self.fantasy_cooldown) |*e| {
-            if (e.len != 0 and std.ascii.eqlIgnoreCase(e.key[0..e.len], chan)) {
-                if (now - e.ts_ms < cd) return false;
-                e.ts_ms = now;
-                return true;
-            }
-            if (e.ts_ms < oldest.ts_ms) oldest = e;
-        }
-        const n = @min(chan.len, oldest.key.len);
-        @memcpy(oldest.key[0..n], chan[0..n]);
-        oldest.len = n;
-        oldest.ts_ms = now;
-        return true;
+    pub fn handleFantasyWeather(self: *LinuxServer, conn: *ConnState, chan: []const u8, arg: []const u8) void {
+        fantasy_cmd.handleFantasyWeather(self, conn, chan, arg);
     }
 
-    /// `!setweather <location>|clear` — set or clear this channel's default
-    /// `!weather` location (used when a member has no argument/`location` meta).
-    /// Stored as the channel's `weather_location` metadata; chanop/oper only.
-    fn handleFantasySetWeather(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, chan: []const u8, arg: []const u8) void {
-        if (!self.config.geo_enabled) return;
-        const mm = self.world.memberModes(chan, worldIdFromClient(id)) orelse world_model.MemberModes.empty();
-        if (!mm.isOperator() and !conn.session.isOper()) {
-            self.fantasyReply(chan, "You need channel operator status to set the channel weather location.");
-            return;
-        }
-        if (arg.len == 0) {
-            self.fantasyReply(chan, "Usage: !setweather <location>  |  !setweather clear");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(arg, "clear")) {
-            self.metadata.delete(chan, "weather_location") catch {};
-            self.fantasyReply(chan, "Channel weather location cleared.");
-            return;
-        }
-        const loc = arg[0..@min(arg.len, 80)];
-        _ = self.metadata.set(chan, "weather_location", loc) catch {
-            self.fantasyReply(chan, "Could not set the channel weather location.");
-            return;
-        };
-        var b: [160]u8 = undefined;
-        self.fantasyReply(chan, std.fmt.bufPrint(&b, "Channel weather location set to {s}.", .{loc}) catch "Channel weather location set.");
+    pub fn drainFantasyWaitsLocked(self: *LinuxServer) void {
+        fantasy_cmd.drainFantasyWaitsLocked(self);
     }
 
-    /// Place for `!weather` and `!forecast`: argument, nick location, channel
-    /// default, then `[geo] default_location`.
-    fn fantasyWeatherPlace(self: *LinuxServer, conn: *ConnState, chan: []const u8, arg: []const u8) []const u8 {
-        if (arg.len > 0) return arg[0..@min(arg.len, 80)];
-        const nick = conn.session.displayName();
-        const user_loc = self.metaValue(nick, "location");
-        if (user_loc.len != 0) return user_loc;
-        const chan_loc = self.metaValue(chan, "weather_location");
-        if (chan_loc.len != 0) return chan_loc;
-        if (self.config.geo_default_location.len != 0) return self.config.geo_default_location;
-        return "";
+    pub fn parseGeoIp(text: []const u8) ?geoip.Ip {
+        return fantasy_cmd.parseGeoIp(text);
     }
 
-    /// `!weather [location]` — serve cached weather for the argument, the sender's
-    /// `location` metadata, the channel's `!setweather` default, or
-    /// `[geo] default_location`; localized to the sender's `country`. A miss
-    /// waits for the fetcher and answers this same command.
-    fn handleFantasyWeather(self: *LinuxServer, conn: *ConnState, chan: []const u8, arg: []const u8) void {
-        if (!self.config.geo_enabled) return;
-        self.geo.start(); // lazy-start the fetcher thread on first use
-        const place = self.fantasyWeatherPlace(conn, chan, arg);
-        if (place.len == 0) {
-            self.fantasyReply(chan, "Set your location first: METADATA SET location <place>  (or use !weather <place>, or a chanop can !setweather <place>)");
-            return;
-        }
-
-        const country = self.metaValue(conn.session.displayName(), "country");
-        const sys = weather_units.resolveSystem(self.config.weather_units, country);
-        self.dispatchWeather(chan, place, sys);
+    pub fn geoTag(self: *LinuxServer, ip_text: []const u8, buf: []u8) []const u8 {
+        return fantasy_cmd.geoTag(self, ip_text, buf);
     }
 
-    /// `!forecast [location]` — the same place and cache entry as `!weather`,
-    /// rendered as up to three civil days.
-    fn handleFantasyForecast(self: *LinuxServer, conn: *ConnState, chan: []const u8, arg: []const u8) void {
-        if (!self.config.geo_enabled) return;
-        self.geo.start();
-        const place = self.fantasyWeatherPlace(conn, chan, arg);
-        if (place.len == 0) {
-            self.fantasyReply(chan, "Set your location first: METADATA SET location <place>  (or use !forecast <place>, or a chanop can !setweather <place>)");
-            return;
-        }
-        const country = self.metaValue(conn.session.displayName(), "country");
-        const sys = weather_units.resolveSystem(self.config.weather_units, country);
-        self.dispatchForecast(chan, place, sys);
-    }
-
-    /// `!news` / `!localnews` — only in +W (news-wire) channels. `local` is a
-    /// country feed. `!news` selects a source, a topic, a count, or the catalogue.
-    fn handleFantasyNews(self: *LinuxServer, conn: *ConnState, chan: []const u8, arg: []const u8, local: bool) void {
-        if (!self.config.geo_enabled) return;
-        // Gated by the +W channel mode: silent in channels that haven't enabled it.
-        if (!self.world.channelHasFlag(chan, .news_wire)) return;
-        self.geo.start();
-        if (local) {
-            self.replyLocalNews(conn, chan, arg);
-            return;
-        }
-        switch (news_sources.parseNewsCommand(arg)) {
-            .usage => self.fantasyReply(chan, "Usage: !news [source|topic|1-5]  |  !news topic <name> [1-5]  |  !news sources"),
-            .sources => self.replyNewsCatalogue(chan),
-            .default_source => |query| {
-                const src = news_sources.defaultSource();
-                var keybuf: [80]u8 = undefined;
-                const key = std.fmt.bufPrint(&keybuf, "src:{s}", .{src.key}) catch return;
-                self.replyNewsSource(chan, src.name, key, query.count);
-            },
-            .source => |query| {
-                const src = news_sources.sourceByKey(query.key) orelse return;
-                var keybuf: [80]u8 = undefined;
-                const key = std.fmt.bufPrint(&keybuf, "src:{s}", .{src.key}) catch return;
-                self.replyNewsSource(chan, src.name, key, query.count);
-            },
-            .topic => |query| self.replyNewsTopic(chan, query.name, query.count),
-        }
-    }
-
-    fn replyLocalNews(self: *LinuxServer, conn: *ConnState, chan: []const u8, arg: []const u8) void {
-        if (arg.len == 1) {
-            self.fantasyReply(chan, "Unknown country - try: !localnews <CC>  (e.g. !localnews JP)");
-            return;
-        }
-        const cc = if (arg.len >= 2) arg[0..2] else self.metaValue(conn.session.displayName(), "country");
-        if (cc.len < 2) {
-            self.fantasyReply(chan, "Unknown country - try: !localnews <CC>  (e.g. !localnews JP)");
-            return;
-        }
-        const feed = news_sources.countryFeed(cc) orelse {
-            self.fantasyReply(chan, "No country feed for that code. Try !news for general headlines.");
-            return;
-        };
-        var keybuf: [80]u8 = undefined;
-        const key = std.fmt.bufPrint(&keybuf, "cc:{s}", .{cc}) catch return;
-        self.replyNewsSource(chan, feed.name, key, 0);
-    }
-
-    fn replyNewsSource(self: *LinuxServer, chan: []const u8, name: []const u8, key: []const u8, count: u8) void {
-        self.dispatchNews(chan, name, key, count, false);
-    }
-
-    fn replyNewsTopic(self: *LinuxServer, chan: []const u8, topic: []const u8, count: u8) void {
-        var indexes: [news_sources.sources.len]usize = undefined;
-        const matched = news_sources.sourcesForTopic(topic, &indexes);
-        if (matched == 0) {
-            self.fantasyReply(chan, "No sources for that topic. Try !news sources.");
-            return;
-        }
-        const show = @min(matched, 4);
-        const warm = @min(matched, 16);
-        const per: usize = if (count == 0) 1 else count;
-        var header: [96]u8 = undefined;
-        self.fantasyReply(chan, std.fmt.bufPrint(&header, "News - {s}:", .{topic}) catch "News:");
-        for (0..warm) |i| {
-            const src = news_sources.sources[indexes[i]];
-            var keybuf: [80]u8 = undefined;
-            const key = std.fmt.bufPrint(&keybuf, "src:{s}", .{src.key}) catch continue;
-            if (i >= show) {
-                var storage: [geo_services.max_headline * geo_services.max_headlines]u8 = undefined;
-                var lines: [geo_services.max_headlines][]const u8 = undefined;
-                _ = self.geo.getNews(key, &storage, &lines);
-                continue;
-            }
-            self.dispatchNews(chan, src.name, key, @intCast(per), true);
-        }
-        if (matched <= show) return;
-        var more: [360]u8 = undefined;
-        const head = std.fmt.bufPrint(&more, "More {s} sources: ", .{topic}) catch return;
-        var n = head.len;
-        var listed: usize = 0;
-        var i = show;
-        while (i < matched and listed < 8) : (i += 1) {
-            const key = news_sources.sources[indexes[i]].key;
-            const sep: usize = if (listed == 0) 0 else 2;
-            if (n + sep + key.len > more.len) break;
-            if (sep != 0) {
-                more[n] = ',';
-                more[n + 1] = ' ';
-            }
-            @memcpy(more[n + sep ..][0..key.len], key);
-            n += sep + key.len;
-            listed += 1;
-        }
-        if (i < matched and n + 3 <= more.len) {
-            @memcpy(more[n..][0..3], "...");
-            n += 3;
-        }
-        self.fantasyReply(chan, more[0..n]);
-    }
-
-    fn replyNewsCatalogue(self: *LinuxServer, chan: []const u8) void {
-        self.fantasyReply(chan, "News sources:");
-        var index: usize = 0;
-        while (index < news_sources.sources.len) {
-            var buf: [360]u8 = undefined;
-            const line = news_sources.writeCatalogueLine(&buf, index);
-            if (line.next == index) break;
-            self.fantasyReply(chan, line.text);
-            index = line.next;
-        }
-        var topics_buf: [240]u8 = undefined;
-        self.fantasyReply(chan, news_sources.formatTopics(&topics_buf));
-    }
-
-    fn dispatchWeather(self: *LinuxServer, chan: []const u8, place: []const u8, sys: weather_units.UnitSystem) void {
-        var scratch = geo_services.WeatherScratch{};
-        if (self.geo.getWeather(place, &scratch)) |view| {
-            self.replyWeather(chan, view, sys);
-            return;
-        }
-        self.rememberFantasyWait(.weather, chan, place, place, sys, 0, false);
-        var again = geo_services.WeatherScratch{};
-        if (self.geo.getWeather(place, &again)) |view| {
-            self.cancelFantasyWait(.weather, chan, place);
-            self.replyWeather(chan, view, sys);
-        }
-    }
-
-    fn dispatchForecast(self: *LinuxServer, chan: []const u8, place: []const u8, sys: weather_units.UnitSystem) void {
-        var scratch = geo_services.WeatherScratch{};
-        if (self.geo.getWeather(place, &scratch)) |view| {
-            if ((view.reading.flags & weather_units.flag_rich) != 0 or !self.geo.weatherBusy(place)) {
-                self.replyForecast(chan, view, sys, place);
-                return;
-            }
-        }
-        self.rememberFantasyWait(.forecast, chan, place, place, sys, 0, false);
-        var again = geo_services.WeatherScratch{};
-        if (self.geo.getWeather(place, &again)) |view| {
-            if ((view.reading.flags & weather_units.flag_rich) != 0 or !self.geo.weatherBusy(place)) {
-                self.cancelFantasyWait(.forecast, chan, place);
-                self.replyForecast(chan, view, sys, place);
-            }
-        }
-    }
-
-    fn dispatchNews(self: *LinuxServer, chan: []const u8, name: []const u8, key: []const u8, count: u8, topic_child: bool) void {
-        const want: usize = if (count == 0) self.geo.opts.max_headlines else count;
-        var storage: [geo_services.max_headline * geo_services.max_headlines]u8 = undefined;
-        var lines: [geo_services.max_headlines][]const u8 = undefined;
-        if (self.geo.getNews(key, &storage, &lines)) |got| {
-            self.replyNewsBlock(chan, name, got, want, topic_child);
-            return;
-        }
-        self.rememberFantasyWait(.news, chan, key, name, .metric, count, topic_child);
-        var storage2: [geo_services.max_headline * geo_services.max_headlines]u8 = undefined;
-        var lines2: [geo_services.max_headlines][]const u8 = undefined;
-        if (self.geo.getNews(key, &storage2, &lines2)) |got| {
-            self.cancelFantasyWait(.news, chan, key);
-            self.replyNewsBlock(chan, name, got, want, topic_child);
-        }
-    }
-
-    fn replyWeather(self: *LinuxServer, chan: []const u8, view: geo_services.WeatherView, sys: weather_units.UnitSystem) void {
-        var primary: [256]u8 = undefined;
-        var detail: [256]u8 = undefined;
-        const report = weather_units.renderReport(&primary, &detail, view.location, view.reading, sys);
-        var out: [320]u8 = undefined;
-        const msg = std.fmt.bufPrint(&out, "Weather - {s}", .{report.primary}) catch return;
-        self.fantasyReply(chan, msg);
-        if (report.detail.len != 0) {
-            var extra: [320]u8 = undefined;
-            const line = std.fmt.bufPrint(&extra, "  {s}", .{report.detail}) catch return;
-            self.fantasyReply(chan, line);
-        }
-    }
-
-    fn replyForecast(self: *LinuxServer, chan: []const u8, view: geo_services.WeatherView, sys: weather_units.UnitSystem, place: []const u8) void {
-        const shown = if (view.location.len != 0) view.location else place;
-        if ((view.reading.flags & weather_units.flag_rich) == 0 or view.day_count == 0) {
-            var out: [160]u8 = undefined;
-            self.fantasyReply(chan, std.fmt.bufPrint(&out, "No multi-day forecast for {s}.", .{shown}) catch return);
-            return;
-        }
-        var header: [160]u8 = undefined;
-        self.fantasyReply(chan, std.fmt.bufPrint(&header, "Forecast - {s}:", .{shown}) catch return);
-        const days = @min(view.day_count, weather_units.max_days);
-        for (view.days[0..days]) |day| {
-            var body: [160]u8 = undefined;
-            var line: [180]u8 = undefined;
-            const text = weather_units.renderDay(&body, day, sys);
-            self.fantasyReply(chan, std.fmt.bufPrint(&line, "  {s}", .{text}) catch continue);
-        }
-    }
-
-    fn replyNewsBlock(self: *LinuxServer, chan: []const u8, name: []const u8, headlines: []const []const u8, want: usize, topic_child: bool) void {
-        if (topic_child) {
-            var name_buf: [128]u8 = undefined;
-            self.fantasyReply(chan, std.fmt.bufPrint(&name_buf, "  {s}:", .{name}) catch return);
-        } else {
-            var hb: [160]u8 = undefined;
-            self.fantasyReply(chan, std.fmt.bufPrint(&hb, "News - {s}:", .{name}) catch name);
-        }
-        const show = @min(headlines.len, want);
-        const now = @divFloor(platform.realtimeMillis(), 1000);
-        for (headlines[0..show], 1..) |headline, n| {
-            var lb: [320]u8 = undefined;
-            self.fantasyReply(chan, geo_fetch.formatHeadline(&lb, n, headline, now));
-        }
-    }
-
-    fn replyFantasyUnavailable(self: *LinuxServer, chan: []const u8, kind: FantasyWaitKind, label: []const u8) void {
-        var out: [160]u8 = undefined;
-        const msg = switch (kind) {
-            .weather => std.fmt.bufPrint(&out, "Weather for {s} is unavailable right now.", .{label}) catch return,
-            .forecast => std.fmt.bufPrint(&out, "Forecast for {s} is unavailable right now.", .{label}) catch return,
-            .news => std.fmt.bufPrint(&out, "Headlines from {s} are unavailable right now.", .{label}) catch return,
-            .empty => return,
-        };
-        self.fantasyReply(chan, msg);
-    }
-
-    fn rememberFantasyWait(
-        self: *LinuxServer,
-        kind: FantasyWaitKind,
-        chan: []const u8,
-        key: []const u8,
-        label: []const u8,
-        units: weather_units.UnitSystem,
-        count: u8,
-        topic_child: bool,
-    ) void {
-        if (kind == .empty or chan.len == 0 or key.len == 0) return;
-        if (chan.len > fantasy_chan_max or key.len > geo_services.max_key) {
-            self.replyFantasyUnavailable(chan, kind, label);
-            return;
-        }
-        var found = false;
-        var empty: ?*FantasyWait = null;
-        var oldest: *FantasyWait = &self.fantasy_waits[0];
-        var slot: *FantasyWait = &self.fantasy_waits[0];
-        for (&self.fantasy_waits) |*w| {
-            if (w.kind == .empty) {
-                if (empty == null) empty = w;
-                continue;
-            }
-            if (w.armed_ms < oldest.armed_ms) oldest = w;
-            if (w.kind == kind and std.ascii.eqlIgnoreCase(w.channel(), chan) and std.ascii.eqlIgnoreCase(w.keySlice(), key)) {
-                slot = w;
-                found = true;
-                break;
-            }
-        }
-        const use_empty = !found and empty != null;
-        if (!found) slot = empty orelse oldest;
-        slot.kind = kind;
-        slot.chan_len = @intCast(chan.len);
-        @memcpy(slot.chan[0..chan.len], chan);
-        slot.key_len = @intCast(key.len);
-        @memcpy(slot.key[0..key.len], key);
-        const lab_n = @min(label.len, slot.label.len);
-        slot.label_len = @intCast(lab_n);
-        @memcpy(slot.label[0..lab_n], label[0..lab_n]);
-        slot.units = units;
-        slot.count = count;
-        slot.topic_child = topic_child;
-        slot.armed_ms = self.nowMs();
-        if (use_empty) _ = self.fantasy_wait_live.fetchAdd(1, .release);
-    }
-
-    fn cancelFantasyWait(self: *LinuxServer, kind: FantasyWaitKind, chan: []const u8, key: []const u8) void {
-        for (&self.fantasy_waits) |*w| {
-            if (w.kind == kind and std.ascii.eqlIgnoreCase(w.channel(), chan) and std.ascii.eqlIgnoreCase(w.keySlice(), key)) {
-                w.kind = .empty;
-                self.noteFantasyWaitCleared();
-                return;
-            }
-        }
-    }
-
-    fn noteFantasyWaitCleared(self: *LinuxServer) void {
-        var cur = self.fantasy_wait_live.load(.acquire);
-        while (cur != 0) {
-            if (self.fantasy_wait_live.cmpxchgWeak(cur, cur - 1, .release, .acquire) == null) return;
-            cur = self.fantasy_wait_live.load(.acquire);
-        }
-    }
-
-    fn clearFantasyWait(self: *LinuxServer, w: *FantasyWait) FantasyWait {
-        const kept = w.*;
-        w.kind = .empty;
-        self.noteFantasyWaitCleared();
-        return kept;
-    }
-
-    /// Reactor 0, world lock held. Sends a ready report or, once the fetch has
-    /// failed or the wait has expired, one unavailable PRIVMSG.
-    fn drainFantasyWaitsLocked(self: *LinuxServer) void {
-        const now = self.nowMs();
-        for (&self.fantasy_waits) |*w| {
-            if (w.kind == .empty) continue;
-            const expired = now - w.armed_ms >= fantasy_wait_ms;
-            switch (w.kind) {
-                .empty => {},
-                .weather => self.drainWeatherWait(w, expired),
-                .forecast => self.drainForecastWait(w, expired),
-                .news => self.drainNewsWait(w, expired),
-            }
-        }
-    }
-
-    fn drainWeatherWait(self: *LinuxServer, w: *FantasyWait, expired: bool) void {
-        const key = w.keySlice();
-        switch (self.geo.weatherPhase(key)) {
-            .ready => {
-                var scratch = geo_services.WeatherScratch{};
-                if (self.geo.getWeather(key, &scratch)) |view| {
-                    const kept = self.clearFantasyWait(w);
-                    self.replyWeather(kept.channel(), view, kept.units);
-                    return;
-                }
-            },
-            .inflight => if (!expired) return,
-            .absent, .failed => {},
-        }
-        const kept = self.clearFantasyWait(w);
-        self.replyFantasyUnavailable(kept.channel(), .weather, kept.labelSlice());
-    }
-
-    fn drainForecastWait(self: *LinuxServer, w: *FantasyWait, expired: bool) void {
-        const key = w.keySlice();
-        switch (self.geo.weatherPhase(key)) {
-            .ready => {
-                var scratch = geo_services.WeatherScratch{};
-                if (self.geo.getWeather(key, &scratch)) |view| {
-                    const rich = (view.reading.flags & weather_units.flag_rich) != 0;
-                    if (rich or expired or !self.geo.weatherBusy(key)) {
-                        const kept = self.clearFantasyWait(w);
-                        if (rich) self.replyForecast(kept.channel(), view, kept.units, kept.labelSlice()) else {
-                            var out: [160]u8 = undefined;
-                            const shown = if (view.location.len != 0) view.location else kept.labelSlice();
-                            self.fantasyReply(kept.channel(), std.fmt.bufPrint(&out, "No multi-day forecast for {s}.", .{shown}) catch return);
-                        }
-                        return;
-                    }
-                    return;
-                }
-            },
-            .inflight => if (!expired) return,
-            .absent, .failed => {},
-        }
-        const kept = self.clearFantasyWait(w);
-        self.replyFantasyUnavailable(kept.channel(), .forecast, kept.labelSlice());
-    }
-
-    fn drainNewsWait(self: *LinuxServer, w: *FantasyWait, expired: bool) void {
-        const key = w.keySlice();
-        switch (self.geo.newsPhase(key)) {
-            .ready => {
-                var storage: [geo_services.max_headline * geo_services.max_headlines]u8 = undefined;
-                var lines: [geo_services.max_headlines][]const u8 = undefined;
-                if (self.geo.getNews(key, &storage, &lines)) |got| {
-                    const kept = self.clearFantasyWait(w);
-                    const want: usize = if (kept.count == 0) self.geo.opts.max_headlines else kept.count;
-                    self.replyNewsBlock(kept.channel(), kept.labelSlice(), got, want, kept.topic_child);
-                    return;
-                }
-            },
-            .inflight => if (!expired) return,
-            .absent, .failed => {},
-        }
-        const kept = self.clearFantasyWait(w);
-        self.replyFantasyUnavailable(kept.channel(), .news, kept.labelSlice());
-    }
-
-    /// Parse an IPv4 or IPv6 literal into a geoip.Ip, or null if malformed.
-    fn parseGeoIp(text: []const u8) ?geoip.Ip {
-        if (std.Io.net.Ip4Address.parse(text, 0)) |a4| {
-            return geoip.Ip{ .v4 = a4.bytes };
-        } else |_| {}
-        if (std.Io.net.Ip6Address.parse(text, 0)) |a6| {
-            return geoip.Ip{ .v6 = a6.bytes };
-        } else |_| {}
-        return null;
-    }
-
-    /// Render a compact `[CC ASn org]` geo tag for an IP into `buf`, or "" when
-    /// no database is configured or the address yields no geo data. Used to
-    /// annotate oper reports (CLONES) with country/ASN context.
-    fn geoTag(self: *LinuxServer, ip_text: []const u8, buf: []u8) []const u8 {
-        const ip = parseGeoIp(ip_text) orelse return "";
-        var cc: []const u8 = "";
-        var asn: ?u32 = null;
-        var org: []const u8 = "";
-        if (self.ensureGeoip()) |db| {
-            if (db.lookupString(ip, &.{ "country", "iso_code" }) catch null) |iso| {
-                cc = iso;
-            }
-            if (db.lookupInfo(ip) catch null) |gi| {
-                if (cc.len == 0) {
-                    if (gi.country_iso) |iso| {
-                        cc = iso;
-                    }
-                }
-                asn = gi.asn;
-                if (gi.asn_org orelse gi.org) |name| {
-                    org = name;
-                }
-            }
-        }
-        // DB-IP ships city and ASN as two files. The city record has no AS
-        // number; the configured ASN database does.
-        if (asn == null or org.len == 0) {
-            const extra = self.lookupGeoAsn(ip);
-            if (asn == null) {
-                asn = extra.asn;
-            }
-            if (org.len == 0) {
-                if (extra.asorg) |name| {
-                    org = name;
-                }
-            }
-        }
-        if (cc.len == 0 and asn == null) return "";
-        if (asn) |n| {
-            return std.fmt.bufPrint(buf, " [{s} AS{d}{s}{s}]", .{
-                if (cc.len != 0) cc else "??",
-                n,
-                if (org.len > 0) " " else "",
-                org,
-            }) catch "";
-        }
-        return std.fmt.bufPrint(buf, " [{s}]", .{cc}) catch "";
-    }
-
-    /// GEOIP <ip> — oper lookup of the configured city and ASN databases.
-    /// Reports place, coordinates, and AS number as NOTICE lines. The AS
-    /// number comes from the city record when that database carries it, and
-    /// otherwise from `[geoip].asn_database`.
     pub fn handleGeoip(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (!self.requirePriv(conn, .oper_spy)) return;
-        if (parsed.param_count < 1 or parsed.paramSlice()[0].len == 0) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"GEOIP"}, "Usage: GEOIP <ip>");
-            return;
-        }
-        const target = parsed.paramSlice()[0];
-        const ip = parseGeoIp(target) orelse {
-            try self.noticeTo(conn, "GEOIP: invalid IP address");
-            return;
-        };
-        const want_city = self.config.geoip_db_path.len != 0;
-        const want_asn = self.config.geoip_asn_db_path.len != 0;
-        if (!want_city and !want_asn) {
-            try self.noticeTo(conn, "GEOIP: no database configured");
-            return;
-        }
-
-        const place = self.lookupGeoPlace(ip);
-        const asn_info = self.lookupGeoAsn(ip);
-        const gi = place.info;
-        const asn: ?u32 = if (gi) |g| (g.asn orelse asn_info.asn) else asn_info.asn;
-        const asorg: ?[]const u8 = if (gi) |g| (g.asn_org orelse g.org orelse asn_info.asorg) else asn_info.asorg;
-        const has_place = place.city != null or place.region != null or place.country != null or gi != null;
-        if (!has_place and asn == null and asorg == null) {
-            const city_failed = want_city and self.geoip_db == null;
-            const asn_failed = want_asn and self.geoip_asn_db == null;
-            if (city_failed or asn_failed) {
-                try self.noticeTo(conn, "GEOIP: database read error");
-                return;
-            }
-            var nb: [128]u8 = undefined;
-            const note = std.fmt.bufPrint(&nb, "GEOIP {s}: no data", .{target}) catch return;
-            try self.noticeTo(conn, note);
-            return;
-        }
-
-        var b: [default_reply_bytes]u8 = undefined;
-        if (gi) |g| {
-            const head = std.fmt.bufPrint(&b, "GEOIP {s}: country={s} continent={s} /{d}", .{
-                target,
-                g.country_iso orelse "?",
-                g.continent_code orelse "?",
-                g.prefix_len,
-            }) catch return;
-            try self.noticeTo(conn, head);
-        } else if (place.city != null or place.region != null or place.country != null) {
-            // A rich decode can fail after the narrow name lookups succeeded.
-            // Keep those names; do not tell the operator the record is missing.
-            const head = std.fmt.bufPrint(&b, "GEOIP {s}: country={s}", .{
-                target,
-                place.country orelse "?",
-            }) catch return;
-            try self.noticeTo(conn, head);
-        } else {
-            const head = std.fmt.bufPrint(&b, "GEOIP {s}: no city record", .{target}) catch return;
-            try self.noticeTo(conn, head);
-        }
-
-        if (place.city != null or place.region != null or place.country != null) {
-            var place_buf: [192]u8 = undefined;
-            var w: usize = 0;
-            var sep = false;
-            for ([_]?[]const u8{ place.city, place.region, place.country }) |part| {
-                const text = part orelse continue;
-                if (text.len == 0) continue;
-                if (sep and w + 2 <= place_buf.len) {
-                    place_buf[w] = ',';
-                    place_buf[w + 1] = ' ';
-                    w += 2;
-                }
-                const n = @min(text.len, place_buf.len - w);
-                @memcpy(place_buf[w..][0..n], text[0..n]);
-                w += n;
-                sep = true;
-            }
-            if (w != 0) {
-                const line = std.fmt.bufPrint(&b, "  place: {s}", .{place_buf[0..w]}) catch return;
-                try self.noticeTo(conn, line);
-            }
-        }
-
-        if (gi) |g| {
-            if (g.latitude != null or g.longitude != null or g.accuracy_radius != null or g.time_zone != null or g.postal_code != null) {
-                var w: usize = 0;
-                const prefix = "  loc:";
-                @memcpy(b[0..prefix.len], prefix);
-                w = prefix.len;
-                if (g.latitude != null and g.longitude != null) {
-                    const seg = std.fmt.bufPrint(b[w..], " {d:.4},{d:.4}", .{ g.latitude.?, g.longitude.? }) catch return;
-                    w += seg.len;
-                }
-                if (g.accuracy_radius) |km| {
-                    const seg = std.fmt.bufPrint(b[w..], " +/-{d}km", .{km}) catch return;
-                    w += seg.len;
-                }
-                if (g.time_zone) |tz| {
-                    const seg = std.fmt.bufPrint(b[w..], " tz={s}", .{tz}) catch return;
-                    w += seg.len;
-                }
-                if (g.postal_code) |postal| {
-                    const seg = std.fmt.bufPrint(b[w..], " postal={s}", .{postal}) catch return;
-                    w += seg.len;
-                }
-                try self.noticeTo(conn, b[0..w]);
-            }
-            if (g.isp != null or g.connection_type != null) {
-                const net = std.fmt.bufPrint(&b, "  isp: {s} conn={s}", .{
-                    g.isp orelse "-",
-                    g.connection_type orelse "-",
-                }) catch return;
-                try self.noticeTo(conn, net);
-            }
-            const t = g.traits;
-            if (t.is_anonymous or t.is_anonymous_proxy or t.is_anonymous_vpn or t.is_hosting_provider or
-                t.is_public_proxy or t.is_residential_proxy or t.is_satellite_provider or t.is_tor_exit_node)
-            {
-                const flags = std.fmt.bufPrint(&b, "  flags:{s}{s}{s}{s}{s}{s}{s}{s}", .{
-                    if (t.is_anonymous) " anon" else "",
-                    if (t.is_anonymous_proxy) " anon-proxy" else "",
-                    if (t.is_anonymous_vpn) " vpn" else "",
-                    if (t.is_hosting_provider) " hosting" else "",
-                    if (t.is_public_proxy) " public-proxy" else "",
-                    if (t.is_residential_proxy) " residential-proxy" else "",
-                    if (t.is_satellite_provider) " satellite" else "",
-                    if (t.is_tor_exit_node) " tor" else "",
-                }) catch return;
-                try self.noticeTo(conn, flags);
-            }
-        }
-        if (asn) |n| {
-            const org = asorg orelse "";
-            const net = if (org.len != 0)
-                std.fmt.bufPrint(&b, "  net: AS{d} {s}", .{ n, org }) catch return
-            else
-                std.fmt.bufPrint(&b, "  net: AS{d}", .{n}) catch return;
-            try self.noticeTo(conn, net);
-        }
+        return fantasy_cmd.handleGeoip(self, conn, parsed);
     }
 
     /// Compute the aggregation prefix string for an IP: a.b.c.0/24 for IPv4,
@@ -55494,7 +54242,7 @@ pub const LinuxServer = struct {
     /// `channel` to this exact authenticated origin. This is the receiver-side
     /// sender-membership proof for WHISPER; nick-only membership is insufficient
     /// because a different node may legitimately (or maliciously) claim it.
-    fn remoteMemberOfChannelAtNode(self: *LinuxServer, channel: []const u8, nick: []const u8, origin_node: u64) bool {
+    pub fn remoteMemberOfChannelAtNode(self: *LinuxServer, channel: []const u8, nick: []const u8, origin_node: u64) bool {
         for (self.reactors) |*reactor| {
             for (reactor.clients.slots.items) |*slot| {
                 if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
@@ -56186,7 +54934,7 @@ pub const LinuxServer = struct {
     /// `world.lockWrite`, so the cross-reactor read is race-free. Each link's
     /// route table holds the nicks homed on that peer, so summing stays correct
     /// as long as a nick is homed on exactly one node (the mesh invariant).
-    fn meshUserCount(self: *LinuxServer) u64 {
+    pub fn meshUserCount(self: *LinuxServer) u64 {
         var total: u64 = self.world.localNickCount();
         for (self.reactors) |*reactor| {
             for (reactor.clients.slots.items) |*slot| {
@@ -57546,7 +56294,7 @@ pub const LinuxServer = struct {
     /// Like `broadcastOperGrant`, the plaintext S2S path is skipped: a network ban
     /// is operator authority and only rides a Mooring-authenticated link. The
     /// `ward` strings are encoded into `wire` once and signed per-peer.
-    fn broadcastMeshWard(self: *LinuxServer, ward: warden.Ward, op: warden.WireOp) void {
+    pub fn broadcastMeshWard(self: *LinuxServer, ward: warden.Ward, op: warden.WireOp) void {
         var wire_buf: [warden.max_wire_len]u8 = undefined;
         const wire = warden.encodeWire(.{
             .op = op,
@@ -57623,7 +56371,7 @@ pub const LinuxServer = struct {
     /// a successful `add` warrants a live sweep (`reapWardMatches`) so the caller
     /// can coalesce the sweep across a batch; a `remove` or a failed add returns
     /// false (nothing new to enforce).
-    fn applyRemoteWard(self: *LinuxServer, wire: warden.WireWard) bool {
+    pub fn applyRemoteWard(self: *LinuxServer, wire: warden.WireWard) bool {
         switch (wire.op) {
             .filter => return false,
             .remove => {
@@ -57975,7 +56723,7 @@ pub const LinuxServer = struct {
 
     /// Persist the Event Spine history ring (best-effort). Called on the stats
     /// cadence so at most one interval of events is lost across a restart.
-    fn saveEventHistory(self: *LinuxServer) void {
+    pub fn saveEventHistory(self: *LinuxServer) void {
         if (self.config.event_history_path.len == 0) return;
         // Atomic write (tmp+rename): a SIGKILL/power-loss mid-write must not leave
         // a truncated snapshot behind the loader's exact-length framing. Requires
@@ -58201,7 +56949,7 @@ pub const LinuxServer = struct {
 
     /// Shared post-authentication login sequence. The factor is `.none`, which
     /// still elevates an account that was never passkey-locked.
-    fn finishLogin(self: *LinuxServer, conn: *ConnState, account: []const u8) !void {
+    pub fn finishLogin(self: *LinuxServer, conn: *ConnState, account: []const u8) !void {
         try self.finishLoginWithFactor(conn, account, .none);
     }
 
@@ -59369,17 +58117,17 @@ pub const LinuxServer = struct {
         try self.noticeTo(conn, text);
     }
 
-    fn e2eeKeyReply(self: *LinuxServer, conn: *ConnState, body: []const u8) !void {
+    pub fn e2eeKeyReply(self: *LinuxServer, conn: *ConnState, body: []const u8) !void {
         var buf: [default_reply_bytes]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "E2EEKEY {s}", .{body}) catch return;
         try self.noticeTo(conn, text);
     }
 
-    fn keyTransparencyTimestampMs(self: *const LinuxServer) i64 {
+    pub fn keyTransparencyTimestampMs(self: *const LinuxServer) i64 {
         return @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
     }
 
-    fn localPropOriginNode(self: *const LinuxServer) u64 {
+    pub fn localPropOriginNode(self: *const LinuxServer) u64 {
         if (self.config.node_identity) |ident| return ident.shortId();
         return self.config.node_id;
     }
@@ -59494,12 +58242,12 @@ pub const LinuxServer = struct {
         );
     }
 
-    const E2eeDeviceValue = struct {
+    pub const E2eeDeviceValue = struct {
         algorithm: []const u8,
         public_key: []const u8,
     };
 
-    fn splitE2eeDeviceValue(value: []const u8) ?E2eeDeviceValue {
+    pub fn splitE2eeDeviceValue(value: []const u8) ?E2eeDeviceValue {
         const colon = std.mem.indexOfScalar(u8, value, ':') orelse return null;
         if (colon == 0 or colon + 1 >= value.len) return null;
         const algorithm = value[0..colon];
@@ -59515,7 +58263,7 @@ pub const LinuxServer = struct {
         rejected,
     };
 
-    fn collectE2eeGroupOutboxPeers(
+    pub fn collectE2eeGroupOutboxPeers(
         self: *LinuxServer,
         excluded_peer: ?u64,
     ) std.mem.Allocator.Error![]u64 {
@@ -59635,7 +58383,7 @@ pub const LinuxServer = struct {
         return count;
     }
 
-    fn retryE2eeGroupCustody(self: *LinuxServer) void {
+    pub fn retryE2eeGroupCustody(self: *LinuxServer) void {
         var work: [e2ee_group_retry_frame_budget]E2eeGroupRetryWork = undefined;
         const work_len = self.collectE2eeGroupRetryWork(&work);
         defer for (work[0..work_len]) |item| self.allocator.free(item.wire);
@@ -59648,7 +58396,7 @@ pub const LinuxServer = struct {
         self.retryE2eeGroupReceipts();
     }
 
-    fn driveAcceptedE2eeGroupCustody(self: *LinuxServer) void {
+    pub fn driveAcceptedE2eeGroupCustody(self: *LinuxServer) void {
         if (current_reactor == &self.reactors[0]) {
             self.retryE2eeGroupCustody();
         } else if (self.reactors[0].wake) |*wake| {
@@ -59744,7 +58492,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn retryE2eeGroupReceipts(self: *LinuxServer) void {
+    pub fn retryE2eeGroupReceipts(self: *LinuxServer) void {
         const now_ms = self.meshWallMs();
         var receipts: [e2ee_group_retry_frame_budget]e2ee_group_mesh_authority.Receipt = undefined;
         lockSpin(&self.e2ee_group_mesh_mu);
@@ -59778,7 +58526,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    fn renderE2eeGroupLineFromPrefix(
+    pub fn renderE2eeGroupLineFromPrefix(
         prefix: []const u8,
         from_account: []const u8,
         record: e2ee_group_control.Record,
@@ -59790,7 +58538,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    fn deliverE2eeGroupLine(
+    pub fn deliverE2eeGroupLine(
         self: *LinuxServer,
         recipients: []const client_model.ClientId,
         line: []const u8,
@@ -60016,40 +58764,10 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn e2eeDeviceCount(self: *LinuxServer, account: []const u8) !usize {
-        const entity = ircx_prop_store.Entity{ .kind = .user, .id = account };
-        var views: [ircx_prop_store.user_max_props_per_entity]ircx_prop_store.EntryView = undefined;
-        const rows = try self.props.listPropsRaw(entity, &views);
-        var count: usize = 0;
-        for (rows) |ev| {
-            if (e2ee_policy.isDevicePropKey(ev.key)) count += 1;
-        }
-        return count;
-    }
+    const e2ee_cmd = @import("server/e2ee_cmd.zig");
 
-    fn e2eeDeviceOwnedByAccount(self: *LinuxServer, account: []const u8, device: []const u8) bool {
-        var key_buf: [e2ee_policy.device_prop_prefix.len + e2ee_policy.max_device_id_len]u8 = undefined;
-        const key = e2ee_policy.devicePropKey(device, &key_buf) orelse return false;
-        const entity = ircx_prop_store.Entity{ .kind = .user, .id = account };
-        const entry = self.props.getProp(entity, key) catch return false;
-        return splitE2eeDeviceValue(entry.value) != null;
-    }
-
-    fn appendE2eeGroupRecipient(
-        self: *LinuxServer,
-        recipients: *std.ArrayList(client_model.ClientId),
-        id: client_model.ClientId,
-    ) std.mem.Allocator.Error!void {
-        const target = self.connFor(id) orelse return;
-        if (target.closing or target.s2s != null or target.s2s_secured != null) return;
-        if (!target.session.hasCap(.onyx_e2ee)) return;
-        // The CAP is only a feature negotiation bit, not durable participation
-        // authority. E2EEGROUP recipients must have an HSSN-tracked reusable
-        // attachment so their opaque row can survive SendQ pressure, reconnect,
-        // and Helix remap. Anonymous or session-cap-exhausted sockets are
-        // explicitly ineligible here; they cannot veto a room's accepted event.
-        if (!self.attachmentHasReusableSession(id)) return;
-        try self.appendUniqueDeliveryId(recipients, id);
+    pub fn e2eeDeviceOwnedByAccount(self: *LinuxServer, account: []const u8, device: []const u8) bool {
+        return e2ee_cmd.e2eeDeviceOwnedByAccount(self, account, device);
     }
 
     fn collectE2eeGroupRecipients(
@@ -60057,32 +58775,7 @@ pub const LinuxServer = struct {
         record: e2ee_group_control.Record,
         recipients: *std.ArrayList(client_model.ClientId),
     ) std.mem.Allocator.Error!void {
-        if (record.kind != .welcome) {
-            var members = self.world.memberIterator(record.channel) orelse return;
-            while (members.next()) |member| {
-                try self.appendE2eeGroupRecipient(recipients, clientIdFromWorld(member.*));
-            }
-            return;
-        }
-
-        // Route targeted account authority through SessionStore rather than a
-        // nick lookup. One logical session may have several physical
-        // attachments; every live, capable attachment in the room receives the
-        // same opaque Welcome and lets its client filter by `to_device`.
-        const account = record.to_account.?;
-        var canonical_account_buf: [e2ee_group_control.max_account_len]u8 = undefined;
-        const canonical_account = std.ascii.lowerString(canonical_account_buf[0..account.len], account);
-        const sessions = try self.sessions.copySessionsAlloc(self.allocator, canonical_account);
-        defer self.allocator.free(sessions);
-        for (sessions) |session| {
-            if (!session.attached) continue;
-            const id = clientIdFromMonitor(session.client);
-            const target = self.connFor(id) orelse continue;
-            const live_account = target.session.account() orelse continue;
-            if (!std.ascii.eqlIgnoreCase(live_account, account)) continue;
-            if (!self.world.isMember(record.channel, worldIdFromClient(id))) continue;
-            try self.appendE2eeGroupRecipient(recipients, id);
-        }
+        return e2ee_cmd.collectE2eeGroupRecipients(self, record, recipients);
     }
 
     fn renderE2eeGroupLine(
@@ -60090,351 +58783,23 @@ pub const LinuxServer = struct {
         record: e2ee_group_control.Record,
         out: []u8,
     ) ServerError![]const u8 {
-        const from_account = conn.session.account() orelse return error.OutputTooSmall;
-        var prefix_buf: ClientPrefixBuffer = undefined;
-        const prefix = clientPrefix(conn, &prefix_buf);
-        return renderE2eeGroupLineFromPrefix(prefix, from_account, record, out);
+        return e2ee_cmd.renderE2eeGroupLine(conn, record, out);
     }
 
-    /// Operator-only process-local activation barrier:
-    ///
-    ///   E2EEGROUP STATUS
-    ///   E2EEGROUP OFF      (quiesce local authorship)
-    ///   E2EEGROUP ON       (resume local authorship)
-    ///
-    /// Count-only status deliberately omits RelayIds, origin keys, signed wires,
-    /// and opaque client payloads. Privilege is checked before any state read
-    /// so non-operators never observe drain/peer gauges through this command.
-    /// Returns false for every ordinary E2EEGROUP record so the module registry
-    /// retains its established min-params / feature-gate behavior.
     fn handleE2eeGroupOperatorControl(
         self: *LinuxServer,
         conn: *ConnState,
         parsed: *const irc_line.LineView,
     ) !bool {
-        if (!std.ascii.eqlIgnoreCase(parsed.command, "E2EEGROUP")) return false;
-        const params = parsed.paramSlice();
-        if (params.len != 1) return false;
-        const sub = params[0];
-        const is_status = std.ascii.eqlIgnoreCase(sub, "STATUS");
-        const is_on = std.ascii.eqlIgnoreCase(sub, "ON");
-        const is_off = std.ascii.eqlIgnoreCase(sub, "OFF");
-        if (!is_status and !is_on and !is_off) return false;
-
-        // Match SerpentRegistry oper/registration gates before any barrier or
-        // observability side effects. Unregistered sockets never become oper.
-        if (!conn.session.registered()) {
-            try queueNumeric(conn, .ERR_NOTREGISTERED, &.{}, "You have not registered");
-            return true;
-        }
-        if (!conn.session.isOper()) {
-            try queueNumeric(
-                conn,
-                .ERR_NOPRIVILEGES,
-                &.{"E2EEGROUP"},
-                "Permission denied: E2EEGROUP authoring control is operator-only",
-            );
-            return true;
-        }
-
-        if (is_on) {
-            // Re-read readiness under the same operational snapshot used by
-            // metrics so ON cannot race a stale peer count against STATUS.
-            const readiness = self.e2eeGroupOperationalState();
-            if (!readiness.activationReady()) {
-                var reason_buf: [192]u8 = undefined;
-                const reason = std.fmt.bufPrint(
-                    &reason_buf,
-                    "Cannot enable local authoring: current-capable peers={d} required peers={d}",
-                    .{ readiness.current_peers, readiness.required_peers },
-                ) catch unreachable;
-                try self.failReply(
-                    conn,
-                    "E2EEGROUP",
-                    "PEERS_NOT_CURRENT",
-                    reason,
-                );
-                return true;
-            }
-        }
-
-        if (is_on or is_off) {
-            const enabled = is_on;
-            const prior = self.e2ee_group_local_authoring_enabled.swap(enabled, .acq_rel);
-            if (prior != enabled) {
-                // Log only the operator nick and the barrier transition — never
-                // relay IDs, peer shortIds, or payload material.
-                srvLog(
-                    "onyx-server: E2EEGROUP local authoring {s} by operator {s}\n",
-                    .{ if (enabled) "enabled" else "quiesced", conn.session.displayName() },
-                );
-                // Make the live scrape reflect the barrier transition without
-                // waiting for the ordinary stats cadence.
-                if (self.config.metrics_port != 0) self.refreshMetricsSnapshot();
-            }
-        }
-
-        const state = self.e2eeGroupOperationalState();
-        var buf: [512]u8 = undefined;
-        const reply = std.fmt.bufPrint(
-            &buf,
-            "E2EEGROUP STATUS local_authoring={s} quiesced={d} current_peers={d} required_peers={d} activation_ready={d} custody={d} receipts={d} pending={d}",
-            .{
-                if (state.authoring_enabled) "ON" else "OFF",
-                @as(u8, if (state.authoring_enabled) 0 else 1),
-                state.current_peers,
-                state.required_peers,
-                @as(u8, if (state.activationReady()) 1 else 0),
-                state.custody,
-                state.receipts,
-                state.pending,
-            },
-        ) catch unreachable;
-        try self.noticeTo(conn, reply);
-        return true;
+        return e2ee_cmd.handleE2eeGroupOperatorControl(self, conn, parsed);
     }
 
-    /// Local Phase 4a E2EEGROUP admission. The opaque payload is validated and
-    /// copied only into the final bounded IRC line. It is never decrypted,
-    /// logged, or placed in history; mesh-enabled delivery retains only the
-    /// bounded exact per-attachment ADS1 record until that SendQ accepts it.
     pub fn handleE2eeGroup(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const account = conn.session.account() orelse
-            return self.failReply(conn, "E2EEGROUP", "NOT_LOGGED_IN", "Authenticate before sending group E2EE controls");
-        if (!conn.ircx)
-            return self.failReply(conn, "E2EEGROUP", "IRCX_REQUIRED", "Opt in with IRCX before sending group E2EE controls");
-        if (!conn.session.hasCap(.onyx_e2ee))
-            return self.failReply(conn, "E2EEGROUP", "CAP_REQUIRED", "Negotiate onyx/e2ee before sending group E2EE controls");
-        if (!self.e2ee_group_local_authoring_enabled.load(.acquire))
-            return self.warnReply(conn, "E2EEGROUP", "AUTHORING_QUIESCED", "Local group E2EE authoring is quiesced by an operator");
-
-        const record = e2ee_group_control.parse(parsed.paramSlice()) catch |err| {
-            const code: []const u8 = switch (err) {
-                error.NeedMoreParams => "NEED_MORE_PARAMS",
-                error.TooManyParams => "TOO_MANY_PARAMS",
-                error.InvalidChannel => "BAD_CHANNEL",
-                error.InvalidKind => "BAD_KIND",
-                error.InvalidDevice => "BAD_DEVICE",
-                error.InvalidAccount => "BAD_ACCOUNT",
-                error.InvalidPayload => "BAD_PAYLOAD",
-            };
-            return self.failReply(conn, "E2EEGROUP", code, "Malformed group E2EE control record");
-        };
-
-        const sender_id = idFromToken(conn.token);
-        if (!self.attachmentHasReusableSession(sender_id))
-            return self.warnReply(conn, "E2EEGROUP", "TEMPORARILY_UNAVAILABLE", "A reusable session is required for group E2EE");
-        if (!self.world.isMember(record.channel, worldIdFromClient(sender_id)))
-            return self.failReply(conn, "E2EEGROUP", "NOT_ON_CHANNEL", "Sender is not a member of the target channel");
-        if (!self.e2eeDeviceOwnedByAccount(account, record.from_device))
-            return self.failReply(conn, "E2EEGROUP", "DEVICE_NOT_OWNED", "The sending account does not own from-device");
-        if (record.kind == .welcome and
-            !self.e2eeDeviceOwnedByAccount(record.to_account.?, record.to_device.?))
-        {
-            return self.failReply(conn, "E2EEGROUP", "TARGET_UNAVAILABLE", "Target account/device is absent or offline");
-        }
-
-        // Complete every fallible parse, authority, recipient-set, and render
-        // step before publishing the first socket delivery.
-        var recipients: std.ArrayList(client_model.ClientId) = .empty;
-        defer recipients.deinit(self.allocator);
-        self.collectE2eeGroupRecipients(record, &recipients) catch
-            return self.warnReply(conn, "E2EEGROUP", "TEMPORARILY_UNAVAILABLE", "Could not stage group E2EE delivery");
-        if (record.kind == .welcome and recipients.items.len == 0)
-            return self.failReply(conn, "E2EEGROUP", "TARGET_UNAVAILABLE", "Target account/device is absent or offline");
-
-        var source_prefix_buf: ClientPrefixBuffer = undefined;
-        const source_prefix = clientPrefix(conn, &source_prefix_buf);
-        var line_buf: [e2ee_group_max_line_bytes]u8 = undefined;
-        const line = renderE2eeGroupLineFromPrefix(source_prefix, account, record, &line_buf) catch
-            return self.failReply(conn, "E2EEGROUP", "BAD_PAYLOAD", "Group E2EE control record is too large");
-
-        // A standalone server has no mesh signing authority and preserves the
-        // Phase 4a local-only behavior. Once a node identity exists, every local
-        // control enters the exact same signed replay/custody authority as
-        // inbound mesh controls before any client delivery becomes visible.
-        if (self.config.node_identity) |ident| {
-            var origin_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-            var origin_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-            var relay_record = e2ee_group_relay.RelayRecord{
-                .kind = record.kind,
-                .channel = record.channel,
-                .source_prefix = source_prefix,
-                .account = account,
-                .from_device = record.from_device,
-                .to_account = record.to_account orelse "",
-                .to_device = record.to_device orelse "",
-                .payload = record.payload,
-                .origin_node = ident.shortId(),
-                .hlc = self.nextMeshHlc(),
-            };
-            e2ee_group_relay.stampOrigin(
-                self.allocator,
-                &relay_record,
-                &ident.sign_kp,
-                &origin_pubkey,
-                &origin_sig,
-            ) catch
-                return self.warnReply(conn, "E2EEGROUP", "TEMPORARILY_UNAVAILABLE", "Could not sign group E2EE control");
-            const wire = e2ee_group_relay.encode(self.allocator, relay_record) catch
-                return self.warnReply(conn, "E2EEGROUP", "TEMPORARILY_UNAVAILABLE", "Could not stage group E2EE custody");
-            defer self.allocator.free(wire);
-            const peers = self.collectE2eeGroupOutboxPeers(null) catch
-                return self.warnReply(conn, "E2EEGROUP", "TEMPORARILY_UNAVAILABLE", "Could not stage group E2EE custody");
-            defer self.allocator.free(peers);
-
-            lockSpin(&self.e2ee_group_mesh_mu);
-            const verification = self.e2ee_group_mesh_authority.verifyRecord(
-                relay_record,
-                self.meshWallMs(),
-                mesh_clock_mod.default_max_future_skew_ms,
-            ) catch {
-                self.e2ee_group_mesh_mu.unlock();
-                return self.warnReply(conn, "E2EEGROUP", "TEMPORARILY_UNAVAILABLE", "Could not verify group E2EE origin");
-            };
-            const verified = switch (verification) {
-                .verified => |identity| identity,
-                else => {
-                    self.e2ee_group_mesh_mu.unlock();
-                    return self.failReply(conn, "E2EEGROUP", "ORIGIN_REJECTED", "Group E2EE origin was rejected");
-                },
-            };
-            self.e2ee_group_mesh_mu.unlock();
-            var prepared_delivery = self.prepareE2eeGroupAttachmentDeliveryBatch(
-                recipients.items,
-                verified.relay_id,
-                line,
-            ) catch
-                return self.warnReply(conn, "E2EEGROUP", "TEMPORARILY_UNAVAILABLE", "Could not retain group E2EE delivery");
-            defer prepared_delivery.deinit();
-
-            // Hold ADS1 through the authority admit. Once accepted, both
-            // publications complete allocation-free before either lane opens.
-            lockSpin(&self.e2ee_group_mesh_mu);
-            const admitted = self.e2ee_group_mesh_authority.admitAuthorizedWithCustody(
-                verified,
-                peers,
-                wire,
-            ) catch {
-                self.e2ee_group_mesh_mu.unlock();
-                return self.warnReply(conn, "E2EEGROUP", "TEMPORARILY_UNAVAILABLE", "Could not retain group E2EE custody");
-            };
-            switch (admitted.admission) {
-                .accepted => prepared_delivery.commit(),
-                else => {},
-            }
-            self.e2ee_group_mesh_mu.unlock();
-            switch (admitted.admission) {
-                .accepted => {
-                    prepared_delivery.release();
-                    self.driveE2eeGroupAttachmentDeliveries(recipients.items);
-                },
-                .duplicate => return,
-                .origin_capacity => return self.warnReply(
-                    conn,
-                    "E2EEGROUP",
-                    "TEMPORARILY_UNAVAILABLE",
-                    "Group E2EE custody or receipt capacity is temporarily full",
-                ),
-                .equivocation, .retired => return self.failReply(
-                    conn,
-                    "E2EEGROUP",
-                    "ORIGIN_REJECTED",
-                    "Group E2EE origin was rejected",
-                ),
-            }
-            self.driveAcceptedE2eeGroupCustody();
-            return;
-        }
-
-        const delivered = self.deliverE2eeGroupLine(recipients.items, line);
-        if (record.kind == .welcome and delivered == 0)
-            return self.failReply(conn, "E2EEGROUP", "TARGET_UNAVAILABLE", "Target account/device is absent or offline");
+        return e2ee_cmd.handleE2eeGroup(self, conn, parsed);
     }
 
     pub fn handleE2eeKey(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const p = parsed.paramSlice();
-        const sub = if (p.len == 0) "STATUS" else p[0];
-
-        if (std.ascii.eqlIgnoreCase(sub, "STATUS")) {
-            const account = conn.session.account() orelse
-                return self.failReply(conn, "E2EEKEY", "NOT_LOGGED_IN", "Log in before managing E2EE device keys");
-            const count = self.e2eeDeviceCount(account) catch
-                return self.failReply(conn, "E2EEKEY", "TEMPORARILY_UNAVAILABLE", "Could not inspect the complete device directory");
-            var b: [128]u8 = undefined;
-            const body = std.fmt.bufPrint(&b, "STATUS account={s} devices={d}", .{ account, count }) catch return;
-            return self.e2eeKeyReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "LIST")) {
-            const account = if (p.len >= 2) p[1] else (conn.session.account() orelse
-                return self.failReply(conn, "E2EEKEY", "NOT_LOGGED_IN", "Log in before listing your E2EE device keys"));
-            const entity = ircx_prop_store.Entity{ .kind = .user, .id = account };
-            var views: [ircx_prop_store.user_max_props_per_entity]ircx_prop_store.EntryView = undefined;
-            const rows = self.props.listPropsRaw(entity, &views) catch
-                return self.failReply(conn, "E2EEKEY", "TEMPORARILY_UNAVAILABLE", "Could not inspect the complete device directory");
-            var count: usize = 0;
-            for (rows) |ev| {
-                if (!e2ee_policy.isDevicePropKey(ev.key)) continue;
-                const device = ev.key[e2ee_policy.device_prop_prefix.len..];
-                const parsed_value = splitE2eeDeviceValue(ev.value) orelse continue;
-                var b: [default_reply_bytes]u8 = undefined;
-                const body = std.fmt.bufPrint(
-                    &b,
-                    "DEVICE account={s} id={s} alg={s} key={s}",
-                    .{ account, device, parsed_value.algorithm, parsed_value.public_key },
-                ) catch continue;
-                try self.e2eeKeyReply(conn, body);
-                count += 1;
-            }
-            var end_buf: [128]u8 = undefined;
-            const end = std.fmt.bufPrint(&end_buf, "END account={s} devices={d}", .{ account, count }) catch return;
-            return self.e2eeKeyReply(conn, end);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "ADD")) {
-            _ = conn.session.account() orelse
-                return self.failReply(conn, "E2EEKEY", "NOT_LOGGED_IN", "Log in before adding E2EE device keys");
-            if (p.len < 4) return self.failReply(conn, "E2EEKEY", "NEED_MORE_PARAMS", "Usage: E2EEKEY ADD <device-id> <algorithm> <public-key>");
-            var key_buf: [e2ee_policy.device_prop_prefix.len + e2ee_policy.max_device_id_len]u8 = undefined;
-            const key = e2ee_policy.devicePropKey(p[1], &key_buf) orelse
-                return self.failReply(conn, "E2EEKEY", "BAD_DEVICE", "Device id must use A-Z, a-z, 0-9, dot, dash, or underscore");
-            e2ee_policy.validateAdvertisement(p[1], p[2], p[3]) catch |err| switch (err) {
-                error.InvalidDevice => return self.failReply(
-                    conn,
-                    "E2EEKEY",
-                    "BAD_DEVICE",
-                    "Device id must match the OGC1 directory identifier",
-                ),
-                error.InvalidKey => return self.failReply(conn, "E2EEKEY", "BAD_KEY", "Algorithm or public key is invalid"),
-            };
-            var value_buf: [e2ee_policy.max_device_value_len]u8 = undefined;
-            const value = e2ee_policy.deviceValue(p[2], p[3], &value_buf) orelse
-                return self.failReply(conn, "E2EEKEY", "BAD_KEY", "Algorithm or public key is invalid");
-            const outcome = self.commitLocalDurableDeviceProp(conn, null, key, value, true);
-            if (outcome != .committed)
-                return self.durableDeviceFailureReply(conn, "E2EEKEY", outcome);
-            var b: [128]u8 = undefined;
-            const body = std.fmt.bufPrint(&b, "ADDED id={s} alg={s}", .{ p[1], p[2] }) catch return;
-            return self.e2eeKeyReply(conn, body);
-        }
-
-        if (std.ascii.eqlIgnoreCase(sub, "DEL") or std.ascii.eqlIgnoreCase(sub, "DELETE")) {
-            _ = conn.session.account() orelse
-                return self.failReply(conn, "E2EEKEY", "NOT_LOGGED_IN", "Log in before deleting E2EE device keys");
-            if (p.len < 2) return self.failReply(conn, "E2EEKEY", "NEED_MORE_PARAMS", "Usage: E2EEKEY DEL <device-id>");
-            var key_buf: [e2ee_policy.device_prop_prefix.len + e2ee_policy.max_device_id_len]u8 = undefined;
-            const key = e2ee_policy.devicePropKey(p[1], &key_buf) orelse
-                return self.failReply(conn, "E2EEKEY", "BAD_DEVICE", "Device id must use A-Z, a-z, 0-9, dot, dash, or underscore");
-            const outcome = self.commitLocalDurableDeviceProp(conn, null, key, "", false);
-            if (outcome != .committed)
-                return self.durableDeviceFailureReply(conn, "E2EEKEY", outcome);
-            var b: [96]u8 = undefined;
-            const body = std.fmt.bufPrint(&b, "DELETED id={s}", .{p[1]}) catch return;
-            return self.e2eeKeyReply(conn, body);
-        }
-
-        return self.failReply(conn, "E2EEKEY", "INVALID_SUBCOMMAND", "Usage: E2EEKEY [STATUS|LIST [account]|ADD <device-id> <algorithm> <public-key>|DEL <device-id>]");
+        return e2ee_cmd.handleE2eeKey(self, conn, parsed);
     }
 
     fn identityReply(self: *LinuxServer, conn: *ConnState, body: []const u8) !void {
@@ -60631,7 +58996,7 @@ pub const LinuxServer = struct {
     /// Hex-decode a stored `identity.residence.*` prop value into `out`,
     /// returning the raw wire bytes, or null on any malformation (odd length,
     /// non-hex, oversize) — fail-closed, the caller treats null as "no proof".
-    fn decodeResidenceHex(value: []const u8, out: *[account_identity.max_residence_len]u8) ?[]const u8 {
+    pub fn decodeResidenceHex(value: []const u8, out: *[account_identity.max_residence_len]u8) ?[]const u8 {
         if (value.len == 0 or value.len % 2 != 0 or value.len / 2 > out.len) return null;
         return std.fmt.hexToBytes(out[0 .. value.len / 2], value) catch null;
     }
@@ -60968,7 +59333,7 @@ pub const LinuxServer = struct {
     /// validates every message byte (rejecting CR/LF/control), so a hostile
     /// label can never smuggle a forged line; a render failure drops the reply,
     /// fail-closed, exactly like the old NOTICE control-byte guard did.
-    fn webauthnReply(self: *LinuxServer, conn: *ConnState, body: []const u8) !void {
+    pub fn webauthnReply(self: *LinuxServer, conn: *ConnState, body: []const u8) !void {
         var msg_buf: [event_spine.max_event_line_len]u8 = undefined;
         const message = std.fmt.bufPrint(&msg_buf, "WEBAUTHN {s}", .{body}) catch return;
         var tag_buf: [128]u8 = undefined;
@@ -70862,7 +69227,7 @@ pub const LinuxServer = struct {
         try self.sendMediaEventReply(conn, "ROSTER-END", channel, end);
     }
 
-    fn destroyPolicyUndo(self: *LinuxServer, undo: *PolicyUndo) void {
+    pub fn destroyPolicyUndo(self: *LinuxServer, undo: *PolicyUndo) void {
         switch (undo.*) {
             .ward => |*snap| warden.deinitWardList(self.allocator, &snap.wards),
             .filter => |snap| {
@@ -70884,7 +69249,7 @@ pub const LinuxServer = struct {
         }
     }
 
-    fn commitPolicy(self: *LinuxServer, undo: PolicyUndo) void {
+    pub fn commitPolicy(self: *LinuxServer, undo: PolicyUndo) void {
         if (self.policy_undo) |*old| self.destroyPolicyUndo(old);
         const kind = std.meta.activeTag(undo);
         self.policy_undo = undo;
@@ -70931,7 +69296,7 @@ pub const LinuxServer = struct {
         };
     }
 
-    fn snapshotWard(self: *LinuxServer) !PolicyUndo {
+    pub fn snapshotWard(self: *LinuxServer) !PolicyUndo {
         return .{ .ward = .{
             .generation = self.policy_gen_ward,
             .wards = try self.warden.clonedWards(),
@@ -70957,7 +69322,7 @@ pub const LinuxServer = struct {
         } };
     }
 
-    fn snapshotBan(self: *LinuxServer) !PolicyUndo {
+    pub fn snapshotBan(self: *LinuxServer) !PolicyUndo {
         var rows: std.ArrayListUnmanaged(PolicyBanRow) = .empty;
         errdefer {
             for (rows.items) |*row| {
@@ -71417,7 +69782,7 @@ pub const LinuxServer = struct {
 
     /// Emit a retryable IRCv3 `WARN`. Unlike `FAIL`, clients must retain the
     /// credential/state needed to retry the operation.
-    fn warnReply(self: *LinuxServer, conn: *ConnState, command: []const u8, code: []const u8, reason: []const u8) !void {
+    pub fn warnReply(self: *LinuxServer, conn: *ConnState, command: []const u8, code: []const u8, reason: []const u8) !void {
         if (dispatch.hasControlByte(command) or dispatch.hasControlByte(code) or dispatch.hasControlByte(reason)) return;
         if (!conn.session.hasCap(.standard_replies)) {
             var notice_buf: [default_reply_bytes]u8 = undefined;
@@ -71534,7 +69899,7 @@ pub const LinuxServer = struct {
     /// The live ledger, created on first use with ids seeded from the wall
     /// clock. Null only when that allocation fails (the change stays
     /// unrecorded and so not undoable; the moderation action itself stands).
-    fn moderationLedger(self: *LinuxServer) ?*moderation_undo.Ledger {
+    pub fn moderationLedger(self: *LinuxServer) ?*moderation_undo.Ledger {
         if (self.moderation_ledger) |ledger| return ledger;
         const ledger = self.allocator.create(moderation_undo.Ledger) catch return null;
         ledger.* = moderation_undo.Ledger.init(self.allocator);
@@ -71554,7 +69919,7 @@ pub const LinuxServer = struct {
     }
 
     /// The existing ledger that owns `change_id`, if it was ever created.
-    fn moderationLedgerFor(self: *LinuxServer, change_id: u64) ?*moderation_undo.Ledger {
+    pub fn moderationLedgerFor(self: *LinuxServer, change_id: u64) ?*moderation_undo.Ledger {
         return if (moderation_undo.isChannelListId(change_id)) self.moderation_list_ledger else self.moderation_ledger;
     }
 
@@ -71576,7 +69941,7 @@ pub const LinuxServer = struct {
     }
 
     /// Apply one channel-list fact to the World. Returns whether it changed.
-    fn applyChannelListFact(self: *LinuxServer, channel: []const u8, kind: channel_list_event.ListKind, mask: []const u8, present: bool, setter: []const u8, set_at: i64) world_model.WorldError!bool {
+    pub fn applyChannelListFact(self: *LinuxServer, channel: []const u8, kind: channel_list_event.ListKind, mask: []const u8, present: bool, setter: []const u8, set_at: i64) world_model.WorldError!bool {
         if (present) return switch (kind) {
             .ban => self.world.addBan(channel, mask, setter, set_at),
             .exempt => self.world.addExempt(channel, mask, setter, set_at),
@@ -71626,7 +69991,7 @@ pub const LinuxServer = struct {
     /// content, later records and `observeExternal`). A channel-list fact
     /// reads as null when its channel no longer exists or is a different
     /// incarnation than `key.epoch`; callers refuse that as drift.
-    fn moderationFactState(self: *LinuxServer, key: moderation_undo.FactKey) ?moderation_undo.FactState {
+    pub fn moderationFactState(self: *LinuxServer, key: moderation_undo.FactKey) ?moderation_undo.FactState {
         const absent = moderation_undo.FactState{ .present = false, .setter = "", .set_at = 0, .version = 0 };
         switch (key.family) {
             .ward => |match| return if (self.warden.find(match, key.mask)) |w| moderation_undo.FactState.ofWard(w.*, 0) else absent,
@@ -71666,7 +70031,7 @@ pub const LinuxServer = struct {
         expires_ms: i64 = 0,
         ward: ?moderation_undo.WardPolicy = null,
 
-        fn state(self: *const ModerationFact) moderation_undo.FactState {
+        pub fn state(self: *const ModerationFact) moderation_undo.FactState {
             return .{
                 .present = self.present,
                 .setter = self.setter_buf[0..self.setter_len],
@@ -71695,469 +70060,47 @@ pub const LinuxServer = struct {
         return fact;
     }
 
-    pub const ModerationReceipt = struct {
-        proof_id: ?[proofmark.proof_id_hex_len]u8,
-        change_id: ?u64 = null,
-    };
+    const audit_cmd = @import("server/audit_cmd.zig");
+    pub const ModerationReceipt = audit_cmd.ModerationReceipt;
 
-    /// Audit one ward/shun change exactly as `recordOperAudit` does, then
-    /// record it as undoable, paired with that audit entry. `before` was taken
-    /// before the store mutation; the after state is read live now. Nothing is
-    /// recorded when the audit entry was not written, the fact did not change,
-    /// or the ledger refuses (bounds, allocation): such a change is simply not
-    /// undoable.
     pub fn recordModerationAudit(self: *LinuxServer, before: *const ModerationFact, oper: []const u8, action: svc_operaudit.Action, reason: []const u8) ModerationReceipt {
-        const audit_mark = self.oper_audit.newestSeq();
-        const proof_id = self.recordOperAudit(oper, action, before.key.mask, reason);
-        var receipt = ModerationReceipt{ .proof_id = proof_id };
-        const audit_seq = self.oper_audit.newestSeq() orelse return receipt;
-        if (audit_mark) |mark| if (mark == audit_seq) return receipt;
-        if (!before.recordable) return receipt;
-        var after = self.moderationFactState(before.key) orelse return receipt;
-        if (!before.present and !after.present) return receipt;
-        after.version = self.nextMeshHlc();
-        const ledger = self.moderationLedger() orelse return receipt;
-        receipt.change_id = ledger.record(.{
-            .action = action,
-            .audit_seq = audit_seq,
-            .proof_id = if (receipt.proof_id) |*pid| pid[0..] else "",
-            .actor = oper,
-            .key = before.key,
-            .before = before.state(),
-            .after = after,
-            .at_ms = platform.realtimeMillis(),
-        }) catch null;
-        return receipt;
+        return audit_cmd.recordModerationAudit(self, before, oper, action, reason);
     }
 
-    /// `note` with ` change=<id>` appended when the change was recorded.
     pub fn withChangeId(buf: []u8, note: []const u8, change_id: ?u64) []const u8 {
-        const id = change_id orelse return note;
-        return std.fmt.bufPrint(buf, "{s} change={d}", .{ note, id }) catch note;
+        return audit_cmd.withChangeId(buf, note, change_id);
     }
 
-    /// An inbound mesh write touched `key`; earlier local changes of it can no
-    /// longer be undone safely.
     fn observeExternalModeration(self: *LinuxServer, key: moderation_undo.FactKey) void {
-        if (self.moderation_ledger) |ledger| ledger.observeExternal(key);
+        audit_cmd.observeExternalModeration(self, key);
     }
 
-    fn moderationRefusalText(refusal: moderation_undo.Refusal) []const u8 {
-        return switch (refusal) {
-            .unknown_or_evicted => "unknown or no longer retained",
-            .unauthorized => "not authorized for this change",
-            .already_undone => "already undone",
-            .conflict_superseded => "a later change to the same fact is still in effect",
-            .conflict_state_drift => "the fact changed since (another operator, a peer, or expiry)",
-            .target_expired => "the state it would restore has already expired",
-        };
-    }
-
-    fn noticeUndoRefused(self: *LinuxServer, conn: *ConnState, change_id: u64, refusal: moderation_undo.Refusal) !void {
-        var b: [default_reply_bytes]u8 = undefined;
-        const line = std.fmt.bufPrint(&b, "AUDIT UNDO {d}: refused ({s}: {s})", .{ change_id, @tagName(refusal), moderationRefusalText(refusal) }) catch return;
-        try self.noticeTo(conn, line);
-    }
-
-    /// `AUDIT UNDO <change-id>`: reverse one recorded ward, shun or
-    /// channel-list (+b/+e/+I/+Z) change as a new, audited change. The
-    /// decision is staged without mutation, a mesh ward passes the two-person
-    /// gate, every allocation happens in `prepareUndo`, and only then is the
-    /// store changed; the `.undo` audit entry names the original and
-    /// `finishUndo` links it. History is never deleted. A channel-list undo is
-    /// published to peers as an ordinary CHANNEL_LIST fact with a fresh mesh
-    /// HLC, so no wire or capability change is involved and mixed-version
-    /// peers converge by the existing last-writer-wins rule.
-    /// `AUDIT UNDO <action>` names why that action kind is not reversible
-    /// (AKILL/GLINE: see `moderation_undo.nonReversibleReason`).
     fn handleModerationUndo(self: *LinuxServer, conn: *ConnState, args: []const []const u8) !void {
-        if (!self.requirePriv(conn, .client_moderate)) return;
-        const change_id = if (args.len == 1) std.fmt.parseInt(u64, args[0], 10) catch null else null;
-        const id = change_id orelse {
-            // An action label instead of an id (e.g. `AUDIT UNDO akill`) gets
-            // the explicit reason that kind of action is not reversible.
-            if (args.len == 1) {
-                var label_buf: [24]u8 = undefined;
-                if (args[0].len <= label_buf.len) {
-                    const label = std.ascii.lowerString(&label_buf, args[0]);
-                    if (std.meta.stringToEnum(svc_operaudit.Action, label)) |action| {
-                        if (moderation_undo.nonReversibleReason(action)) |why| {
-                            var b: [default_reply_bytes]u8 = undefined;
-                            try self.noticeTo(conn, std.fmt.bufPrint(&b, "AUDIT UNDO: {s} is not reversible: {s}", .{ action.label(), why }) catch "AUDIT UNDO: not reversible");
-                            return;
-                        }
-                    }
-                }
-            }
-            try self.noticeTo(conn, "Usage: AUDIT UNDO <change-id> (see AUDIT CHANGES)");
-            return;
-        };
-        const ledger = self.moderationLedgerFor(id) orelse return self.noticeUndoRefused(conn, id, .unknown_or_evicted);
-        const original = ledger.find(id) orelse return self.noticeUndoRefused(conn, id, .unknown_or_evicted);
-        const requester = moderation_undo.Requester{
-            .identity = conn.session.displayName(),
-            .is_oper = conn.session.isOper(),
-            .chanop_of = "",
-        };
-        // Expiry clock of the fact's own store: wards stamp the wall clock,
-        // shuns the reactor clock (`handleShun` / `senderSilenced`).
-        const now_ms = switch (original.key.family) {
-            .shun => self.nowMs(),
-            .ward, .channel_list => platform.realtimeMillis(),
-        };
-        // A channel-list fact whose channel is gone or was re-created is
-        // drift: the list the change was made to no longer exists.
-        const current = self.moderationFactState(original.key) orelse return self.noticeUndoRefused(conn, id, .conflict_state_drift);
-        const plan = switch (ledger.planUndo(id, requester, current, now_ms)) {
-            .refusal => |r| return self.noticeUndoRefused(conn, id, r),
-            .ok => |ok| ok,
-        };
-        // A mesh-scope ward is network authority: reversing it needs the same
-        // two-person approval as the WARD ADD/DEL it amounts to.
-        const target_mesh = if (plan.target.ward) |w| plan.target.present and w.scope == .mesh else false;
-        const current_mesh = if (current.ward) |w| current.present and w.scope == .mesh else false;
-        if (target_mesh or current_mesh) {
-            const kind: TwoPersonKind = if (plan.target.present) .ward_add else .ward_del;
-            switch (try self.twoPersonAdmit(conn, kind, plan.key.mask)) {
-                .waiting => return,
-                .proceed, .confirmed => {},
-            }
-        }
-        const prep = ledger.prepareUndo(id, requester, current, self.nextMeshHlc(), now_ms) catch {
-            try self.noticeTo(conn, "AUDIT UNDO: temporarily unavailable");
-            return;
-        };
-        var prepared = switch (prep) {
-            .refused => |r| return self.noticeUndoRefused(conn, id, r),
-            .prepared => |p| p,
-        };
-        const key = prepared.key();
-        const target = prepared.target();
-        switch (key.family) {
-            .ward => |match| {
-                var policy_snap: ?PolicyUndo = self.snapshotWard() catch null;
-                defer if (policy_snap) |*snap| self.destroyPolicyUndo(snap);
-                if (target.asWard(key)) |ward| {
-                    self.warden.add(ward) catch {
-                        ledger.abortUndo(&prepared);
-                        try self.noticeTo(conn, "AUDIT UNDO: could not restore ward (limit or invalid input)");
-                        return;
-                    };
-                    self.persistWardMirror(conn, ward);
-                    if (ward.scope == .mesh) self.broadcastMeshWard(ward, .add);
-                } else {
-                    _ = self.warden.remove(match, key.mask);
-                    self.deleteWardMirror(match, key.mask);
-                }
-                // A ward that leaves mesh scope is withdrawn from peers too.
-                if (current_mesh and !target_mesh)
-                    self.broadcastMeshWard(.{ .match = match, .pattern = key.mask, .scope = .mesh, .action = .expel }, .remove);
-                if (policy_snap) |snap| {
-                    self.commitPolicy(snap);
-                    policy_snap = null;
-                }
-                if (target.present) self.reapWardMatches();
-            },
-            .shun => {
-                if (target.asShun(key)) |sh| {
-                    self.shuns.add(sh) catch {
-                        ledger.abortUndo(&prepared);
-                        try self.noticeTo(conn, "AUDIT UNDO: could not restore shun (limit or invalid input)");
-                        return;
-                    };
-                } else {
-                    _ = self.shuns.remove(key.mask);
-                }
-                self.snapshotShuns();
-            },
-            .channel_list => |kind| {
-                var actor_prefix_buf: ClientPrefixBuffer = undefined;
-                const actor_prefix = clientPrefix(conn, &actor_prefix_buf);
-                // A restored entry keeps its original setter and set time; a
-                // removal is attributed to the operator who undid the add.
-                const setter = if (target.present) target.setter else actor_prefix;
-                const set_at = if (target.present) target.set_at else @divFloor(platform.realtimeMillis(), 1000);
-                var policy_snap: ?PolicyUndo = if (kind == .ban) self.snapshotBan() catch null else null;
-                defer if (policy_snap) |*snap| self.destroyPolicyUndo(snap);
-                const changed = self.applyChannelListFact(key.scope, kind, key.mask, target.present, setter, set_at) catch false;
-                if (!changed) {
-                    // Planned against the same locked World, so only a full
-                    // list or allocation failure lands here. Nothing changed.
-                    ledger.abortUndo(&prepared);
-                    try self.noticeTo(conn, "AUDIT UNDO: could not apply the channel list change (list full or out of memory)");
-                    return;
-                }
-                if (policy_snap) |snap| {
-                    self.commitPolicy(snap);
-                    policy_snap = null;
-                }
-                var mode_buf: [default_reply_bytes]u8 = undefined;
-                const sign: u8 = if (target.present) '+' else '-';
-                if (std.fmt.bufPrint(&mode_buf, ":{s} MODE {s} {c}{c} {s}\r\n", .{ actor_prefix, key.scope, sign, kind.letter(), key.mask })) |mode_line| {
-                    self.broadcastChannel(key.scope, mode_line, null) catch {};
-                } else |_| {}
-                // Same CHANNEL MODE event and event-playback record as a
-                // MODE command, so subscribers and replay see the undo.
-                var detail_buf: [default_reply_bytes]u8 = undefined;
-                if (std.fmt.bufPrint(&detail_buf, "{c}{c} {s}", .{ sign, kind.letter(), key.mask })) |detail| {
-                    self.publishChannelEventDetail("MODE", key.scope, detail) catch {};
-                } else |_| {}
-                var mode_ev_buf: [default_reply_bytes]u8 = undefined;
-                if (std.fmt.bufPrint(&mode_ev_buf, "{s} {c}{c} {s}", .{ key.scope, sign, kind.letter(), key.mask })) |mbody| {
-                    self.recordHistoryEvent(key.scope, conn, "MODE", mbody);
-                } else |_| {}
-                self.announceChannelList(key.scope, kind, key.mask, setter, set_at, target.present);
-            },
-        }
-        var reason_buf: [moderation_undo.max_undo_reason_len]u8 = undefined;
-        const audit_mark = self.oper_audit.newestSeq();
-        const proof_id = self.recordOperAudit(requester.identity, .undo, key.mask, prepared.auditReason(&reason_buf));
-        const audit_seq = self.oper_audit.newestSeq() orelse 0;
-        const paired_seq = if (audit_mark != null and audit_mark.? == audit_seq) 0 else audit_seq;
-        const new_id = ledger.finishUndo(&prepared, paired_seq, if (proof_id) |*pid| pid[0..] else "") catch {
-            try self.noticeTo(conn, "AUDIT UNDO: applied, but the ledger could not link it");
-            return;
-        };
-        const rec = ledger.find(new_id).?;
-        var target_buf: [moderation_target_text_len]u8 = undefined;
-        const target_text = moderationTargetText(&target_buf, rec.key);
-        var b: [default_reply_bytes]u8 = undefined;
-        const note = if (proof_id) |pid|
-            std.fmt.bufPrint(&b, "UNDO change={d} {s}: {s} change={d} proof={s}", .{ id, target_text, if (rec.after.present) "restored" else "removed", new_id, pid[0..] }) catch return
-        else
-            std.fmt.bufPrint(&b, "UNDO change={d} {s}: {s} change={d}", .{ id, target_text, if (rec.after.present) "restored" else "removed", new_id }) catch return;
-        try self.publishOperEvent(.oper_action, .notice, note);
+        return audit_cmd.handleModerationUndo(self, conn, args);
     }
 
-    const moderation_target_text_len = 16 + channel_list_event.max_channel_len + 1 + channel_list_event.max_mask_len;
-
-    /// `<facet> <pattern>` for a ward, `shun <mask>`, or `+<letter> <channel>
-    /// <mask>` for a channel-list entry.
-    fn moderationTargetText(buf: *[moderation_target_text_len]u8, key: moderation_undo.FactKey) []const u8 {
-        return switch (key.family) {
-            .ward => |m| std.fmt.bufPrint(buf, "{s} {s}", .{ m.token(), key.mask }),
-            .shun => std.fmt.bufPrint(buf, "shun {s}", .{key.mask}),
-            .channel_list => |kind| std.fmt.bufPrint(buf, "+{c} {s} {s}", .{ kind.letter(), key.scope, key.mask }),
-        } catch key.mask;
-    }
-
-    /// `AUDIT CHANGES [count]`: newest reversible moderation changes first.
     fn handleModerationChanges(self: *LinuxServer, conn: *ConnState, args: []const []const u8) !void {
-        if (!self.requirePriv(conn, .audit_read)) return;
-        const want: usize = if (args.len >= 1) std.math.clamp(std.fmt.parseInt(usize, args[0], 10) catch 10, 1, 50) else 10;
-        var shown: usize = 0;
-        // Both rings, merged newest first by record time.
-        var gi: usize = if (self.moderation_ledger) |l| l.len() else 0;
-        var li: usize = if (self.moderation_list_ledger) |l| l.len() else 0;
-        while (shown < want and (gi > 0 or li > 0)) : (shown += 1) {
-            const g_rec: ?*const moderation_undo.ChangeRecord = if (gi > 0) self.moderation_ledger.?.at(gi - 1) else null;
-            const l_rec: ?*const moderation_undo.ChangeRecord = if (li > 0) self.moderation_list_ledger.?.at(li - 1) else null;
-            const take_list = if (g_rec) |g| (if (l_rec) |l| l.at_ms > g.at_ms else false) else true;
-            const rec = if (take_list) blk: {
-                li -= 1;
-                break :blk l_rec.?;
-            } else blk: {
-                gi -= 1;
-                break :blk g_rec.?;
-            };
-            var target_buf: [moderation_target_text_len]u8 = undefined;
-            const target_text = moderationTargetText(&target_buf, rec.key);
-            var undone_buf: [32]u8 = undefined;
-            const undone = if (rec.undone_by) |u| std.fmt.bufPrint(&undone_buf, "{d}", .{u}) catch "?" else "-";
-            var undoes_buf: [32]u8 = undefined;
-            const undoes = if (rec.undoes) |u| std.fmt.bufPrint(&undoes_buf, "{d}", .{u}) catch "?" else "-";
-            var b: [default_reply_bytes]u8 = undefined;
-            const line = std.fmt.bufPrint(&b, "CHANGE {d} {s} {s} {s}->{s} by {s} audit={d} undoes={s} undone_by={s}{s}", .{
-                rec.change_id,
-                rec.action.label(),
-                target_text,
-                if (rec.before.present) "present" else "absent",
-                if (rec.after.present) "present" else "absent",
-                rec.actor,
-                rec.audit_seq,
-                undoes,
-                undone,
-                if (rec.externally_changed) " (peer-changed)" else "",
-            }) catch continue;
-            try self.noticeTo(conn, line);
-        }
-        var eb: [64]u8 = undefined;
-        try self.noticeTo(conn, std.fmt.bufPrint(&eb, "CHANGE end of list ({d})", .{shown}) catch "CHANGE end of list");
+        return audit_cmd.handleModerationChanges(self, conn, args);
     }
 
-    fn proofHashHex(hash: proofmark.Digest, out: *[proofmark.proof_id_hex_len]u8) []const u8 {
-        const hex = std.fmt.bytesToHex(hash, .lower);
-        @memcpy(out, &hex);
-        return out[0..];
-    }
-
-    fn auditProofVerified(entry: *const svc_operaudit.Entry) bool {
-        if (entry.proof_id.len != proofmark.proof_id_hex_len) return false;
-        if (entry.proof_signature.len != @sizeOf(proofmark.Signature) * 2) return false;
-        if (entry.proof_public_key.len != @sizeOf(proofmark.PublicKey) * 2) return false;
-        var sig: proofmark.Signature = undefined;
-        var public_key: proofmark.PublicKey = undefined;
-        _ = std.fmt.hexToBytes(&sig, entry.proof_signature) catch return false;
-        _ = std.fmt.hexToBytes(&public_key, entry.proof_public_key) catch return false;
-        const proof = proofmark.Proof{
-            .actor = entry.oper,
-            .target = entry.target,
-            .action = entry.proof_action,
-            .reason_hash = entry.proof_reason_hash,
-            .policy_version = entry.proof_policy_version,
-            .issued_ms = entry.proof_issued_ms,
-            .expiry_ms = entry.proof_expiry_ms,
-        };
-        if (!proofmark.verify(proof, sig, public_key)) return false;
-        var id_buf: [proofmark.proof_id_hex_len]u8 = undefined;
-        const id = proofmark.proofIdHex(proof, sig, &id_buf) catch return false;
-        return std.mem.eql(u8, id, entry.proof_id);
+    pub fn auditProofVerified(entry: *const svc_operaudit.Entry) bool {
+        return audit_cmd.auditProofVerified(entry);
     }
 
     pub fn appendAuditEventPayload(self: *LinuxServer, conn: *ConnState, payload: []const u8) !void {
-        var line_buf: [default_reply_bytes]u8 = undefined;
-        const line = std.fmt.bufPrint(&line_buf, ":{s} EVENT {s} AUDIT {s}\r\n", .{ self.serverName(), conn.session.displayName(), payload }) catch return;
-        try appendToConn(conn, line);
-    }
-
-    fn writeAuditEntryJson(w: *std.Io.Writer, entry: *const svc_operaudit.Entry) !void {
-        try w.print("{{\"type\":\"audit-entry\",\"seq\":{d},\"ts\":{d},\"oper\":", .{ entry.seq, entry.ts });
-        try writeJsonEscaped(w, entry.oper);
-        try w.writeAll(",\"action\":");
-        try writeJsonEscaped(w, entry.action.label());
-        try w.writeAll(",\"target\":");
-        try writeJsonEscaped(w, entry.target);
-        try w.writeAll(",\"reason\":");
-        try writeJsonEscaped(w, entry.reason);
-        try w.writeAll(",\"proof_id\":");
-        if (entry.proof_id.len != 0) {
-            try writeJsonEscaped(w, entry.proof_id);
-        } else {
-            try w.writeAll("null");
-        }
-        try w.print(",\"proof_action\":{d}}}", .{entry.proof_action});
+        return audit_cmd.appendAuditEventPayload(self, conn, payload);
     }
 
     pub fn appendAuditEntryJson(self: *LinuxServer, conn: *ConnState, entry: *const svc_operaudit.Entry) !void {
-        var payload: [default_reply_bytes]u8 = undefined;
-        var w = std.Io.Writer.fixed(&payload);
-        try writeAuditEntryJson(&w, entry);
-        try self.appendAuditEventPayload(conn, w.buffered());
-    }
-
-    fn appendAuditProofJson(self: *LinuxServer, conn: *ConnState, proof_id: []const u8) !void {
-        const entry = self.oper_audit.findByProofId(proof_id) orelse {
-            var payload: [512]u8 = undefined;
-            var w = std.Io.Writer.fixed(&payload);
-            try w.writeAll("{\"type\":\"audit-proof\",\"found\":false,\"proof_id\":");
-            try writeJsonEscaped(&w, proof_id);
-            try w.writeByte('}');
-            try self.appendAuditEventPayload(conn, w.buffered());
-            return;
-        };
-
-        if (entry.proof_signature.len == 0 or entry.proof_public_key.len == 0) {
-            var payload: [default_reply_bytes]u8 = undefined;
-            var w = std.Io.Writer.fixed(&payload);
-            try w.writeAll("{\"type\":\"audit-proof\",\"found\":true,\"has_evidence\":false,\"proof_id\":");
-            try writeJsonEscaped(&w, proof_id);
-            try w.print(",\"seq\":{d}}}", .{entry.seq});
-            try self.appendAuditEventPayload(conn, w.buffered());
-            return;
-        }
-
-        const verified = auditProofVerified(entry);
-        var hash_buf: [proofmark.proof_id_hex_len]u8 = undefined;
-        const reason_hash = proofHashHex(entry.proof_reason_hash, &hash_buf);
-        var payload: [default_reply_bytes]u8 = undefined;
-        var w = std.Io.Writer.fixed(&payload);
-        try w.print("{{\"type\":\"audit-proof\",\"found\":true,\"has_evidence\":true,\"valid\":{s},\"seq\":{d},\"proof_id\":", .{
-            if (verified) "true" else "false",
-            entry.seq,
-        });
-        try writeJsonEscaped(&w, entry.proof_id);
-        try w.writeAll(",\"actor\":");
-        try writeJsonEscaped(&w, entry.oper);
-        try w.writeAll(",\"action\":");
-        try writeJsonEscaped(&w, entry.action.label());
-        try w.print(",\"proof_action\":{d},\"target\":", .{entry.proof_action});
-        try writeJsonEscaped(&w, entry.target);
-        try w.print(",\"policy\":{d},\"issued_ms\":{d},\"expiry_ms\":{d},\"reason_hash\":", .{
-            entry.proof_policy_version,
-            entry.proof_issued_ms,
-            entry.proof_expiry_ms,
-        });
-        try writeJsonEscaped(&w, reason_hash);
-        try w.writeAll(",\"public_key\":");
-        try writeJsonEscaped(&w, entry.proof_public_key);
-        try w.writeAll(",\"signature\":");
-        try writeJsonEscaped(&w, entry.proof_signature);
-        try w.writeByte('}');
-        try self.appendAuditEventPayload(conn, w.buffered());
+        return audit_cmd.appendAuditEntryJson(self, conn, entry);
     }
 
     pub fn handleAuditProof(self: *LinuxServer, conn: *ConnState, proof_id: []const u8, json: bool) !void {
-        if (json) return self.appendAuditProofJson(conn, proof_id);
-        const entry = self.oper_audit.findByProofId(proof_id) orelse {
-            var buf: [default_reply_bytes]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, ":{s} EVENT {s} AUDIT Proof {s} not found\r\n", .{ self.serverName(), conn.session.displayName(), proof_id }) catch return;
-            try appendToConn(conn, line);
-            return;
-        };
-        if (entry.proof_signature.len == 0 or entry.proof_public_key.len == 0) {
-            var buf: [default_reply_bytes]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, ":{s} EVENT {s} AUDIT Proof {s} has no stored evidence\r\n", .{ self.serverName(), conn.session.displayName(), proof_id }) catch return;
-            try appendToConn(conn, line);
-            return;
-        }
-        const target = if (entry.target.len != 0) entry.target else "-";
-        const verified = auditProofVerified(entry);
-        var hash_buf: [proofmark.proof_id_hex_len]u8 = undefined;
-        const reason_hash = proofHashHex(entry.proof_reason_hash, &hash_buf);
-        var line1: [default_reply_bytes]u8 = undefined;
-        const out1 = std.fmt.bufPrint(&line1, ":{s} EVENT {s} AUDIT Proof {s} seq={d} valid={s} actor={s} action={s}/{d} target={s}\r\n", .{
-            self.serverName(),
-            conn.session.displayName(),
-            entry.proof_id,
-            entry.seq,
-            if (verified) "true" else "false",
-            entry.oper,
-            entry.action.label(),
-            entry.proof_action,
-            target,
-        }) catch return;
-        try appendToConn(conn, out1);
-        var line2: [default_reply_bytes]u8 = undefined;
-        const out2 = std.fmt.bufPrint(&line2, ":{s} EVENT {s} AUDIT Proof policy={d} issued_ms={d} expiry_ms={d} reason_hash={s}\r\n", .{
-            self.serverName(),
-            conn.session.displayName(),
-            entry.proof_policy_version,
-            entry.proof_issued_ms,
-            entry.proof_expiry_ms,
-            reason_hash,
-        }) catch return;
-        try appendToConn(conn, out2);
-        var line3: [default_reply_bytes]u8 = undefined;
-        const out3 = std.fmt.bufPrint(&line3, ":{s} EVENT {s} AUDIT Proof public_key={s} signature={s}\r\n", .{
-            self.serverName(),
-            conn.session.displayName(),
-            entry.proof_public_key,
-            entry.proof_signature,
-        }) catch return;
-        try appendToConn(conn, out3);
+        return audit_cmd.handleAuditProof(self, conn, proof_id, json);
     }
 
-    /// `AUDIT [JSON] [oper] [count]` — dump the oper-action audit ring, most
-    /// recent first. A leading non-numeric arg filters to one operator's actions.
-    /// Gated on the audit_read privilege (the same priv guarding the DEBUG flight
-    /// recorder). `AUDIT PROOF [JSON] <id>` inspects one ProofMark record.
-    /// `AUDIT CHANGES [count]` lists reversible moderation changes and
-    /// `AUDIT UNDO <change-id>` reverses one as a new audited change.
     pub fn handleAudit(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const p = parsed.paramSlice();
-        if (p.len >= 1 and std.ascii.eqlIgnoreCase(p[0], "UNDO")) return self.handleModerationUndo(conn, p[1..]);
-        if (p.len >= 1 and std.ascii.eqlIgnoreCase(p[0], "CHANGES")) return self.handleModerationChanges(conn, p[1..]);
-        return oper_cmd.handleAudit(self, conn, parsed);
+        return audit_cmd.handleAudit(self, conn, parsed);
     }
 
     /// Whether `session` should receive a `category` event with subject `subject`:
@@ -82569,933 +80512,13 @@ fn destroyManagedCoreBacking(b: *ManagedCoreBacking) void {
 
 pub const Server = if (builtin.os.tag == .linux or builtin.os.tag == .openbsd or builtin.os.tag == .windows) LinuxServer else PortableServer;
 
-const PortableChan = struct {
-    name: []u8,
-    members: []*PortableConn,
-    live: usize = 0,
-};
-
-const PortableConn = struct {
-    fd: linux.fd_t = -1,
-    token: RingFdToken = .{ .slot = 0, .gen = 0 },
-    state: *ConnState,
-    recv_buf: [512]u8 = undefined,
-    line_buf: [512]u8 = undefined,
-    line_len: usize = 0,
-    send_buf: [default_reply_bytes]u8 = undefined,
-    send_len: usize = 0,
-    send_off: usize = 0,
-    pending_output: std.ArrayList(u8) = .empty,
-    recv_armed: bool = false,
-    send_armed: bool = false,
-    live: bool = true,
-    graceful_close: bool = false,
-    write_shutdown: bool = false,
-    peer_closed: bool = false,
-    close_deadline_ms: i64 = 0,
-    recv_cancel_queued: bool = false,
-    send_cancel_queued: bool = false,
-    drop_pending: bool = false,
-};
-
-const PortableSendSink = struct {
-    conn: *PortableConn,
-    allocator: std.mem.Allocator,
-
-    fn write(self: *PortableSendSink, bytes: []const u8) ServerError!void {
-        try portableQueueBytes(self.conn, self.allocator, bytes);
-    }
-};
-
-const max_portable_pending_output: usize = 1024 * 1024;
-
-fn portableQueueBytes(conn: *PortableConn, allocator: std.mem.Allocator, bytes: []const u8) ServerError!void {
-    if (conn.pending_output.items.len != 0 or bytes.len > conn.send_buf.len - conn.send_len) {
-        if (bytes.len > max_portable_pending_output -| conn.pending_output.items.len)
-            return error.OutputTooSmall;
-        try conn.pending_output.appendSlice(allocator, bytes);
-        return;
-    }
-    @memcpy(conn.send_buf[conn.send_len..][0..bytes.len], bytes);
-    conn.send_len += bytes.len;
-}
-
-fn portableMessageLine(buf: *[512]u8, nick: []const u8, username: []const u8, command: []const u8, target: []const u8, message: []const u8) ServerError![]const u8 {
-    const prefix = std.fmt.bufPrint(buf, ":{s}!{s}@localhost {s} {s} :", .{
-        nick, username, command, target,
-    }) catch return error.OutputTooSmall;
-    if (prefix.len + 2 > buf.len) return error.OutputTooSmall;
-    const text_len = @min(message.len, buf.len - prefix.len - 2);
-    @memcpy(buf[prefix.len..][0..text_len], message[0..text_len]);
-    @memcpy(buf[prefix.len + text_len ..][0..2], "\r\n");
-    return buf[0 .. prefix.len + text_len + 2];
-}
-
-const PortableServer = struct {
-    allocator: std.mem.Allocator = std.heap.page_allocator,
-    backend: io_backend.IoBackend = undefined,
-    listener: linux.fd_t = -1,
-    port: u16 = 0,
-    max_clients: usize = 0,
-    chanlimit: usize = 0,
-    channellen: usize = 0,
-    conns: std.ArrayList(*PortableConn) = .empty,
-    chans: std.ArrayList(PortableChan) = .empty,
-    next_slot: u32 = 1,
-    pending: bool = false,
-    wake_armed: bool = false,
-    wake: linux.kernel_timespec = .{ .sec = 0, .nsec = 200_000_000 },
-    runtime_failure: ?ServerError = null,
-    fanout_depth: usize = 0,
-    flushing_drops: bool = false,
-
-    pub fn init(allocator: std.mem.Allocator, config: Config) ServerError!PortableServer {
-        var backend = io_backend.IoBackend.openOwned(io_backend.familyFor(builtin.os.tag), config.ring_entries, .{}) catch return error.Unsupported;
-        backend.requireAll() catch {
-            backend.deinit();
-            return error.Unsupported;
-        };
-        const listener = io_backend.listenTcp(config.host, config.port) catch |err| {
-            backend.deinit();
-            return err;
-        };
-        const listen_token = RingFdToken{ .slot = 0, .gen = 1 };
-        backend.accept(listen_token, listener.fd) catch {
-            io_backend.closeSocket(listener.fd);
-            backend.deinit();
-            return error.Unsupported;
-        };
-        _ = backend.submit() catch {
-            io_backend.closeSocket(listener.fd);
-            backend.deinit();
-            return error.Unsupported;
-        };
-        if (comptime builtin.os.tag == .freebsd) {
-            kernel_other.enterDaemonCapsicum(&.{ listener.fd, backend.queueFd() }) catch {
-                io_backend.closeSocket(listener.fd);
-                backend.deinit();
-                return error.Unsupported;
-            };
-        }
-        return .{
-            .allocator = allocator,
-            .backend = backend,
-            .listener = listener.fd,
-            .port = listener.port,
-            .max_clients = config.max_clients,
-            .chanlimit = config.chanlimit,
-            .channellen = config.channellen,
-        };
-    }
-    /// Heap slot used by `main`. Same listener and backend as `init`.
-    pub fn initInPlace(self: *PortableServer, allocator: std.mem.Allocator, config: Config) ServerError!void {
-        self.* = try init(allocator, config);
-    }
-    pub fn deinit(self: *PortableServer) void {
-        const listen_token = RingFdToken{ .slot = 0, .gen = 1 };
-        self.backend.cancel(.accept, listen_token) catch {};
-        for (self.conns.items) |conn| {
-            if (conn.recv_armed) self.backend.cancel(.recv, conn.token) catch {};
-            if (conn.send_armed) self.backend.cancel(.send, conn.token) catch {};
-        }
-        _ = self.backend.submit() catch {};
-        if (comptime builtin.os.tag == .windows) {
-            // The kernel can still write into recv/send buffers after a
-            // cancellation request. Retire every IOCP slot before freeing
-            // any connection storage or the backend's status blocks.
-            self.backend.quiesce() catch @panic("IOCP requests could not be drained");
-        } else {
-            var evs: [8]io_backend.Reaped = undefined;
-            var spins: u8 = 0;
-            while (spins < 8) : (spins += 1) {
-                // wait_ms 0 does not block. A positive wait on the ring asks for
-                // one CQE and will sit there after the last completion.
-                const n = self.backend.reap(&evs, 0) catch break;
-                if (n == 0) break;
-            }
-        }
-        self.backend.deinit();
-        self.freeChans();
-        for (self.conns.items) |conn| {
-            io_backend.closeSocket(conn.fd);
-            conn.pending_output.deinit(self.allocator);
-            self.allocator.destroy(conn.state);
-            self.allocator.destroy(conn);
-        }
-        self.conns.deinit(self.allocator);
-        self.conns = .empty;
-        io_backend.closeSocket(self.listener);
-        self.listener = -1;
-    }
-
-    pub fn start(_: *PortableServer) void {}
-
-    pub fn boundPort(self: *PortableServer) ServerError!u16 {
-        if (self.port == 0) return error.Unsupported;
-        return self.port;
-    }
-    pub fn s2sBoundPort(_: *PortableServer) ServerError!u16 {
-        return error.Unsupported;
-    }
-    pub fn runOnce(self: *PortableServer) ServerError!void {
-        if (self.backend.family == .ringlane and !self.wake_armed) {
-            self.backend.timeout(.{ .slot = 0, .gen = 0 }, &self.wake) catch return error.Unsupported;
-            self.wake_armed = true;
-            self.pending = true;
-        }
-        if (self.pending) {
-            _ = self.backend.submit() catch return error.Unsupported;
-            self.pending = false;
-        }
-        var evs: [16]io_backend.Reaped = undefined;
-        const n = self.backend.reap(&evs, 200) catch return error.Unsupported;
-        var i: usize = 0;
-        while (i < n) : (i += 1) try self.dispatch(evs[i]);
-        if (self.pending) {
-            _ = self.backend.submit() catch return error.Unsupported;
-            self.pending = false;
-        }
-        try self.retireClosedConns();
-    }
-    /// Serve loop `main` runs after `init` returns a listener.
-    pub fn runThreaded(self: *PortableServer, run: *std.atomic.Value(bool)) void {
-        while (run.load(.acquire)) {
-            self.runOnce() catch |err| {
-                std.debug.print("onyx-server: portable reactor failed ({s})\n", .{@errorName(err)});
-                self.runtime_failure = err;
-                return;
-            };
-        }
-    }
-    /// Cooperative stop (DIE/RESTART, console/service hooks): clear the run
-    /// flag. `runOnce` reaps with a 200 ms timeout, so the loop observes the
-    /// clear without a wake; symbol parity with `LinuxServer.requestStop`.
-    pub fn requestStop(_: *PortableServer, run: *std.atomic.Value(bool)) void {
-        run.store(false, .release);
-    }
-    pub fn runtimeFailure(self: *const PortableServer) ?ServerError {
-        return self.runtime_failure;
-    }
-    /// Symbol parity for the services → world +r bridge (see LinuxServer).
-    pub fn markChannelRegistered(_: *PortableServer, _: []const u8, _: bool) std.mem.Allocator.Error!void {}
-    /// Services bridge. A non-Linux boot does not replay a Linux Helix capsule.
-    pub fn replayServicesLiveState(_: *PortableServer, _: *services_mod.Services) void {}
-    pub fn loadWasmPlugins(_: *PortableServer) void {}
-
-    fn dispatch(self: *PortableServer, ev: io_backend.Reaped) ServerError!void {
-        switch (ev.op) {
-            .timeout => self.wake_armed = false,
-            .cancel, .poll, .connect => {},
-            .accept => try self.onAccept(ev),
-            .recv => try self.onRecv(ev),
-            .send => try self.onSend(ev),
-        }
-    }
-
-    fn onAccept(self: *PortableServer, ev: io_backend.Reaped) ServerError!void {
-        if (ev.token.slot != 0 or ev.token.gen != 1) return;
-        if (!self.backend.levelTriggered() and !ev.more) self.armAccept() catch |err| {
-            if (ev.result >= 0) io_backend.closeSocket(@intCast(ev.result));
-            return err;
-        };
-        if (ev.result < 0) return;
-        try self.adopt(@intCast(ev.result));
-    }
-
-    fn onRecv(self: *PortableServer, ev: io_backend.Reaped) ServerError!void {
-        const conn = self.findConn(ev.token) orelse return;
-        if (!self.backend.levelTriggered()) conn.recv_armed = false;
-        if (!conn.live) {
-            if (conn.graceful_close) {
-                if ((ev.result > 0 or portableAgain(ev.result)) and
-                    platform.monotonicMillis() < conn.close_deadline_ms)
-                {
-                    try self.armRecv(conn);
-                } else {
-                    conn.peer_closed = true;
-                }
-            }
-            return;
-        }
-        if (ev.result < 0) {
-            if (portableAgain(ev.result)) {
-                if (!self.backend.levelTriggered()) try self.armRecv(conn);
-                return;
-            }
-            self.dropConn(conn);
-            return;
-        }
-        if (ev.result == 0) {
-            self.dropConn(conn);
-            return;
-        }
-        try self.takeBytes(conn, @intCast(ev.result));
-        if (conn.live and !self.backend.levelTriggered()) try self.armRecv(conn);
-    }
-
-    fn onSend(self: *PortableServer, ev: io_backend.Reaped) ServerError!void {
-        const conn = self.findConn(ev.token) orelse return;
-        conn.send_armed = false;
-        if (!conn.live and !conn.graceful_close) return;
-        if (ev.result < 0) {
-            if (portableAgain(ev.result)) {
-                try self.armSend(conn);
-                return;
-            }
-            conn.graceful_close = false;
-            self.dropConn(conn);
-            return;
-        }
-        const sent: usize = @intCast(ev.result);
-        if (sent == 0 or conn.send_off + sent > conn.send_len) {
-            conn.graceful_close = false;
-            self.dropConn(conn);
-            return;
-        }
-        conn.send_off += sent;
-        try self.armSend(conn);
-    }
-
-    fn adopt(self: *PortableServer, fd: linux.fd_t) ServerError!void {
-        // Closing connections still own backend buffers and count toward the
-        // allocation bound until their original completions are retired.
-        if (self.conns.items.len >= self.max_clients) {
-            io_backend.closeSocket(fd);
-            return;
-        }
-        if (self.next_slot == 0) {
-            io_backend.closeSocket(fd);
-            return error.Unexpected;
-        }
-        io_backend.setTcpNoDelay(fd);
-        const conn = self.allocator.create(PortableConn) catch {
-            io_backend.closeSocket(fd);
-            return error.OutOfMemory;
-        };
-        const state = self.allocator.create(ConnState) catch {
-            self.allocator.destroy(conn);
-            io_backend.closeSocket(fd);
-            return error.OutOfMemory;
-        };
-        state.* = .{};
-        // This local-only reactor implements no negotiated IRCv3 extensions.
-        // Keep registration and CAP advertising aligned with the commands
-        // actually handled by PortableServer.
-        state.session.setAvailableCapabilities(&.{});
-        conn.* = .{
-            .fd = fd,
-            .token = .{ .slot = self.next_slot, .gen = 1 },
-            .state = state,
-        };
-        self.conns.append(self.allocator, conn) catch {
-            self.allocator.destroy(state);
-            self.allocator.destroy(conn);
-            io_backend.closeSocket(fd);
-            return error.OutOfMemory;
-        };
-        self.next_slot +%= 1;
-        self.armRecv(conn) catch |err| {
-            self.dropConn(conn);
-            return err;
-        };
-    }
-
-    fn takeBytes(self: *PortableServer, conn: *PortableConn, n: usize) ServerError!void {
-        if (n > conn.recv_buf.len) return error.Unexpected;
-        var i: usize = 0;
-        while (i < n) {
-            if (!conn.live) return;
-            if (conn.line_len >= conn.line_buf.len) {
-                self.dropConn(conn);
-                return;
-            }
-            const byte = conn.recv_buf[i];
-            i += 1;
-            if (byte != '\n') {
-                conn.line_buf[conn.line_len] = byte;
-                conn.line_len += 1;
-                continue;
-            }
-            var end = conn.line_len;
-            if (end > 0 and conn.line_buf[end - 1] == '\r') end -= 1;
-            const line = conn.line_buf[0..end];
-            conn.line_len = 0;
-            if (line.len == 0) continue;
-            try self.handleLine(conn, line);
-        }
-    }
-
-    fn armAccept(self: *PortableServer) ServerError!void {
-        self.backend.accept(.{ .slot = 0, .gen = 1 }, self.listener) catch |err| {
-            try self.flushIocpBatch(err);
-            self.backend.accept(.{ .slot = 0, .gen = 1 }, self.listener) catch return error.Unsupported;
-        };
-        self.pending = true;
-    }
-
-    fn armRecv(self: *PortableServer, conn: *PortableConn) ServerError!void {
-        if ((!conn.live and !conn.graceful_close) or conn.peer_closed or conn.recv_armed) return;
-        self.backend.recv(conn.token, conn.fd, &conn.recv_buf) catch |err| {
-            try self.flushIocpBatch(err);
-            self.backend.recv(conn.token, conn.fd, &conn.recv_buf) catch return error.Unsupported;
-        };
-        conn.recv_armed = true;
-        self.pending = true;
-    }
-
-    fn flushIocpBatch(self: *PortableServer, err: anyerror) ServerError!void {
-        if (self.backend.family != .iocp or err != error.SubmissionQueueFull) return error.Unsupported;
-        _ = self.backend.submit() catch return error.Unsupported;
-        self.pending = false;
-    }
-
-    fn cancelWindows(self: *PortableServer, kind: ringlane.OpKind, token: RingFdToken) ServerError!void {
-        self.backend.cancel(kind, token) catch |err| {
-            if (err == error.MissingOp) return;
-            // A wave of disconnected clients can fill the bounded submission
-            // batch before the next reap. Submit this batch and retry the
-            // exact cancellation without dropping reactor liveness.
-            try self.flushIocpBatch(err);
-            self.backend.cancel(kind, token) catch |retry_err| {
-                if (retry_err == error.MissingOp) return;
-                return error.Unsupported;
-            };
-        };
-        self.pending = self.backend.queuedCount() != 0;
-    }
-
-    fn armSend(self: *PortableServer, conn: *PortableConn) ServerError!void {
-        if ((!conn.live and !conn.graceful_close) or conn.send_armed) return;
-        if (conn.send_off >= conn.send_len) {
-            conn.send_off = 0;
-            conn.send_len = 0;
-            if (conn.pending_output.items.len != 0) {
-                const n = @min(conn.pending_output.items.len, conn.send_buf.len);
-                @memcpy(conn.send_buf[0..n], conn.pending_output.items[0..n]);
-                const remaining = conn.pending_output.items.len - n;
-                std.mem.copyForwards(u8, conn.pending_output.items[0..remaining], conn.pending_output.items[n..]);
-                conn.pending_output.items.len = remaining;
-                conn.send_len = n;
-            } else return;
-        }
-        self.backend.send(conn.token, conn.fd, conn.send_buf[conn.send_off..conn.send_len]) catch |err| {
-            try self.flushIocpBatch(err);
-            self.backend.send(conn.token, conn.fd, conn.send_buf[conn.send_off..conn.send_len]) catch return error.Unsupported;
-        };
-        conn.send_armed = true;
-        self.pending = true;
-    }
-
-    fn dropConn(self: *PortableServer, conn: *PortableConn) void {
-        self.dropConnReason(conn, "Connection closed");
-    }
-
-    fn dropConnReason(self: *PortableServer, conn: *PortableConn, reason: []const u8) void {
-        if (!conn.live or conn.drop_pending) return;
-        if (self.fanout_depth != 0) {
-            // All recursive failures in a fanout use the generic reason.
-            // Finish delivering the original event before sending QUIT.
-            conn.drop_pending = true;
-            return;
-        }
-        self.dropConnNow(conn, reason);
-    }
-
-    fn dropConnNow(self: *PortableServer, conn: *PortableConn, reason: []const u8) void {
-        conn.live = false;
-        if (conn.state.session.registered()) {
-            var buf: [1024]u8 = undefined;
-            const quit_line = std.fmt.bufPrint(&buf, ":{s}!{s}@localhost QUIT :{s}\r\n", .{
-                conn.state.session.displayName(), conn.state.session.username(), reason,
-            }) catch null;
-            if (quit_line) |line| self.broadcastShared(conn, line, false);
-        }
-        self.detachChan(conn);
-    }
-
-    fn endFanout(self: *PortableServer) void {
-        self.fanout_depth -= 1;
-        if (self.fanout_depth == 0) self.flushPendingDrops();
-    }
-
-    fn flushPendingDrops(self: *PortableServer) void {
-        if (self.fanout_depth != 0 or self.flushing_drops) return;
-        self.flushing_drops = true;
-        defer self.flushing_drops = false;
-        while (true) {
-            var next: ?*PortableConn = null;
-            for (self.conns.items) |conn| {
-                if (conn.drop_pending) {
-                    next = conn;
-                    break;
-                }
-            }
-            const conn = next orelse break;
-            conn.drop_pending = false;
-            if (conn.live) self.dropConnNow(conn, "Connection closed");
-        }
-    }
-
-    fn retireClosedConns(self: *PortableServer) ServerError!void {
-        // Reap and dispatch the whole batch first: kqueue may already have
-        // forgotten a send registration whose completion follows an EOF here.
-        // Ring/IOCP buffers remain owned until their original CQEs arrive.
-        var i: usize = 0;
-        while (i < self.conns.items.len) {
-            const conn = self.conns.items[i];
-            if (conn.live) {
-                i += 1;
-                continue;
-            }
-            if (conn.fd >= 0) {
-                if (comptime builtin.os.tag == .windows) {
-                    // Bound the whole QUIT drain, including a send to a peer
-                    // that stopped reading. After the deadline, cancel exact
-                    // in-flight requests and retain buffers until completion.
-                    if (conn.graceful_close and platform.monotonicMillis() >= conn.close_deadline_ms)
-                        conn.graceful_close = false;
-                    // QUIT must finish replies already queued for this client.
-                    // Closing a socket with an overlapped send still pending
-                    // turns its final TCP bytes into a reset on Windows.
-                    if (conn.graceful_close and !conn.send_armed) try self.armSend(conn);
-                    if (conn.graceful_close and (conn.send_armed or conn.send_off < conn.send_len or
-                        conn.pending_output.items.len != 0))
-                    {
-                        i += 1;
-                        continue;
-                    }
-                    if (conn.graceful_close and !conn.write_shutdown) {
-                        io_backend.shutdownSocketWrite(conn.fd);
-                        conn.write_shutdown = true;
-                    }
-                    if (conn.graceful_close and !conn.peer_closed and
-                        platform.monotonicMillis() < conn.close_deadline_ms)
-                    {
-                        if (!conn.recv_armed) try self.armRecv(conn);
-                        i += 1;
-                        continue;
-                    }
-                    if (conn.recv_armed and !conn.recv_cancel_queued) {
-                        // MissingOp means the original completion is already
-                        // queued for a later batch. Keep buffer custody until
-                        // dispatch clears recv_armed.
-                        try self.cancelWindows(.recv, conn.token);
-                        conn.recv_cancel_queued = true;
-                    }
-                    if (conn.send_armed and !conn.send_cancel_queued) {
-                        try self.cancelWindows(.send, conn.token);
-                        conn.send_cancel_queued = true;
-                    }
-                    if (conn.recv_armed or conn.send_armed) {
-                        i += 1;
-                        continue;
-                    }
-                    io_backend.closeSocket(conn.fd);
-                    conn.fd = -1;
-                } else {
-                    var cancelled = false;
-                    if (conn.recv_armed) {
-                        self.backend.cancel(.recv, conn.token) catch return error.Unsupported;
-                        cancelled = true;
-                    }
-                    if (conn.send_armed) {
-                        self.backend.cancel(.send, conn.token) catch return error.Unsupported;
-                        cancelled = true;
-                    }
-                    if (cancelled) _ = self.backend.submit() catch return error.Unsupported;
-                    if (self.backend.levelTriggered()) {
-                        conn.recv_armed = false;
-                        conn.send_armed = false;
-                    }
-                    io_backend.closeSocket(conn.fd);
-                    conn.fd = -1;
-                }
-            }
-            if (conn.recv_armed or conn.send_armed) {
-                i += 1;
-                continue;
-            }
-            _ = self.conns.swapRemove(i);
-            conn.pending_output.deinit(self.allocator);
-            self.allocator.destroy(conn.state);
-            self.allocator.destroy(conn);
-        }
-        // Channel pointers can be in use by the current fanout, so reclaim
-        // empty channels only after the entire completion batch has finished.
-        i = 0;
-        while (i < self.chans.items.len) {
-            if (self.chans.items[i].live != 0) {
-                i += 1;
-                continue;
-            }
-            const chan = self.chans.swapRemove(i);
-            self.allocator.free(chan.name);
-            self.allocator.free(chan.members);
-        }
-    }
-
-    fn handleLine(self: *PortableServer, conn: *PortableConn, line: []const u8) ServerError!void {
-        const parsed = irc_line.parseLine(line) catch {
-            self.dropConn(conn);
-            return;
-        };
-        const was_registered = conn.state.session.registered();
-        if (std.ascii.eqlIgnoreCase(parsed.command, "QUIT")) {
-            conn.graceful_close = true;
-            conn.close_deadline_ms = platform.monotonicMillis() + 5_000;
-            self.dropConnReason(conn, if (parsed.param_count > 0) parsed.paramSlice()[0] else "Client quit");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(parsed.command, "NICK")) {
-            if (parsed.param_count == 0 or parsed.paramSlice()[0].len == 0)
-                return self.portableNumeric(conn, "431", "", "No nickname given");
-            const requested = parsed.paramSlice()[0];
-            if (!isValidNick(requested)) {
-                const shown = if (ident_utf8.containsIdentifierSpoof(requested)) "*" else requested;
-                return self.portableNumeric(conn, "432", shown, "Erroneous nickname");
-            }
-            for (self.conns.items) |other| {
-                if (!other.live or other == conn or !other.state.session.registration.nick_seen) continue;
-                if (std.ascii.eqlIgnoreCase(other.state.session.displayName(), requested))
-                    return self.portableNumeric(conn, "433", requested, "Nickname is already in use");
-            }
-        }
-        const portable_command = std.ascii.eqlIgnoreCase(parsed.command, "JOIN") or
-            std.ascii.eqlIgnoreCase(parsed.command, "PART") or
-            std.ascii.eqlIgnoreCase(parsed.command, "NAMES") or
-            std.ascii.eqlIgnoreCase(parsed.command, "PRIVMSG") or
-            std.ascii.eqlIgnoreCase(parsed.command, "NOTICE");
-        if (portable_command and !conn.state.session.registered()) {
-            if (!std.ascii.eqlIgnoreCase(parsed.command, "NOTICE"))
-                try self.portableNumeric(conn, "451", parsed.command, "You have not registered");
-            return;
-        }
-        if (portable_command) {
-            self.handleChannel(conn, parsed) catch self.dropConn(conn);
-            return;
-        }
-        var old_nick: [128]u8 = undefined;
-        var old_nick_len: usize = 0;
-        const nick_change = was_registered and std.ascii.eqlIgnoreCase(parsed.command, "NICK");
-        if (nick_change) {
-            const before = conn.state.session.displayName();
-            old_nick_len = @min(before.len, old_nick.len);
-            @memcpy(old_nick[0..old_nick_len], before[0..old_nick_len]);
-        }
-        var sink = PortableSendSink{ .conn = conn, .allocator = self.allocator };
-        processLine(conn.state, line, &sink) catch {
-            self.dropConn(conn);
-            return;
-        };
-        if (conn.state.session.client.registration.prereg == .closing) {
-            self.dropConn(conn);
-            return;
-        }
-        if (nick_change and !std.mem.eql(u8, old_nick[0..old_nick_len], conn.state.session.displayName())) {
-            var buf: [512]u8 = undefined;
-            const nick_line = std.fmt.bufPrint(&buf, ":{s}!{s}@localhost NICK :{s}\r\n", .{
-                old_nick[0..old_nick_len], conn.state.session.username(), conn.state.session.displayName(),
-            }) catch return error.OutputTooSmall;
-            self.broadcastShared(conn, nick_line, true);
-        }
-        try self.armSend(conn);
-    }
-
-    /// Small shared-state IRC surface for the portable reactor. Linux/OpenBSD
-    /// use the full server path; these commands must work across live clients.
-    fn handleChannel(self: *PortableServer, conn: *PortableConn, parsed: irc_line.LineView) ServerError!void {
-        if (std.ascii.eqlIgnoreCase(parsed.command, "JOIN")) {
-            if (parsed.param_count == 0) return self.portableNumeric(conn, "461", "JOIN", "Not enough parameters");
-            const name = parsed.paramSlice()[0];
-            if (!portableChanName(name, self.channellen)) return self.portableNumeric(conn, "479", name, "Illegal channel name");
-            if (self.findChan(name)) |existing| {
-                if (self.onChan(existing, conn)) return;
-            }
-            var joined: usize = 0;
-            for (self.chans.items) |*joined_chan| {
-                if (self.onChan(joined_chan, conn)) joined += 1;
-            }
-            if (joined >= self.chanlimit)
-                return self.portableNumeric(conn, "405", name, "You have joined too many channels");
-            const chan = try self.ensureChan(name);
-            try self.addMember(chan, conn);
-            try self.broadcastJoin(chan, conn);
-            try self.namesAndEnd(chan, conn);
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(parsed.command, "PART")) {
-            if (parsed.param_count == 0) return self.portableNumeric(conn, "461", "PART", "Not enough parameters");
-            const name = parsed.paramSlice()[0];
-            const chan = self.findChan(name) orelse return self.portableNumeric(conn, "403", name, "No such channel");
-            if (!self.onChan(chan, conn)) return self.portableNumeric(conn, "442", name, "You're not on that channel");
-            var buf: [1024]u8 = undefined;
-            const reason = if (parsed.param_count > 1) parsed.paramSlice()[1] else "Leaving";
-            const line = std.fmt.bufPrint(&buf, ":{s}!{s}@localhost PART {s} :{s}\r\n", .{
-                conn.state.session.displayName(), conn.state.session.username(), chan.name, reason,
-            }) catch return error.OutputTooSmall;
-            self.fanout_depth += 1;
-            defer self.endFanout();
-            var i: usize = 0;
-            while (i < chan.live) {
-                const dest = chan.members[i];
-                if (!dest.drop_pending) self.enqueueBytes(dest, line) catch self.dropConn(dest);
-                if (i < chan.live and chan.members[i] == dest) i += 1;
-            }
-            self.removeMember(chan, conn);
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(parsed.command, "NAMES")) {
-            if (parsed.param_count == 0) return self.portableNumeric(conn, "461", "NAMES", "Not enough parameters");
-            const name = parsed.paramSlice()[0];
-            if (self.findChan(name)) |chan| return self.namesAndEnd(chan, conn);
-            return self.portableNumeric(conn, "366", name, "End of /NAMES list");
-        }
-        const is_notice = std.ascii.eqlIgnoreCase(parsed.command, "NOTICE");
-        if (parsed.param_count < 2) {
-            if (!is_notice) return self.portableNumeric(conn, "461", "PRIVMSG", "Not enough parameters");
-            return;
-        }
-        const target = parsed.paramSlice()[0];
-        const text = parsed.paramSlice()[1];
-        const command = if (is_notice) "NOTICE" else "PRIVMSG";
-        if (target.len != 0 and (target[0] == '#' or target[0] == '&')) {
-            if (!portableChanName(target, self.channellen)) {
-                if (!is_notice) return self.portableNumeric(conn, "403", target, "No such channel");
-                return;
-            }
-            const chan = self.findChan(target) orelse {
-                if (!is_notice) try self.portableNumeric(conn, "403", target, "No such channel");
-                return;
-            };
-            if (!self.onChan(chan, conn)) {
-                if (!is_notice) try self.portableNumeric(conn, "442", target, "You're not on that channel");
-                return;
-            }
-            return self.broadcastMessage(chan, conn, command, text);
-        }
-        const dest = self.findNick(target) orelse {
-            if (!is_notice) try self.portableNumeric(conn, "401", target, "No such nick/channel");
-            return;
-        };
-        var buf: [512]u8 = undefined;
-        const line = try portableMessageLine(&buf, conn.state.session.displayName(), conn.state.session.username(), command, dest.state.session.displayName(), text);
-        self.enqueueBytes(dest, line) catch self.dropConn(dest);
-    }
-
-    fn portableNumeric(self: *PortableServer, conn: *PortableConn, code: []const u8, target: []const u8, msg: []const u8) ServerError!void {
-        var buf: [1024]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, ":{s} {s} {s} {s} :{s}\r\n", .{
-            protocol_inventory.currentServerName(),
-            code,
-            conn.state.session.displayName(),
-            target,
-            msg,
-        }) catch {
-            self.dropConn(conn);
-            return;
-        };
-        self.enqueueBytes(conn, line) catch self.dropConn(conn);
-    }
-
-    fn broadcastJoin(self: *PortableServer, chan: *PortableChan, joiner: *PortableConn) ServerError!void {
-        var buf: [512]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, ":{s}!{s}@localhost JOIN {s}\r\n", .{
-            joiner.state.session.displayName(),
-            joiner.state.session.username(),
-            chan.name,
-        }) catch return error.OutputTooSmall;
-        self.fanout_depth += 1;
-        defer self.endFanout();
-        var i: usize = 0;
-        while (i < chan.live) {
-            const dest = chan.members[i];
-            if (!dest.live or dest.drop_pending) {
-                i += 1;
-                continue;
-            }
-            self.enqueueBytes(dest, line) catch self.dropConn(dest);
-            if (i < chan.live and chan.members[i] == dest) i += 1;
-        }
-    }
-
-    fn namesAndEnd(self: *PortableServer, chan: *PortableChan, conn: *PortableConn) ServerError!void {
-        var buf: [512]u8 = undefined;
-        const prefix = std.fmt.bufPrint(&buf, ":{s} 353 {s} = {s} :", .{
-            protocol_inventory.currentServerName(),
-            conn.state.session.displayName(),
-            chan.name,
-        }) catch return error.OutputTooSmall;
-        const prefix_len = prefix.len;
-        if (prefix_len + 2 > buf.len) return error.OutputTooSmall;
-        var line_len = prefix_len;
-        var count: usize = 0;
-        for (chan.members[0..chan.live]) |member| {
-            if (!member.live) continue;
-            const nick = member.state.session.displayName();
-            const extra = nick.len + @intFromBool(count != 0);
-            if (line_len + extra + 2 > buf.len) {
-                if (count == 0) return error.OutputTooSmall;
-                @memcpy(buf[line_len..][0..2], "\r\n");
-                try self.enqueueBytes(conn, buf[0 .. line_len + 2]);
-                line_len = prefix_len;
-                count = 0;
-            }
-            if (line_len + nick.len + 2 > buf.len) return error.OutputTooSmall;
-            if (count != 0) {
-                buf[line_len] = ' ';
-                line_len += 1;
-            }
-            @memcpy(buf[line_len..][0..nick.len], nick);
-            line_len += nick.len;
-            count += 1;
-        }
-        @memcpy(buf[line_len..][0..2], "\r\n");
-        try self.enqueueBytes(conn, buf[0 .. line_len + 2]);
-        const end = std.fmt.bufPrint(&buf, ":{s} 366 {s} {s} :End of /NAMES list\r\n", .{
-            protocol_inventory.currentServerName(),
-            conn.state.session.displayName(),
-            chan.name,
-        }) catch return error.OutputTooSmall;
-        try self.enqueueBytes(conn, end);
-    }
-
-    fn broadcastMessage(self: *PortableServer, chan: *PortableChan, from: *PortableConn, command: []const u8, text: []const u8) ServerError!void {
-        var buf: [512]u8 = undefined;
-        const line = try portableMessageLine(&buf, from.state.session.displayName(), from.state.session.username(), command, chan.name, text);
-        self.fanout_depth += 1;
-        defer self.endFanout();
-        var i: usize = 0;
-        while (i < chan.live) {
-            const dest = chan.members[i];
-            if (!dest.live or dest.drop_pending or dest == from) {
-                i += 1;
-                continue;
-            }
-            self.enqueueBytes(dest, line) catch self.dropConn(dest);
-            if (i < chan.live and chan.members[i] == dest) i += 1;
-        }
-    }
-
-    fn enqueueBytes(self: *PortableServer, conn: *PortableConn, bytes: []const u8) ServerError!void {
-        if (!conn.live or conn.drop_pending) return;
-        try portableQueueBytes(conn, self.allocator, bytes);
-        try self.armSend(conn);
-    }
-
-    fn ensureChan(self: *PortableServer, name: []const u8) ServerError!*PortableChan {
-        if (self.findChan(name)) |existing| return existing;
-        const owned = self.allocator.alloc(u8, name.len) catch return error.OutOfMemory;
-        errdefer self.allocator.free(owned);
-        @memcpy(owned, name);
-        self.chans.append(self.allocator, .{
-            .name = owned,
-            .members = &.{},
-            .live = 0,
-        }) catch return error.OutOfMemory;
-        return &self.chans.items[self.chans.items.len - 1];
-    }
-
-    fn addMember(self: *PortableServer, chan: *PortableChan, conn: *PortableConn) ServerError!void {
-        if (self.onChan(chan, conn)) return;
-        if (chan.live == chan.members.len) {
-            const nlen: usize = if (chan.members.len == 0) 4 else chan.members.len * 2;
-            const grown = self.allocator.alloc(*PortableConn, nlen) catch return error.OutOfMemory;
-            if (chan.members.len != 0) {
-                @memcpy(grown[0..chan.members.len], chan.members);
-                self.allocator.free(chan.members);
-            }
-            chan.members = grown;
-        }
-        chan.members[chan.live] = conn;
-        chan.live += 1;
-    }
-
-    fn onChan(_: *PortableServer, chan: *PortableChan, conn: *PortableConn) bool {
-        var i: usize = 0;
-        while (i < chan.live) : (i += 1) {
-            if (chan.members[i] == conn) return true;
-        }
-        return false;
-    }
-
-    fn findChan(self: *PortableServer, name: []const u8) ?*PortableChan {
-        for (self.chans.items) |*chan| {
-            if (std.ascii.eqlIgnoreCase(chan.name, name)) return chan;
-        }
-        return null;
-    }
-
-    fn findNick(self: *PortableServer, name: []const u8) ?*PortableConn {
-        for (self.conns.items) |conn| {
-            if (conn.live and conn.state.session.registered() and
-                std.ascii.eqlIgnoreCase(conn.state.session.displayName(), name)) return conn;
-        }
-        return null;
-    }
-
-    fn broadcastShared(self: *PortableServer, from: *PortableConn, bytes: []const u8, include_self: bool) void {
-        self.fanout_depth += 1;
-        defer self.endFanout();
-        for (self.conns.items) |dest| {
-            if (!dest.live or dest.drop_pending) continue;
-            if (dest == from) {
-                if (include_self) self.enqueueBytes(dest, bytes) catch self.dropConn(dest);
-                continue;
-            }
-            var shared = false;
-            for (self.chans.items) |*chan| {
-                if (self.onChan(chan, from) and self.onChan(chan, dest)) {
-                    shared = true;
-                    break;
-                }
-            }
-            if (shared) self.enqueueBytes(dest, bytes) catch self.dropConn(dest);
-        }
-    }
-
-    fn removeMember(_: *PortableServer, chan: *PortableChan, conn: *PortableConn) void {
-        var w: usize = 0;
-        for (chan.members[0..chan.live]) |member| {
-            if (member == conn) continue;
-            chan.members[w] = member;
-            w += 1;
-        }
-        chan.live = w;
-    }
-
-    fn detachChan(self: *PortableServer, conn: *PortableConn) void {
-        for (self.chans.items) |*chan| {
-            var w: usize = 0;
-            var i: usize = 0;
-            while (i < chan.live) : (i += 1) {
-                if (chan.members[i] == conn) continue;
-                chan.members[w] = chan.members[i];
-                w += 1;
-            }
-            chan.live = w;
-        }
-    }
-
-    fn freeChans(self: *PortableServer) void {
-        for (self.chans.items) |chan| {
-            self.allocator.free(chan.name);
-            if (chan.members.len != 0) self.allocator.free(chan.members);
-        }
-        self.chans.deinit(self.allocator);
-        self.chans = .empty;
-    }
-
-    fn findConn(self: *PortableServer, token: RingFdToken) ?*PortableConn {
-        for (self.conns.items) |conn| {
-            if (conn.token.slot == token.slot and conn.token.gen == token.gen) return conn;
-        }
-        return null;
-    }
-};
-
-fn portableAgain(result: i32) bool {
-    return result == -4 or result == -11 or result == -35;
-}
+const portable_server_mod = @import("server/portable.zig");
+const PortableChan = portable_server_mod.PortableChan;
+const PortableConn = portable_server_mod.PortableConn;
+const max_portable_pending_output = portable_server_mod.max_portable_pending_output;
+const portableMessageLine = portable_server_mod.portableMessageLine;
+const PortableServer = portable_server_mod.PortableServer;
+const portableChanName = portable_server_mod.portableChanName;
 
 test "GAP-X1 PortableServer answers PING through processLine" {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
@@ -83750,15 +80773,6 @@ test "PortableServer churn preserves nick ownership and ignores retired completi
     defer closeFd(reused_fd);
     try writeAllFd(reused_fd, "NICK owner\r\nUSER next 0 * :Next\r\n");
     try std.testing.expect(try portableExpect(&server, reused_fd, " 001 "));
-}
-
-fn portableChanName(name: []const u8, max_len: usize) bool {
-    if (name.len < 2 or name.len > max_len) return false;
-    if (name[0] != '#' and name[0] != '&') return false;
-    for (name) |byte| {
-        if (byte <= 0x20 or byte == 0x7f or byte == ',' or byte == ':') return false;
-    }
-    return true;
 }
 
 test "PortableServer defers full-queue disconnect until fanout completes" {
@@ -84217,7 +81231,7 @@ test "GAP-X3 landlock and seccomp restrict a forked daemon sandbox" {
     std.debug.print("GAP-X3 branch=landlock confines a directory and seccomp denies ptrace\n", .{});
 }
 
-const CompletionHandler = struct {
+pub const CompletionHandler = struct {
     server: *LinuxServer,
     err: ?anyerror = null,
 
@@ -84283,7 +81297,7 @@ fn tokenFromId(id: client_model.ClientId) ServerError!RingFdToken {
     return .{ .slot = id.slot, .gen = id.gen };
 }
 
-fn idFromToken(token: RingFdToken) client_model.ClientId {
+pub fn idFromToken(token: RingFdToken) client_model.ClientId {
     // A completion's token always names a connection on the reactor whose ring
     // produced it — i.e. the reactor bound to this thread. Stamp that reactor's
     // shard so the reconstructed id matches the slab that allocated it (the slab
@@ -84294,7 +81308,7 @@ fn idFromToken(token: RingFdToken) client_model.ClientId {
     return .{ .shard = shard_id, .slot = @intCast(token.slot), .gen = token.gen };
 }
 
-fn worldIdFromClient(id: client_model.ClientId) world_model.ClientId {
+pub fn worldIdFromClient(id: client_model.ClientId) world_model.ClientId {
     return .{ .shard = id.shard, .slot = id.slot, .gen = id.gen };
 }
 
@@ -84362,7 +81376,7 @@ fn sessionCanUseTagmsg(session: *const dispatch.ClientSession) bool {
     return session.hasCap(.message_tags) or session.hasCap(.typing) or session.hasCap(.react) or session.hasCap(.reply);
 }
 
-fn clientIdFromWorld(id: world_model.ClientId) client_model.ClientId {
+pub fn clientIdFromWorld(id: world_model.ClientId) client_model.ClientId {
     return .{ .shard = id.shard, .slot = id.slot, .gen = id.gen };
 }
 
@@ -84371,7 +81385,7 @@ fn monitorIdFromClient(id: client_model.ClientId) u64 {
     return @bitCast(id);
 }
 
-fn clientIdFromMonitor(id: u64) client_model.ClientId {
+pub fn clientIdFromMonitor(id: u64) client_model.ClientId {
     return @bitCast(id);
 }
 
@@ -85933,7 +82947,7 @@ fn appendOwnedPhysicalOutput(conn: *ConnState, bytes: []const u8, encoding: atta
     return appendToConn(conn, bytes);
 }
 
-fn appendToConn(conn: *ConnState, bytes: []const u8) ServerError!void {
+pub fn appendToConn(conn: *ConnState, bytes: []const u8) ServerError!void {
     // labeled-response: divert this connection's own plaintext replies into the
     // active capture buffer (before WS framing / TLS encryption) so the caller
     // can reframe them under the command's `@label`. Other connections' buffers
@@ -87737,17 +84751,17 @@ test "session credential redaction: fault file and authored oper events scrub be
 /// Real encrypted link pair for daemon-level retained-replay tests. Keeping the
 /// fixture here exercises the exact SecuredLink record counters and ciphertext
 /// retention used in production rather than a fake byte sink.
-const SessionReplayTestPair = struct {
+pub const SessionReplayTestPair = struct {
     ida: node_identity.NodeIdentity,
     idb: node_identity.NodeIdentity,
     a: secured_s2s_link.SecuredLink,
     b: secured_s2s_link.SecuredLink,
 
-    fn init(allocator: std.mem.Allocator) !SessionReplayTestPair {
+    pub fn init(allocator: std.mem.Allocator) !SessionReplayTestPair {
         return initWithSeeds(allocator, 0x31, 0x32);
     }
 
-    fn initWithSeeds(
+    pub fn initWithSeeds(
         allocator: std.mem.Allocator,
         local_seed: u8,
         remote_seed: u8,
@@ -87755,7 +84769,7 @@ const SessionReplayTestPair = struct {
         return initWithSeedsAndNames(allocator, local_seed, remote_seed, "replay-a.test", "replay-b.test");
     }
 
-    fn initWithSeedsAndNames(
+    pub fn initWithSeedsAndNames(
         allocator: std.mem.Allocator,
         local_seed: u8,
         remote_seed: u8,
@@ -87765,7 +84779,7 @@ const SessionReplayTestPair = struct {
         return initWithSeedsNamesAndGroup(allocator, local_seed, remote_seed, name_a, name_b, false);
     }
 
-    fn initWithSeedsNamesAndGroup(allocator: std.mem.Allocator, local_seed: u8, remote_seed: u8, name_a: []const u8, name_b: []const u8, group_transport: bool) !SessionReplayTestPair {
+    pub fn initWithSeedsNamesAndGroup(allocator: std.mem.Allocator, local_seed: u8, remote_seed: u8, name_a: []const u8, name_b: []const u8, group_transport: bool) !SessionReplayTestPair {
         var pair = try initUnpumpedWithSeedsNamesAndGroup(allocator, local_seed, remote_seed, name_a, name_b, group_transport);
         errdefer pair.deinit();
         pair.rebindIdentities();
@@ -87777,7 +84791,7 @@ const SessionReplayTestPair = struct {
         return pair;
     }
 
-    fn initUnpumpedWithSeedsNamesAndGroup(allocator: std.mem.Allocator, local_seed: u8, remote_seed: u8, name_a: []const u8, name_b: []const u8, group_transport: bool) !SessionReplayTestPair {
+    pub fn initUnpumpedWithSeedsNamesAndGroup(allocator: std.mem.Allocator, local_seed: u8, remote_seed: u8, name_a: []const u8, name_b: []const u8, group_transport: bool) !SessionReplayTestPair {
         var ida = try node_identity.fromSeed(
             @as([32]u8, @splat(local_seed)),
             "session-replay-test",
@@ -87841,12 +84855,12 @@ const SessionReplayTestPair = struct {
         };
     }
 
-    fn rebindIdentities(self: *SessionReplayTestPair) void {
+    pub fn rebindIdentities(self: *SessionReplayTestPair) void {
         rebindLinkIdentity(&self.a, &self.ida);
         rebindLinkIdentity(&self.b, &self.idb);
     }
 
-    fn pump(self: *SessionReplayTestPair, allocator: std.mem.Allocator) !void {
+    pub fn pump(self: *SessionReplayTestPair, allocator: std.mem.Allocator) !void {
         var rounds: usize = 0;
         while (rounds < 64) : (rounds += 1) {
             if (self.a.outbound().len == 0 and self.b.outbound().len == 0) return;
@@ -87864,7 +84878,7 @@ const SessionReplayTestPair = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn deinit(self: *SessionReplayTestPair) void {
+    pub fn deinit(self: *SessionReplayTestPair) void {
         self.a.deinit();
         self.b.deinit();
         // Link deinit unmaps the shared identity signing page. Drop the
@@ -92114,7 +89128,7 @@ fn formatNumericLine(
     return out.written();
 }
 
-fn queueNumeric(
+pub fn queueNumeric(
     conn: *ConnState,
     code: Numeric,
     params: []const []const u8,
@@ -92201,7 +89215,7 @@ test "UTF-8 IRC line budget ends before a split codepoint" {
 
 /// RFC-ish nick validation: 1..64 bytes, no space/comma/'*'/'?'/'!'/'@'/'.' and
 /// not a channel-name lead char; first char not a digit or '-'.
-fn isValidNick(nick: []const u8) bool {
+pub fn isValidNick(nick: []const u8) bool {
     if (nick.len == 0 or nick.len > 64 or nick[0] == '=') return false;
     if (ident_utf8.containsIdentifierSpoof(nick)) return false;
     if (nick[0] == '-' or (nick[0] >= '0' and nick[0] <= '9')) return false;
@@ -92245,7 +89259,7 @@ fn clientPrefixParts(nick: []const u8, user: []const u8, host: []const u8, stora
     return storage[0..end];
 }
 
-fn clientPrefix(conn: *const ConnState, storage: *ClientPrefixBuffer) []const u8 {
+pub fn clientPrefix(conn: *const ConnState, storage: *ClientPrefixBuffer) []const u8 {
     return clientPrefixParts(conn.session.displayName(), conn.session.username(), hostOf(conn), storage);
 }
 
@@ -102258,12 +99272,12 @@ test "remote QUIT marked mesh departures render once per local recipient across 
     );
 }
 
-const LiveClient = struct {
+pub const LiveClient = struct {
     fd: linux.fd_t,
     buf: [default_reply_bytes]u8 = undefined,
     len: usize = 0,
 
-    fn readAvailable(self: *LiveClient) ServerError!void {
+    pub fn readAvailable(self: *LiveClient) ServerError!void {
         if (comptime builtin.os.tag == .linux or builtin.os.tag == .openbsd) {
             while (true) {
                 var fds = [_]posix.pollfd{.{
@@ -102281,11 +99295,11 @@ const LiveClient = struct {
         } else return error.Unsupported;
     }
 
-    fn written(self: *const LiveClient) []const u8 {
+    pub fn written(self: *const LiveClient) []const u8 {
         return self.buf[0..self.len];
     }
 
-    fn reset(self: *LiveClient) void {
+    pub fn reset(self: *LiveClient) void {
         self.len = 0;
     }
 };
@@ -106254,989 +103268,6 @@ test "TOTP CONFIRM revokes an existing session token (no 2FA-free re-entry)" {
     try std.testing.expect(services.validateSessionToken("kain", &issued.token, 1001, &acct_out) == null);
 }
 
-// ── WEBAUTHN test helpers ────────────────────────────────────────────────────
-// These construct structurally-authentic WebAuthn ceremony artifacts (real
-// clientDataJSON, real authenticatorData bit layout, real ES256 DER signatures)
-// with a test-generated P-256 key. The ECDSA math itself is covered by the
-// Wycheproof KAT suite; these exercise the WEBAUTHN command assembly + login.
-const WaEc = std.crypto.sign.ecdsa.EcdsaP256Sha256;
-
-fn waBuildCoseEs256(x: [32]u8, y: [32]u8, out: *[77]u8) void {
-    out[0] = 0xa5; // map(5)
-    out[1] = 0x01;
-    out[2] = 0x02; // 1: 2 (EC2)
-    out[3] = 0x03;
-    out[4] = 0x26; // 3: -7 (ES256)
-    out[5] = 0x20;
-    out[6] = 0x01; // -1: 1 (P-256)
-    out[7] = 0x21;
-    out[8] = 0x58;
-    out[9] = 0x20; // -2: bstr(32)
-    @memcpy(out[10..42], &x);
-    out[42] = 0x22;
-    out[43] = 0x58;
-    out[44] = 0x20; // -3: bstr(32)
-    @memcpy(out[45..77], &y);
-}
-
-/// Registration authData: rpIdHash | flags(UP|AT) | signCount | aaguid | credIdLen | credId | COSE(77)
-fn waBuildRegAuthData(rp_id: []const u8, sign_count: u32, cred_id: []const u8, cose: [77]u8, out: []u8) usize {
-    var i: usize = 0;
-    std.crypto.hash.sha2.Sha256.hash(rp_id, out[0..32], .{});
-    i = 32;
-    out[i] = 0x01 | 0x40; // UP | AT
-    i += 1;
-    std.mem.writeInt(u32, out[i..][0..4], sign_count, .big);
-    i += 4;
-    @memset(out[i..][0..16], 0); // aaguid
-    i += 16;
-    std.mem.writeInt(u16, out[i..][0..2], @intCast(cred_id.len), .big);
-    i += 2;
-    @memcpy(out[i..][0..cred_id.len], cred_id);
-    i += cred_id.len;
-    @memcpy(out[i..][0..77], &cose);
-    i += 77;
-    return i;
-}
-
-/// Assertion authData: rpIdHash | flags(UP) | signCount (no attested cred).
-fn waBuildAuthData(rp_id: []const u8, sign_count: u32, out: *[37]u8) void {
-    std.crypto.hash.sha2.Sha256.hash(rp_id, out[0..32], .{});
-    out[32] = 0x01; // UP
-    std.mem.writeInt(u32, out[33..37], sign_count, .big);
-}
-
-fn waSignDer(kp: WaEc.KeyPair, auth_data: []const u8, client_data_json: []const u8, der_out: *[WaEc.Signature.der_encoded_length_max]u8) []const u8 {
-    var cdj_hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(client_data_json, &cdj_hash, .{});
-    var signer = kp.signer(null) catch unreachable;
-    signer.update(auth_data);
-    signer.update(&cdj_hash);
-    const sig = signer.finalize() catch unreachable;
-    return sig.toDer(der_out);
-}
-
-fn waTokenAfter(buf: []const u8, marker: []const u8) ?[]const u8 {
-    const idx = std.mem.indexOf(u8, buf, marker) orelse return null;
-    const start = idx + marker.len;
-    var end = start;
-    while (end < buf.len and buf[end] != ' ' and buf[end] != '\r' and buf[end] != '\n') end += 1;
-    return buf[start..end];
-}
-
-test "WEBAUTHN inert until [webauthn] configured" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-wa-inert.wal");
-    defer store.deinit();
-    var services = services_mod.Services.init(&store, null);
-
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services, .crypto_io = std.testing.io }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const id = try addTestLocalClient(&server, "kain", "kain");
-    const conn = server.connFor(id).?;
-    conn.send_len = 0;
-    var lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    lv.params[0] = "REGISTER";
-    lv.param_count = 1;
-    try server.handleWebauthn(conn, &lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "NOT_CONFIGURED");
-}
-
-test "KEYTRANS exposes credential transparency root and inclusion proof" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-keytrans.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-
-    _ = try kt.append(.{
-        .account = "alice",
-        .kind = .certfp,
-        .action = .bind,
-        .key_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        .key_hash = key_transparency.materialHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        .timestamp_ms = 1_700_000_000_000,
-    });
-    _ = try kt.append(.{
-        .account = "alice",
-        .kind = .webauthn,
-        .action = .bind,
-        .key_id = "credAAA",
-        .key_hash = key_transparency.materialHash("cose-key"),
-        .timestamp_ms = 1_700_000_001_000,
-    });
-
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const id = try addTestLocalClient(&server, "kain", null);
-    const conn = server.connFor(id).?;
-
-    var status = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    status.params[0] = "STATUS";
-    status.param_count = 1;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &status);
-    const root_hex = std.fmt.bytesToHex(kt.root(), .lower);
-    try expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS STATUS enabled semantics=observational scope=node-local entries=2 root=");
-    try expectContains(conn.send_buf[0..conn.send_len], &root_hex);
-
-    var proof = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    proof.params[0] = "PROOF";
-    proof.params[1] = "1";
-    proof.param_count = 2;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &proof);
-    try expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS PROOF position=1 size=2 root=");
-    try expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS PATH 0 left ");
-    try expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS PROOF-END position=1");
-
-    proof.params[1] = "9";
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &proof);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS NO_SUCH_LEAF");
-
-    var event_lv = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    event_lv.params[0] = "EVENT";
-    event_lv.params[1] = "1";
-    event_lv.param_count = 2;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &event_lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS EVENT position=1 size=2 account=alice kind=webauthn action=bind key_id=credAAA");
-    try expectContains(conn.send_buf[0..conn.send_len], "leaf=");
-
-    var consist = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    consist.params[0] = "CONSISTENCY";
-    consist.params[1] = "1";
-    consist.param_count = 2;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &consist);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS UNKNOWN_CHECKPOINT");
-
-    consist.params[1] = "0";
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &consist);
-    try expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS CONSISTENCY old_size=0");
-    try expectContains(conn.send_buf[0..conn.send_len], "prefix=match scheme=checkpoint-comparison");
-
-    consist.params[1] = "9";
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &consist);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS BAD_SIZE");
-
-    event_lv.params[1] = "9";
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &event_lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS NO_SUCH_LEAF");
-
-    var need = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    need.params[0] = "EVENT";
-    need.param_count = 1;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &need);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS NEED_MORE_PARAMS");
-
-    need.params[0] = "DEVICE";
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &need);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS NEED_MORE_PARAMS");
-}
-
-test "GAP-K2 a stored signed head shows a revocation and a missing log fails closed only when required" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-keytrans-peer.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-
-    var source = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer source.deinit();
-    var kp = try crypto_sign.KeyPair.fromSeed(@as(crypto_sign.Seed, @splat(0x42)));
-    defer kp.deinit();
-
-    const bind_pos = try source.append(.{
-        .account = "alice",
-        .kind = .e2ee_device,
-        .action = .bind,
-        .key_id = "phone",
-        .key_hash = key_transparency.materialHash("mls-phone"),
-        .timestamp_ms = 10,
-    });
-    var bind_head = try key_transparency.headFromParts(7, 1, bind_pos.root, .bind, "phone");
-    try key_transparency.signHead(&kp, &bind_head);
-
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "kain", null);
-    const conn = server.connFor(id).?;
-
-    const store_ok = try gapK2Store(&server, conn, bind_head);
-    try expectContains(store_ok, "KEYTRANS STORE node=7 entries=1 action=bind");
-
-    const absent = try gapK2Peer(&server, conn, "99");
-    try expectContains(absent, "KEYTRANS PEER node=99 present=no");
-    try std.testing.expect(std.mem.indexOf(u8, absent, "FAIL") == null);
-
-    conn.send_len = 0;
-    var require = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    require.params[0] = "REQUIRE";
-    require.params[1] = "on";
-    require.param_count = 2;
-    try server.handleKeyTrans(conn, &require);
-    const missing = try gapK2Peer(&server, conn, "99");
-    try expectContains(missing, "FAIL KEYTRANS MISSING_LOG");
-
-    require.params[1] = "off";
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &require);
-
-    const bound = try gapK2Peer(&server, conn, "7");
-    const bind_root = std.fmt.bytesToHex(bind_head.root, .lower);
-    try expectContains(bound, "action=bind key_id=phone scheme=signed-head");
-    try expectContains(bound, &bind_root);
-
-    const delete_pos = try source.append(.{
-        .account = "alice",
-        .kind = .e2ee_device,
-        .action = .delete,
-        .key_id = "phone",
-        .key_hash = key_transparency.materialHash("mls-phone"),
-        .timestamp_ms = 11,
-    });
-    var delete_head = try key_transparency.headFromParts(7, 2, delete_pos.root, .delete, "phone");
-    try key_transparency.signHead(&kp, &delete_head);
-    _ = try gapK2Store(&server, conn, delete_head);
-    const revoked = try gapK2Peer(&server, conn, "7");
-    const delete_root = std.fmt.bytesToHex(delete_head.root, .lower);
-    try expectContains(revoked, "entries=2");
-    try expectContains(revoked, "action=delete key_id=phone");
-    try expectContains(revoked, &delete_root);
-    try std.testing.expect(std.mem.indexOf(u8, revoked, &bind_root) == null);
-
-    var forged = delete_head;
-    forged.signature[0] ^= 0x01;
-    const forged_reply = try gapK2Store(&server, conn, forged);
-    try expectContains(forged_reply, "FAIL KEYTRANS BAD_SIGNATURE");
-    const still = try gapK2Peer(&server, conn, "7");
-    try expectContains(still, &delete_root);
-
-    var other = try crypto_sign.KeyPair.fromSeed(@as(crypto_sign.Seed, @splat(0x99)));
-    defer other.deinit();
-    var swapped = delete_head;
-    try key_transparency.signHead(&other, &swapped);
-    const mismatch = try gapK2Store(&server, conn, swapped);
-    try expectContains(mismatch, "FAIL KEYTRANS KEY_MISMATCH");
-    const pinned = try gapK2Peer(&server, conn, "7");
-    try expectContains(pinned, &delete_root);
-
-    var bare_store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-keytrans-missing.wal");
-    defer bare_store.deinit();
-    var bare_services = services_mod.Services.init(&bare_store, null);
-    var bare = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &bare_services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer bare.deinit();
-    const bare_id = try addTestLocalClient(&bare, "rita", null);
-    const bare_conn = bare.connFor(bare_id).?;
-    var status = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    status.params[0] = "STATUS";
-    status.param_count = 1;
-    bare_conn.send_len = 0;
-    try bare.handleKeyTrans(bare_conn, &status);
-    try expectContains(bare_conn.send_buf[0..bare_conn.send_len], "STATUS disabled");
-    try std.testing.expect(std.mem.indexOf(u8, bare_conn.send_buf[0..bare_conn.send_len], "MISSING_LOG") == null);
-    var req = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    req.params[0] = "REQUIRE";
-    req.params[1] = "on";
-    req.param_count = 2;
-    bare_conn.send_len = 0;
-    try bare.handleKeyTrans(bare_conn, &req);
-    bare_conn.send_len = 0;
-    try bare.handleKeyTrans(bare_conn, &status);
-    try expectContains(bare_conn.send_buf[0..bare_conn.send_len], "FAIL KEYTRANS MISSING_LOG");
-
-    std.debug.print("GAP-K2 branch=each node stores the other signed head and a missing log fails closed only when required\n", .{});
-}
-
-fn gapK2Store(server: *Server, conn: *ConnState, head: key_transparency.SignedHead) ![]const u8 {
-    const root_hex = std.fmt.bytesToHex(head.root, .lower);
-    const sig_hex = std.fmt.bytesToHex(head.signature, .lower);
-    const pub_hex = std.fmt.bytesToHex(head.public_key, .lower);
-    var node_buf: [32]u8 = undefined;
-    var entries_buf: [32]u8 = undefined;
-    const node_s = std.fmt.bufPrint(&node_buf, "{d}", .{head.node_id}) catch return error.SkipZigTest;
-    const entries_s = std.fmt.bufPrint(&entries_buf, "{d}", .{head.entries}) catch return error.SkipZigTest;
-    var lv = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    lv.params[0] = "STORE";
-    lv.params[1] = node_s;
-    lv.params[2] = entries_s;
-    lv.params[3] = &root_hex;
-    lv.params[4] = &sig_hex;
-    lv.params[5] = &pub_hex;
-    lv.params[6] = head.action.wireName();
-    lv.params[7] = head.keyId();
-    lv.param_count = 8;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &lv);
-    return conn.send_buf[0..conn.send_len];
-}
-
-fn gapK2Peer(server: *Server, conn: *ConnState, node: []const u8) ![]const u8 {
-    var lv = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    lv.params[0] = "PEER";
-    lv.params[1] = node;
-    lv.param_count = 2;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &lv);
-    return conn.send_buf[0..conn.send_len];
-}
-
-test "GAP-K2 a revocation is visible on the other node after anti-entropy" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var store_a = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "kt-anti-a.wal");
-    defer store_a.deinit();
-    var store_b = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "kt-anti-b.wal");
-    defer store_b.deinit();
-    var kt_a = key_transparency.KeyTransparencyLog.init(alloc);
-    defer kt_a.deinit();
-    var kt_b = key_transparency.KeyTransparencyLog.init(alloc);
-    defer kt_b.deinit();
-    var services_a = services_mod.Services.init(&store_a, null);
-    var services_b = services_mod.Services.init(&store_b, null);
-    services_a.attachKeyTransparencyLog(&kt_a);
-    services_b.attachKeyTransparencyLog(&kt_b);
-
-    const bind = try kt_a.append(.{
-        .account = "alice",
-        .kind = .e2ee_device,
-        .action = .bind,
-        .key_id = "phone",
-        .key_hash = key_transparency.materialHash("mls-phone"),
-        .timestamp_ms = 10,
-    });
-    _ = try kt_a.append(.{
-        .account = "alice",
-        .kind = .e2ee_device,
-        .action = .delete,
-        .key_id = "phone",
-        .key_hash = key_transparency.materialHash("mls-phone"),
-        .timestamp_ms = 11,
-    });
-
-    var ident_a = try node_identity.fromSeed(@as([32]u8, @splat(0x42)), "kt-a");
-    defer ident_a.deinit();
-    var ident_b = try node_identity.fromSeed(@as([32]u8, @splat(0x43)), "kt-b");
-    defer ident_b.deinit();
-
-    const origin = createTestServer(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .server_name = "kt-a.test",
-        .account_services = &services_a,
-        .node_identity = &ident_a,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(origin);
-    defer origin.deinit();
-    const other = createTestServer(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .server_name = "kt-b.test",
-        .account_services = &services_b,
-        .node_identity = &ident_b,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(other);
-    defer other.deinit();
-
-    const reader_id = try addTestLocalClient(other, "rita", null);
-    const reader = other.connFor(reader_id).?;
-
-    var now_ms: u64 = 30;
-    var origin_state = s2s_peer_mod.ChannelCrdt.init(alloc, 0x71);
-    defer origin_state.deinit();
-    var other_state = s2s_peer_mod.ChannelCrdt.init(alloc, 0x72);
-    defer other_state.deinit();
-    var to_other = ServerPeerTestBuffer{};
-    defer to_other.deinit();
-    var to_origin = ServerPeerTestBuffer{};
-    defer to_origin.deinit();
-
-    const origin_kp = try sign_mod.KeyPair.fromSeed(@as([sign_mod.seed_len]u8, @splat(0x42)));
-    const other_kp = try sign_mod.KeyPair.fromSeed(@as([sign_mod.seed_len]u8, @splat(0x43)));
-    var origin_peer = try initServerTestPeer(&origin_state, &now_ms, origin_kp, message_relay.originShortId(other_kp.public_key), 1000, "kt-a.test", false);
-    defer origin_peer.deinit();
-    var other_peer = try initServerTestPeer(&other_state, &now_ms, other_kp, message_relay.originShortId(origin_kp.public_key), 2000, "kt-b.test", false);
-    defer other_peer.deinit();
-
-    const KeyTransSend = struct {
-        peer: *s2s_peer_mod.S2sPeer,
-        sink: s2s_peer_mod.ByteSink,
-        fn sendKeyTransHead(bridge: *@This(), wire: []const u8) !void {
-            try bridge.peer.sendKeyTransHead(bridge.sink, wire);
-        }
-    };
-    var send = KeyTransSend{ .peer = &origin_peer, .sink = to_other.sink() };
-    try std.testing.expect(origin.sendKeyTransHeadOn(&send));
-    try std.testing.expectEqual(@as(usize, 0), to_other.bytes.items.len);
-
-    try origin_peer.startHandshake(to_other.sink());
-    try other_peer.startHandshake(to_origin.sink());
-    try pumpServerTestPeers(&origin_peer, &other_peer, &to_other, &to_origin, now_ms, 0x71A0);
-    try std.testing.expect(origin_peer.supportsKeyTransHead());
-    try std.testing.expect(other_peer.supportsKeyTransHead());
-
-    try std.testing.expect(origin.sendKeyTransHeadOn(&send));
-    try pumpServerTestPeers(&origin_peer, &other_peer, &to_other, &to_origin, now_ms, 0x71A1);
-    other.drainKeyTransPeer(&other_peer);
-
-    var node_buf: [32]u8 = undefined;
-    const node_s = std.fmt.bufPrint(&node_buf, "{d}", .{ident_a.shortId()}) catch return error.TestUnexpectedResult;
-    const seen = try gapK2Peer(other, reader, node_s);
-    try expectContains(seen, "action=delete key_id=phone");
-    try expectContains(seen, "entries=2");
-
-    var stale = try key_transparency.headFromParts(ident_a.shortId(), 1, bind.root, .bind, "phone");
-    try key_transparency.signHead(&ident_a.sign_kp, &stale);
-    var stale_buf: [key_transparency.head_wire_len]u8 = undefined;
-    const stale_wire = try key_transparency.encodeHeadWire(stale, &stale_buf);
-    try origin_peer.sendKeyTransHead(to_other.sink(), stale_wire);
-    try pumpServerTestPeers(&origin_peer, &other_peer, &to_other, &to_origin, now_ms, 0x71A2);
-    other.drainKeyTransPeer(&other_peer);
-    const still = try gapK2Peer(other, reader, node_s);
-    try expectContains(still, "action=delete key_id=phone");
-    try expectContains(still, "entries=2");
-    try std.testing.expect(std.mem.indexOf(u8, still, "action=bind") == null);
-
-    var bad_buf: [key_transparency.head_wire_len]u8 = undefined;
-    const current = origin.localKeyTransHeadWire(&bad_buf) orelse return error.TestUnexpectedResult;
-    bad_buf[current.len - 1] ^= 0x01;
-    try origin_peer.sendKeyTransHead(to_other.sink(), bad_buf[0..current.len]);
-    try pumpServerTestPeers(&origin_peer, &other_peer, &to_other, &to_origin, now_ms, 0x71A3);
-    other.drainKeyTransPeer(&other_peer);
-    const after_bad = try gapK2Peer(other, reader, node_s);
-    try expectContains(after_bad, "action=delete key_id=phone");
-    try expectContains(after_bad, "entries=2");
-
-    std.debug.print("GAP-K2 branch=a revocation is visible on the other node after anti-entropy and a stale head does not replace it\n", .{});
-}
-
-fn expectNodeProof(ident: *const node_identity.NodeIdentity, entry: *const svc_operaudit.Entry) !void {
-    try std.testing.expect(entry.proof_signature.len == @sizeOf(proofmark.Signature) * 2);
-    try std.testing.expect(entry.proof_public_key.len == @sizeOf(proofmark.PublicKey) * 2);
-    var sig: proofmark.Signature = undefined;
-    var stored_pk: proofmark.PublicKey = undefined;
-    _ = std.fmt.hexToBytes(&sig, entry.proof_signature) catch return error.TestExpectedEqual;
-    _ = std.fmt.hexToBytes(&stored_pk, entry.proof_public_key) catch return error.TestExpectedEqual;
-    try std.testing.expectEqualSlices(u8, &ident.sign_kp.public_key, &stored_pk);
-    const proof = proofmark.Proof{
-        .actor = entry.oper,
-        .target = entry.target,
-        .action = entry.proof_action,
-        .reason_hash = entry.proof_reason_hash,
-        .policy_version = entry.proof_policy_version,
-        .issued_ms = entry.proof_issued_ms,
-        .expiry_ms = entry.proof_expiry_ms,
-    };
-    try std.testing.expect(proofmark.verify(proof, sig, ident.sign_kp.public_key));
-    var id_buf: [proofmark.proof_id_hex_len]u8 = undefined;
-    const id = try proofmark.proofIdHex(proof, sig, &id_buf);
-    try std.testing.expectEqualStrings(id, entry.proof_id);
-}
-
-test "GAP-K3 a node public key verifies a ban or kick after restart and a removed entry breaks the chain" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const wal_name = "server-proof-chain.wal";
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0x3a)), "proof-chain");
-    defer ident.deinit();
-    var kline_id: [proofmark.proof_id_hex_len]u8 = undefined;
-    var kick_id: [proofmark.proof_id_hex_len]u8 = undefined;
-    {
-        var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-        defer store.deinit();
-        var services = services_mod.Services.init(&store, null);
-        const server = createTestServer(std.testing.allocator, .{
-            .host = "127.0.0.1",
-            .port = 0,
-            .account_services = &services,
-            .node_identity = &ident,
-        }) catch |err| switch (err) {
-            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-            else => return err,
-        };
-        defer std.testing.allocator.destroy(server);
-        defer server.deinit();
-        const ban = server.recordOperAudit("op", .kline, "*@spam", "flood") orelse return error.TestExpectedEqual;
-        const kick_proof = server.recordOperAudit("op", .kick, "#room nick", "flood") orelse return error.TestExpectedEqual;
-        _ = server.recordOperAudit("op", .shun, "bad!*@*", "flood") orelse return error.TestExpectedEqual;
-        kline_id = ban;
-        kick_id = kick_proof;
-        try std.testing.expect(server.oper_audit.chainStatus(ident.sign_kp.public_key) == .intact);
-        try expectNodeProof(&ident, server.oper_audit.findByProofId(&kline_id).?);
-        try expectNodeProof(&ident, server.oper_audit.findByProofId(&kick_id).?);
-        try std.testing.expectEqual(svc_operaudit.Action.kline, server.oper_audit.findByProofId(&kline_id).?.action);
-        try std.testing.expectEqual(svc_operaudit.Action.kick, server.oper_audit.findByProofId(&kick_id).?.action);
-    }
-
-    var tampered_holder: []u8 = &.{};
-    defer if (tampered_holder.len != 0) std.testing.allocator.free(tampered_holder);
-    {
-        var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-        defer store.deinit();
-        var services = services_mod.Services.init(&store, null);
-        const server = createTestServer(std.testing.allocator, .{
-            .host = "127.0.0.1",
-            .port = 0,
-            .account_services = &services,
-            .node_identity = &ident,
-        }) catch |err| switch (err) {
-            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-            else => return err,
-        };
-        defer std.testing.allocator.destroy(server);
-        defer server.deinit();
-        try std.testing.expectEqual(@as(usize, 3), server.oper_audit.len());
-        try std.testing.expect(server.oper_audit.chainStatus(ident.sign_kp.public_key) == .intact);
-        const ban = server.oper_audit.findByProofId(&kline_id).?;
-        const kick_proof = server.oper_audit.findByProofId(&kick_id).?;
-        try expectNodeProof(&ident, ban);
-        try expectNodeProof(&ident, kick_proof);
-        try std.testing.expect(LinuxServer.auditProofVerified(ban));
-        try std.testing.expect(LinuxServer.auditProofVerified(kick_proof));
-        const blob = store.get(.props, svc_operaudit.chain_store_key) orelse return error.TestExpectedEqual;
-        tampered_holder = try svc_operaudit.omitEncodedEntry(std.testing.allocator, blob, 1);
-        try store.put(.props, svc_operaudit.chain_store_key, tampered_holder);
-    }
-
-    {
-        var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-        defer store.deinit();
-        var services = services_mod.Services.init(&store, null);
-        const server = createTestServer(std.testing.allocator, .{
-            .host = "127.0.0.1",
-            .port = 0,
-            .account_services = &services,
-            .node_identity = &ident,
-        }) catch |err| switch (err) {
-            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-            else => return err,
-        };
-        defer std.testing.allocator.destroy(server);
-        defer server.deinit();
-        try std.testing.expectEqual(@as(usize, 2), server.oper_audit.len());
-        try std.testing.expect(server.oper_audit.chainStatus(ident.sign_kp.public_key) == .broken);
-        try std.testing.expect(server.oper_audit.findByProofId(&kick_id) == null);
-        try expectNodeProof(&ident, server.oper_audit.findByProofId(&kline_id).?);
-    }
-    std.debug.print("GAP-K3 branch=a node public key verifies a ban or kick after restart and a removed entry breaks the chain\n", .{});
-}
-
-test "KEYTRANS DEVICE and EVENT survive store restart" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const wal_name = "server-keytrans-restart.wal";
-    var first_root: [64]u8 = undefined;
-    {
-        var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-        defer store.deinit();
-        var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-        defer kt.deinit();
-        var services = services_mod.Services.init(&store, null);
-        services.attachKeyTransparencyLog(&kt);
-        try services.recordExternalKeyTransparencyEvent("Alice", .e2ee_device, .bind, "phone", "mls-x25519:abcd+/=", 11);
-        try services.recordExternalKeyTransparencyEvent("Alice", .e2ee_device, .delete, "phone", "mls-x25519:abcd+/=", 12);
-        first_root = std.fmt.bytesToHex(kt.root(), .lower);
-    }
-
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    try std.testing.expectEqual(@as(usize, 2), kt.len());
-    try std.testing.expectEqualStrings(&first_root, &std.fmt.bytesToHex(kt.root(), .lower));
-
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "kain", null);
-    const conn = server.connFor(id).?;
-
-    var device = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    device.params[0] = "DEVICE";
-    device.params[1] = "ALICE";
-    device.params[2] = "phone";
-    device.param_count = 3;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &device);
-    try expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS DEVICE account=alice id=phone observation=delete scope=node-local position=1 size=2");
-
-    device.params[2] = "missing";
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &device);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS NO_SUCH_DEVICE");
-
-    var event_lv = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    event_lv.params[0] = "EVENT";
-    event_lv.params[1] = "0";
-    event_lv.param_count = 2;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &event_lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS EVENT position=0 size=2 account=alice kind=e2ee_device action=bind key_id=phone");
-
-    var consist = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    consist.params[0] = "CONSISTENCY";
-    consist.params[1] = "1";
-    consist.param_count = 2;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &consist);
-    try expectContains(conn.send_buf[0..conn.send_len], "prefix=match scheme=checkpoint-comparison");
-
-    services.attachKeyTransparencyLog(&kt);
-    try std.testing.expectEqual(@as(usize, 2), kt.len());
-}
-
-test "KEYTRANS DEVICE reports bound then deleted and rejects a bad account" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-keytrans-device.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    try services.recordExternalKeyTransparencyEvent("alice", .e2ee_device, .bind, "phone", "pub", 1);
-
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "kain", null);
-    const conn = server.connFor(id).?;
-
-    var device = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    device.params[0] = "DEVICE";
-    device.params[1] = "Alice";
-    device.params[2] = "phone";
-    device.param_count = 3;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &device);
-    try expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS DEVICE account=alice id=phone observation=bind scope=node-local position=0 size=1");
-
-    try services.recordExternalKeyTransparencyEvent("alice", .e2ee_device, .delete, "phone", "pub", 2);
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &device);
-    try expectContains(conn.send_buf[0..conn.send_len], "observation=delete scope=node-local position=1 size=2");
-
-    device.params[1] = "!!!";
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &device);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS BAD_ACCOUNT");
-}
-
-test "KEYTRANS corrupt store is fail-closed and restore is idempotent" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const kt_store = @import("key_transparency_store.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-keytrans-corrupt.wal");
-    defer store.deinit();
-    {
-        var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-        defer kt.deinit();
-        var services = services_mod.Services.init(&store, null);
-        services.attachKeyTransparencyLog(&kt);
-        try services.recordExternalKeyTransparencyEvent("alice", .e2ee_device, .bind, "phone", "pub", 1);
-        services.attachKeyTransparencyLog(&kt);
-        try std.testing.expectEqual(@as(usize, 1), kt.len());
-        var ev_key: [kt_store.event_key_len]u8 = undefined;
-        try store.family(.props).put(kt_store.eventKey(0, &ev_key), "junk");
-    }
-
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    try std.testing.expect(kt.unusable);
-
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "kain", null);
-    const conn = server.connFor(id).?;
-
-    var status = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    status.params[0] = "STATUS";
-    status.param_count = 1;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &status);
-    try expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS STATUS unavailable");
-
-    var event_lv = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    event_lv.params[0] = "EVENT";
-    event_lv.params[1] = "0";
-    event_lv.param_count = 2;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &event_lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS TEMPORARILY_UNAVAILABLE");
-
-    var device = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    device.params[0] = "DEVICE";
-    device.params[1] = "alice";
-    device.params[2] = "phone";
-    device.param_count = 3;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &device);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS TEMPORARILY_UNAVAILABLE");
-
-    var consist = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
-    consist.params[0] = "CONSISTENCY";
-    consist.params[1] = "0";
-    consist.param_count = 2;
-    conn.send_len = 0;
-    try server.handleKeyTrans(conn, &consist);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL KEYTRANS TEMPORARILY_UNAVAILABLE");
-}
-
-test "DPROP1 startup authority union rejects partial and mismatched configurations" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-dprop-boot-invariants.wal");
-    defer store.deinit();
-    var identity = try node_identity.fromSeed(@as([32]u8, @splat(0xc1)), "dprop-boot-invariants.test");
-    defer identity.deinit();
-    var state = try durable_credential_props.State.init(std.testing.allocator, .{ .local_origin_node = identity.shortId() });
-    defer state.deinit();
-    var services = services_mod.Services.init(&store, null);
-
-    try std.testing.expect((try validateDurableDeviceBoot(.{ .port = 0 })) == .inactive);
-    try std.testing.expect((try validateDurableDeviceBoot(.{ .port = 0, .durable_device_boot = .purge_only })) == .purge_only);
-    try std.testing.expectError(error.DurableDeviceActivationFailed, validateDurableDeviceBoot(.{
-        .port = 0,
-        .node_identity = &identity,
-        .durable_device_boot = .{ .authoritative = .{ .state = &state, .local_origin_node = identity.shortId() } },
-    }));
-    services.attachDurableCredentialProps(&state);
-    try std.testing.expectError(error.DurableDeviceActivationFailed, validateDurableDeviceBoot(.{
-        .port = 0,
-        .node_id = identity.shortId() +% 1,
-        .node_identity = &identity,
-        .account_services = &services,
-        .durable_device_boot = .{ .authoritative = .{ .state = &state, .local_origin_node = identity.shortId() } },
-    }));
-    const valid = try validateDurableDeviceBoot(.{
-        .port = 0,
-        .node_id = identity.shortId(),
-        .node_identity = &identity,
-        .account_services = &services,
-        .durable_device_boot = .{ .authoritative = .{ .state = &state, .local_origin_node = identity.shortId() } },
-    });
-    try std.testing.expect(valid == .authoritative);
-    try std.testing.expect(valid.authoritative.state == &state);
-}
-
-test "DPROP1 shared cold-hot candidate is purge-first idempotent allocation-failure atomic" {
-    var identity = try node_identity.fromSeed(@as([32]u8, @splat(0xc2)), "dprop-candidate.test");
-    defer identity.deinit();
-    var state = try durable_credential_props.State.init(std.testing.allocator, .{ .local_origin_node = identity.shortId() });
-    defer state.deinit();
-    var pubkey: [entity_prop_event.pubkey_len]u8 = undefined;
-    var signature: [entity_prop_event.sig_len]u8 = undefined;
-    const fact = try buildSignedEntityProp(
-        &identity.sign_kp,
-        .user,
-        "alice",
-        "e2ee.device.phone",
-        "mls-x25519:abcd+/=",
-        "alice",
-        17,
-        true,
-        &pubkey,
-        &signature,
-    );
-    var prepared = switch (try state.prepare(.{
-        .present = fact.present,
-        .kind = fact.kind,
-        .origin_node = fact.origin_node,
-        .hlc = fact.hlc,
-        .entity = fact.entity,
-        .key = fact.key,
-        .value = fact.value,
-        .owner = fact.owner,
-        .origin_pubkey = fact.origin_pubkey,
-        .origin_sig = fact.origin_sig,
-    })) {
-        .update => |update| update,
-        else => return error.TestUnexpectedResult,
-    };
-    prepared.commitInto(&state);
-
-    var base = ircx_prop_store.DefaultStore.init(std.testing.allocator);
-    defer base.deinit();
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "alice" };
-    _ = try base.setProp(entity, "ordinary", "keep", .{ .id = "alice", .access = .user });
-    _ = try base.setProp(entity, "e2ee.device.stale", "mls-x25519:stale+/=", .{ .id = "alice", .access = .user });
-    var channels: prop_checkpoint.ChannelClockMap = .empty;
-    defer channels.deinit(std.testing.allocator);
-    var entities: prop_checkpoint.EntityClockMap = .empty;
-    defer entities.deinit(std.testing.allocator);
-    var purged = try buildConfiguredDurableDeviceCandidate(std.testing.allocator, &base, &channels, &entities, .purge_only);
-    defer purged.deinit();
-    try std.testing.expectEqualStrings("keep", (try purged.props.getProp(entity, "ordinary")).value);
-    try std.testing.expectError(error.PropMissing, purged.props.getProp(entity, "e2ee.device.stale"));
-    try std.testing.expect(purged.entity_clocks.count() == 0);
-    const plan = DurableDevicePlan{ .authoritative = .{
-        .state = &state,
-        .local_origin_node = identity.shortId(),
-        .local_origin_pubkey = identity.sign_kp.public_key,
-    } };
-    var first = try buildConfiguredDurableDeviceCandidate(std.testing.allocator, &base, &channels, &entities, plan);
-    defer first.deinit();
-    try std.testing.expectEqualStrings("keep", (try first.props.getProp(entity, "ordinary")).value);
-    try std.testing.expectError(error.PropMissing, first.props.getProp(entity, "e2ee.device.stale"));
-    try std.testing.expectEqualStrings("mls-x25519:abcd+/=", (try first.props.getProp(entity, "e2ee.device.phone")).value);
-    var second = try buildConfiguredDurableDeviceCandidate(
-        std.testing.allocator,
-        &first.props,
-        &first.channel_clocks,
-        &first.entity_clocks,
-        plan,
-    );
-    defer second.deinit();
-    const first_wire = try prop_checkpoint.encode(std.testing.allocator, &first.props, &first.channel_clocks, &first.entity_clocks);
-    defer std.testing.allocator.free(first_wire);
-    const second_wire = try prop_checkpoint.encode(std.testing.allocator, &second.props, &second.channel_clocks, &second.entity_clocks);
-    defer std.testing.allocator.free(second_wire);
-    try std.testing.expectEqualSlices(u8, first_wire, second_wire);
-
-    const Sweep = struct {
-        fn run(
-            allocator: std.mem.Allocator,
-            props: *const ircx_prop_store.DefaultStore,
-            channel_clocks: *const prop_checkpoint.ChannelClockMap,
-            entity_clocks: *const prop_checkpoint.EntityClockMap,
-            durable: *const durable_credential_props.State,
-            origin: u64,
-            public_key: [entity_prop_event.pubkey_len]u8,
-        ) !void {
-            const local_entity = ircx_prop_store.Entity{ .kind = .user, .id = "alice" };
-            var candidate = buildConfiguredDurableDeviceCandidate(allocator, props, channel_clocks, entity_clocks, .{ .authoritative = .{
-                .state = @constCast(durable),
-                .local_origin_node = origin,
-                .local_origin_pubkey = public_key,
-            } }) catch |err| switch (err) {
-                // PROP's public API intentionally normalizes allocation failure
-                // to its capacity error. Translate only inside this deterministic
-                // allocator sweep so the harness advances to the next failpoint.
-                error.CapacityExceeded => return error.OutOfMemory,
-                else => return err,
-            };
-            defer candidate.deinit();
-            _ = try candidate.props.getProp(local_entity, "e2ee.device.phone");
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Sweep.run, .{
-        &base,
-        &channels,
-        &entities,
-        &state,
-        identity.shortId(),
-        identity.sign_kp.public_key,
-    });
-}
-
-test "DPROP1 cold activation publishes exact authority and stays observationally silent" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-dprop-cold-activate.wal");
-    defer store.deinit();
-    var identity = try node_identity.fromSeed(@as([32]u8, @splat(0xc3)), "dprop-cold-activate.test");
-    defer identity.deinit();
-    var state = try durable_credential_props.State.init(std.testing.allocator, .{ .local_origin_node = identity.shortId() });
-    defer state.deinit();
-    var pubkey: [entity_prop_event.pubkey_len]u8 = undefined;
-    var signature: [entity_prop_event.sig_len]u8 = undefined;
-    const fact = try buildSignedEntityProp(&identity.sign_kp, .user, "alice", "e2ee.device.phone", "mls-x25519:abcd+/=", "alice", 19, true, &pubkey, &signature);
-    var prepared = switch (try state.prepare(.{
-        .present = fact.present,
-        .kind = fact.kind,
-        .origin_node = fact.origin_node,
-        .hlc = fact.hlc,
-        .entity = fact.entity,
-        .key = fact.key,
-        .value = fact.value,
-        .owner = fact.owner,
-        .origin_pubkey = fact.origin_pubkey,
-        .origin_sig = fact.origin_sig,
-    })) {
-        .update => |update| update,
-        else => return error.TestUnexpectedResult,
-    };
-    prepared.commitInto(&state);
-    var transparency = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer transparency.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachDurableCredentialProps(&state);
-    services.attachKeyTransparencyLog(&transparency);
-    var server = Server.init(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .node_id = identity.shortId(),
-        .node_identity = &identity,
-        .account_services = &services,
-        .durable_device_boot = .{ .authoritative = .{ .state = &state, .local_origin_node = identity.shortId() } },
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "alice" };
-    try std.testing.expectEqualStrings("mls-x25519:abcd+/=", (try server.props.getProp(entity, "e2ee.device.phone")).value);
-    try std.testing.expectEqual(@as(u64, 19), server.entityPropClock(.user, "alice", "e2ee.device.phone").?.hlc);
-    try std.testing.expect(server.mesh_clock.last_stamp >= 19);
-    try std.testing.expectEqual(@as(usize, 0), transparency.len());
-}
-
 fn commitDurableDeviceFactForBootTest(
     state: *durable_credential_props.State,
     identity: *const node_identity.NodeIdentity,
@@ -107274,4484 +103305,11 @@ fn commitDurableDeviceFactForBootTest(
     prepared.commitInto(state);
 }
 
-test "DPROP1 hot activation without PRPC restores authority and is observationally silent" {
-    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    defer current_reactor = null;
-
-    const predecessor = createTestServer(alloc, .{ .host = "127.0.0.1", .port = 0, .tls_port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(predecessor);
-    defer predecessor.deinit();
-    var blobs: std.ArrayList([]u8) = .empty;
-    defer {
-        for (blobs.items) |blob| alloc.free(blob);
-        blobs.deinit(alloc);
-    }
-    var complete: std.ArrayList(helix_live.StatePiece) = .empty;
-    defer complete.deinit(alloc);
-    try appendCurrentMandatoryUpgradeStateForTest(predecessor, &complete, &blobs);
-    var without_prpc: std.ArrayList(helix_live.StatePiece) = .empty;
-    defer without_prpc.deinit(alloc);
-    for (complete.items) |piece| {
-        if (piece.kind == .mesh_checkpoint and prop_checkpoint.isUpgradeCheckpoint(piece.bytes)) continue;
-        try without_prpc.append(alloc, piece);
-    }
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "server-dprop-hot-no-prpc.wal");
-    defer store.deinit();
-    var identity = try node_identity.fromSeed(@as([32]u8, @splat(0xc4)), "dprop-hot-no-prpc.test");
-    defer identity.deinit();
-    var state = try durable_credential_props.State.init(alloc, .{ .local_origin_node = identity.shortId() });
-    defer state.deinit();
-    var transparency = key_transparency.KeyTransparencyLog.init(alloc);
-    defer transparency.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachDurableCredentialProps(&state);
-    services.attachKeyTransparencyLog(&transparency);
-    const successor = createTestServer(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .tls_port = 0,
-        .node_id = identity.shortId(),
-        .node_identity = &identity,
-        .account_services = &services,
-        .durable_device_boot = .{ .authoritative = .{ .state = &state, .local_origin_node = identity.shortId() } },
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(successor);
-    defer successor.deinit();
-    const sentinel = ircx_prop_store.Entity{ .kind = .user, .id = "sentinel" };
-    _ = try successor.props.setProp(sentinel, "ordinary", "keep", .{ .id = "sentinel", .access = .user });
-    try commitDurableDeviceFactForBootTest(&state, &identity, 29);
-    const changes_before = store.changeCount();
-    const transparency_before = transparency.len();
-
-    _ = try adoptUpgradePiecesForTest(successor, without_prpc.items, "onyx-test-dprop-hot-no-prpc");
-    current_reactor = null;
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "alice" };
-    try std.testing.expectEqualStrings("keep", (try successor.props.getProp(sentinel, "ordinary")).value);
-    try std.testing.expectEqualStrings("mls-x25519:abcd+/=", (try successor.props.getProp(entity, "e2ee.device.phone")).value);
-    try std.testing.expectEqual(@as(u64, 29), successor.entityPropClock(.user, "alice", "e2ee.device.phone").?.hlc);
-    try std.testing.expectEqual(changes_before, store.changeCount());
-    try std.testing.expectEqual(transparency_before, transparency.len());
-}
-
-test "DPROP1 hot carried conflict is purge-first authority-wins and final edge allocates nothing" {
-    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    defer current_reactor = null;
-
-    const predecessor = createTestServer(alloc, .{ .host = "127.0.0.1", .port = 0, .tls_port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(predecessor);
-    defer predecessor.deinit();
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "alice" };
-    _ = try predecessor.props.setProp(entity, "ordinary", "carried", .{ .id = "alice", .access = .user });
-    _ = try predecessor.props.setProp(entity, "e2ee.device.phone", "mls-x25519:carried-conflict+/=", .{ .id = "alice", .access = .user });
-    try std.testing.expect(predecessor.recordEntityPropClock(
-        .user,
-        "alice",
-        "e2ee.device.phone",
-        "alice",
-        31,
-        true,
-        7,
-        "",
-        "",
-    ));
-    var blobs: std.ArrayList([]u8) = .empty;
-    defer {
-        for (blobs.items) |blob| alloc.free(blob);
-        blobs.deinit(alloc);
-    }
-    var pieces: std.ArrayList(helix_live.StatePiece) = .empty;
-    defer pieces.deinit(alloc);
-    try appendCurrentMandatoryUpgradeStateForTest(predecessor, &pieces, &blobs);
-    const future_device_hlc = ((predecessor.meshWallMs() + mesh_clock_mod.default_max_future_skew_ms + 60_000) << mesh_clock_mod.seq_bits) | 1;
-    predecessor.entityPropClock(.user, "alice", "e2ee.device.phone").?.hlc = future_device_hlc;
-    const conflicting_prpc = try prop_checkpoint.encode(
-        alloc,
-        &predecessor.props,
-        &predecessor.channel_prop_clocks,
-        &predecessor.entity_prop_clocks,
-    );
-    defer alloc.free(conflicting_prpc);
-    try std.testing.expect(replaceUpgradeFixtureAuthority(&pieces, .property, .{
-        .kind = .mesh_checkpoint,
-        .bytes = conflicting_prpc,
-        .min_supported = 2,
-    }));
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "server-dprop-hot-conflict.wal");
-    defer store.deinit();
-    var identity = try node_identity.fromSeed(@as([32]u8, @splat(0xc6)), "dprop-hot-conflict.test");
-    defer identity.deinit();
-    var state = try durable_credential_props.State.init(alloc, .{ .local_origin_node = identity.shortId() });
-    defer state.deinit();
-    try commitDurableDeviceFactForBootTest(&state, &identity, 41);
-    var services = services_mod.Services.init(&store, null);
-    services.attachDurableCredentialProps(&state);
-
-    var failing = std.testing.FailingAllocator.init(alloc, .{});
-    const successor = createTestServer(failing.allocator(), .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .tls_port = 0,
-        .node_id = identity.shortId(),
-        .node_identity = &identity,
-        .account_services = &services,
-        .durable_device_boot = .{ .authoritative = .{ .state = &state, .local_origin_node = identity.shortId() } },
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer {
-        test_dprop_commit_fail_index = null;
-        test_dprop_commit_alloc_index = null;
-        failing.fail_index = std.math.maxInt(usize);
-        successor.deinit();
-        failing.allocator().destroy(successor);
-    }
-    test_dprop_commit_fail_index = &failing.fail_index;
-    test_dprop_commit_alloc_index = &failing.alloc_index;
-    _ = try adoptUpgradePiecesForTest(successor, pieces.items, "onyx-test-dprop-hot-conflict");
-    current_reactor = null;
-
-    try std.testing.expect(!failing.has_induced_failure);
-    try std.testing.expectError(error.OutOfMemory, failing.allocator().alloc(u8, 1));
-    try std.testing.expect(failing.has_induced_failure);
-    failing.fail_index = std.math.maxInt(usize);
-    try std.testing.expectEqualStrings("carried", (try successor.props.getProp(entity, "ordinary")).value);
-    try std.testing.expectEqualStrings("mls-x25519:abcd+/=", (try successor.props.getProp(entity, "e2ee.device.phone")).value);
-    try std.testing.expectEqual(@as(u64, 41), successor.entityPropClock(.user, "alice", "e2ee.device.phone").?.hlc);
-    try std.testing.expect(successor.mesh_clock.last_stamp < future_device_hlc);
-}
-
-test "DPROP1 hot unrelated future PRPC clock is fatal and leaves causal triplet exact" {
-    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    defer current_reactor = null;
-
-    const predecessor = createTestServer(alloc, .{ .host = "127.0.0.1", .port = 0, .tls_port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(predecessor);
-    defer predecessor.deinit();
-    var blobs: std.ArrayList([]u8) = .empty;
-    defer {
-        for (blobs.items) |blob| alloc.free(blob);
-        blobs.deinit(alloc);
-    }
-    var pieces: std.ArrayList(helix_live.StatePiece) = .empty;
-    defer pieces.deinit(alloc);
-    try appendCurrentMandatoryUpgradeStateForTest(predecessor, &pieces, &blobs);
-    const unrelated = ircx_prop_store.Entity{ .kind = .user, .id = "bob" };
-    _ = try predecessor.props.setProp(unrelated, "BIO", "future ordinary", .{ .id = "bob", .access = .user });
-    try std.testing.expect(predecessor.recordEntityPropClock(.user, "bob", "BIO", "bob", 37, true, 9, "", ""));
-    const future_hlc = ((predecessor.meshWallMs() + mesh_clock_mod.default_max_future_skew_ms + 60_000) << mesh_clock_mod.seq_bits) | 1;
-    predecessor.entityPropClock(.user, "bob", "BIO").?.hlc = future_hlc;
-    const future_prpc = try prop_checkpoint.encode(
-        alloc,
-        &predecessor.props,
-        &predecessor.channel_prop_clocks,
-        &predecessor.entity_prop_clocks,
-    );
-    defer alloc.free(future_prpc);
-    try std.testing.expect(replaceUpgradeFixtureAuthority(&pieces, .property, .{
-        .kind = .mesh_checkpoint,
-        .bytes = future_prpc,
-        .min_supported = 2,
-    }));
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "server-dprop-hot-future.wal");
-    defer store.deinit();
-    var identity = try node_identity.fromSeed(@as([32]u8, @splat(0xc5)), "dprop-hot-future.test");
-    defer identity.deinit();
-    var state = try durable_credential_props.State.init(alloc, .{ .local_origin_node = identity.shortId() });
-    defer state.deinit();
-    try commitDurableDeviceFactForBootTest(&state, &identity, 29);
-    var transparency = key_transparency.KeyTransparencyLog.init(alloc);
-    defer transparency.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachDurableCredentialProps(&state);
-    services.attachKeyTransparencyLog(&transparency);
-    const successor = createTestServer(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .tls_port = 0,
-        .node_id = identity.shortId(),
-        .node_identity = &identity,
-        .account_services = &services,
-        .durable_device_boot = .{ .authoritative = .{ .state = &state, .local_origin_node = identity.shortId() } },
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(successor);
-    defer successor.deinit();
-    const sentinel = ircx_prop_store.Entity{ .kind = .user, .id = "sentinel" };
-    _ = try successor.props.setProp(sentinel, "ordinary", "keep", .{ .id = "sentinel", .access = .user });
-    const triplet_before = try prop_checkpoint.encode(
-        alloc,
-        &successor.props,
-        &successor.channel_prop_clocks,
-        &successor.entity_prop_clocks,
-    );
-    defer alloc.free(triplet_before);
-    const clock_before = successor.mesh_clock;
-    const epoch_before = successor.migration_offer_epoch;
-    const changes_before = store.changeCount();
-    const transparency_before = transparency.len();
-
-    _ = try rejectDurableUpgradePiecesForTest(successor, pieces.items, "onyx-test-dprop-hot-future");
-    current_reactor = null;
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "alice" };
-    try std.testing.expectEqualStrings("keep", (try successor.props.getProp(sentinel, "ordinary")).value);
-    try std.testing.expectEqualStrings("mls-x25519:abcd+/=", (try successor.props.getProp(entity, "e2ee.device.phone")).value);
-    try std.testing.expectError(error.PropMissing, successor.props.getProp(unrelated, "BIO"));
-    const triplet_after = try prop_checkpoint.encode(
-        alloc,
-        &successor.props,
-        &successor.channel_prop_clocks,
-        &successor.entity_prop_clocks,
-    );
-    defer alloc.free(triplet_after);
-    try std.testing.expectEqualSlices(u8, triplet_before, triplet_after);
-    try std.testing.expectEqual(clock_before, successor.mesh_clock);
-    try std.testing.expectEqual(epoch_before, successor.migration_offer_epoch);
-    try std.testing.expectEqual(changes_before, store.changeCount());
-    try std.testing.expectEqual(transparency_before, transparency.len());
-}
-
-test "DPROP1 cold startup without mandatory signer rejects local device writes" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const wal_name = "server-kt-cold-obs.wal";
-    {
-        var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-        defer store.deinit();
-        var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-        defer kt.deinit();
-        var services = services_mod.Services.init(&store, null);
-        services.attachKeyTransparencyLog(&kt);
-        var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-            else => return err,
-        };
-        defer server.deinit();
-        const id = try addTestLocalClient(&server, "Alice", "alice");
-        const conn = server.connFor(id).?;
-        var add = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-        add.params[0] = "ADD";
-        add.params[1] = "phone";
-        add.params[2] = "mls-x25519";
-        add.params[3] = "abcd+/=";
-        add.param_count = 4;
-        try server.handleE2eeKey(conn, &add);
-        try std.testing.expectEqual(@as(usize, 0), kt.len());
-        try expectContains(conn.send_buf[0..conn.send_len], "FAIL E2EEKEY SIGNER_UNAVAILABLE");
-        try std.testing.expectError(error.PropMissing, server.props.getProp(.{ .kind = .user, .id = "Alice" }, "e2ee.device.phone"));
-    }
-
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    try std.testing.expectError(error.PropMissing, server.props.getProp(.{ .kind = .user, .id = "Alice" }, "e2ee.device.phone"));
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-}
-
-test "KEYTRANS local mutation does not rollback or false-fail when observation is unavailable" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-kt-no-rollback.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    try services.recordExternalKeyTransparencyEvent("alice", .e2ee_device, .bind, "seed", "pub", 1);
-    const kt_store = @import("key_transparency_store.zig");
-    var ev_key: [kt_store.event_key_len]u8 = undefined;
-    try store.family(.props).put(kt_store.eventKey(0, &ev_key), "junk");
-
-    var kt2 = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt2.deinit();
-    var services2 = services_mod.Services.init(&store, null);
-    services2.attachKeyTransparencyLog(&kt2);
-    try std.testing.expect(kt2.unusable);
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0xd5)), "dprop-server-kt-unavailable.test");
-    defer ident.deinit();
-    var dprop = try durable_credential_props.State.init(std.testing.allocator, .{ .local_origin_node = ident.shortId() });
-    defer dprop.deinit();
-    services2.attachDurableCredentialProps(&dprop);
-
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services2, .node_identity = &ident }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    var add = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-    add.params[0] = "ADD";
-    add.params[1] = "phone";
-    add.params[2] = "mls-x25519";
-    add.params[3] = "abcd+/=";
-    add.param_count = 4;
-    conn.send_len = 0;
-    try server.handleE2eeKey(conn, &add);
-    try expectContains(conn.send_buf[0..conn.send_len], "E2EEKEY ADDED id=phone");
-    try std.testing.expect(std.mem.indexOf(u8, conn.send_buf[0..conn.send_len], "TEMPORARILY_UNAVAILABLE") == null);
-    try std.testing.expectEqualStrings(
-        "mls-x25519:abcd+/=",
-        (try server.props.getProp(.{ .kind = .user, .id = "Alice" }, "e2ee.device.phone")).value,
-    );
-    try std.testing.expectEqual(@as(usize, 0), kt2.len());
-}
-
-test "DPROP1 remote user device ENTITY_PROP is quarantined before all admission side effects" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-kt-remote-once.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const before_stamp = server.mesh_clock.last_stamp;
-    var first = makeEntityPropChange(.user, "bob", "e2ee.device.phone", "mls-x25519:abcd+/=", 100, 0xA);
-    try std.testing.expect(!server.applyRemoteEntityProp(&first));
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-    try std.testing.expectEqual(@as(u64, 1), server.remote_device_props_quarantined);
-    try std.testing.expectEqual(before_stamp, server.mesh_clock.last_stamp);
-    try std.testing.expectEqual(@as(usize, 0), server.entity_prop_clocks.count());
-    try std.testing.expectError(error.PropMissing, server.props.getProp(.{ .kind = .user, .id = "bob" }, "e2ee.device.phone"));
-
-    var malformed = makeEntityPropChange(.user, "bob", "E2EE.DEVICE.", "garbage", 101, 0xB);
-    try std.testing.expect(!server.applyRemoteEntityProp(&malformed));
-    try std.testing.expectEqual(@as(u64, 2), server.remote_device_props_quarantined);
-    try std.testing.expectEqual(before_stamp, server.mesh_clock.last_stamp);
-
-    // Non-device user facts retain their existing remote path.
-    var other = makeEntityPropChange(.user, "bob", "display.pronouns", "they", 200, 0xB);
-    try std.testing.expect(server.applyRemoteEntityProp(&other));
-    try std.testing.expectEqualStrings("they", (try server.props.getProp(.{ .kind = .user, .id = "bob" }, "display.pronouns")).value);
-
-    var ident = makeEntityPropChange(.user, "bob", "identity.key.primary", "home-A-key-value", 250, 0xA);
-    try std.testing.expect(!server.applyRemoteEntityProp(&ident));
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-    try std.testing.expect(!server.applyRemoteEntityProp(&ident));
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-    try std.testing.expectEqual(@as(u64, 2), server.remote_identity_props_quarantined);
-}
-
-test "DPROP1 remote device quarantine persists as policy across restart" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const wal_name = "server-kt-remote-replay.wal";
-    {
-        var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-        defer store.deinit();
-        var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-        defer kt.deinit();
-        var services = services_mod.Services.init(&store, null);
-        services.attachKeyTransparencyLog(&kt);
-        var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-            else => return err,
-        };
-        defer server.deinit();
-        var first = makeEntityPropChange(.user, "bob", "e2ee.device.phone", "mls-x25519:abcd+/=", 100, 0xA);
-        try std.testing.expect(!server.applyRemoteEntityProp(&first));
-        try std.testing.expectEqual(@as(usize, 0), kt.len());
-    }
-
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    try std.testing.expectError(error.PropMissing, server.props.getProp(.{ .kind = .user, .id = "bob" }, "e2ee.device.phone"));
-    var replay = makeEntityPropChange(.user, "bob", "e2ee.device.phone", "mls-x25519:abcd+/=", 100, 0xA);
-    try std.testing.expect(!server.applyRemoteEntityProp(&replay));
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-    try std.testing.expectEqual(@as(u64, 1), server.remote_device_props_quarantined);
-}
-
-test "KEYTRANS generic local PROP observes exact user credential keys" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-kt-prop-observe.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0xd6)), "dprop-server-prop.test");
-    defer ident.deinit();
-    var dprop = try durable_credential_props.State.init(std.testing.allocator, .{ .local_origin_node = ident.shortId() });
-    defer dprop.deinit();
-    services.attachDurableCredentialProps(&dprop);
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services, .node_identity = &ident }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    conn.ircx = true;
-
-    var set_line = try irc_line.parseLine("PROP Alice e2ee.device.phone :mls-x25519:abcd+/=");
-    try server.handleProp(id, conn, &set_line);
-    try std.testing.expectEqual(@as(usize, 1), kt.len());
-    try std.testing.expectEqual(key_transparency.Action.bind, (try kt.eventAt(0)).action);
-    const clock = server.entityPropClock(.user, "Alice", "e2ee.device.phone").?;
-    try std.testing.expectEqual(@as(i64, @intCast(clock.hlc)), (try kt.eventAt(0)).timestamp_ms);
-
-    conn.send_len = 0;
-    var del_line = try irc_line.parseLine("PROP Alice e2ee.device.phone :");
-    try server.handleProp(id, conn, &del_line);
-    try std.testing.expectEqual(@as(usize, 2), kt.len());
-    try std.testing.expectEqual(key_transparency.Action.delete, (try kt.eventAt(1)).action);
-    try expectContains(conn.send_buf[0..conn.send_len], " 819 ");
-}
-
-test "KEYTRANS generic local PROP identity.key is observed and residence is not" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-kt-prop-ident.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    conn.ircx = true;
-
-    var ident = try irc_line.parseLine("PROP Alice identity.key.primary :home-A-key-value");
-    try server.handleProp(id, conn, &ident);
-    try std.testing.expectEqual(@as(usize, 1), kt.len());
-    try std.testing.expectEqual(key_transparency.CredentialKind.identity, (try kt.eventAt(0)).kind);
-
-    var residence = try irc_line.parseLine("PROP Alice identity.residence.0000000000000001 :proof");
-    try server.handleProp(id, conn, &residence);
-    try std.testing.expectEqual(@as(usize, 1), kt.len());
-
-    var unrelated = try irc_line.parseLine("PROP Alice STATUS :hello");
-    try server.handleProp(id, conn, &unrelated);
-    try std.testing.expectEqual(@as(usize, 1), kt.len());
-}
-
-test "KEYTRANS generic local PROP rejects and member entities do not observe" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-kt-prop-reject.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const alice_id = try addTestLocalClient(&server, "Alice", "Alice");
-    const alice = server.connFor(alice_id).?;
-    alice.ircx = true;
-    const bob_id = try addTestLocalClient(&server, "Bob", "Bob");
-    const bob = server.connFor(bob_id).?;
-    bob.ircx = true;
-
-    var steal = try irc_line.parseLine("PROP Alice e2ee.device.phone :mls-x25519:abcd+/=");
-    try server.handleProp(bob_id, bob, &steal);
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-
-    _ = try server.world.join("#room", worldIdFromClient(alice_id));
-    _ = try server.world.setMemberMode("#room", worldIdFromClient(alice_id), .op, true);
-    var member = try irc_line.parseLine("PROP #room:Alice e2ee.device.phone :mls-x25519:abcd+/=");
-    try server.handleProp(alice_id, alice, &member);
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-}
-
-test "KEYTRANS generic local PROP missing delete does not observe" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-kt-prop-missing-del.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    conn.ircx = true;
-    var del_line = try irc_line.parseLine("PROP Alice e2ee.device.missing :");
-    try server.handleProp(id, conn, &del_line);
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-}
-
-test "DPROP1 remote device origin cannot bypass quarantine after cold restart" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const wal_name = "server-kt-origin-restart.wal";
-    {
-        var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-        defer store.deinit();
-        var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-        defer kt.deinit();
-        var services = services_mod.Services.init(&store, null);
-        services.attachKeyTransparencyLog(&kt);
-        var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-            else => return err,
-        };
-        defer server.deinit();
-        var first = makeEntityPropChange(.user, "bob", "e2ee.device.phone", "mls-x25519:abcd+/=", 100, 0xA);
-        try std.testing.expect(!server.applyRemoteEntityProp(&first));
-        try std.testing.expectEqual(@as(usize, 0), kt.len());
-    }
-
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    try std.testing.expectError(error.PropMissing, server.props.getProp(.{ .kind = .user, .id = "bob" }, "e2ee.device.phone"));
-    var other_origin = makeEntityPropChange(.user, "bob", "e2ee.device.phone", "mls-x25519:abcd+/=", 100, 0xB);
-    try std.testing.expect(!server.applyRemoteEntityProp(&other_origin));
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-}
-
-test "DPROP1 local device write converges exact signed durable live clock and transparency fact" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "server-dprop-converge.wal");
-    defer store.deinit();
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0xd7)), "dprop-server-converge.test");
-    defer ident.deinit();
-    var dprop = try durable_credential_props.State.init(alloc, .{ .local_origin_node = ident.shortId() });
-    defer dprop.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(alloc);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachDurableCredentialProps(&dprop);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .account_services = &services,
-        .node_identity = &ident,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-
-    try std.testing.expectEqual(
-        LinuxServer.DurableDeviceMutationOutcome.committed,
-        server.commitLocalDurableDeviceProp(conn, null, "E2EE.DEVICE.Phone", "mls-x25519:abcd+/=", true),
-    );
-    const fact = dprop.get("alice", "e2ee.device.phone") orelse return error.TestUnexpectedResult;
-    const clock = server.entityPropClock(.user, "alice", "e2ee.device.phone") orelse return error.TestUnexpectedResult;
-    const live = try server.props.getPropRaw(.{ .kind = .user, .id = "alice" }, "e2ee.device.phone");
-    try std.testing.expectEqualStrings("alice", live.owner);
-    try std.testing.expectEqualStrings("mls-x25519:abcd+/=", live.value);
-    try std.testing.expectEqual(fact.hlc, clock.hlc);
-    try std.testing.expectEqual(fact.origin_node, clock.origin_node);
-    try std.testing.expectEqualSlices(u8, fact.origin_pubkey, clock.origin_pubkey);
-    try std.testing.expectEqualSlices(u8, fact.origin_sig, clock.origin_sig);
-    try std.testing.expectEqual(entity_prop_event.VerifyOutcome.verified, try entity_prop_event.verifyOrigin(alloc, fact.event()));
-    try std.testing.expectEqual(@as(usize, 1), kt.len());
-}
-
-test "DPROP1 missing-row delete commits exact signed tombstone without creating live PROP" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "server-dprop-missing-delete.wal");
-    defer store.deinit();
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0xd9)), "dprop-server-missing-delete.test");
-    defer ident.deinit();
-    var dprop = try durable_credential_props.State.init(alloc, .{ .local_origin_node = ident.shortId() });
-    defer dprop.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(alloc);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachDurableCredentialProps(&dprop);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(alloc, .{ .host = "127.0.0.1", .port = 0, .account_services = &services, .node_identity = &ident }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    conn.ircx = true;
-
-    var del = try irc_line.parseLine("PROP Alice SET E2EE.DEVICE.Missing");
-    try server.handleProp(id, conn, &del);
-    try expectContains(conn.send_buf[0..conn.send_len], " 819 ");
-    const fact = dprop.get("alice", "e2ee.device.missing") orelse return error.TestUnexpectedResult;
-    const clock = server.entityPropClock(.user, "alice", "e2ee.device.missing") orelse return error.TestUnexpectedResult;
-    try std.testing.expect(!fact.present);
-    try std.testing.expect(!clock.present);
-    try std.testing.expectEqual(fact.hlc, clock.hlc);
-    try std.testing.expectEqualSlices(u8, fact.origin_sig, clock.origin_sig);
-    try std.testing.expectEqual(entity_prop_event.VerifyOutcome.verified, try entity_prop_event.verifyOrigin(alloc, fact.event()));
-    try std.testing.expectError(error.PropMissing, server.props.getPropRaw(.{ .kind = .user, .id = "alice" }, "e2ee.device.missing"));
-    try std.testing.expectEqual(@as(usize, 1), kt.len());
-    try std.testing.expectEqual(key_transparency.Action.delete, (try kt.eventAt(0)).action);
-}
-
-test "DPROP1 channel and member device-looking properties retain generic PROP behavior" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "server-dprop-generic-nonuser.wal");
-    defer store.deinit();
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0xda)), "dprop-server-generic-nonuser.test");
-    defer ident.deinit();
-    var dprop = try durable_credential_props.State.init(alloc, .{ .local_origin_node = ident.shortId() });
-    defer dprop.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachDurableCredentialProps(&dprop);
-    var server = Server.init(alloc, .{ .host = "127.0.0.1", .port = 0, .account_services = &services, .node_identity = &ident }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    conn.ircx = true;
-    _ = try server.world.join("#room", worldIdFromClient(id));
-    _ = try server.world.setMemberMode("#room", worldIdFromClient(id), .op, true);
-
-    var channel_set = try irc_line.parseLine("PROP #room SET E2EE.DEVICE.Phone :channel-generic");
-    try server.handleProp(id, conn, &channel_set);
-    try std.testing.expectEqualStrings("channel-generic", (try server.props.getPropRaw(.{ .kind = .channel, .id = "#room" }, "e2ee.device.phone")).value);
-    conn.send_len = 0;
-    var member_set = try irc_line.parseLine("PROP #room:Alice SET E2EE.DEVICE.Phone :member-generic");
-    try server.handleProp(id, conn, &member_set);
-    try std.testing.expectEqualStrings("member-generic", (try server.props.getPropRaw(.{ .kind = .member, .id = "#room:Alice" }, "e2ee.device.phone")).value);
-    try std.testing.expectEqual(@as(usize, 0), dprop.count());
-}
-
-test "DPROP1 ambiguous durable cut is sticky requests stop and publishes no live state" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "server-dprop-ambiguous.wal");
-    defer store.deinit();
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0xd8)), "dprop-server-ambiguous.test");
-    defer ident.deinit();
-    var dprop = try durable_credential_props.State.init(alloc, .{ .local_origin_node = ident.shortId() });
-    defer dprop.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(alloc);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachDurableCredentialProps(&dprop);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .account_services = &services,
-        .node_identity = &ident,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    var run = std.atomic.Value(bool).init(true);
-    server.shutdown = &run;
-    store.setPreparedIoFault(.{ .sync = true });
-
-    try std.testing.expectEqual(
-        LinuxServer.DurableDeviceMutationOutcome.restart_required,
-        server.commitLocalDurableDeviceProp(conn, null, "e2ee.device.phone", "mls-x25519:abcd+/=", true),
-    );
-    try std.testing.expect(server.durable_device_restart_required);
-    try std.testing.expect(!run.load(.acquire));
-    try std.testing.expect(store.preparedWritesPoisoned());
-    try std.testing.expectEqual(@as(usize, 0), dprop.count());
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-    try std.testing.expect(server.entityPropClock(.user, "alice", "e2ee.device.phone") == null);
-    try std.testing.expectError(error.PropMissing, server.props.getPropRaw(.{ .kind = .user, .id = "alice" }, "e2ee.device.phone"));
-    try std.testing.expectEqual(
-        LinuxServer.DurableDeviceMutationOutcome.restart_required,
-        server.commitLocalDurableDeviceProp(conn, null, "e2ee.device.phone", "mls-x25519:retry+/=", true),
-    );
-    try std.testing.expectEqual(@as(usize, 0), dprop.count());
-}
-
-test "DPROP1 transaction preparation signing clock and Services failures publish nothing" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "server-dprop-failure-lanes.wal");
-    defer store.deinit();
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0xdb)), "dprop-server-failure-lanes.test");
-    defer ident.deinit();
-    var dprop = try durable_credential_props.State.init(alloc, .{ .local_origin_node = ident.shortId() });
-    defer dprop.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(alloc);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachDurableCredentialProps(&dprop);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(alloc, .{ .host = "127.0.0.1", .port = 0, .account_services = &services, .node_identity = &ident }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "alice" };
-
-    // PROP-store reservation collision: helper must stop before clock, durable,
-    // transparency, notification, or mesh publication.
-    {
-        var occupied = try server.props.prepareSetProp(entity, "ordinary", "held", .{ .id = "alice", .access = .user });
-        defer occupied.deinit();
-        try std.testing.expectEqual(
-            LinuxServer.DurableDeviceMutationOutcome.preadmission_failed,
-            server.commitLocalDurableDeviceProp(conn, null, "e2ee.device.phone", "mls-x25519:abcd+/=", true),
-        );
-    }
-
-    // Transcript/signing allocation failure is classified as signer unavailable.
-    const saved_allocator = server.allocator;
-    var signing_fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    server.allocator = signing_fail.allocator();
-    try std.testing.expectEqual(
-        LinuxServer.DurableDeviceMutationOutcome.signer_unavailable,
-        server.commitLocalDurableDeviceProp(conn, null, "e2ee.device.phone", "mls-x25519:abcd+/=", true),
-    );
-    server.allocator = saved_allocator;
-
-    // The next allocator boundary is entity-clock staging, after transcript
-    // signing and PROP preparation have succeeded.
-    var clock_fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
-    server.allocator = clock_fail.allocator();
-    try std.testing.expectEqual(
-        LinuxServer.DurableDeviceMutationOutcome.preadmission_failed,
-        server.commitLocalDurableDeviceProp(conn, null, "e2ee.device.phone", "mls-x25519:abcd+/=", true),
-    );
-    server.allocator = saved_allocator;
-
-    // Definite Services preadmission failure from an undersized record limit.
-    var small_store = try services_mod.OroStore.openWithConfig(
-        alloc,
-        std.testing.io,
-        tmp.dir,
-        "server-dprop-failure-small.wal",
-        .{ .max_record_bytes = 16 },
-    );
-    defer small_store.deinit();
-    var small_dprop = try durable_credential_props.State.init(alloc, .{ .local_origin_node = ident.shortId() });
-    defer small_dprop.deinit();
-    var small_services = services_mod.Services.init(&small_store, null);
-    small_services.attachDurableCredentialProps(&small_dprop);
-    server.account_services = &small_services;
-    try std.testing.expectEqual(
-        LinuxServer.DurableDeviceMutationOutcome.preadmission_failed,
-        server.commitLocalDurableDeviceProp(conn, null, "e2ee.device.phone", "mls-x25519:abcd+/=", true),
-    );
-
-    try std.testing.expectEqual(@as(usize, 0), dprop.count());
-    try std.testing.expectEqual(@as(usize, 0), small_dprop.count());
-    try std.testing.expectEqual(@as(usize, 0), kt.len());
-    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
-    try std.testing.expect(server.entityPropClock(.user, "alice", "e2ee.device.phone") == null);
-    try std.testing.expectError(error.PropMissing, server.props.getPropRaw(entity, "e2ee.device.phone"));
-}
-
-test "DPROP1 PROP CLEAR scans beyond sixty four rows and preserves reserved device facts" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    conn.ircx = true;
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "Alice" };
-    var key_buf: [32]u8 = undefined;
-    for (0..127) |index| {
-        const key = try std.fmt.bufPrint(&key_buf, "a{d:0>3}", .{index});
-        _ = try server.props.setProp(entity, key, "ordinary", .{ .id = "Alice", .access = .user });
-    }
-    _ = try server.props.setProp(entity, "e2ee.device.phone", "mls-x25519:abcd+/=", .{ .id = "Alice", .access = .user });
-
-    var clear = try irc_line.parseLine("PROP Alice CLEAR");
-    try server.handleProp(id, conn, &clear);
-    try expectContains(conn.send_buf[0..conn.send_len], " 908 ");
-    try std.testing.expectEqualStrings("ordinary", (try server.props.getProp(entity, "a000")).value);
-    try std.testing.expectEqualStrings("mls-x25519:abcd+/=", (try server.props.getProp(entity, "e2ee.device.phone")).value);
-}
-
-test "DPROP1 user PROP and E2EEKEY enumerate all one hundred twenty eight capacity rows" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    conn.ircx = true;
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "Alice" };
-    var key_buf: [32]u8 = undefined;
-    for (0..127) |index| {
-        const key = try std.fmt.bufPrint(&key_buf, "a{d:0>3}", .{index});
-        _ = try server.props.setProp(entity, key, "ordinary", .{ .id = "Alice", .access = .user });
-    }
-    _ = try server.props.setProp(entity, "e2ee.device.phone", "mls-x25519:abcd+/=", .{ .id = "Alice", .access = .user });
-
-    var prop_list = try irc_line.parseLine("PROP Alice");
-    try server.handleProp(id, conn, &prop_list);
-    try std.testing.expectEqual(@as(usize, 128), std.mem.count(u8, conn.send_buf[0..conn.send_len], " 818 "));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, conn.send_buf[0..conn.send_len], " 819 "));
-    try expectContains(conn.send_buf[0..conn.send_len], " a126 ");
-    try expectContains(conn.send_buf[0..conn.send_len], " e2ee.device.phone ");
-
-    var status = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-    status.params[0] = "STATUS";
-    status.param_count = 1;
-    conn.send_len = 0;
-    try server.handleE2eeKey(conn, &status);
-    try expectContains(conn.send_buf[0..conn.send_len], "STATUS account=Alice devices=1");
-
-    var device_list = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-    device_list.params[0] = "LIST";
-    device_list.param_count = 1;
-    conn.send_len = 0;
-    try server.handleE2eeKey(conn, &device_list);
-    try expectContains(conn.send_buf[0..conn.send_len], "DEVICE account=Alice id=phone alg=mls-x25519 key=abcd+/=");
-    try expectContains(conn.send_buf[0..conn.send_len], "END account=Alice devices=1");
-
-    conn.send_len = 0;
-    var clear = try irc_line.parseLine("PROP Alice CLEAR");
-    try server.handleProp(id, conn, &clear);
-    try expectContains(conn.send_buf[0..conn.send_len], " 908 ");
-    try std.testing.expectEqualStrings("ordinary", (try server.props.getProp(entity, "a000")).value);
-    try std.testing.expectEqualStrings("ordinary", (try server.props.getProp(entity, "a126")).value);
-    try std.testing.expectEqualStrings("mls-x25519:abcd+/=", (try server.props.getProp(entity, "e2ee.device.phone")).value);
-}
-
-test "DPROP1 reserved local PROP numerics and oper override remain fail closed" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const alice_id = try addTestLocalClient(&server, "Alice", "Alice");
-    const alice = server.connFor(alice_id).?;
-    alice.ircx = true;
-
-    var malformed = try irc_line.parseLine("PROP Alice SET E2EE.DEVICE. :garbage");
-    try server.handleProp(alice_id, alice, &malformed);
-    try expectContains(alice.send_buf[0..alice.send_len], " 905 ");
-    alice.send_len = 0;
-    var bad_value = try irc_line.parseLine("PROP Alice SET e2ee.device.phone :not-a-device-value");
-    try server.handleProp(alice_id, alice, &bad_value);
-    try expectContains(alice.send_buf[0..alice.send_len], " 906 ");
-    alice.send_len = 0;
-    var unavailable = try irc_line.parseLine("PROP Alice SET e2ee.device.phone :mls-x25519:abcd+/=");
-    try server.handleProp(alice_id, alice, &unavailable);
-    try expectContains(alice.send_buf[0..alice.send_len], " 907 ");
-
-    const bob_id = try addTestLocalClient(&server, "Bob", "Bob");
-    const bob = server.connFor(bob_id).?;
-    bob.ircx = true;
-    try reconcileTestOper(&bob.session, oper_mod.OperPrivileges.initMany(&.{.oper_override}), "netadmin", "");
-    _ = bob.session.setUmode(.override, true);
-    var steal = try irc_line.parseLine("PROP Alice SET e2ee.device.phone :mls-x25519:abcd+/=");
-    try server.handleProp(bob_id, bob, &steal);
-    try expectContains(bob.send_buf[0..bob.send_len], " 913 ");
-    bob.send_len = 0;
-    var erase = try irc_line.parseLine("PROP Alice SET e2ee.device.phone");
-    try server.handleProp(bob_id, bob, &erase);
-    try expectContains(bob.send_buf[0..bob.send_len], " 913 ");
-}
-
-test "DPROP1 stale durable admission maps generic PROP to ERR_SECURITY 908" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "server-dprop-stale-numeric.wal");
-    defer store.deinit();
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0xdc)), "dprop-server-stale-numeric.test");
-    defer ident.deinit();
-    var dprop = try durable_credential_props.State.init(alloc, .{ .local_origin_node = ident.shortId() });
-    defer dprop.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachDurableCredentialProps(&dprop);
-
-    var pk_buf: [entity_prop_event.pubkey_len]u8 = undefined;
-    var sig_buf: [entity_prop_event.sig_len]u8 = undefined;
-    const high = try buildSignedEntityProp(
-        &ident.sign_kp,
-        .user,
-        "alice",
-        "e2ee.device.phone",
-        "mls-x25519:existing+/=",
-        "alice",
-        std.math.maxInt(u64) - 1,
-        true,
-        &pk_buf,
-        &sig_buf,
-    );
-    try std.testing.expect(services.commitLocalDurableDeviceFact(.{
-        .present = high.present,
-        .kind = high.kind,
-        .origin_node = high.origin_node,
-        .hlc = high.hlc,
-        .entity = high.entity,
-        .key = high.key,
-        .value = high.value,
-        .owner = high.owner,
-        .origin_pubkey = high.origin_pubkey,
-        .origin_sig = high.origin_sig,
-    }) == .committed);
-
-    var server = Server.init(alloc, .{ .host = "127.0.0.1", .port = 0, .account_services = &services, .node_identity = &ident }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    conn.ircx = true;
-    var set = try irc_line.parseLine("PROP Alice SET e2ee.device.phone :mls-x25519:new+/=");
-    try server.handleProp(id, conn, &set);
-    try expectContains(conn.send_buf[0..conn.send_len], " 908 ");
-    try std.testing.expect(server.entityPropClock(.user, "alice", "e2ee.device.phone") == null);
-    try std.testing.expectError(error.PropMissing, server.props.getPropRaw(.{ .kind = .user, .id = "alice" }, "e2ee.device.phone"));
-    try std.testing.expectEqualStrings("mls-x25519:existing+/=", dprop.get("alice", "e2ee.device.phone").?.value);
-}
-
-const RemotePropFailureVariant = enum {
-    absent_entity,
-    absent_key,
-    replacement,
-    delete,
-};
-
-/// Exercise the real server-owned allocator at every operation allocation
-/// boundary.  A fresh Server, PROP store, and durable KT store are created for
-/// every fail point; the failure is armed only after deterministic setup so a
-/// failed boot cannot masquerade as a rejected remote fact.
-fn runRemotePropFailureSweep(tmp: *std.testing.TmpDir, variant: RemotePropFailureVariant) !void {
-    var applied = false;
-    var saw_rejection = false;
-    var fail_index: usize = 0;
-    while (fail_index < 96) : (fail_index += 1) {
-        var name_buf: [72]u8 = undefined;
-        const wal_name = try std.fmt.bufPrint(&name_buf, "server-kt-atomic-{d}-{d}.wal", .{ @backingInt(variant), fail_index });
-        var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, wal_name);
-        defer store.deinit();
-        var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-        defer kt.deinit();
-        var services = services_mod.Services.init(&store, null);
-        services.attachKeyTransparencyLog(&kt);
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-        var server = Server.init(failing.allocator(), .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-            else => return err,
-        };
-        defer server.deinit();
-
-        if (variant != .absent_entity) {
-            var seed = makeEntityPropChange(.user, "bob", "profile.atomic.phone", "seed-key", 100, 0xA);
-            try std.testing.expect(server.applyRemoteEntityProp(&seed));
-        }
-        const before_len = kt.len();
-        const before_root = kt.root();
-        const before_clocks = server.entity_prop_clocks.count();
-        const before_entities = server.props.entity_count;
-        const before_clock = if (variant == .absent_entity)
-            null
-        else
-            server.entityPropClock(.user, "bob", "profile.atomic.phone").?.*;
-        const before_stamp = server.mesh_clock.last_stamp;
-        const before_physical = server.mesh_clock.last_physical;
-
-        // Arm the same allocator that constructed Server and its PROP store;
-        // this gives a deterministic real failure in the remote operation.
-        failing.fail_index = failing.alloc_index + fail_index;
-        var fact = switch (variant) {
-            .absent_entity => makeEntityPropChange(.user, "carol", "profile.atomic.phone", "new-entity-key", 200, 0xC),
-            .absent_key => makeEntityPropChange(.user, "bob", "profile.atomic.tablet", "new-tablet-key", 200, 0xA),
-            .replacement => makeEntityPropChange(.user, "bob", "profile.atomic.phone", "replaced-key", 200, 0xA),
-            .delete => makeEntityPropChange(.user, "bob", "profile.atomic.phone", "", 200, 0xA),
-        };
-        if (variant == .delete) fact.present = false;
-        applied = server.applyRemoteEntityProp(&fact);
-        if (applied) break;
-        saw_rejection = true;
-        try std.testing.expect(!applied);
-        try std.testing.expectEqual(before_len, kt.len());
-        const after_root = kt.root();
-        try std.testing.expectEqualSlices(u8, &before_root, &after_root);
-        try std.testing.expectEqual(before_clocks, server.entity_prop_clocks.count());
-        try std.testing.expectEqual(before_entities, server.props.entity_count);
-        if (before_clock) |clock| {
-            const after_clock = server.entityPropClock(.user, "bob", "profile.atomic.phone").?;
-            try std.testing.expectEqual(clock.hlc, after_clock.hlc);
-            try std.testing.expectEqual(clock.present, after_clock.present);
-            try std.testing.expectEqual(clock.origin_node, after_clock.origin_node);
-            try std.testing.expectEqualSlices(u8, clock.owner, after_clock.owner);
-            try std.testing.expectEqualSlices(u8, clock.origin_pubkey, after_clock.origin_pubkey);
-            try std.testing.expectEqualSlices(u8, clock.origin_sig, after_clock.origin_sig);
-        } else {
-            try std.testing.expect(server.entityPropClock(.user, "carol", "profile.atomic.phone") == null);
-        }
-        try std.testing.expectEqual(before_stamp, server.mesh_clock.last_stamp);
-        try std.testing.expectEqual(before_physical, server.mesh_clock.last_physical);
-
-        switch (variant) {
-            .absent_entity => try std.testing.expectError(
-                error.PropMissing,
-                server.props.getProp(.{ .kind = .user, .id = "carol" }, "profile.atomic.phone"),
-            ),
-            .absent_key => {
-                try std.testing.expectEqualStrings(
-                    "seed-key",
-                    (try server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.atomic.phone")).value,
-                );
-                try std.testing.expectError(
-                    error.PropMissing,
-                    server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.atomic.tablet"),
-                );
-            },
-            .replacement, .delete => try std.testing.expectEqualStrings(
-                "seed-key",
-                (try server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.atomic.phone")).value,
-            ),
-        }
-    }
-    try std.testing.expect(saw_rejection);
-    try std.testing.expect(applied);
-}
-
-test "KEYTRANS remote apply allocation failure leaves props clocks and log unchanged" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    // A fresh allocator and server are used for every fail point.  The server
-    // is constructed with that allocator (rather than swapping only one field
-    // after construction), so both the PROP store and entity-clock staging see
-    // the same deterministic failure boundary.
-    try runRemotePropFailureSweep(&tmp, .absent_key);
-}
-
-test "KEYTRANS remote apply fresh server allocator is atomic for every prop mutation shape" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const variants = [_]RemotePropFailureVariant{ .absent_entity, .absent_key, .replacement, .delete };
-    for (variants) |variant| try runRemotePropFailureSweep(&tmp, variant);
-}
-
-test "KEYTRANS remote ENTITY_PROP apply: prop-store allocation failure creating a brand-new entity leaves no stranded entity, props, clock, HLC, or log growth" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-kt-entity-oom.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    // "carol" has never appeared before: applying her first fact must either
-    // create the entity AND its prop together, or create neither — never an
-    // empty entity stranded by a later allocation failure (the defect this
-    // repair closes: `setProp` could previously insert the outer entity row
-    // and then fail inserting its first prop).
-    const before_len = kt.len();
-    const before_clocks = server.entity_prop_clocks.count();
-    const before_entities = server.props.entity_count;
-    const before_stamp = server.mesh_clock.last_stamp;
-    const saved_props_allocator = server.props.allocator;
-    var applied = false;
-    var fail_index: usize = 0;
-    while (fail_index < 64) : (fail_index += 1) {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        server.props.allocator = failing.allocator();
-        var fact = makeEntityPropChange(.user, "carol", "profile.phone", "new-entity-value", 100, 0xC);
-        applied = server.applyRemoteEntityProp(&fact);
-        server.props.allocator = saved_props_allocator;
-        if (!applied) {
-            try std.testing.expectEqual(before_entities, server.props.entity_count);
-            try std.testing.expectEqual(before_clocks, server.entity_prop_clocks.count());
-            try std.testing.expectEqual(before_len, kt.len());
-            try std.testing.expectEqual(before_stamp, server.mesh_clock.last_stamp);
-            try std.testing.expectError(
-                error.PropMissing,
-                server.props.getProp(.{ .kind = .user, .id = "carol" }, "profile.phone"),
-            );
-            continue;
-        }
-        break;
-    }
-    try std.testing.expect(applied);
-    try std.testing.expectEqual(before_entities + 1, server.props.entity_count);
-    try std.testing.expectEqual(before_len, kt.len());
-    try std.testing.expectEqualStrings(
-        "new-entity-value",
-        (try server.props.getProp(.{ .kind = .user, .id = "carol" }, "profile.phone")).value,
-    );
-}
-
-test "KEYTRANS remote ENTITY_PROP apply: prop-store allocation failure inserting a new key into an existing entity leaves its existing prop, clock, HLC, and log unchanged" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-kt-key-oom.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    var seed = makeEntityPropChange(.user, "bob", "profile.phone", "seed-value", 100, 0xA);
-    try std.testing.expect(server.applyRemoteEntityProp(&seed));
-    const before_len = kt.len();
-    const before_clocks = server.entity_prop_clocks.count();
-    const before_entities = server.props.entity_count;
-    const before_stamp = server.mesh_clock.last_stamp;
-    const saved_props_allocator = server.props.allocator;
-    var applied = false;
-    var fail_index: usize = 0;
-    while (fail_index < 64) : (fail_index += 1) {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        server.props.allocator = failing.allocator();
-        var next = makeEntityPropChange(.user, "bob", "profile.tablet", "new-value", 200, 0xA);
-        applied = server.applyRemoteEntityProp(&next);
-        server.props.allocator = saved_props_allocator;
-        if (!applied) {
-            try std.testing.expectEqual(before_entities, server.props.entity_count);
-            try std.testing.expectEqual(before_clocks, server.entity_prop_clocks.count());
-            try std.testing.expectEqual(before_len, kt.len());
-            try std.testing.expectEqual(before_stamp, server.mesh_clock.last_stamp);
-            try std.testing.expectEqualStrings(
-                "seed-value",
-                (try server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.phone")).value,
-            );
-            try std.testing.expectError(
-                error.PropMissing,
-                server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.tablet"),
-            );
-            continue;
-        }
-        break;
-    }
-    try std.testing.expect(applied);
-    try std.testing.expectEqual(before_len, kt.len());
-    try std.testing.expectEqualStrings(
-        "seed-value",
-        (try server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.phone")).value,
-    );
-    try std.testing.expectEqualStrings(
-        "new-value",
-        (try server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.tablet")).value,
-    );
-}
-
-test "KEYTRANS remote ENTITY_PROP apply: prop-store allocation failure replacing an existing value leaves the old value, clock, HLC, and log unchanged" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-kt-replace-oom.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    var seed = makeEntityPropChange(.user, "bob", "profile.phone", "seed-value", 100, 0xA);
-    try std.testing.expect(server.applyRemoteEntityProp(&seed));
-    const before_len = kt.len();
-    const before_clocks = server.entity_prop_clocks.count();
-    const before_entities = server.props.entity_count;
-    const before_stamp = server.mesh_clock.last_stamp;
-    const saved_props_allocator = server.props.allocator;
-    var applied = false;
-    var fail_index: usize = 0;
-    while (fail_index < 16) : (fail_index += 1) {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        server.props.allocator = failing.allocator();
-        var replace = makeEntityPropChange(.user, "bob", "profile.phone", "replaced-value", 200, 0xA);
-        applied = server.applyRemoteEntityProp(&replace);
-        server.props.allocator = saved_props_allocator;
-        if (!applied) {
-            try std.testing.expectEqual(before_entities, server.props.entity_count);
-            try std.testing.expectEqual(before_clocks, server.entity_prop_clocks.count());
-            try std.testing.expectEqual(before_len, kt.len());
-            try std.testing.expectEqual(before_stamp, server.mesh_clock.last_stamp);
-            try std.testing.expectEqualStrings(
-                "seed-value",
-                (try server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.phone")).value,
-            );
-            continue;
-        }
-        break;
-    }
-    try std.testing.expect(applied);
-    try std.testing.expectEqualStrings(
-        "replaced-value",
-        (try server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.phone")).value,
-    );
-}
-
-test "KEYTRANS remote ENTITY_PROP apply: clock-stage allocation failure on a delete fact leaves the prop, clock, HLC, and log unchanged" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-kt-delete-oom.wal");
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(std.testing.allocator);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    // A tombstone never touches the prop-store allocator (`deleteProp` only
-    // frees), so this exercises the OTHER fallible step: clock staging via
-    // `server.allocator`. Before this repair, `observeRemotePropertyHlc` ran
-    // BEFORE clock staging, so a staging failure here still left the HLC
-    // watermark advanced; asserting it unchanged is the regression proof.
-    var seed = makeEntityPropChange(.user, "bob", "profile.phone", "seed-value", 100, 0xA);
-    try std.testing.expect(server.applyRemoteEntityProp(&seed));
-    const before_len = kt.len();
-    const before_clocks = server.entity_prop_clocks.count();
-    const before_entities = server.props.entity_count;
-    const before_stamp = server.mesh_clock.last_stamp;
-    const saved_allocator = server.allocator;
-    var applied = false;
-    var fail_index: usize = 0;
-    while (fail_index < 16) : (fail_index += 1) {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        server.allocator = failing.allocator();
-        var tomb = makeEntityPropChange(.user, "bob", "profile.phone", "", 300, 0xA);
-        tomb.present = false;
-        applied = server.applyRemoteEntityProp(&tomb);
-        server.allocator = saved_allocator;
-        if (!applied) {
-            try std.testing.expectEqual(before_entities, server.props.entity_count);
-            try std.testing.expectEqual(before_clocks, server.entity_prop_clocks.count());
-            try std.testing.expectEqual(before_len, kt.len());
-            try std.testing.expectEqual(before_stamp, server.mesh_clock.last_stamp);
-            try std.testing.expectEqualStrings(
-                "seed-value",
-                (try server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.phone")).value,
-            );
-            continue;
-        }
-        break;
-    }
-    try std.testing.expect(applied);
-    try std.testing.expectError(
-        error.PropMissing,
-        server.props.getProp(.{ .kind = .user, .id = "bob" }, "profile.phone"),
-    );
-}
-
-test "E2EEKEY advertises account device keys through user props" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const id = try addTestLocalClient(&server, "kain", "kain");
-    const conn = server.connFor(id).?;
-
-    var add = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-    add.params[0] = "ADD";
-    add.params[1] = "phone";
-    add.params[2] = "mls-x25519";
-    add.params[3] = "abcd+/=";
-    add.param_count = 4;
-    conn.send_len = 0;
-    try server.handleE2eeKey(conn, &add);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL E2EEKEY DURABLE_UNAVAILABLE");
-
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "kain" };
-    try std.testing.expectError(error.PropMissing, server.props.getProp(entity, "e2ee.device.phone"));
-
-    var list_lv = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-    list_lv.params[0] = "LIST";
-    list_lv.param_count = 1;
-    conn.send_len = 0;
-    try server.handleE2eeKey(conn, &list_lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "E2EEKEY END account=kain devices=0");
-
-    var del = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-    del.params[0] = "DEL";
-    del.params[1] = "phone";
-    del.param_count = 2;
-    conn.send_len = 0;
-    try server.handleE2eeKey(conn, &del);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL E2EEKEY DURABLE_UNAVAILABLE");
-    try std.testing.expectError(error.PropMissing, server.props.getProp(entity, "e2ee.device.phone"));
-}
-
-fn testOgc1Advertisement() !struct {
-    encoded: [136]u8,
-    device_id: [27]u8,
-} {
-    const directory = @import("../proto/e2ee_device_directory.zig");
-    comptime {
-        if (directory.encoded_len != 136 or directory.device_id_len != 27)
-            @compileError("OGC1 advertisement test vector sizes drifted");
-    }
-    const Ed25519 = std.crypto.sign.Ed25519;
-    const kp = try Ed25519.KeyPair.generateDeterministic(
-        @as([Ed25519.KeyPair.seed_length]u8, @splat(0x5a)),
-    );
-    const odd1 = directory.fromParts(
-        kp.public_key.toBytes(),
-        std.crypto.ecc.P256.basePoint.toUncompressedSec1(),
-    ) orelse return error.TestUnexpectedResult;
-    var encoded: [directory.encoded_len]u8 = undefined;
-    _ = directory.encodeCanonical(odd1, &encoded);
-    var device_id: [directory.device_id_len]u8 = undefined;
-    _ = directory.deviceId(odd1, &device_id);
-    return .{ .encoded = encoded, .device_id = device_id };
-}
-
-test "E2EEKEY ADD accepts onyx-ogc1-v1 only with the derived device id" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const directory = @import("../proto/e2ee_device_directory.zig");
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const id = try addTestLocalClient(&server, "kain", "kain");
-    const conn = server.connFor(id).?;
-    const advertisement = try testOgc1Advertisement();
-
-    var mismatched = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-    mismatched.params[0] = "ADD";
-    mismatched.params[1] = "phone";
-    mismatched.params[2] = directory.stored_algorithm;
-    mismatched.params[3] = &advertisement.encoded;
-    mismatched.param_count = 4;
-    conn.send_len = 0;
-    try server.handleE2eeKey(conn, &mismatched);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL E2EEKEY BAD_DEVICE");
-
-    var malformed = mismatched;
-    malformed.params[1] = &advertisement.device_id;
-    malformed.params[3] = "abcd+/=";
-    conn.send_len = 0;
-    try server.handleE2eeKey(conn, &malformed);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL E2EEKEY BAD_KEY");
-
-    var add = mismatched;
-    add.params[1] = &advertisement.device_id;
-    add.params[3] = &advertisement.encoded;
-    conn.send_len = 0;
-    try server.handleE2eeKey(conn, &add);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL E2EEKEY DURABLE_UNAVAILABLE");
-
-    var key_buf: [e2ee_policy.device_prop_prefix.len + e2ee_policy.max_device_id_len]u8 = undefined;
-    const key = e2ee_policy.devicePropKey(&advertisement.device_id, &key_buf).?;
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "kain" };
-    try std.testing.expectError(error.PropMissing, server.props.getProp(entity, key));
-}
-
-test "DPROP1 E2EEKEY mixed-case ODD1 commits folded PROP lists and restores" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    const dprop_boot = @import("durable_credential_props_boot.zig");
-    const directory = @import("../proto/e2ee_device_directory.zig");
-    const wal_name = "server-dprop-odd1-folded-restart.wal";
-    const folded_id = "ogc1-mpeycfzdqv8bz2wubf_ukd";
-    const folded_key = "e2ee.device." ++ folded_id;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0xe1)), "dprop-odd1-folded.test");
-    defer ident.deinit();
-    const origin = ident.shortId();
-    const advertisement = try testOgc1Advertisement();
-
-    {
-        var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, wal_name);
-        defer store.deinit();
-        var dprop = try dprop_boot.load(alloc, &store, origin);
-        defer dprop.deinit();
-        var services = services_mod.Services.init(&store, null);
-        services.attachDurableCredentialProps(&dprop);
-        var server = Server.init(alloc, .{
-            .host = "127.0.0.1",
-            .port = 0,
-            .account_services = &services,
-            .node_identity = &ident,
-            .durable_device_boot = .{ .authoritative = .{
-                .state = &dprop,
-                .local_origin_node = origin,
-            } },
-        }) catch |err| switch (err) {
-            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-            else => return err,
-        };
-        defer server.deinit();
-        const id = try addTestLocalClient(&server, "Alice", "alice");
-        const conn = server.connFor(id).?;
-        var add = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-        add.params[0] = "ADD";
-        add.params[1] = &advertisement.device_id;
-        add.params[2] = directory.stored_algorithm;
-        add.params[3] = &advertisement.encoded;
-        add.param_count = 4;
-        var unrelated = add;
-        unrelated.params[1] = "ogc1-aaaaaaaaaaaaaaaaaaaaaa";
-        try server.handleE2eeKey(conn, &unrelated);
-        try expectContains(conn.send_buf[0..conn.send_len], "FAIL E2EEKEY BAD_DEVICE");
-        try std.testing.expectEqual(@as(usize, 0), dprop.count());
-        conn.send_len = 0;
-        try server.handleE2eeKey(conn, &add);
-        try expectContains(conn.send_buf[0..conn.send_len], "E2EEKEY ADDED id=ogc1-MPEyCFzdqv8BZ2wUbf_uKD alg=onyx-ogc1-v1");
-        try std.testing.expectEqual(@as(usize, 1), dprop.count());
-        try std.testing.expect(dprop.get("alice", folded_key) != null);
-        const live = try server.props.getPropRaw(.{ .kind = .user, .id = "alice" }, folded_key);
-        try std.testing.expectEqualStrings(directory.stored_algorithm ++ ":" ++ directory.kat_wire.*, live.value);
-
-        var list_cmd = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-        list_cmd.params[0] = "LIST";
-        list_cmd.param_count = 1;
-        conn.send_len = 0;
-        try server.handleE2eeKey(conn, &list_cmd);
-        try expectContains(conn.send_buf[0..conn.send_len], "E2EEKEY DEVICE account=alice id=" ++ folded_id ++ " alg=onyx-ogc1-v1");
-        try expectContains(conn.send_buf[0..conn.send_len], "E2EEKEY END account=alice devices=1");
-    }
-
-    {
-        var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, wal_name);
-        defer store.deinit();
-        var dprop = try dprop_boot.load(alloc, &store, origin);
-        defer dprop.deinit();
-        try std.testing.expectEqual(@as(usize, 1), dprop.count());
-        var services = services_mod.Services.init(&store, null);
-        services.attachDurableCredentialProps(&dprop);
-        var server = Server.init(alloc, .{
-            .host = "127.0.0.1",
-            .port = 0,
-            .account_services = &services,
-            .node_identity = &ident,
-            .durable_device_boot = .{ .authoritative = .{
-                .state = &dprop,
-                .local_origin_node = origin,
-            } },
-        }) catch |err| switch (err) {
-            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-            else => return err,
-        };
-        defer server.deinit();
-        const live = try server.props.getPropRaw(.{ .kind = .user, .id = "alice" }, folded_key);
-        try std.testing.expectEqualStrings(directory.stored_algorithm ++ ":" ++ directory.kat_wire.*, live.value);
-        const id = try addTestLocalClient(&server, "Alice", "alice");
-        const conn = server.connFor(id).?;
-        var list_cmd = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-        list_cmd.params[0] = "LIST";
-        list_cmd.param_count = 1;
-        try server.handleE2eeKey(conn, &list_cmd);
-        try expectContains(conn.send_buf[0..conn.send_len], "E2EEKEY DEVICE account=alice id=" ++ folded_id ++ " alg=onyx-ogc1-v1");
-        try expectContains(conn.send_buf[0..conn.send_len], "E2EEKEY END account=alice devices=1");
-    }
-}
-
-test "E2EEKEY and IDENTITY live mutations append verifiable key transparency events" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(
-        alloc,
-        std.testing.io,
-        tmp.dir,
-        "server-external-keytrans.wal",
-    );
-    defer store.deinit();
-    var kt = key_transparency.KeyTransparencyLog.init(alloc);
-    defer kt.deinit();
-    var services = services_mod.Services.init(&store, null);
-    services.attachKeyTransparencyLog(&kt);
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0xd4)), "dprop-server-keytrans.test");
-    defer ident.deinit();
-    var dprop = try durable_credential_props.State.init(alloc, .{ .local_origin_node = ident.shortId() });
-    defer dprop.deinit();
-    services.attachDurableCredentialProps(&dprop);
-    const event_time_ms: i64 = 1_700_000_123_000;
-    var sim_time = reactor_mod.SimReactor.init(event_time_ms);
-
-    var server = Server.init(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .account_services = &services,
-        .reactor = sim_time.reactor(),
-        .node_identity = &ident,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    try std.testing.expectEqual(event_time_ms, server.keyTransparencyTimestampMs());
-
-    const id = try addTestLocalClient(&server, "Alice", "Alice");
-    const conn = server.connFor(id).?;
-    var e2ee_add = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-    e2ee_add.params[0] = "ADD";
-    e2ee_add.params[1] = "phone";
-    e2ee_add.params[2] = "mls-x25519";
-    e2ee_add.params[3] = "abcd+/=";
-    e2ee_add.param_count = 4;
-    try server.handleE2eeKey(conn, &e2ee_add);
-    try std.testing.expectEqual(@as(usize, 1), kt.len());
-
-    // A rejected property mutation never fabricates a transparency append.
-    var bad_e2ee = e2ee_add;
-    bad_e2ee.params[1] = "bad device";
-    try server.handleE2eeKey(conn, &bad_e2ee);
-    try std.testing.expectEqual(@as(usize, 1), kt.len());
-
-    var e2ee_del = irc_line.LineView{ .raw = "", .command = "E2EEKEY" };
-    e2ee_del.params[0] = "DEL";
-    e2ee_del.params[1] = "phone";
-    e2ee_del.param_count = 2;
-    try server.handleE2eeKey(conn, &e2ee_del);
-    try std.testing.expectEqual(@as(usize, 2), kt.len());
-    // A missing-row delete is still a durable tombstone with a fresh HLC.
-    try server.handleE2eeKey(conn, &e2ee_del);
-    try std.testing.expectEqual(@as(usize, 3), kt.len());
-
-    const Ed25519 = std.crypto.sign.Ed25519;
-    const kp = try Ed25519.KeyPair.generateDeterministic(
-        @as([Ed25519.KeyPair.seed_length]u8, @splat(0x79)),
-    );
-    const identity_public = kp.public_key.toBytes();
-    const public_hex = std.fmt.bytesToHex(identity_public, .lower);
-    var transcript_buf: [account_identity.max_transcript_len]u8 = undefined;
-    const transcript = account_identity.transcript(
-        "Alice",
-        "primary",
-        identity_public,
-        &transcript_buf,
-    ).?;
-    const signature = try kp.sign(transcript, null);
-    const sig_hex = std.fmt.bytesToHex(signature.toBytes(), .lower);
-
-    var identity_add = irc_line.LineView{ .raw = "", .command = "IDENTITY" };
-    identity_add.params[0] = "ADD";
-    identity_add.params[1] = "primary";
-    identity_add.params[2] = &public_hex;
-    identity_add.params[3] = &sig_hex;
-    identity_add.param_count = 4;
-    try server.handleIdentity(conn, &identity_add);
-    try std.testing.expectEqual(@as(usize, 4), kt.len());
-
-    var identity_del = irc_line.LineView{ .raw = "", .command = "IDENTITY" };
-    identity_del.params[0] = "DEL";
-    identity_del.params[1] = "primary";
-    identity_del.param_count = 2;
-    try server.handleIdentity(conn, &identity_del);
-    try std.testing.expectEqual(@as(usize, 5), kt.len());
-
-    const bind_e2ee = try kt.eventAt(0);
-    try std.testing.expectEqual(key_transparency.Action.bind, bind_e2ee.action);
-    try std.testing.expectEqual(key_transparency.CredentialKind.e2ee_device, bind_e2ee.kind);
-    const del_e2ee = try kt.eventAt(1);
-    try std.testing.expectEqual(key_transparency.Action.delete, del_e2ee.action);
-    const bind_id = try kt.eventAt(3);
-    try std.testing.expectEqual(key_transparency.CredentialKind.identity, bind_id.kind);
-    try std.testing.expectEqualSlices(u8, &key_transparency.factObservationHash(.{
-        .account = "alice",
-        .kind = .identity,
-        .action = .bind,
-        .key_id = "primary",
-        .hlc = @intCast(bind_id.timestamp_ms),
-        .origin_node = server.localPropOriginNode(),
-        .origin_pubkey = "",
-    }, &identity_public), &bind_id.key_hash);
-    const del_id = try kt.eventAt(4);
-    try std.testing.expectEqual(key_transparency.Action.delete, del_id.action);
-
-    const root = kt.root();
-    for (0..kt.len()) |position| {
-        const owned = try kt.eventAt(position);
-        var proof = try kt.proof(position);
-        defer proof.deinit(alloc);
-        try std.testing.expect(key_transparency.verifyInclusion(
-            root,
-            owned.asEvent(),
-            proof,
-            position,
-            kt.len(),
-        ));
-    }
-}
-
 fn enrollTestE2eeDevice(server: *Server, account: []const u8, device: []const u8) !void {
     var key_buf: [e2ee_policy.device_prop_prefix.len + e2ee_policy.max_device_id_len]u8 = undefined;
     const key = e2ee_policy.devicePropKey(device, &key_buf) orelse return error.TestUnexpectedResult;
     const entity = ircx_prop_store.Entity{ .kind = .user, .id = account };
     _ = try server.props.setProp(entity, key, "mls-x25519:abcd", .{ .id = account, .access = .member });
-}
-
-test "E2EEGROUP cap-exhausted login and late negotiation fail explicitly before membership" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var server = Server.init(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .crypto_io = std.testing.io,
-        .session_max_per_account = 1,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const owner_id = try addTestLocalClient(&server, "Owner", "shared");
-    _ = try server.world.join("#secure", worldIdFromClient(owner_id));
-    try std.testing.expect(server.sessions.containsClient("shared", monitorIdFromClient(owner_id)));
-
-    // Model normal pre-registration capability negotiation followed by account
-    // login. The sole account slot remains attached to Owner, so the login must
-    // fail the E2EE eligibility boundary before autojoin can run.
-    const login_id = try addTestLocalClient(&server, "LoginExtra", null);
-    const login_extra = server.connFor(login_id).?;
-    login_extra.session.addCap(.standard_replies);
-    login_extra.session.addCap(.onyx_e2ee);
-    try server.finishLogin(login_extra, "shared");
-    try std.testing.expect(login_extra.closing);
-    try std.testing.expectEqualStrings("E2EE reusable session unavailable", login_extra.close_reason);
-    try expectContains(
-        login_extra.send_buf[0..login_extra.send_len],
-        "FAIL E2EEGROUP SESSION_UNAVAILABLE :onyx/e2ee requires an available reusable session",
-    );
-    try std.testing.expect(!server.sessions.containsClient("shared", monitorIdFromClient(login_id)));
-    try std.testing.expect(!server.world.isMember("#secure", worldIdFromClient(login_id)));
-
-    // CAP is also legal after registration. A legacy/untracked logged-in socket
-    // may request onyx/e2ee there, but it is closed explicitly instead of being
-    // silently omitted from encrypted fan-out.
-    const cap_id = try addTestLocalClient(&server, "CapExtra", "shared");
-    const cap_extra = server.connFor(cap_id).?;
-    cap_extra.session.registration.registered = true;
-    cap_extra.session.addCap(.standard_replies);
-    try std.testing.expect(!cap_extra.session.hasCap(.onyx_e2ee));
-    try std.testing.expect(!server.sessions.containsClient("shared", monitorIdFromClient(cap_id)));
-    try server.processLiveLine(cap_id, cap_extra, "CAP REQ :onyx/e2ee");
-    try std.testing.expect(cap_extra.session.hasCap(.onyx_e2ee));
-    try std.testing.expect(cap_extra.closing);
-    try expectContains(
-        cap_extra.send_buf[0..cap_extra.send_len],
-        "FAIL E2EEGROUP SESSION_UNAVAILABLE :onyx/e2ee requires an available reusable session",
-    );
-    try std.testing.expect(!server.world.isMember("#secure", worldIdFromClient(cap_id)));
-}
-
-test "E2EEGROUP guest CAP REQ onyx/e2ee after registration stays open" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var server = Server.init(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .crypto_io = std.testing.io,
-        .session_max_per_account = 2,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    // True unauthenticated guest: registered, no account, no reusable SessionStore
-    // row. Best-effort delivery permits onyx/e2ee without SESSION_UNAVAILABLE.
-    const guest_id = try addTestLocalClient(&server, "GuestE2ee", null);
-    const guest = server.connFor(guest_id).?;
-    guest.session.registration.registered = true;
-    guest.session.addCap(.standard_replies);
-    try std.testing.expect(guest.session.account() == null);
-    try std.testing.expect(!guest.session.hasCap(.onyx_e2ee));
-    try std.testing.expect(!server.attachmentHasReusableSession(guest_id));
-    try server.processLiveLine(guest_id, guest, "CAP REQ :onyx/e2ee");
-    try std.testing.expect(guest.session.hasCap(.onyx_e2ee));
-    try std.testing.expect(!guest.closing);
-    try std.testing.expect(std.mem.indexOf(u8, guest.send_buf[0..guest.send_len], "SESSION_UNAVAILABLE") == null);
-    try std.testing.expect(std.mem.indexOf(u8, guest.send_buf[0..guest.send_len], "E2EEGROUP") == null);
-}
-
-test "E2EEGROUP local handler renders exact capable-member and targeted Welcome lines" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var server = Server.init(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .crypto_io = std.testing.io,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const sender_id = try addTestLocalClient(&server, "Alice", "alice");
-    const bob_id = try addTestLocalClient(&server, "Bob", "bob");
-    const bob_phone_id = try addTestLocalClient(&server, "BobPhone", "bob");
-    const old_id = try addTestLocalClient(&server, "Old", "old");
-    const outsider_id = try addTestLocalClient(&server, "Outside", "outside");
-    const sender = server.connFor(sender_id).?;
-    const bob = server.connFor(bob_id).?;
-    const bob_phone = server.connFor(bob_phone_id).?;
-    const old = server.connFor(old_id).?;
-    const outsider = server.connFor(outsider_id).?;
-
-    for ([_]*ConnState{ sender, bob, bob_phone, old, outsider }) |conn| conn.ircx = true;
-    for ([_]*ConnState{ sender, bob, bob_phone, outsider }) |conn| conn.session.addCap(.onyx_e2ee);
-    _ = try server.world.join("#secure", worldIdFromClient(sender_id));
-    _ = try server.world.join("#secure", worldIdFromClient(bob_id));
-    _ = try server.world.join("#secure", worldIdFromClient(bob_phone_id));
-    _ = try server.world.join("#secure", worldIdFromClient(old_id));
-    try enrollTestE2eeDevice(&server, "alice", "phone");
-    try enrollTestE2eeDevice(&server, "bob", "tablet");
-
-    var key_package = try irc_line.parseLine("E2EEGROUP #secure key-package phone :AQIDBA");
-    try server.handleE2eeGroup(sender, &key_package);
-    const expected_key = ":Alice!alice@localhost E2EE.KEYPACKAGE #secure alice phone :AQIDBA\r\n";
-    try expectContains(sender.send_buf[0..sender.send_len], expected_key);
-    try expectContains(bob.send_buf[0..bob.send_len], expected_key);
-    try expectContains(bob_phone.send_buf[0..bob_phone.send_len], expected_key);
-    try std.testing.expectEqual(@as(usize, 0), old.send_len);
-    try std.testing.expectEqual(@as(usize, 0), outsider.send_len);
-
-    sender.send_len = 0;
-    sender.send_offset = 0;
-    bob.send_len = 0;
-    bob.send_offset = 0;
-    bob_phone.send_len = 0;
-    bob_phone.send_offset = 0;
-    var commit = try irc_line.parseLine("E2EEGROUP #secure commit phone :b3BhcXVl");
-    try server.handleE2eeGroup(sender, &commit);
-    const expected_commit = ":Alice!alice@localhost E2EE.COMMIT #secure alice phone :b3BhcXVl\r\n";
-    try expectContains(sender.send_buf[0..sender.send_len], expected_commit);
-    try expectContains(bob.send_buf[0..bob.send_len], expected_commit);
-    try expectContains(bob_phone.send_buf[0..bob_phone.send_len], expected_commit);
-
-    sender.send_len = 0;
-    sender.send_offset = 0;
-    bob.send_len = 0;
-    bob.send_offset = 0;
-    bob_phone.send_len = 0;
-    bob_phone.send_offset = 0;
-    // Wire account spelling is preserved for clients, while the route-first
-    // SessionStore lookup must use the canonical lowercase key stored at login.
-    var welcome = try irc_line.parseLine("E2EEGROUP #secure welcome phone Bob tablet :d2VsY29tZQ");
-    try server.handleE2eeGroup(sender, &welcome);
-    const expected_welcome = ":Alice!alice@localhost E2EE.WELCOME #secure alice phone Bob tablet :d2VsY29tZQ\r\n";
-    try std.testing.expectEqual(@as(usize, 0), sender.send_len);
-    try expectContains(bob.send_buf[0..bob.send_len], expected_welcome);
-    try expectContains(bob_phone.send_buf[0..bob_phone.send_len], expected_welcome);
-    try std.testing.expectEqual(@as(usize, 0), old.send_len);
-    try std.testing.expectEqual(@as(usize, 0), outsider.send_len);
-}
-
-test "E2EEGROUP local handler fails closed and accepts the full payload bound" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var server = Server.init(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .crypto_io = std.testing.io,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const sender_id = try addTestLocalClient(&server, "Alice", "alice");
-    const target_id = try addTestLocalClient(&server, "Bob", "bob");
-    const off_channel_id = try addTestLocalClient(&server, "Carol", "carol");
-    const guest_id = try addTestLocalClient(&server, "Guest", null);
-    const no_cap_id = try addTestLocalClient(&server, "NoCap", "nocap");
-    const no_ircx_id = try addTestLocalClient(&server, "NoIrcx", "noircx");
-    const outsider_id = try addTestLocalClient(&server, "Outside", "outside");
-    const sender = server.connFor(sender_id).?;
-    const target = server.connFor(target_id).?;
-    const off_channel = server.connFor(off_channel_id).?;
-    const guest = server.connFor(guest_id).?;
-    const no_cap = server.connFor(no_cap_id).?;
-    const no_ircx = server.connFor(no_ircx_id).?;
-    const outsider = server.connFor(outsider_id).?;
-    for ([_]*ConnState{ sender, target, off_channel, guest, outsider }) |conn| {
-        conn.ircx = true;
-        conn.session.addCap(.onyx_e2ee);
-    }
-    no_cap.ircx = true;
-    no_ircx.session.addCap(.onyx_e2ee);
-    _ = try server.world.join("#secure", worldIdFromClient(sender_id));
-    _ = try server.world.join("#secure", worldIdFromClient(target_id));
-    _ = try server.world.join("#secure", worldIdFromClient(guest_id));
-    _ = try server.world.join("#secure", worldIdFromClient(no_cap_id));
-    _ = try server.world.join("#secure", worldIdFromClient(no_ircx_id));
-    try enrollTestE2eeDevice(&server, "alice", "phone");
-    try enrollTestE2eeDevice(&server, "bob", "tablet");
-    try enrollTestE2eeDevice(&server, "carol", "laptop");
-
-    var malformed = try irc_line.parseLine("E2EEGROUP #secure commit phone :not+base64url");
-    try server.handleE2eeGroup(sender, &malformed);
-    try expectContains(sender.send_buf[0..sender.send_len], "FAIL E2EEGROUP BAD_PAYLOAD");
-    try std.testing.expectEqual(@as(usize, 0), target.send_len);
-
-    sender.send_len = 0;
-    sender.send_offset = 0;
-    var unowned = try irc_line.parseLine("E2EEGROUP #secure commit missing :AQIDBA");
-    try server.handleE2eeGroup(sender, &unowned);
-    try expectContains(sender.send_buf[0..sender.send_len], "FAIL E2EEGROUP DEVICE_NOT_OWNED");
-    try std.testing.expectEqual(@as(usize, 0), target.send_len);
-
-    sender.send_len = 0;
-    sender.send_offset = 0;
-    var no_target_device = try irc_line.parseLine("E2EEGROUP #secure welcome phone bob missing :AQIDBA");
-    try server.handleE2eeGroup(sender, &no_target_device);
-    try expectContains(sender.send_buf[0..sender.send_len], "FAIL E2EEGROUP TARGET_UNAVAILABLE");
-    try std.testing.expectEqual(@as(usize, 0), target.send_len);
-
-    sender.send_len = 0;
-    sender.send_offset = 0;
-    var off_channel_target = try irc_line.parseLine("E2EEGROUP #secure welcome phone carol laptop :AQIDBA");
-    try server.handleE2eeGroup(sender, &off_channel_target);
-    try expectContains(sender.send_buf[0..sender.send_len], "FAIL E2EEGROUP TARGET_UNAVAILABLE");
-    try std.testing.expectEqual(@as(usize, 0), off_channel.send_len);
-
-    var guest_line = try irc_line.parseLine("E2EEGROUP #secure commit phone :AQIDBA");
-    try server.handleE2eeGroup(guest, &guest_line);
-    try expectContains(guest.send_buf[0..guest.send_len], "FAIL E2EEGROUP NOT_LOGGED_IN");
-
-    var no_cap_line = try irc_line.parseLine("E2EEGROUP #secure commit phone :AQIDBA");
-    try server.handleE2eeGroup(no_cap, &no_cap_line);
-    try expectContains(no_cap.send_buf[0..no_cap.send_len], "FAIL E2EEGROUP CAP_REQUIRED");
-
-    var no_ircx_line = try irc_line.parseLine("E2EEGROUP #secure commit phone :AQIDBA");
-    try server.handleE2eeGroup(no_ircx, &no_ircx_line);
-    try expectContains(no_ircx.send_buf[0..no_ircx.send_len], "FAIL E2EEGROUP IRCX_REQUIRED");
-
-    var outsider_line = try irc_line.parseLine("E2EEGROUP #secure commit phone :AQIDBA");
-    try server.handleE2eeGroup(outsider, &outsider_line);
-    try expectContains(outsider.send_buf[0..outsider.send_len], "FAIL E2EEGROUP NOT_ON_CHANNEL");
-
-    var max_payload: [e2ee_group_control.max_payload_len]u8 = @splat('A');
-    var max_line = irc_line.LineView{ .raw = "", .command = "E2EEGROUP" };
-    max_line.params[0] = "#secure";
-    max_line.params[1] = "commit";
-    max_line.params[2] = "phone";
-    max_line.params[3] = &max_payload;
-    max_line.param_count = 4;
-    sender.send_len = 0;
-    sender.send_offset = 0;
-    target.send_len = 0;
-    target.send_offset = 0;
-    try server.handleE2eeGroup(sender, &max_line);
-    var expected_buf: [e2ee_group_max_line_bytes]u8 = undefined;
-    const expected = try std.fmt.bufPrint(
-        &expected_buf,
-        ":Alice!alice@localhost E2EE.COMMIT #secure alice phone :{s}\r\n",
-        .{&max_payload},
-    );
-    try std.testing.expectEqualSlices(u8, expected, target.send_buf[0..target.send_len]);
-}
-
-test "E2EEGROUP live operator quiesce is privileged observable non-mutating and reversible" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    defer current_reactor = null;
-
-    // Exercise the registered command path with the accounts feature actually
-    // available. A nil services pointer intentionally disables that registry
-    // feature, which would test its generic 421 gate instead of the E2EEGROUP
-    // authoring barrier below.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "e2ee-group-quiesce.wal");
-    defer store.deinit();
-    var services = services_mod.Services.init(&store, null);
-
-    var pair = try SessionReplayTestPair.initWithSeeds(alloc, 0xa1, 0xa2);
-    defer pair.deinit();
-    pair.a.clearOutbound();
-    pair.b.clearOutbound();
-
-    var server = Server.init(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .node_id = pair.ida.shortId(),
-        .node_identity = &pair.ida,
-        .crypto_io = std.testing.io,
-        .mesh_connect = &.{"peer.test:7777"},
-        .e2ee_group_authoring_enabled = false,
-        .account_services = &services,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    current_reactor = &server.reactors[0];
-
-    const peer_id = try server.rx().clients.alloc(ConnState.init(-1));
-    const peer_conn = server.rx().clients.get(peer_id).?;
-    peer_conn.overflow_allocator = alloc;
-    peer_conn.token = try tokenFromId(peer_id);
-    peer_conn.send_armed = true;
-    peer_conn.sendq_cap = default_sendq_cap;
-    peer_conn.s2s_secured = &pair.a;
-    defer {
-        peer_conn.s2s_secured = null;
-        _ = server.rx().clients.free(peer_id);
-    }
-
-    const oper_id = try addTestLocalClient(&server, "Oper", "oper");
-    const sender_id = try addTestLocalClient(&server, "Alice", "alice");
-    const target_id = try addTestLocalClient(&server, "Bob", "bob");
-    const oper = server.connFor(oper_id).?;
-    const sender = server.connFor(sender_id).?;
-    const target = server.connFor(target_id).?;
-    for ([_]*ConnState{ oper, sender, target }) |conn|
-        conn.session.registration.registered = true;
-    try reconcileTestOper(&oper.session, oper_mod.OperPrivileges.full, "netadmin", "Network Admin");
-    oper.session.addCap(.standard_replies);
-    sender.ircx = true;
-    sender.session.addCap(.standard_replies);
-    sender.session.addCap(.onyx_e2ee);
-    target.session.addCap(.onyx_e2ee);
-    _ = try server.world.join("#secure", worldIdFromClient(sender_id));
-    _ = try server.world.join("#secure", worldIdFromClient(target_id));
-    try enrollTestE2eeDevice(&server, "alice", "phone");
-
-    // The same live command path used by clients enforces privilege before
-    // touching the process-local activation barrier.
-    try server.processLiveLine(sender_id, sender, "E2EEGROUP ON");
-    try expectContains(sender.send_buf[0..sender.send_len], " 481 Alice E2EEGROUP ");
-    try std.testing.expect(!server.e2ee_group_local_authoring_enabled.load(.acquire));
-    resetTestSendQ(sender);
-
-    try server.processLiveLine(oper_id, oper, "E2EEGROUP STATUS");
-    try expectContains(
-        oper.send_buf[0..oper.send_len],
-        "E2EEGROUP STATUS local_authoring=OFF quiesced=1 current_peers=1 required_peers=1 activation_ready=1 custody=0 receipts=0 pending=0",
-    );
-    resetTestSendQ(oper);
-
-    // The startup config keeps a cold successor quiesced. Even an operator
-    // cannot release that barrier while its configured peer is missing.
-    peer_conn.s2s_secured = null;
-    try server.processLiveLine(oper_id, oper, "E2EEGROUP ON");
-    try expectContains(oper.send_buf[0..oper.send_len], "FAIL E2EEGROUP PEERS_NOT_CURRENT");
-    try expectContains(oper.send_buf[0..oper.send_len], "current-capable peers=0 required peers=1");
-    try std.testing.expect(!server.e2ee_group_local_authoring_enabled.load(.acquire));
-    resetTestSendQ(oper);
-
-    // Inbound-only mesh (S2S listen / trust without dial targets and without a
-    // live peer) must also fail closed: 0/0 readiness would let ON succeed
-    // while the dual-node peer is still pre-v2 or absent.
-    const prior_mesh_connect = server.config.mesh_connect;
-    server.config.mesh_connect = &.{};
-    server.config.s2s_port = 6697;
-    try server.processLiveLine(oper_id, oper, "E2EEGROUP ON");
-    try expectContains(oper.send_buf[0..oper.send_len], "FAIL E2EEGROUP PEERS_NOT_CURRENT");
-    try expectContains(oper.send_buf[0..oper.send_len], "current-capable peers=0 required peers=1");
-    try std.testing.expect(!server.e2ee_group_local_authoring_enabled.load(.acquire));
-    const inbound_only = server.e2eeGroupOperationalState();
-    try std.testing.expectEqual(@as(usize, 0), inbound_only.current_peers);
-    try std.testing.expectEqual(@as(usize, 1), inbound_only.required_peers);
-    try std.testing.expect(!inbound_only.activationReady());
-    resetTestSendQ(oper);
-    server.config.mesh_connect = prior_mesh_connect;
-    server.config.s2s_port = 0;
-    peer_conn.s2s_secured = &pair.a;
-
-    // An established secured transport is still ineligible until the exact
-    // E2EEGROUP current-capability bit is present.
-    if (pair.a.inner) |inner| {
-        inner.peer.peer_supports_e2ee_group_current = false;
-    } else return error.TestUnexpectedResult;
-    try server.processLiveLine(oper_id, oper, "E2EEGROUP ON");
-    try expectContains(oper.send_buf[0..oper.send_len], "FAIL E2EEGROUP PEERS_NOT_CURRENT");
-    try expectContains(oper.send_buf[0..oper.send_len], "current-capable peers=0 required peers=1");
-    try std.testing.expect(!server.e2ee_group_local_authoring_enabled.load(.acquire));
-    resetTestSendQ(oper);
-    pair.a.inner.?.peer.peer_supports_e2ee_group_current = true;
-
-    // Non-operator STATUS never discloses count gauges (privilege before read).
-    resetTestSendQ(sender);
-    try server.processLiveLine(sender_id, sender, "E2EEGROUP STATUS");
-    try expectContains(sender.send_buf[0..sender.send_len], " 481 Alice E2EEGROUP ");
-    try std.testing.expect(std.mem.indexOf(u8, sender.send_buf[0..sender.send_len], "custody=") == null);
-    try std.testing.expect(std.mem.indexOf(u8, sender.send_buf[0..sender.send_len], "local_authoring=") == null);
-    resetTestSendQ(sender);
-
-    // OFF never depends on peer readiness and is idempotent.
-    try server.processLiveLine(oper_id, oper, "E2EEGROUP OFF");
-    try expectContains(oper.send_buf[0..oper.send_len], "local_authoring=OFF quiesced=1");
-    try std.testing.expect(!server.e2ee_group_local_authoring_enabled.load(.acquire));
-    resetTestSendQ(oper);
-
-    const Seed = struct {
-        fn admit(
-            srv: *Server,
-            identity: *const node_identity.NodeIdentity,
-            hlc: u64,
-            peers: []const u64,
-            ingress_peer: ?u64,
-        ) !e2ee_group_relay.RelayId {
-            var origin_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-            var origin_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-            var record = e2ee_group_relay.RelayRecord{
-                .kind = .commit,
-                .channel = "#seed",
-                .source_prefix = "Seed!seed@local",
-                .account = "seed",
-                .from_device = "device",
-                .payload = "AQIDBA",
-                .origin_node = identity.shortId(),
-                .hlc = hlc,
-            };
-            try e2ee_group_relay.stampOrigin(
-                srv.allocator,
-                &record,
-                &identity.sign_kp,
-                &origin_pubkey,
-                &origin_sig,
-            );
-            const wire = try e2ee_group_relay.encode(srv.allocator, record);
-            defer srv.allocator.free(wire);
-            const verified = switch (try srv.e2ee_group_mesh_authority.verifyRecord(
-                record,
-                srv.meshWallMs(),
-                mesh_clock_mod.default_max_future_skew_ms,
-            )) {
-                .verified => |value| value,
-                else => return error.TestUnexpectedResult,
-            };
-            const admitted = try srv.e2ee_group_mesh_authority.admitAuthorizedWithCustodyAndIngress(
-                verified,
-                peers,
-                wire,
-                ingress_peer,
-                srv.meshWallMs() + e2ee_group_initial_retry_ms,
-            );
-            try std.testing.expectEqual(
-                std.meta.Tag(e2ee_group_mesh_authority.Admission).accepted,
-                std.meta.activeTag(admitted.admission),
-            );
-            return verified.relay_id;
-        }
-    };
-
-    // Seed independent outgoing custody and ingress-receipt obligations. The
-    // public surface exposes only their depths, never either RelayId or wire.
-    const custody_id = try Seed.admit(
-        &server,
-        &pair.ida,
-        server.nextMeshHlc(),
-        &.{pair.idb.shortId()},
-        null,
-    );
-    const receipt_id = try Seed.admit(
-        &server,
-        &pair.ida,
-        server.nextMeshHlc(),
-        &.{},
-        pair.idb.shortId(),
-    );
-    try server.processLiveLine(oper_id, oper, "E2EEGROUP STATUS");
-    try expectContains(
-        oper.send_buf[0..oper.send_len],
-        "local_authoring=OFF quiesced=1 current_peers=1 required_peers=1 activation_ready=1 custody=1 receipts=1 pending=2",
-    );
-    resetTestSendQ(oper);
-
-    var metrics: std.ArrayList(u8) = .empty;
-    defer metrics.deinit(alloc);
-    try server.writeE2eeGroupPrometheus(alloc, &metrics);
-    try expectContains(metrics.items, "onyx_e2ee_group_local_authoring_enabled 0");
-    try expectContains(metrics.items, "onyx_e2ee_group_current_capable_peers 1");
-    try expectContains(metrics.items, "onyx_e2ee_group_required_peers 1");
-    try expectContains(metrics.items, "onyx_e2ee_group_activation_ready 1");
-    try expectContains(metrics.items, "onyx_e2ee_group_hop_custody 1");
-    try expectContains(metrics.items, "onyx_e2ee_group_ingress_receipts 1");
-    try expectContains(metrics.items, "onyx_e2ee_group_pending 2");
-
-    // Quiesce never gates the authenticated receipt spine. A peer ACK retires
-    // outgoing custody and ACK_CONFIRM retires ingress receipt while authoring
-    // remains OFF.
-    try pair.b.sendE2eeGroupAck(custody_id);
-    const ack_wire = try alloc.dupe(u8, pair.b.outbound());
-    defer alloc.free(ack_wire);
-    pair.b.clearOutbound();
-    server.driveS2sSecured(peer_conn, &pair.a, ack_wire);
-    try pair.b.sendE2eeGroupAckConfirm(receipt_id);
-    const confirm_wire = try alloc.dupe(u8, pair.b.outbound());
-    defer alloc.free(confirm_wire);
-    pair.b.clearOutbound();
-    server.driveS2sSecured(peer_conn, &pair.a, confirm_wire);
-    const drained = server.e2eeGroupOperationalState();
-    try std.testing.expect(!drained.authoring_enabled);
-    try std.testing.expectEqual(@as(usize, 0), drained.custody);
-    try std.testing.expectEqual(@as(usize, 0), drained.receipts);
-    try std.testing.expectEqual(@as(usize, 0), drained.pending);
-
-    // A locally authored control is refused before nextMeshHlc, signing, replay
-    // admission, custody, or attachment delivery can mutate.
-    const authority_before = try server.e2ee_group_mesh_authority.encodeCheckpoint(alloc);
-    defer alloc.free(authority_before);
-    resetTestSendQ(sender);
-    resetTestSendQ(target);
-    try server.processLiveLine(
-        sender_id,
-        sender,
-        "E2EEGROUP #secure commit phone :AQIDBA",
-    );
-    try expectContains(sender.send_buf[0..sender.send_len], "WARN E2EEGROUP AUTHORING_QUIESCED");
-    try std.testing.expectEqual(@as(usize, 0), target.send_len);
-    const authority_after = try server.e2ee_group_mesh_authority.encodeCheckpoint(alloc);
-    defer alloc.free(authority_after);
-    try std.testing.expectEqualSlices(u8, authority_before, authority_after);
-
-    // Re-enabling restores the pre-quiesce live authoring path unchanged.
-    resetTestSendQ(oper);
-    try server.processLiveLine(oper_id, oper, "E2EEGROUP ON");
-    try expectContains(oper.send_buf[0..oper.send_len], "local_authoring=ON quiesced=0");
-    resetTestSendQ(sender);
-    try server.processLiveLine(
-        sender_id,
-        sender,
-        "E2EEGROUP #secure commit phone :AQIDBA",
-    );
-    try expectContains(
-        target.send_buf[0..target.send_len],
-        ":Alice!alice@localhost E2EE.COMMIT #secure alice phone :AQIDBA\r\n",
-    );
-}
-
-test "remote introduction exact recipient rejects foreign shard and stale generation" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const previous = current_reactor;
-    defer current_reactor = previous;
-    const server = createTestServer(a, .{ .host = "127.0.0.1", .port = 0, .num_shards = 2 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer a.destroy(server);
-    defer server.deinit();
-    if (server.reactors.len != 2) return error.SkipZigTest;
-    current_reactor = &server.reactors[0];
-    const local_id = try addTestLocalClient(server, "IntroductionLocal", null);
-    current_reactor = &server.reactors[1];
-    const foreign_id = try addTestLocalClient(server, "IntroductionForeign", null);
-    const foreign = server.connFor(foreign_id).?;
-    try std.testing.expectEqual(local_id.slot, foreign_id.slot);
-    try std.testing.expectEqual(local_id.gen, foreign_id.gen);
-    // Both ring tokens are identical. Neither slot/generation coincidence nor
-    // the calling reactor grants authority over the foreign physical recipient.
-    try std.testing.expect(ringTokenEql(server.connFor(local_id).?.token, foreign.token));
-    current_reactor = &server.reactors[0];
-    server.world.lockWrite();
-    defer server.world.unlockWrite();
-    const remote: Server.RemoteWhois = .{ .nick = "IntroductionRemote", .username = "remote", .host = "remote.public", .realname = "Remote", .server = "remote.test", .server_info = null, .account = "", .real_host = "", .certfp = "", .provenance = .roster, .origin_node = 99 };
-    try std.testing.expectError(error.StaleConnection, server.prepareRemoteHostIntroductionImpl(local_id, foreign, remote, .public_host, false, null));
-    var stale = foreign_id;
-    stale.gen += 1;
-    try std.testing.expectError(error.StaleConnection, server.prepareRemoteHostIntroductionImpl(stale, foreign, remote, .public_host, false, null));
-    const original_token = foreign.token;
-    foreign.token.gen += 1;
-    const mismatch = server.prepareRemoteHostIntroductionImpl(foreign_id, foreign, remote, .public_host, false, null);
-    foreign.token = original_token;
-    try std.testing.expectError(error.StaleConnection, mismatch);
-    try std.testing.expectEqual(@as(usize, 0), server.remote_visible_identities.count());
-    var ticket = try server.prepareRemoteHostIntroductionImpl(foreign_id, foreign, remote, .public_host, false, null);
-    defer ticket.deinit();
-    try std.testing.expectEqual(monitorIdFromClient(foreign_id), ticket.physical);
-    ticket.commit();
-    const projection = server.remote_visible_identities.get(.{ .node = remote.origin_node, .nick = remote.nick }).?;
-    try std.testing.expect(projection.frontiers.contains(monitorIdFromClient(foreign_id)));
-    try std.testing.expect(!projection.frontiers.contains(monitorIdFromClient(local_id)));
-}
-
-/// Model the same owner-reactor/World completion bracket as live secured
-/// input. This helper changes neither admission predicates nor retained work.
-fn driveSecuredCoreFixtureForTest(server: *Server, conn: *ConnState, link: *secured_s2s_link.SecuredLink, bytes: []const u8) void {
-    const previous = current_reactor;
-    current_reactor = &server.reactors[idFromToken(conn.token).shard];
-    defer current_reactor = previous;
-    server.world.lockWrite();
-    defer server.world.unlockWrite();
-    server.driveS2sSecured(conn, link, bytes);
-}
-
-test "E2EEGROUP mesh live path accepts once refloods exact wire retries and retires exact peer ACK" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    defer current_reactor = null;
-
-    var ingress = try SessionReplayTestPair.initWithSeeds(alloc, 0x41, 0x42);
-    defer ingress.deinit();
-    var egress = try SessionReplayTestPair.initWithSeeds(alloc, 0x41, 0x43);
-    defer egress.deinit();
-    var sim_time = reactor_mod.SimReactor.init(1_000_000);
-    ingress.a.clearOutbound();
-    ingress.b.clearOutbound();
-    egress.a.clearOutbound();
-    egress.b.clearOutbound();
-    try std.testing.expect(ingress.a.supportsE2eeGroup());
-    try std.testing.expect(ingress.b.supportsE2eeGroup());
-    try std.testing.expect(egress.a.supportsE2eeGroup());
-    try std.testing.expect(egress.b.supportsE2eeGroup());
-
-    const server = createTestServer(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .num_shards = 2,
-        .node_id = ingress.ida.shortId(),
-        .node_identity = &ingress.ida,
-        .crypto_io = std.testing.io,
-        .reactor = sim_time.reactor(),
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(server);
-    defer server.deinit();
-    if (server.reactors.len < 2) return error.SkipZigTest;
-    server.fabric = reactor_fabric.ReactorFabric.init(alloc, server.reactors.len) catch |err| switch (err) {
-        error.ReactorWakeUnsupported => return error.SkipZigTest,
-        else => return err,
-    };
-    current_reactor = &server.reactors[0];
-    // Keep the live authority deliberately small so this one encrypted harness
-    // also proves settled traffic does not consume finite pending capacity.
-    server.e2ee_group_mesh_authority.deinit();
-    server.e2ee_group_mesh_authority = try e2ee_group_mesh_authority.Authority.init(
-        alloc,
-        .{
-            .replay = .{
-                .window_size = 4,
-                .max_origins = 16,
-                .exact_history_size = 4,
-            },
-            .max_outbox_entries = 16,
-            .max_receipts = 4,
-        },
-    );
-
-    const Residence = struct {
-        fn verify(
-            _: *anyopaque,
-            account: []const u8,
-            nick: []const u8,
-            origin_node: u64,
-            _: bool,
-        ) s2s_link.S2sLink.ResidenceDecision {
-            if (origin_node != 0 and std.ascii.eqlIgnoreCase(account, "bob") and
-                std.ascii.eqlIgnoreCase(nick, "Bob")) return .trusted;
-            return .untrusted;
-        }
-    };
-    ingress.a.setResidenceVerifier(.{ .ctx = server, .verify_fn = Residence.verify });
-
-    const ingress_id = try server.rx().clients.alloc(ConnState.init(-1));
-    const ingress_conn = server.rx().clients.get(ingress_id).?;
-    ingress_conn.overflow_allocator = alloc;
-    ingress_conn.token = try tokenFromId(ingress_id);
-    ingress_conn.send_armed = true;
-    ingress_conn.sendq_cap = default_sendq_cap;
-    ingress_conn.s2s_secured = &ingress.a;
-    const egress_id = try server.rx().clients.alloc(ConnState.init(-1));
-    const egress_conn = server.rx().clients.get(egress_id).?;
-    egress_conn.overflow_allocator = alloc;
-    egress_conn.token = try tokenFromId(egress_id);
-    egress_conn.send_armed = true;
-    egress_conn.sendq_cap = default_sendq_cap;
-    egress_conn.s2s_secured = &egress.a;
-    defer {
-        ingress_conn.s2s_secured = null;
-        egress_conn.s2s_secured = null;
-        // Leave occupied slots to normal Server teardown: it owns any
-        // retained identity/JOIN publication and its strings on early failure.
-        // Only the caller-owned stack links are detached here.
-    }
-    // The secured-link cleanup above owns reactor-0 ids. Restore its owner
-    // before that defer even if a later cross-shard assertion exits early.
-    defer current_reactor = &server.reactors[0];
-
-    const local_id = try addTestLocalClient(server, "Local", "local");
-    const local = server.connFor(local_id).?;
-    local.session.addCap(.onyx_e2ee);
-    local.send_armed = true;
-    _ = try server.world.join("#secure", worldIdFromClient(local_id));
-
-    // A same-token physical sibling on another shard must receive its own
-    // retained row. It deliberately keeps a distinct display nick: attachment
-    // authority comes from the exact reusable token, not nick affinity.
-    const local_token = server.sessions.resumeHandleForClient(
-        "local",
-        monitorIdFromClient(local_id),
-    ).?.token;
-    current_reactor = &server.reactors[1];
-    const sibling_id = try addTestLocalClient(server, "LocalSibling", "local");
-    const sibling = server.connFor(sibling_id).?;
-    sibling.session.addCap(.onyx_e2ee);
-    sibling.send_armed = true;
-    try std.testing.expect(server.sessions.joinTokenGroup(
-        "local",
-        monitorIdFromClient(sibling_id),
-        local_token,
-    ));
-    _ = try server.world.join("#secure", worldIdFromClient(sibling_id));
-
-    // CAP alone is not E2EE participation authority. This anonymous capable
-    // member remains in the room but is ineligible for durable delivery and
-    // cannot pin custody or veto the tracked attachments' ACK.
-    current_reactor = &server.reactors[0];
-    const anonymous_id = try addTestLocalClient(server, "Anonymous", null);
-    const anonymous = server.connFor(anonymous_id).?;
-    anonymous.session.addCap(.onyx_e2ee);
-    anonymous.send_armed = true;
-    _ = try server.world.join("#secure", worldIdFromClient(anonymous_id));
-    try enrollTestE2eeDevice(server, "bob", "phone");
-
-    // Apply origin-bound membership/account authority before the E2EEGROUP
-    // frame. This is the same same-read ordering enforced by driveS2sSecured.
-    try ingress.b.sendMembership(
-        "#secure",
-        "Bob",
-        0,
-        server.nextMeshHlc(),
-        true,
-        .{
-            .username = "bob",
-            .realname = "Bob",
-            .host = "peer-b.test",
-            .account = "bob",
-        },
-        "",
-    );
-    const membership_wire = try alloc.dupe(u8, ingress.b.outbound());
-    defer alloc.free(membership_wire);
-    ingress.b.clearOutbound();
-    driveSecuredCoreFixtureForTest(server, ingress_conn, &ingress.a, membership_wire);
-    try std.testing.expect(!ingress_conn.closing);
-    try std.testing.expect(server.remoteMemberOfChannelAtNode(
-        "#secure",
-        "Bob",
-        ingress.idb.shortId(),
-    ));
-    try std.testing.expectEqualStrings(
-        "bob",
-        server.trustedRemoteAccountAtNode("Bob", ingress.idb.shortId()).?,
-    );
-    // Do not discard any encrypted authority response emitted by `ingress.a`:
-    // that would advance its send counter without advancing `ingress.b`'s
-    // receive counter, making the later authenticated E2EEGROUP receipt look
-    // corrupt. Page and consume the response before beginning the assertion
-    // window.
-    const authority_response = try copyTestSendQ(alloc, ingress_conn);
-    defer alloc.free(authority_response);
-    resetTestSendQ(ingress_conn);
-    if (authority_response.len != 0)
-        try ingress.b.feed(authority_response, server.meshWallMs());
-    try std.testing.expectEqual(@as(usize, 0), ingress.a.outbound().len);
-    current_reactor = &server.reactors[1];
-    server.world.lockWrite();
-    {
-        defer server.world.unlockWrite();
-        server.drainFabric();
-        server.drainAttachmentSpoolForCurrentReactorDeep();
-        current_reactor = &server.reactors[0];
-        server.retryPendingRemoteMemberships();
-        server.drainAttachmentSpoolForCurrentReactorDeep();
-    }
-    // The pressure window starts only after genuine JOIN publication and all
-    // owner-local output transfers have completed. Never erase a retry latch.
-    try std.testing.expect(ingress_conn.pending_join_publication == null);
-    try std.testing.expect(ingress_conn.pending_identity_publication == null);
-    try std.testing.expect(!ingress_conn.identity_publication_retry);
-    try std.testing.expectEqual(@as(usize, 0), server.attachment_delivery_spool.len());
-    // Deliver every prelude ciphertext exactly once before resetting the
-    // observation window; otherwise the retained crypto counters would diverge.
-    const later_ingress_response = try copyTestSendQ(alloc, ingress_conn);
-    defer alloc.free(later_ingress_response);
-    resetTestSendQ(ingress_conn);
-    if (later_ingress_response.len != 0)
-        try ingress.b.feed(later_ingress_response, server.meshWallMs());
-    const egress_prelude_response = try copyTestSendQ(alloc, egress_conn);
-    defer alloc.free(egress_prelude_response);
-    if (egress_prelude_response.len != 0)
-        try egress.b.feed(egress_prelude_response, server.meshWallMs());
-    resetTestSendQ(egress_conn);
-    local.send_len = 0;
-    local.send_offset = 0;
-    sibling.send_len = 0;
-    sibling.send_offset = 0;
-    anonymous.send_len = 0;
-    anonymous.send_offset = 0;
-    egress.a.clearOutbound();
-
-    var origin_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-    var origin_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-    var record = e2ee_group_relay.RelayRecord{
-        .kind = .commit,
-        .channel = "#secure",
-        .source_prefix = "Bob!bob@peer-b.test",
-        .account = "bob",
-        .from_device = "phone",
-        .payload = "AQIDBA",
-        .origin_node = ingress.idb.shortId(),
-        .hlc = server.nextMeshHlc(),
-    };
-    try e2ee_group_relay.stampOrigin(
-        alloc,
-        &record,
-        &ingress.idb.sign_kp,
-        &origin_pubkey,
-        &origin_sig,
-    );
-    const exact_wire = try e2ee_group_relay.encode(alloc, record);
-    defer alloc.free(exact_wire);
-    const relay_id = switch (try e2ee_group_relay.verifyAndRelayId(alloc, record)) {
-        .verified => |id| id,
-        else => return error.TestUnexpectedResult,
-    };
-
-    // First attempt cannot reserve the complete two-attachment batch. The
-    // exact ingress must remain unseen and receive no ACK; otherwise the sender
-    // could retire its only copy before any local handoff existed.
-    var limited_spool = try attachment_delivery_spool.Spool.init(alloc, .{
-        .max_attachments = 1,
-        .max_records = 1,
-        .max_total_bytes = 512,
-        .max_record_bytes = 256,
-    });
-    var limited_installed = false;
-    defer {
-        if (limited_installed) std.mem.swap(
-            attachment_delivery_spool.Spool,
-            &server.attachment_delivery_spool,
-            &limited_spool,
-        );
-        limited_spool.deinit();
-    }
-    std.mem.swap(
-        attachment_delivery_spool.Spool,
-        &server.attachment_delivery_spool,
-        &limited_spool,
-    );
-    limited_installed = true;
-    _ = try server.attachment_delivery_spool.reserveBatch(&.{.{
-        .client = monitorIdFromClient(local_id),
-        .event_id = @splat(0x95),
-        .bytes = ":seed!u@h E2EE.COMMIT #secure phone :occupy\r\n",
-    }});
-    const spool_before_refusal = try server.attachment_delivery_spool.encodeCheckpoint(alloc);
-    defer alloc.free(spool_before_refusal);
-    const authority_before_refusal = try server.e2ee_group_mesh_authority.encodeCheckpoint(alloc);
-    defer alloc.free(authority_before_refusal);
-    try ingress.b.sendE2eeGroup(record);
-    const refused_ciphertext = try alloc.dupe(u8, ingress.b.outbound());
-    ingress.b.clearOutbound();
-    driveSecuredCoreFixtureForTest(server, ingress_conn, &ingress.a, refused_ciphertext);
-    alloc.free(refused_ciphertext);
-    const refused_reply = try copyTestSendQ(alloc, ingress_conn);
-    defer alloc.free(refused_reply);
-    try std.testing.expectEqual(@as(usize, 0), refused_reply.len);
-    try std.testing.expectEqual(@as(usize, 0), ingress.a.outbound().len);
-    const refused_verified = switch (try server.e2ee_group_mesh_authority.authenticateRecord(record)) {
-        .verified => |identity| identity,
-        else => return error.TestUnexpectedResult,
-    };
-    try std.testing.expectEqual(
-        e2ee_group_mesh_authority.IdentityLookup.unseen,
-        server.e2ee_group_mesh_authority.probeIdentity(refused_verified),
-    );
-    try std.testing.expectEqual(@as(usize, 0), server.e2ee_group_mesh_authority.custodyLen());
-    try std.testing.expectEqual(@as(usize, 0), server.e2ee_group_mesh_authority.receiptLen());
-    try std.testing.expectEqual(@as(usize, 1), server.attachment_delivery_spool.len());
-    const spool_after_refusal = try server.attachment_delivery_spool.encodeCheckpoint(alloc);
-    defer alloc.free(spool_after_refusal);
-    const authority_after_refusal = try server.e2ee_group_mesh_authority.encodeCheckpoint(alloc);
-    defer alloc.free(authority_after_refusal);
-    try std.testing.expectEqualSlices(u8, spool_before_refusal, spool_after_refusal);
-    try std.testing.expectEqualSlices(u8, authority_before_refusal, authority_after_refusal);
-
-    // Restore the roomy live spool. Retrying the byte-identical signed origin
-    // now reaches the joint ADS1 + replay/custody/receipt cut.
-    std.mem.swap(
-        attachment_delivery_spool.Spool,
-        &server.attachment_delivery_spool,
-        &limited_spool,
-    );
-    limited_installed = false;
-    resetTestSendQ(ingress_conn);
-    local.sendq_cap = 0;
-    sibling.sendq_cap = 0;
-    try ingress.b.replayRetainedE2eeGroupWire(exact_wire);
-    const ingress_ciphertext = try alloc.dupe(u8, ingress.b.outbound());
-    defer alloc.free(ingress_ciphertext);
-    ingress.b.clearOutbound();
-    driveSecuredCoreFixtureForTest(server, ingress_conn, &ingress.a, ingress_ciphertext);
-    try std.testing.expectEqual(@as(usize, 2), server.attachment_delivery_spool.len());
-    try std.testing.expectEqual(@as(usize, 0), local.send_len);
-    try std.testing.expectEqual(@as(usize, 0), sibling.send_len);
-    try std.testing.expectEqual(@as(usize, 0), anonymous.send_len);
-    try std.testing.expect(!local.closing);
-    try std.testing.expect(!sibling.closing);
-    try std.testing.expect(!local.delivery_gap.load(.acquire));
-    try std.testing.expect(!sibling.delivery_gap.load(.acquire));
-    var retained: [2]attachment_delivery_spool.PendingRecord = undefined;
-    const retained_rows = server.attachment_delivery_spool.collectPending(&retained);
-    try std.testing.expectEqual(@as(usize, 2), retained_rows.len);
-    try expectContains(retained_rows[0].bytes, "E2EE.COMMIT #secure bob phone :AQIDBA");
-    try expectContains(retained_rows[1].bytes, "E2EE.COMMIT #secure bob phone :AQIDBA");
-    try std.testing.expectEqual(@as(usize, 1), server.e2ee_group_mesh_authority.custodyLen());
-    try std.testing.expect(server.e2ee_group_mesh_authority.containsCustody(
-        egress.idb.shortId(),
-        relay_id,
-    ));
-
-    // The accepted inbound hop receives a receipt only after global admission.
-    const ingress_ack_ciphertext = try copyTestSendQ(alloc, ingress_conn);
-    defer alloc.free(ingress_ack_ciphertext);
-    resetTestSendQ(ingress_conn);
-    try ingress.b.feed(ingress_ack_ciphertext, server.meshWallMs());
-    const ingress_acks = try ingress.b.takeInboundE2eeGroupAcks();
-    defer alloc.free(ingress_acks);
-    try std.testing.expectEqual(@as(usize, 1), ingress_acks.len);
-    try std.testing.expectEqualSlices(u8, &relay_id, &ingress_acks[0]);
-
-    // Free each physical SendQ independently. The shard-local drains retire
-    // exactly their own ADS1 head, and each attachment observes one copy.
-    local.sendq_cap = default_sendq_cap;
-    server.drainAttachmentSpoolForCurrentReactor();
-    try std.testing.expectEqual(@as(usize, 1), server.attachment_delivery_spool.len());
-    current_reactor = &server.reactors[1];
-    sibling.sendq_cap = default_sendq_cap;
-    server.drainAttachmentSpoolForCurrentReactor();
-    current_reactor = &server.reactors[0];
-    try std.testing.expectEqual(@as(usize, 0), server.attachment_delivery_spool.len());
-    const delivered_line = ":Bob!bob@peer-b.test E2EE.COMMIT #secure bob phone :AQIDBA\r\n";
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        countOccurrences(local.send_buf[0..local.send_len], delivered_line),
-    );
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        countOccurrences(sibling.send_buf[0..sibling.send_len], delivered_line),
-    );
-    try std.testing.expectEqual(@as(usize, 0), anonymous.send_len);
-    // Drop this first ACK at the application boundary: the durable ingress
-    // receipt must remain until a later retry is explicitly confirmed.
-    try std.testing.expect(server.e2ee_group_mesh_authority.containsReceipt(
-        ingress.idb.shortId(),
-        relay_id,
-    ));
-    // An ACK from the ingress hop cannot retire C's distinct custody row.
-    try std.testing.expect(server.e2ee_group_mesh_authority.containsCustody(
-        egress.idb.shortId(),
-        relay_id,
-    ));
-
-    // The eligible second direct peer receives byte-identical signed origin.
-    const first_reflood = try copyTestSendQ(alloc, egress_conn);
-    defer alloc.free(first_reflood);
-    resetTestSendQ(egress_conn);
-    try egress.b.feed(first_reflood, server.meshWallMs());
-    const first_inbound = try egress.b.takeInboundE2eeGroup();
-    defer {
-        for (first_inbound) |*item| item.deinit(alloc);
-        alloc.free(first_inbound);
-    }
-    try std.testing.expectEqual(@as(usize, 1), first_inbound.len);
-    try std.testing.expectEqualSlices(u8, exact_wire, first_inbound[0].wire);
-
-    // Reactor-0 receipt retry recovers the deliberately lost first ACK without
-    // replaying or redelivering the control. ACK_CONFIRM retires only B's exact
-    // ingress receipt; C's outgoing custody remains independently retained.
-    sim_time.advance(3 * e2ee_group_initial_retry_ms);
-    server.retryE2eeGroupReceipts();
-    const ingress_ack_retry_ciphertext = try copyTestSendQ(alloc, ingress_conn);
-    defer alloc.free(ingress_ack_retry_ciphertext);
-    resetTestSendQ(ingress_conn);
-    try ingress.b.feed(ingress_ack_retry_ciphertext, server.meshWallMs());
-    const ingress_ack_retries = try ingress.b.takeInboundE2eeGroupAcks();
-    defer alloc.free(ingress_ack_retries);
-    try std.testing.expectEqual(@as(usize, 1), ingress_ack_retries.len);
-    try std.testing.expectEqualSlices(u8, &relay_id, &ingress_ack_retries[0]);
-    try ingress.b.sendE2eeGroupAckConfirm(relay_id);
-    const ingress_confirm_ciphertext = try alloc.dupe(u8, ingress.b.outbound());
-    defer alloc.free(ingress_confirm_ciphertext);
-    ingress.b.clearOutbound();
-    driveSecuredCoreFixtureForTest(
-        server,
-        ingress_conn,
-        &ingress.a,
-        ingress_confirm_ciphertext,
-    );
-    try std.testing.expect(!server.e2ee_group_mesh_authority.containsReceipt(
-        ingress.idb.shortId(),
-        relay_id,
-    ));
-    try std.testing.expect(server.e2ee_group_mesh_authority.containsCustody(
-        egress.idb.shortId(),
-        relay_id,
-    ));
-
-    // A lost C receipt remains recoverable through the public exact-wire replay
-    // API. Saturate the healthy peer's SendQ: the first due attempt may retain
-    // one complete encrypted record in the link, but every later timer pass
-    // must preflight that record and leave both link growth and custody bounded.
-    const egress_sendq_cap = egress_conn.sendq_cap;
-    resetTestSendQ(egress_conn);
-    egress_conn.sendq_cap = 1;
-    egress_conn.send_buf[0] = 'x';
-    egress_conn.send_len = 1;
-    server.retryE2eeGroupCustody();
-    const congested_retry_len = egress.a.outbound().len;
-    try std.testing.expect(congested_retry_len != 0);
-    var congested_round: usize = 0;
-    while (congested_round < 8) : (congested_round += 1) {
-        server.retryE2eeGroupCustody();
-        try std.testing.expectEqual(congested_retry_len, egress.a.outbound().len);
-        try std.testing.expect(!egress_conn.closing);
-        try std.testing.expectEqual(
-            @as(usize, 1),
-            server.e2ee_group_mesh_authority.custodyLen(),
-        );
-    }
-    resetTestSendQ(egress_conn);
-    egress_conn.sendq_cap = egress_sendq_cap;
-    try std.testing.expect(server.flushMeshBurstStage(egress_conn));
-    try std.testing.expectEqual(@as(usize, 0), egress.a.outbound().len);
-    const retry_ciphertext = try copyTestSendQ(alloc, egress_conn);
-    defer alloc.free(retry_ciphertext);
-    resetTestSendQ(egress_conn);
-    try egress.b.feed(retry_ciphertext, server.meshWallMs());
-    const retry_inbound = try egress.b.takeInboundE2eeGroup();
-    defer {
-        for (retry_inbound) |*item| item.deinit(alloc);
-        alloc.free(retry_inbound);
-    }
-    try std.testing.expectEqual(@as(usize, 1), retry_inbound.len);
-    try std.testing.expectEqualSlices(u8, exact_wire, retry_inbound[0].wire);
-
-    // Replayed ingress is a global duplicate: no second local delivery, but it
-    // is re-ACKed and re-drives the still-live C custody obligation. Remove the
-    // mutable device authority first: a lost receipt must be resolved from the
-    // retained exact identity, not stranded because account state changed after
-    // the first globally authorized acceptance.
-    try server.props.deleteProp(
-        .{ .kind = .user, .id = "bob" },
-        "e2ee.device.phone",
-    );
-    try std.testing.expect(!server.e2eeDeviceOwnedByAccount("bob", "phone"));
-    // The accepted HLC is now more than the allowed future window ahead of the
-    // receiver's apparent wall. Immutable duplicate proof must still win over
-    // current skew policy and mutable authority drift.
-    sim_time.advance(-600_000);
-    try std.testing.expect(
-        mesh_clock_mod.MeshClock.physicalOf(record.hlc) >
-            server.meshWallMs() + mesh_clock_mod.default_max_future_skew_ms,
-    );
-    local.send_len = 0;
-    local.send_offset = 0;
-    resetTestSendQ(ingress_conn);
-    resetTestSendQ(egress_conn);
-    const ingress_sendq_cap = ingress_conn.sendq_cap;
-    ingress_conn.sendq_cap = 1;
-    ingress_conn.send_buf[0] = 'x';
-    ingress_conn.send_len = 1;
-    try ingress.b.replayRetainedE2eeGroupWire(exact_wire);
-    const duplicate_ciphertext = try alloc.dupe(u8, ingress.b.outbound());
-    defer alloc.free(duplicate_ciphertext);
-    ingress.b.clearOutbound();
-    driveSecuredCoreFixtureForTest(server, ingress_conn, &ingress.a, duplicate_ciphertext);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        local.send_buf[0..local.send_len],
-        "E2EE.COMMIT",
-    ) == null);
-    const congested_ack_len = ingress.a.outbound().len;
-    try std.testing.expect(congested_ack_len != 0);
-    var duplicate_round: usize = 0;
-    while (duplicate_round < 8) : (duplicate_round += 1) {
-        try ingress.b.replayRetainedE2eeGroupWire(exact_wire);
-        const repeated_ciphertext = try alloc.dupe(u8, ingress.b.outbound());
-        ingress.b.clearOutbound();
-        driveSecuredCoreFixtureForTest(server, ingress_conn, &ingress.a, repeated_ciphertext);
-        alloc.free(repeated_ciphertext);
-        try std.testing.expectEqual(congested_ack_len, ingress.a.outbound().len);
-        try std.testing.expect(!ingress_conn.closing);
-        try std.testing.expectEqual(
-            @as(usize, 1),
-            server.e2ee_group_mesh_authority.custodyLen(),
-        );
-        try std.testing.expect(std.mem.indexOf(
-            u8,
-            local.send_buf[0..local.send_len],
-            "E2EE.COMMIT",
-        ) == null);
-    }
-    resetTestSendQ(ingress_conn);
-    ingress_conn.sendq_cap = ingress_sendq_cap;
-    try std.testing.expect(server.flushMeshBurstStage(ingress_conn));
-    try std.testing.expectEqual(@as(usize, 0), ingress.a.outbound().len);
-    const duplicate_ack = try copyTestSendQ(alloc, ingress_conn);
-    defer alloc.free(duplicate_ack);
-    resetTestSendQ(ingress_conn);
-    try ingress.b.feed(duplicate_ack, server.meshWallMs());
-    const duplicate_acks = try ingress.b.takeInboundE2eeGroupAcks();
-    defer alloc.free(duplicate_acks);
-    try std.testing.expectEqual(@as(usize, 1), duplicate_acks.len);
-    try std.testing.expectEqualSlices(u8, &relay_id, &duplicate_acks[0]);
-    try std.testing.expect(server.e2ee_group_mesh_authority.containsReceipt(
-        ingress.idb.shortId(),
-        relay_id,
-    ));
-    try ingress.b.sendE2eeGroupAckConfirm(relay_id);
-    const duplicate_confirm_ciphertext = try alloc.dupe(u8, ingress.b.outbound());
-    defer alloc.free(duplicate_confirm_ciphertext);
-    ingress.b.clearOutbound();
-    driveSecuredCoreFixtureForTest(
-        server,
-        ingress_conn,
-        &ingress.a,
-        duplicate_confirm_ciphertext,
-    );
-    try std.testing.expect(!server.e2ee_group_mesh_authority.containsReceipt(
-        ingress.idb.shortId(),
-        relay_id,
-    ));
-
-    // The same stepped-back wall must still reject a genuinely unseen future
-    // identity without consuming replay authority or emitting a receipt.
-    var future_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-    var future_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-    var future_record = record;
-    future_record.hlc += 1;
-    try e2ee_group_relay.stampOrigin(
-        alloc,
-        &future_record,
-        &ingress.idb.sign_kp,
-        &future_pubkey,
-        &future_sig,
-    );
-    const future_verified = switch (try server.e2ee_group_mesh_authority.authenticateRecord(
-        future_record,
-    )) {
-        .verified => |identity| identity,
-        else => return error.TestUnexpectedResult,
-    };
-    try std.testing.expect(e2ee_group_mesh_authority.isFutureSkewed(
-        future_verified,
-        server.meshWallMs(),
-        mesh_clock_mod.default_max_future_skew_ms,
-    ));
-    try ingress.b.sendE2eeGroup(future_record);
-    const future_ciphertext = try alloc.dupe(u8, ingress.b.outbound());
-    defer alloc.free(future_ciphertext);
-    ingress.b.clearOutbound();
-    resetTestSendQ(ingress_conn);
-    driveSecuredCoreFixtureForTest(server, ingress_conn, &ingress.a, future_ciphertext);
-    const future_reply = try copyTestSendQ(alloc, ingress_conn);
-    defer alloc.free(future_reply);
-    try std.testing.expectEqual(@as(usize, 0), future_reply.len);
-    lockSpin(&server.e2ee_group_mesh_mu);
-    const future_lookup = server.e2ee_group_mesh_authority.probeIdentity(future_verified);
-    const custody_len_after_future = server.e2ee_group_mesh_authority.custodyLen();
-    server.e2ee_group_mesh_mu.unlock();
-    try std.testing.expectEqual(
-        e2ee_group_mesh_authority.IdentityLookup.unseen,
-        future_lookup,
-    );
-    try std.testing.expectEqual(@as(usize, 1), custody_len_after_future);
-
-    // Only C's authenticated ACK retires `(C, RelayId)`. Drop the first
-    // ACK_CONFIRM after decoding it, then send a duplicate ACK: even though
-    // custody is already gone, A must emit the exact confirm again.
-    try egress.b.sendE2eeGroupAck(relay_id);
-    const egress_ack_ciphertext = try alloc.dupe(u8, egress.b.outbound());
-    defer alloc.free(egress_ack_ciphertext);
-    egress.b.clearOutbound();
-    driveSecuredCoreFixtureForTest(server, egress_conn, &egress.a, egress_ack_ciphertext);
-    try std.testing.expectEqual(@as(usize, 0), server.e2ee_group_mesh_authority.custodyLen());
-    const first_ack_confirm_ciphertext = try copyTestSendQ(alloc, egress_conn);
-    defer alloc.free(first_ack_confirm_ciphertext);
-    resetTestSendQ(egress_conn);
-    try egress.b.feed(first_ack_confirm_ciphertext, server.meshWallMs());
-    const dropped_ack_confirms = try egress.b.takeInboundE2eeGroupAckConfirms();
-    defer alloc.free(dropped_ack_confirms);
-    try std.testing.expectEqual(@as(usize, 1), dropped_ack_confirms.len);
-    try std.testing.expectEqualSlices(u8, &relay_id, &dropped_ack_confirms[0]);
-
-    try egress.b.sendE2eeGroupAck(relay_id);
-    const duplicate_egress_ack_ciphertext = try alloc.dupe(u8, egress.b.outbound());
-    defer alloc.free(duplicate_egress_ack_ciphertext);
-    egress.b.clearOutbound();
-    driveSecuredCoreFixtureForTest(
-        server,
-        egress_conn,
-        &egress.a,
-        duplicate_egress_ack_ciphertext,
-    );
-    const retried_ack_confirm_ciphertext = try copyTestSendQ(alloc, egress_conn);
-    defer alloc.free(retried_ack_confirm_ciphertext);
-    resetTestSendQ(egress_conn);
-    try egress.b.feed(retried_ack_confirm_ciphertext, server.meshWallMs());
-    const retried_ack_confirms = try egress.b.takeInboundE2eeGroupAckConfirms();
-    defer alloc.free(retried_ack_confirms);
-    try std.testing.expectEqual(@as(usize, 1), retried_ack_confirms.len);
-    try std.testing.expectEqualSlices(u8, &relay_id, &retried_ack_confirms[0]);
-    try std.testing.expectEqual(@as(usize, 0), server.e2ee_group_mesh_authority.custodyLen());
-
-    // Consume C's queued exact-wire retries so both encrypted receive counters
-    // are aligned before exercising a full B -> A -> C -> A -> B reflection
-    // cycle. Once C's obligation is ACKed, duplicates from either side may earn
-    // a receipt, but must never recreate the opposite edge.
-    const queued_c_retries = try copyTestSendQ(alloc, egress_conn);
-    defer alloc.free(queued_c_retries);
-    resetTestSendQ(egress_conn);
-    if (queued_c_retries.len != 0)
-        try egress.b.feed(queued_c_retries, server.meshWallMs());
-    const queued_c_inbound = try egress.b.takeInboundE2eeGroup();
-    defer {
-        for (queued_c_inbound) |*item| item.deinit(alloc);
-        alloc.free(queued_c_inbound);
-    }
-
-    var cycle_round: usize = 0;
-    while (cycle_round < 3) : (cycle_round += 1) {
-        resetTestSendQ(ingress_conn);
-        resetTestSendQ(egress_conn);
-        local.send_len = 0;
-        local.send_offset = 0;
-
-        try ingress.b.replayRetainedE2eeGroupWire(exact_wire);
-        const from_b = try alloc.dupe(u8, ingress.b.outbound());
-        ingress.b.clearOutbound();
-        driveSecuredCoreFixtureForTest(server, ingress_conn, &ingress.a, from_b);
-        alloc.free(from_b);
-        try std.testing.expectEqual(@as(usize, 0), server.e2ee_group_mesh_authority.custodyLen());
-        try std.testing.expectEqual(@as(usize, 0), egress_conn.send_len);
-        try std.testing.expectEqual(@as(usize, 0), egress.a.outbound().len);
-        try std.testing.expectEqual(@as(usize, 0), local.send_len);
-        const ack_b = try copyTestSendQ(alloc, ingress_conn);
-        resetTestSendQ(ingress_conn);
-        try ingress.b.feed(ack_b, server.meshWallMs());
-        alloc.free(ack_b);
-        const acks_b = try ingress.b.takeInboundE2eeGroupAcks();
-        try std.testing.expectEqual(@as(usize, 1), acks_b.len);
-        try std.testing.expectEqualSlices(u8, &relay_id, &acks_b[0]);
-        alloc.free(acks_b);
-        try ingress.b.sendE2eeGroupAckConfirm(relay_id);
-        const confirm_b = try alloc.dupe(u8, ingress.b.outbound());
-        ingress.b.clearOutbound();
-        driveSecuredCoreFixtureForTest(server, ingress_conn, &ingress.a, confirm_b);
-        alloc.free(confirm_b);
-        try std.testing.expect(!server.e2ee_group_mesh_authority.containsReceipt(
-            ingress.idb.shortId(),
-            relay_id,
-        ));
-
-        try egress.b.replayRetainedE2eeGroupWire(exact_wire);
-        const from_c = try alloc.dupe(u8, egress.b.outbound());
-        egress.b.clearOutbound();
-        driveSecuredCoreFixtureForTest(server, egress_conn, &egress.a, from_c);
-        alloc.free(from_c);
-        try std.testing.expectEqual(@as(usize, 0), server.e2ee_group_mesh_authority.custodyLen());
-        try std.testing.expectEqual(@as(usize, 0), ingress_conn.send_len);
-        try std.testing.expectEqual(@as(usize, 0), ingress.a.outbound().len);
-        try std.testing.expectEqual(@as(usize, 0), local.send_len);
-        const ack_c = try copyTestSendQ(alloc, egress_conn);
-        resetTestSendQ(egress_conn);
-        try egress.b.feed(ack_c, server.meshWallMs());
-        alloc.free(ack_c);
-        const acks_c = try egress.b.takeInboundE2eeGroupAcks();
-        try std.testing.expectEqual(@as(usize, 1), acks_c.len);
-        try std.testing.expectEqualSlices(u8, &relay_id, &acks_c[0]);
-        alloc.free(acks_c);
-        try egress.b.sendE2eeGroupAckConfirm(relay_id);
-        const confirm_c = try alloc.dupe(u8, egress.b.outbound());
-        egress.b.clearOutbound();
-        driveSecuredCoreFixtureForTest(server, egress_conn, &egress.a, confirm_c);
-        alloc.free(confirm_c);
-        try std.testing.expect(!server.e2ee_group_mesh_authority.containsReceipt(
-            egress.idb.shortId(),
-            relay_id,
-        ));
-    }
-
-    // More than 10x the deliberately small pending cap of settled local
-    // controls must continue to admit: no custody and no ingress receipt means
-    // no pending-exact slot is consumed. Since the original receipt/custody is
-    // fully settled above, aging it beyond the ordinary window must retire it.
-    sim_time.advance(600_000);
-    const later_count =
-        server.e2ee_group_mesh_authority.config.replay.exact_history_size * 10 + 1;
-    var later_index: usize = 0;
-    while (later_index < later_count) : (later_index += 1) {
-        var later_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-        var later_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-        var later_record = record;
-        later_record.hlc = record.hlc + @as(u64, @intCast(later_index + 1));
-        try e2ee_group_relay.stampOrigin(
-            alloc,
-            &later_record,
-            &ingress.idb.sign_kp,
-            &later_pubkey,
-            &later_sig,
-        );
-        const later_wire = try e2ee_group_relay.encode(alloc, later_record);
-        const later_verified = switch (try server.e2ee_group_mesh_authority.authenticateRecord(
-            later_record,
-        )) {
-            .verified => |identity| identity,
-            else => return error.TestUnexpectedResult,
-        };
-        lockSpin(&server.e2ee_group_mesh_mu);
-        const later_admitted = server.e2ee_group_mesh_authority.admitAuthorizedWithCustody(
-            later_verified,
-            &.{},
-            later_wire,
-        ) catch |err| {
-            server.e2ee_group_mesh_mu.unlock();
-            alloc.free(later_wire);
-            return err;
-        };
-        server.e2ee_group_mesh_mu.unlock();
-        alloc.free(later_wire);
-        try std.testing.expectEqual(
-            std.meta.Tag(e2ee_group_mesh_authority.Admission).accepted,
-            std.meta.activeTag(later_admitted.admission),
-        );
-    }
-    const old_verified = switch (try server.e2ee_group_mesh_authority.authenticateRecord(
-        record,
-    )) {
-        .verified => |identity| identity,
-        else => return error.TestUnexpectedResult,
-    };
-    lockSpin(&server.e2ee_group_mesh_mu);
-    const old_after_window = server.e2ee_group_mesh_authority.probeIdentity(old_verified);
-    server.e2ee_group_mesh_mu.unlock();
-    try std.testing.expectEqual(
-        e2ee_group_mesh_authority.IdentityLookup.retired,
-        old_after_window,
-    );
-
-    resetTestSendQ(ingress_conn);
-    resetTestSendQ(egress_conn);
-    local.send_len = 0;
-    local.send_offset = 0;
-    try ingress.b.replayRetainedE2eeGroupWire(exact_wire);
-    const aged_retry = try alloc.dupe(u8, ingress.b.outbound());
-    defer alloc.free(aged_retry);
-    ingress.b.clearOutbound();
-    driveSecuredCoreFixtureForTest(server, ingress_conn, &ingress.a, aged_retry);
-    try std.testing.expectEqual(@as(usize, 0), local.send_len);
-    try std.testing.expectEqual(@as(usize, 0), server.e2ee_group_mesh_authority.custodyLen());
-    try std.testing.expectEqual(@as(usize, 0), egress_conn.send_len);
-    const aged_ack = try copyTestSendQ(alloc, ingress_conn);
-    defer alloc.free(aged_ack);
-    try std.testing.expectEqual(@as(usize, 0), aged_ack.len);
-
-    // Partition pressure consumes the four pending/receipt slots and fails the
-    // fifth admission closed without guard-only acceptance. One exact confirm
-    // frees capacity, and retrying the same fifth identity then succeeds.
-    const pending_cap: usize = 4;
-    var partition_ids: [pending_cap]e2ee_group_relay.RelayId = undefined;
-    var partition_index: usize = 0;
-    while (partition_index < pending_cap) : (partition_index += 1) {
-        var partition_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-        var partition_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-        var partition_record = record;
-        partition_record.hlc =
-            record.hlc + @as(u64, @intCast(later_count + partition_index + 100));
-        try e2ee_group_relay.stampOrigin(
-            alloc,
-            &partition_record,
-            &ingress.idb.sign_kp,
-            &partition_pubkey,
-            &partition_sig,
-        );
-        const partition_wire = try e2ee_group_relay.encode(alloc, partition_record);
-        const partition_verified = switch (try server.e2ee_group_mesh_authority.authenticateRecord(
-            partition_record,
-        )) {
-            .verified => |identity| identity,
-            else => return error.TestUnexpectedResult,
-        };
-        partition_ids[partition_index] = partition_verified.relay_id;
-        lockSpin(&server.e2ee_group_mesh_mu);
-        const partition_admitted = server.e2ee_group_mesh_authority.admitAuthorizedWithCustodyAndIngress(
-            partition_verified,
-            &.{},
-            partition_wire,
-            ingress.idb.shortId(),
-            server.meshWallMs() +| e2ee_group_initial_retry_ms,
-        ) catch |err| {
-            server.e2ee_group_mesh_mu.unlock();
-            alloc.free(partition_wire);
-            return err;
-        };
-        server.e2ee_group_mesh_mu.unlock();
-        alloc.free(partition_wire);
-        try std.testing.expectEqual(
-            std.meta.Tag(e2ee_group_mesh_authority.Admission).accepted,
-            std.meta.activeTag(partition_admitted.admission),
-        );
-    }
-    try std.testing.expectEqual(
-        pending_cap,
-        server.e2ee_group_mesh_authority.receiptLen(),
-    );
-
-    var overflow_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-    var overflow_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-    var overflow_record = record;
-    overflow_record.hlc =
-        record.hlc + @as(u64, @intCast(later_count + pending_cap + 100));
-    try e2ee_group_relay.stampOrigin(
-        alloc,
-        &overflow_record,
-        &ingress.idb.sign_kp,
-        &overflow_pubkey,
-        &overflow_sig,
-    );
-    const overflow_wire = try e2ee_group_relay.encode(alloc, overflow_record);
-    defer alloc.free(overflow_wire);
-    const overflow_verified = switch (try server.e2ee_group_mesh_authority.authenticateRecord(
-        overflow_record,
-    )) {
-        .verified => |identity| identity,
-        else => return error.TestUnexpectedResult,
-    };
-    lockSpin(&server.e2ee_group_mesh_mu);
-    const overflow_refused = server.e2ee_group_mesh_authority.admitAuthorizedWithCustodyAndIngress(
-        overflow_verified,
-        &.{},
-        overflow_wire,
-        ingress.idb.shortId(),
-        server.meshWallMs() +| e2ee_group_initial_retry_ms,
-    );
-    const overflow_probe = server.e2ee_group_mesh_authority.probeIdentity(overflow_verified);
-    server.e2ee_group_mesh_mu.unlock();
-    try std.testing.expectError(
-        error.CapacityExceeded,
-        overflow_refused,
-    );
-    try std.testing.expectEqual(
-        e2ee_group_mesh_authority.IdentityLookup.unseen,
-        overflow_probe,
-    );
-    try std.testing.expectEqual(
-        pending_cap,
-        server.e2ee_group_mesh_authority.receiptLen(),
-    );
-
-    lockSpin(&server.e2ee_group_mesh_mu);
-    try std.testing.expect(try server.e2ee_group_mesh_authority.confirmIngress(
-        ingress.idb.shortId(),
-        partition_ids[0],
-    ));
-    const overflow_recovered = try server.e2ee_group_mesh_authority.admitAuthorizedWithCustodyAndIngress(
-        overflow_verified,
-        &.{},
-        overflow_wire,
-        ingress.idb.shortId(),
-        server.meshWallMs() +| e2ee_group_initial_retry_ms,
-    );
-    server.e2ee_group_mesh_mu.unlock();
-    try std.testing.expectEqual(
-        std.meta.Tag(e2ee_group_mesh_authority.Admission).accepted,
-        std.meta.activeTag(overflow_recovered.admission),
-    );
-    for (partition_ids[1..]) |partition_id| {
-        lockSpin(&server.e2ee_group_mesh_mu);
-        try std.testing.expect(try server.e2ee_group_mesh_authority.confirmIngress(
-            ingress.idb.shortId(),
-            partition_id,
-        ));
-        server.e2ee_group_mesh_mu.unlock();
-    }
-    lockSpin(&server.e2ee_group_mesh_mu);
-    try std.testing.expect(try server.e2ee_group_mesh_authority.confirmIngress(
-        ingress.idb.shortId(),
-        overflow_verified.relay_id,
-    ));
-    server.e2ee_group_mesh_mu.unlock();
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        server.e2ee_group_mesh_authority.receiptLen(),
-    );
-}
-
-test "E2EEGROUP configured disconnected peer remains in event-time custody" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var local = try node_identity.fromSeed(@as([32]u8, @splat(0x51)), "e2ee-disconnected");
-    defer local.deinit();
-    var ingress = try node_identity.fromSeed(@as([32]u8, @splat(0x52)), "e2ee-disconnected");
-    defer ingress.deinit();
-    var disconnected = try node_identity.fromSeed(@as([32]u8, @splat(0x53)), "e2ee-disconnected");
-    defer disconnected.deinit();
-    const ingress_root = std.fmt.bytesToHex(ingress.sign_kp.public_key, .lower);
-    const disconnected_root = std.fmt.bytesToHex(disconnected.sign_kp.public_key, .lower);
-    const roots = [_][]const u8{ &ingress_root, &disconnected_root };
-
-    const server = createTestServer(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .node_id = local.shortId(),
-        .node_identity = &local,
-        .crypto_io = std.testing.io,
-        .mesh_trust_roots = &roots,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(server);
-    defer server.deinit();
-
-    const peers = try server.collectE2eeGroupOutboxPeers(ingress.shortId());
-    defer alloc.free(peers);
-    try std.testing.expectEqual(@as(usize, 1), peers.len);
-    try std.testing.expectEqual(disconnected.shortId(), peers[0]);
-
-    var origin_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-    var origin_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-    var record = e2ee_group_relay.RelayRecord{
-        .kind = .key_package,
-        .channel = "#offline-peer",
-        .source_prefix = "Local!local@node.test",
-        .account = "local",
-        .from_device = "phone",
-        .payload = "AQIDBA",
-        .origin_node = local.shortId(),
-        .hlc = server.nextMeshHlc(),
-    };
-    try e2ee_group_relay.stampOrigin(
-        alloc,
-        &record,
-        &local.sign_kp,
-        &origin_pubkey,
-        &origin_sig,
-    );
-    const wire = try e2ee_group_relay.encode(alloc, record);
-    defer alloc.free(wire);
-    const verification = try server.e2ee_group_mesh_authority.verifyRecord(
-        record,
-        server.meshWallMs(),
-        mesh_clock_mod.default_max_future_skew_ms,
-    );
-    const verified = switch (verification) {
-        .verified => |identity| identity,
-        else => return error.TestUnexpectedResult,
-    };
-    const admitted = try server.e2ee_group_mesh_authority.admitAuthorizedWithCustody(
-        verified,
-        peers,
-        wire,
-    );
-    try std.testing.expect(admitted.admission == .accepted);
-    try std.testing.expect(server.e2ee_group_mesh_authority.containsCustody(
-        disconnected.shortId(),
-        verified.relay_id,
-    ));
-
-    // A retry while C is down emits nothing and cannot retire its exact row.
-    server.retryE2eeGroupCustody();
-    try std.testing.expect(server.e2ee_group_mesh_authority.containsCustody(
-        disconnected.shortId(),
-        verified.relay_id,
-    ));
-    // Another authenticated direct peer cannot steal C's obligation.
-    try std.testing.expect(!try server.e2ee_group_mesh_authority.acknowledge(
-        ingress.shortId(),
-        verified.relay_id,
-    ));
-    try std.testing.expect(try server.e2ee_group_mesh_authority.acknowledge(
-        disconnected.shortId(),
-        verified.relay_id,
-    ));
-    try std.testing.expectEqual(@as(usize, 0), server.e2ee_group_mesh_authority.custodyLen());
-}
-
-test "E2EEGROUP Helix seal refuses outstanding opaque custody without mutation" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0x54)), "e2ee-seal");
-    defer ident.deinit();
-    var server = Server.init(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .node_identity = &ident,
-        .crypto_io = std.testing.io,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    var origin_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-    var origin_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-    var record = e2ee_group_relay.RelayRecord{
-        .kind = .commit,
-        .channel = "#seal",
-        .source_prefix = "Local!local@node.test",
-        .account = "local",
-        .from_device = "phone",
-        .payload = "AQIDBA",
-        .origin_node = ident.shortId(),
-        .hlc = server.nextMeshHlc(),
-    };
-    try e2ee_group_relay.stampOrigin(
-        alloc,
-        &record,
-        &ident.sign_kp,
-        &origin_pubkey,
-        &origin_sig,
-    );
-    const wire = try e2ee_group_relay.encode(alloc, record);
-    defer alloc.free(wire);
-    const verification = try server.e2ee_group_mesh_authority.verifyRecord(
-        record,
-        server.meshWallMs(),
-        mesh_clock_mod.default_max_future_skew_ms,
-    );
-    const verified = switch (verification) {
-        .verified => |identity| identity,
-        else => return error.TestUnexpectedResult,
-    };
-    _ = try server.e2ee_group_mesh_authority.admitAuthorizedWithCustody(
-        verified,
-        &.{99},
-        wire,
-    );
-
-    var pieces: std.ArrayList(helix_live.StatePiece) = .empty;
-    defer pieces.deinit(alloc);
-    var blobs: std.ArrayList([]u8) = .empty;
-    defer {
-        for (blobs.items) |blob| alloc.free(blob);
-        blobs.deinit(alloc);
-    }
-    server.world.lockWrite();
-    const sealed = server.sealMandatoryStateUpgradeCheckpoints(&pieces, &blobs);
-    server.world.unlockWrite();
-    try std.testing.expect(sealed == null);
-    try std.testing.expect(server.e2ee_group_mesh_authority.containsCustody(
-        99,
-        verified.relay_id,
-    ));
-    for (pieces.items) |piece| {
-        try std.testing.expect(
-            piece.kind != .mesh_checkpoint or
-                !e2ee_group_mesh_authority.isCheckpoint(piece.bytes),
-        );
-    }
-}
-
-test "E2EEGROUP Helix carries receipt metadata and ACK_CONFIRM retires pending exact after adopt" {
-    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    defer current_reactor = null;
-
-    var origin = try node_identity.fromSeed(
-        @as([32]u8, @splat(0x56)),
-        "e2ee-receipt-carry",
-    );
-    defer origin.deinit();
-    const config = Config{
-        .host = "127.0.0.1",
-        .port = 0,
-        .tls_port = 0,
-        .node_id = origin.shortId(),
-        .node_identity = &origin,
-        .crypto_io = std.testing.io,
-    };
-    const predecessor = createTestServer(alloc, config) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(predecessor);
-    defer predecessor.deinit();
-
-    var origin_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-    var origin_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-    var record = e2ee_group_relay.RelayRecord{
-        .kind = .commit,
-        .channel = "#receipt-carry",
-        .source_prefix = "Origin!origin@node.test",
-        .account = "origin",
-        .from_device = "phone",
-        .payload = "AQIDBA",
-        .origin_node = origin.shortId(),
-        .hlc = predecessor.nextMeshHlc(),
-    };
-    try e2ee_group_relay.stampOrigin(
-        alloc,
-        &record,
-        &origin.sign_kp,
-        &origin_pubkey,
-        &origin_sig,
-    );
-    const wire = try e2ee_group_relay.encode(alloc, record);
-    defer alloc.free(wire);
-    const verification = try predecessor.e2ee_group_mesh_authority.verifyRecord(
-        record,
-        predecessor.meshWallMs(),
-        mesh_clock_mod.default_max_future_skew_ms,
-    );
-    const verified = switch (verification) {
-        .verified => |identity| identity,
-        else => return error.TestUnexpectedResult,
-    };
-    const ingress_peer: u64 = 0x4242;
-    const first_retry_ms: u64 = 7_777_000;
-    const admitted =
-        try predecessor.e2ee_group_mesh_authority.admitAuthorizedWithCustodyAndIngress(
-            verified,
-            &.{},
-            wire,
-            ingress_peer,
-            first_retry_ms,
-        );
-    try std.testing.expect(admitted.admission == .accepted);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        predecessor.e2ee_group_mesh_authority.custodyLen(),
-    );
-    try std.testing.expect(predecessor.e2ee_group_mesh_authority.containsReceipt(
-        ingress_peer,
-        verified.relay_id,
-    ));
-    try std.testing.expect(predecessor.e2ee_group_mesh_authority.guard.hasPendingExact(
-        verified.origin_pubkey,
-        verified.hlc,
-        verified.relay_id,
-    ));
-    try std.testing.expect(
-        try predecessor.e2ee_group_mesh_authority.markReceiptAttempt(
-            ingress_peer,
-            verified.relay_id,
-            first_retry_ms + 500,
-        ),
-    );
-    const before = try predecessor.e2ee_group_mesh_authority.encodeCheckpoint(alloc);
-    defer alloc.free(before);
-
-    var pieces: std.ArrayList(helix_live.StatePiece) = .empty;
-    defer pieces.deinit(alloc);
-    var blobs: std.ArrayList([]u8) = .empty;
-    defer {
-        for (blobs.items) |blob| alloc.free(blob);
-        blobs.deinit(alloc);
-    }
-    try appendCurrentMandatoryUpgradeStateForTest(predecessor, &pieces, &blobs);
-
-    const successor = createTestServer(alloc, config) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer alloc.destroy(successor);
-    defer successor.deinit();
-    _ = try adoptUpgradePiecesForTest(
-        successor,
-        pieces.items,
-        "onyx-test-e2ee-receipt-carry",
-    );
-    current_reactor = null;
-
-    const carried = try successor.e2ee_group_mesh_authority.encodeCheckpoint(alloc);
-    defer alloc.free(carried);
-    try std.testing.expectEqualSlices(u8, before, carried);
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        successor.e2ee_group_mesh_authority.custodyLen(),
-    );
-    try std.testing.expect(successor.e2ee_group_mesh_authority.containsReceipt(
-        ingress_peer,
-        verified.relay_id,
-    ));
-    const receipts = successor.e2ee_group_mesh_authority.receiptItems();
-    try std.testing.expectEqual(@as(usize, 1), receipts.len);
-    try std.testing.expectEqual(first_retry_ms + 500, receipts[0].retry_after_ms);
-    try std.testing.expectEqual(@as(u32, 1), receipts[0].attempts);
-    try std.testing.expect(successor.e2ee_group_mesh_authority.guard.hasPendingExact(
-        verified.origin_pubkey,
-        verified.hlc,
-        verified.relay_id,
-    ));
-
-    try std.testing.expect(try successor.e2ee_group_mesh_authority.confirmIngress(
-        ingress_peer,
-        verified.relay_id,
-    ));
-    try std.testing.expect(!successor.e2ee_group_mesh_authority.containsReceipt(
-        ingress_peer,
-        verified.relay_id,
-    ));
-    try std.testing.expect(!successor.e2ee_group_mesh_authority.guard.hasPendingExact(
-        verified.origin_pubkey,
-        verified.hlc,
-        verified.relay_id,
-    ));
-    try std.testing.expectEqual(
-        e2ee_group_mesh_authority.IdentityLookup.duplicate,
-        successor.e2ee_group_mesh_authority.probeIdentity(verified),
-    );
-}
-
-test "E2EEGROUP Helix corrupt mandatory checkpoint leaves live authority byte exact" {
-    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    defer current_reactor = null;
-
-    var fixture = Server.init(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .tls_port = 0,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer fixture.deinit();
-    var blobs: std.ArrayList([]u8) = .empty;
-    defer {
-        for (blobs.items) |blob| alloc.free(blob);
-        blobs.deinit(alloc);
-    }
-    var pieces: std.ArrayList(helix_live.StatePiece) = .empty;
-    defer pieces.deinit(alloc);
-    try appendCurrentMandatoryUpgradeStateForTest(&fixture, &pieces, &blobs);
-    var e2ee_checkpoint: ?[]const u8 = null;
-    for (pieces.items) |piece| {
-        if (piece.kind == .mesh_checkpoint and
-            e2ee_group_mesh_authority.isCheckpoint(piece.bytes))
-        {
-            e2ee_checkpoint = piece.bytes;
-            break;
-        }
-    }
-    const corrupt = try alloc.dupe(u8, e2ee_checkpoint orelse
-        return error.TestUnexpectedResult);
-    defer alloc.free(corrupt);
-    corrupt[corrupt.len - 1] ^= 1;
-    try std.testing.expect(replaceUpgradeFixtureAuthority(
-        &pieces,
-        .e2ee_group,
-        .{
-            .kind = .mesh_checkpoint,
-            .bytes = corrupt,
-            .min_supported = 2,
-        },
-    ));
-
-    var successor = Server.init(alloc, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .tls_port = 0,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer successor.deinit();
-    var kp = try node_identity.fromSeed(@as([32]u8, @splat(0x55)), "e2ee-adopt");
-    defer kp.deinit();
-    var origin_pubkey: [e2ee_group_relay.pubkey_len]u8 = undefined;
-    var origin_sig: [e2ee_group_relay.sig_len]u8 = undefined;
-    var sentinel = e2ee_group_relay.RelayRecord{
-        .kind = .commit,
-        .channel = "#sentinel",
-        .source_prefix = "Sentinel!s@node.test",
-        .account = "sentinel",
-        .from_device = "phone",
-        .payload = "AQIDBA",
-        .origin_node = kp.shortId(),
-        .hlc = successor.nextMeshHlc(),
-    };
-    try e2ee_group_relay.stampOrigin(
-        alloc,
-        &sentinel,
-        &kp.sign_kp,
-        &origin_pubkey,
-        &origin_sig,
-    );
-    const sentinel_wire = try e2ee_group_relay.encode(alloc, sentinel);
-    defer alloc.free(sentinel_wire);
-    const sentinel_verification = try successor.e2ee_group_mesh_authority.verifyRecord(
-        sentinel,
-        successor.meshWallMs(),
-        mesh_clock_mod.default_max_future_skew_ms,
-    );
-    const sentinel_verified = switch (sentinel_verification) {
-        .verified => |identity| identity,
-        else => return error.TestUnexpectedResult,
-    };
-    _ = try successor.e2ee_group_mesh_authority.admitAuthorizedWithCustody(
-        sentinel_verified,
-        &.{},
-        sentinel_wire,
-    );
-    const before = try successor.e2ee_group_mesh_authority.encodeCheckpoint(alloc);
-    defer alloc.free(before);
-
-    _ = try rejectUpgradePiecesForTest(
-        &successor,
-        pieces.items,
-        "onyx-test-e2ee-group-corrupt-adopt",
-    );
-    current_reactor = null;
-    const after = try successor.e2ee_group_mesh_authority.encodeCheckpoint(alloc);
-    defer alloc.free(after);
-    try std.testing.expectEqualSlices(u8, before, after);
-    try std.testing.expectEqual(@as(usize, 0), successor.e2ee_group_mesh_authority.custodyLen());
-}
-
-test "IDENTITY advertises self-signed portable account keys through user props" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const id = try addTestLocalClient(&server, "kain", "kain");
-    const conn = server.connFor(id).?;
-
-    const Ed25519 = std.crypto.sign.Ed25519;
-    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x51)));
-    const public_hex = std.fmt.bytesToHex(kp.public_key.toBytes(), .lower);
-    var transcript_buf: [account_identity.max_transcript_len]u8 = undefined;
-    const msg = account_identity.transcript("kain", "primary", kp.public_key.toBytes(), &transcript_buf).?;
-    const sig = try kp.sign(msg, null);
-    const sig_hex = std.fmt.bytesToHex(sig.toBytes(), .lower);
-
-    var add = irc_line.LineView{ .raw = "", .command = "IDENTITY" };
-    add.params[0] = "ADD";
-    add.params[1] = "primary";
-    add.params[2] = &public_hex;
-    add.params[3] = &sig_hex;
-    add.param_count = 4;
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &add);
-    try expectContains(conn.send_buf[0..conn.send_len], "IDENTITY ADDED label=primary");
-
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "kain" };
-    const ev = try server.props.getProp(entity, "identity.key.primary");
-    try std.testing.expect(account_identity.parseClaimValue(ev.value) != null);
-
-    var list_lv = irc_line.LineView{ .raw = "", .command = "IDENTITY" };
-    list_lv.params[0] = "LIST";
-    list_lv.param_count = 1;
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &list_lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "IDENTITY KEY account=kain label=primary pub=");
-    try expectContains(conn.send_buf[0..conn.send_len], "IDENTITY END account=kain keys=1");
-
-    var verify = irc_line.LineView{ .raw = "", .command = "IDENTITY" };
-    verify.params[0] = "VERIFY";
-    verify.params[1] = "kain";
-    verify.params[2] = "primary";
-    verify.params[3] = &public_hex;
-    verify.params[4] = &sig_hex;
-    verify.param_count = 5;
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &verify);
-    try expectContains(conn.send_buf[0..conn.send_len], "IDENTITY VERIFY account=kain label=primary result=valid");
-
-    var status = irc_line.LineView{ .raw = "", .command = "IDENTITY" };
-    status.params[0] = "STATUS";
-    status.param_count = 1;
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &status);
-    try expectContains(conn.send_buf[0..conn.send_len], "IDENTITY STATUS account=kain keys=1");
-
-    var del = irc_line.LineView{ .raw = "", .command = "IDENTITY" };
-    del.params[0] = "DEL";
-    del.params[1] = "primary";
-    del.param_count = 2;
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &del);
-    try expectContains(conn.send_buf[0..conn.send_len], "IDENTITY DELETED label=primary");
-    try std.testing.expectError(error.PropMissing, server.props.getProp(entity, "identity.key.primary"));
-}
-
-test "IDENTITY RESIDENCE publishes an account residence proof as a replicated user prop (fail-closed)" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0x61)), "local");
-    defer ident.deinit();
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .node_id = ident.shortId(), .node_identity = &ident }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const id = try addTestLocalClient(&server, "kain", "kain");
-    const conn = server.connFor(id).?;
-
-    const local_node = ident.shortId();
-    var node_hex_buf: [16]u8 = undefined;
-    const node_hex = try std.fmt.bufPrint(&node_hex_buf, "{x:0>16}", .{local_node});
-    const now_ms = @as(u64, @intCast(@max(@as(i64, 0), platform.realtimeMillis())));
-    const expiry_ms = now_ms + 10 * 60 * 1000;
-    var expiry_buf: [24]u8 = undefined;
-    const expiry_str = try std.fmt.bufPrint(&expiry_buf, "{d}", .{expiry_ms});
-
-    // Sign a genuine residence binding with the account identity key.
-    const Ed25519 = std.crypto.sign.Ed25519;
-    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x62)));
-    var wire_buf: [account_identity.max_residence_len]u8 = undefined;
-    const wire = account_identity.signResidence(
-        .{ .account = "kain", .node = local_node, .epoch = 1, .expiry_ms = expiry_ms },
-        kp,
-        &wire_buf,
-    ).?;
-    var res_sig: [account_identity.signature_len]u8 = undefined;
-    @memcpy(&res_sig, wire[wire.len - account_identity.signature_len ..]);
-    const res_sig_hex = std.fmt.bytesToHex(res_sig, .lower);
-
-    var lv = irc_line.LineView{ .raw = "", .command = "IDENTITY" };
-    lv.params[0] = "RESIDENCE";
-    lv.params[1] = node_hex;
-    lv.params[2] = "1";
-    lv.params[3] = expiry_str;
-    lv.params[4] = &res_sig_hex;
-    lv.param_count = 5;
-
-    // Before ANY identity key is enrolled the proof cannot verify — fail-closed,
-    // nothing stored, the account stays on the conservative UID path.
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL IDENTITY BAD_ASSERTION");
-
-    // Enroll the identity key (the standard IDENTITY ADD path).
-    const public_hex = std.fmt.bytesToHex(kp.public_key.toBytes(), .lower);
-    var transcript_buf: [account_identity.max_transcript_len]u8 = undefined;
-    const msg = account_identity.transcript("kain", "primary", kp.public_key.toBytes(), &transcript_buf).?;
-    const add_sig = try kp.sign(msg, null);
-    const add_sig_hex = std.fmt.bytesToHex(add_sig.toBytes(), .lower);
-    var add = irc_line.LineView{ .raw = "", .command = "IDENTITY" };
-    add.params[0] = "ADD";
-    add.params[1] = "primary";
-    add.params[2] = &public_hex;
-    add.params[3] = &add_sig_hex;
-    add.param_count = 4;
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &add);
-    try expectContains(conn.send_buf[0..conn.send_len], "IDENTITY ADDED label=primary");
-
-    // Now the proof verifies and is stored under identity.residence.<node-hex>.
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "IDENTITY RESIDENCE PUBLISHED node=");
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "kain" };
-    var rkey_buf: [account_identity.residence_prop_prefix.len + account_identity.residence_node_hex_len]u8 = undefined;
-    const rkey = account_identity.residencePropKey(local_node, &rkey_buf).?;
-    const stored = try server.props.getProp(entity, rkey);
-    var stored_wire_buf: [account_identity.max_residence_len]u8 = undefined;
-    const stored_wire = Server.decodeResidenceHex(stored.value, &stored_wire_buf).?;
-    const parsed = account_identity.parseResidence(stored_wire).?;
-    try std.testing.expectEqualStrings("kain", parsed.res.account);
-    try std.testing.expectEqual(local_node, parsed.res.node);
-    try std.testing.expectEqual(@as(u64, 1), parsed.res.epoch);
-
-    // Epoch supersede floor: re-publishing the SAME epoch is a stale replay.
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL IDENTITY STALE_EPOCH");
-
-    // Node binding: a proof naming a DIFFERENT node is refused outright.
-    var wrong = lv;
-    wrong.params[1] = "00000000deadbeef";
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &wrong);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL IDENTITY WRONG_NODE");
-
-    // A tampered signature at a fresh epoch never verifies.
-    var bad_sig_hex = res_sig_hex;
-    bad_sig_hex[0] = if (bad_sig_hex[0] == '0') '1' else '0';
-    var tampered = lv;
-    tampered.params[2] = "2";
-    tampered.params[4] = &bad_sig_hex;
-    conn.send_len = 0;
-    try server.handleIdentity(conn, &tampered);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL IDENTITY BAD_ASSERTION");
-}
-
-test "secured Server canonicalizes configured node id to the identity short id" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0x6a)), "boot-realistic");
-    defer ident.deinit();
-    try std.testing.expect(ident.shortId() != 1);
-
-    var server = Server.init(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        // Mirrors the reference config plus the normally auto-loaded key.
-        .node_id = 1,
-        .node_identity = &ident,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    try std.testing.expectEqual(ident.shortId(), server.config.node_id);
-}
-
-// P1 (F1 account-key authority): the ENTITY_PROP ingest gate that makes the
-// replicated `identity.key.*`/`identity.residence.*` pubkey source authoritative
-// enough for residence trust. A Byzantine admitted peer must not be able to
-// inject `identity.key.<victim>` = its own key; without this gate Design C's
-// premise (the replicated pubkey is authoritative) is unmet.
-fn makeEntityPropChange(
-    kind: entity_prop_event.EntityKind,
-    entity: []const u8,
-    key: []const u8,
-    value: []const u8,
-    hlc: u64,
-    origin_node: u64,
-) struct {
-    present: bool,
-    kind: entity_prop_event.EntityKind,
-    origin_node: u64,
-    hlc: u64,
-    entity: []const u8,
-    key: []const u8,
-    value: []const u8,
-    owner: []const u8,
-    origin_pubkey: []const u8,
-    origin_sig: []const u8,
-} {
-    return .{
-        .present = true,
-        .kind = kind,
-        .origin_node = origin_node,
-        .hlc = hlc,
-        .entity = entity,
-        .key = key,
-        .value = value,
-        .owner = entity,
-        .origin_pubkey = "", // unsigned path: entityPropOriginVerified ⇒ .unsigned ⇒ true
-        .origin_sig = "",
-    };
-}
-
-test "P1: identity.key ENTITY_PROP ingest rejects a REMOTE write for a LOCALLY-homed account (local SASL anchor)" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0x71)), "local");
-    defer ident.deinit();
-    const self_node = ident.shortId();
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .node_id = self_node, .node_identity = &ident }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    // kain is SASL-authenticated on THIS node ⇒ this node is kain's authoritative
-    // home. Even with NO enrolled key yet (clock absent), a remote-origin write
-    // for kain's identity key is a forgery and must be rejected fail-closed.
-    _ = try addTestLocalClient(&server, "kain", "kain");
-
-    const byz_node: u64 = self_node ^ 0xABCD; // some other admitted peer
-    var forged = makeEntityPropChange(.user, "kain", "identity.key.primary", "forged-key-value", 100, byz_node);
-    try std.testing.expect(!server.applyRemoteEntityProp(&forged));
-    // Nothing was stored: the victim's key is untouched.
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "kain" };
-    try std.testing.expectError(error.PropMissing, server.props.getProp(entity, "identity.key.primary"));
-
-    // A residence prop for the locally-homed account is likewise rejected from a
-    // remote origin.
-    var rkey_buf: [account_identity.residence_prop_prefix.len + account_identity.residence_node_hex_len]u8 = undefined;
-    const rkey = account_identity.residencePropKey(byz_node, &rkey_buf).?;
-    var forged_res = makeEntityPropChange(.user, "kain", rkey, "deadbeef", 100, byz_node);
-    try std.testing.expect(!server.applyRemoteEntityProp(&forged_res));
-}
-
-test "E5E1 identity ENTITY_PROP ingest rejects every remote origin before LWW" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0x72)), "local");
-    defer ident.deinit();
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .node_id = ident.shortId(), .node_identity = &ident }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    // Neither an asserted home nor a later competing origin may establish the
-    // retired replicated identity namespace.
-    const home_a: u64 = 0xA;
-    const byz_b: u64 = 0xB;
-    const key_a = "home-A-key-value";
-    var genuine = makeEntityPropChange(.user, "kain", "identity.key.primary", key_a, 100, home_a);
-    try std.testing.expect(!server.applyRemoteEntityProp(&genuine));
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "kain" };
-    try std.testing.expectError(error.PropMissing, server.props.getProp(entity, "identity.key.primary"));
-
-    // A Byzantine peer B tries to OVERWRITE kain's key with its own, at a HIGHER
-    // hlc so plain LWW would accept it — the origin binding rejects it.
-    const key_b = "byzantine-B-value";
-    var forged = makeEntityPropChange(.user, "kain", "identity.key.primary", key_b, 999, byz_b);
-    try std.testing.expect(!server.applyRemoteEntityProp(&forged));
-    try std.testing.expectError(error.PropMissing, server.props.getProp(entity, "identity.key.primary"));
-
-    // Even the same asserted origin cannot rotate through ENTITY_PROP.
-    const key_a2 = "home-A-rotated-v2";
-    var rotate = makeEntityPropChange(.user, "kain", "identity.key.primary", key_a2, 200, home_a);
-    try std.testing.expect(!server.applyRemoteEntityProp(&rotate));
-    try std.testing.expectError(error.PropMissing, server.props.getProp(entity, "identity.key.primary"));
-    try std.testing.expectEqual(@as(u64, 3), server.remote_identity_props_quarantined);
-}
-
-test "P1: a NON-identity user prop is NOT origin-bound (regression: ordinary ENTITY_PROP LWW is unchanged)" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0x73)), "local");
-    defer ident.deinit();
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .node_id = ident.shortId(), .node_identity = &ident }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    // An ordinary user prop is NOT an identity anchor: a later, higher-hlc write
-    // from a different node applies via plain LWW (the gate must not over-reach).
-    var first = makeEntityPropChange(.user, "bob", "display.pronouns", "they", 100, 0xA);
-    try std.testing.expect(server.applyRemoteEntityProp(&first));
-    var second = makeEntityPropChange(.user, "bob", "display.pronouns", "she", 200, 0xB);
-    try std.testing.expect(server.applyRemoteEntityProp(&second));
-    const entity = ircx_prop_store.Entity{ .kind = .user, .id = "bob" };
-    try std.testing.expectEqualStrings("she", (try server.props.getProp(entity, "display.pronouns")).value);
-}
-
-test "ISUPPORT advertises ACCOUNTRESIDENCE only when the node has a mesh identity (account residence discovery)" {
-    // Without a node identity the 005 burst is byte-identical (no token).
-    const plain = try buildIsupportTokens(std.testing.allocator, .{ .port = 0 });
-    defer freeIsupportTokens(std.testing.allocator, plain);
-    for (plain) |tok| try std.testing.expect(!std.mem.startsWith(u8, tok, "ACCOUNTRESIDENCE="));
-
-    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0x63)), "local");
-    defer ident.deinit();
-    const with_ident = try buildIsupportTokens(std.testing.allocator, .{ .port = 0, .node_identity = &ident });
-    defer freeIsupportTokens(std.testing.allocator, with_ident);
-    var expected_buf: [64]u8 = undefined;
-    const expected = try std.fmt.bufPrint(&expected_buf, "ACCOUNTRESIDENCE={x:0>16}", .{ident.shortId()});
-    var found = false;
-    for (with_ident) |tok| {
-        if (std.mem.eql(u8, tok, expected)) found = true;
-    }
-    try std.testing.expect(found);
-}
-
-test "WEBAUTHN register + passwordless auth (ES256), with tamper/challenge/regression rejects" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-wa-e2e.wal");
-    defer store.deinit();
-    var services = services_mod.Services.init(&store, null);
-    var scratch: [1024]u8 = undefined;
-    _ = try services.registerAccount("kain", "correct horse battery staple", &scratch);
-
-    const rp_id = "chat.example";
-    const origin = "https://chat.example";
-    const origins = [_][]const u8{origin};
-    var server = Server.init(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .account_services = &services,
-        .crypto_io = std.testing.io,
-        .webauthn_rp_id = rp_id,
-        .webauthn_origins = &origins,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    // The passkey key pair (would live in the authenticator).
-    const kp = WaEc.KeyPair.generate(std.testing.io);
-    const sec1 = kp.public_key.toUncompressedSec1();
-    var cose: [77]u8 = undefined;
-    waBuildCoseEs256(sec1[1..33].*, sec1[33..65].*, &cose);
-    const cred_id_raw = "kain-passkey-01"; // 15 bytes
-    var cred_id_b64_buf: [base64url.encodedLen(cred_id_raw.len)]u8 = undefined;
-    const cred_id_b64 = try base64url.encode(&cred_id_b64_buf, cred_id_raw);
-
-    // ── REGISTER (logged-in client) ─────────────────────────────────────────
-    const reg_id = try addTestLocalClient(&server, "kain", "kain");
-    const reg_conn = server.connFor(reg_id).?;
-    reg_conn.send_len = 0;
-    var reg_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    reg_lv.params[0] = "REGISTER";
-    reg_lv.params[1] = "phone";
-    reg_lv.param_count = 2;
-    try server.handleWebauthn(reg_conn, &reg_lv);
-    const reg_chal = waTokenAfter(reg_conn.send_buf[0..reg_conn.send_len], "REGISTER-CHALLENGE ") orelse return error.TestUnexpectedResult;
-
-    // Build the create clientDataJSON + registration authData (signCount 0).
-    var cdj_buf: [512]u8 = undefined;
-    const create_cdj = try std.fmt.bufPrint(&cdj_buf, "{{\"type\":\"webauthn.create\",\"challenge\":\"{s}\",\"origin\":\"{s}\"}}", .{ reg_chal, origin });
-    var reg_ad_buf: [256]u8 = undefined;
-    const reg_ad_len = waBuildRegAuthData(rp_id, 0, cred_id_raw, cose, &reg_ad_buf);
-    var cdj_b64_buf: [1024]u8 = undefined;
-    const cdj_b64 = try base64url.encode(&cdj_b64_buf, create_cdj);
-    var ad_b64_buf: [512]u8 = undefined;
-    const ad_b64 = try base64url.encode(&ad_b64_buf, reg_ad_buf[0..reg_ad_len]);
-
-    reg_conn.send_len = 0;
-    var rf_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    rf_lv.params[0] = "REGISTER-FINISH";
-    rf_lv.params[1] = cred_id_b64;
-    rf_lv.params[2] = cdj_b64;
-    rf_lv.params[3] = ad_b64;
-    rf_lv.param_count = 4;
-    try server.handleWebauthn(reg_conn, &rf_lv);
-    // The result rides the Event Spine (`:server EVENT kain WEBAUTHN …`), NOT a
-    // NOTICE — the onyx client consumes the WEBAUTHN EVENT plane.
-    try expectContains(reg_conn.send_buf[0..reg_conn.send_len], " EVENT kain WEBAUTHN REGISTERED");
-    try std.testing.expect(std.mem.indexOf(u8, reg_conn.send_buf[0..reg_conn.send_len], " NOTICE ") == null);
-    // The credential is now durably bound to "kain".
-    var cred: services_mod.Services.WebauthnCredential = .{};
-    try services.webauthnLookup(cred_id_b64, &cred);
-    try std.testing.expectEqualStrings("kain", cred.account());
-
-    // helper closure to run one AUTH → AUTH-FINISH on a fresh logged-out client.
-    const Ceremony = struct {
-        fn run(
-            srv: *Server,
-            nick: []const u8,
-            keypair: WaEc.KeyPair,
-            cid_b64: []const u8,
-            rpid: []const u8,
-            org: []const u8,
-            sign_count: u32,
-            tamper_sig: bool,
-            wrong_challenge: bool,
-        ) !*ConnState {
-            const cid = try addTestLocalClient(srv, nick, null);
-            const c = srv.connFor(cid).?;
-            c.send_len = 0;
-            var a_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-            a_lv.params[0] = "AUTH";
-            a_lv.params[1] = "kain";
-            a_lv.param_count = 2;
-            try srv.handleWebauthn(c, &a_lv);
-            const chal = waTokenAfter(c.send_buf[0..c.send_len], "AUTH-CHALLENGE ") orelse return error.TestUnexpectedResult;
-
-            var used_chal_buf: [64]u8 = undefined;
-            const used_chal = if (wrong_challenge) blk: {
-                // A syntactically-valid but different 32-byte challenge.
-                var raw: [32]u8 = @splat(0x5a);
-                break :blk try base64url.encode(&used_chal_buf, &raw);
-            } else chal;
-
-            var jbuf: [512]u8 = undefined;
-            const get_cdj = try std.fmt.bufPrint(&jbuf, "{{\"type\":\"webauthn.get\",\"challenge\":\"{s}\",\"origin\":\"{s}\"}}", .{ used_chal, org });
-            var adbuf: [37]u8 = undefined;
-            waBuildAuthData(rpid, sign_count, &adbuf);
-            var der_buf: [WaEc.Signature.der_encoded_length_max]u8 = undefined;
-            const der = waSignDer(keypair, &adbuf, get_cdj, &der_buf);
-
-            var cdjb: [1024]u8 = undefined;
-            const cdj_enc = try base64url.encode(&cdjb, get_cdj);
-            var adb: [128]u8 = undefined;
-            const ad_enc = try base64url.encode(&adb, &adbuf);
-            var sigb: [256]u8 = undefined;
-            const sig_enc = try base64url.encode(&sigb, der);
-            // Tamper directly in the mutable backing buffer (base64url.encode
-            // returned a const view into `sigb`).
-            if (tamper_sig) sigb[sig_enc.len - 2] = if (sig_enc[sig_enc.len - 2] == 'A') 'B' else 'A';
-
-            c.send_len = 0;
-            var f_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-            f_lv.params[0] = "AUTH-FINISH";
-            f_lv.params[1] = cid_b64;
-            f_lv.params[2] = cdj_enc;
-            f_lv.params[3] = ad_enc;
-            f_lv.params[4] = sig_enc;
-            f_lv.param_count = 5;
-            try srv.handleWebauthn(c, &f_lv);
-            return c;
-        }
-    };
-
-    // ── Successful passwordless login (signCount 10 > stored 0) ──────────────
-    const ok_conn = try Ceremony.run(&server, "logan", kp, cred_id_b64, rp_id, origin, 10, false, false);
-    try std.testing.expectEqualStrings("kain", ok_conn.session.account().?);
-    try expectContains(ok_conn.send_buf[0..ok_conn.send_len], "You are now identified as kain");
-
-    // ── Sign-count regression (5 <= stored 10) → rejected, not logged in ─────
-    const regr_conn = try Ceremony.run(&server, "riley", kp, cred_id_b64, rp_id, origin, 5, false, false);
-    try std.testing.expect(regr_conn.session.account() == null);
-    try expectContains(regr_conn.send_buf[0..regr_conn.send_len], "SIGN_COUNT_REGRESSION");
-
-    // ── Tampered signature → rejected, not logged in ─────────────────────────
-    const tamper_conn = try Ceremony.run(&server, "quinn", kp, cred_id_b64, rp_id, origin, 20, true, false);
-    try std.testing.expect(tamper_conn.session.account() == null);
-    try expectContains(tamper_conn.send_buf[0..tamper_conn.send_len], "ASSERTION_FAILED");
-
-    // ── Wrong challenge → rejected before signature check ────────────────────
-    const wc_conn = try Ceremony.run(&server, "sasha", kp, cred_id_b64, rp_id, origin, 30, false, true);
-    try std.testing.expect(wc_conn.session.account() == null);
-    try expectContains(wc_conn.send_buf[0..wc_conn.send_len], "CHALLENGE_MISMATCH");
-}
-
-test "WEBAUTHN LIST/RENAME ride the EVENT plane; CRED carries created_unix; RENAME round-trips" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-wa-event.wal");
-    defer store.deinit();
-    var services = services_mod.Services.init(&store, null);
-    var scratch: [1024]u8 = undefined;
-    _ = try services.registerAccount("kain", "correct horse battery staple", &scratch);
-
-    // Bind a credential directly (the full ceremony is exercised elsewhere).
-    const kp = WaEc.KeyPair.generate(std.testing.io);
-    const sec1 = kp.public_key.toUncompressedSec1();
-    var cose: [77]u8 = undefined;
-    waBuildCoseEs256(sec1[1..33].*, sec1[33..65].*, &cose);
-    const cred_id_raw = "kain-passkey-01";
-    var cred_id_b64_buf: [base64url.encodedLen(cred_id_raw.len)]u8 = undefined;
-    const cred_id_b64 = try base64url.encode(&cred_id_b64_buf, cred_id_raw);
-    try services.webauthnBind("kain", cred_id_b64, &cose, 7, "phone", 1_700_000_000);
-
-    const rp_id = "chat.example";
-    const origins = [_][]const u8{"https://chat.example"};
-    var server = Server.init(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .account_services = &services,
-        .crypto_io = std.testing.io,
-        .webauthn_rp_id = rp_id,
-        .webauthn_origins = &origins,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const cid = try addTestLocalClient(&server, "kain", "kain");
-    const conn = server.connFor(cid).?;
-
-    // ── LIST: reply is an EVENT line (NOT a NOTICE) and carries created_unix ──
-    conn.send_len = 0;
-    var list_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    list_lv.params[0] = "LIST";
-    list_lv.param_count = 1;
-    try server.handleWebauthn(conn, &list_lv);
-    const list_out = conn.send_buf[0..conn.send_len];
-    var exp_buf: [256]u8 = undefined;
-    const exp_cred = try std.fmt.bufPrint(&exp_buf, " EVENT kain WEBAUTHN CRED {s} 7 1700000000 :phone", .{cred_id_b64});
-    try expectContains(list_out, exp_cred);
-    try expectContains(list_out, " EVENT kain WEBAUTHN LIST :end (1)");
-    try std.testing.expect(std.mem.indexOf(u8, list_out, " NOTICE ") == null);
-
-    // ── RENAME: relabels the passkey, replies via the EVENT plane, round-trips ──
-    conn.send_len = 0;
-    var ren_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    ren_lv.params[0] = "RENAME";
-    ren_lv.params[1] = cred_id_b64;
-    ren_lv.params[2] = "laptop";
-    ren_lv.param_count = 3;
-    try server.handleWebauthn(conn, &ren_lv);
-    const ren_out = conn.send_buf[0..conn.send_len];
-    var exp2_buf: [256]u8 = undefined;
-    const exp_ren = try std.fmt.bufPrint(&exp2_buf, " EVENT kain WEBAUTHN RENAMED {s} :laptop", .{cred_id_b64});
-    try expectContains(ren_out, exp_ren);
-    try std.testing.expect(std.mem.indexOf(u8, ren_out, " NOTICE ") == null);
-
-    // The new label is durable; sign_count + created_unix are preserved.
-    var cred: services_mod.Services.WebauthnCredential = .{};
-    try services.webauthnLookup(cred_id_b64, &cred);
-    try std.testing.expectEqualStrings("laptop", cred.label());
-    try std.testing.expectEqual(@as(u32, 7), cred.sign_count);
-    try std.testing.expectEqual(@as(i64, 1_700_000_000), cred.created_unix);
-
-    // ── RENAME of an unbound id → NOT_FOUND FAIL (still not a NOTICE) ──
-    conn.send_len = 0;
-    var missing_id_buf: [base64url.encodedLen("nope-nope-nope-01".len)]u8 = undefined;
-    const missing_id = try base64url.encode(&missing_id_buf, "nope-nope-nope-01");
-    var bad_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    bad_lv.params[0] = "RENAME";
-    bad_lv.params[1] = missing_id;
-    bad_lv.params[2] = "ghost";
-    bad_lv.param_count = 3;
-    try server.handleWebauthn(conn, &bad_lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "NOT_FOUND");
-}
-
-test "WEBAUTHN malformed base64 rejected without panic" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-wa-bad.wal");
-    defer store.deinit();
-    var services = services_mod.Services.init(&store, null);
-    var scratch: [1024]u8 = undefined;
-    _ = try services.registerAccount("kain", "correct horse battery staple", &scratch);
-
-    const origins = [_][]const u8{"https://chat.example"};
-    var server = Server.init(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .account_services = &services,
-        .crypto_io = std.testing.io,
-        .webauthn_rp_id = "chat.example",
-        .webauthn_origins = &origins,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-
-    const reg_id = try addTestLocalClient(&server, "kain", "kain");
-    const conn = server.connFor(reg_id).?;
-
-    // Arm a register challenge, then hand REGISTER-FINISH garbage base64. Must be
-    // a graceful FAIL, never a panic, and it consumes the single-use challenge.
-    conn.send_len = 0;
-    var reg_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    reg_lv.params[0] = "REGISTER";
-    reg_lv.param_count = 1;
-    try server.handleWebauthn(conn, &reg_lv);
-
-    conn.send_len = 0;
-    var rf = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    rf.params[0] = "REGISTER-FINISH";
-    rf.params[1] = "validcredid";
-    rf.params[2] = "!!!not-base64!!!";
-    rf.params[3] = "@@@also-bad@@@";
-    rf.param_count = 4;
-    try server.handleWebauthn(conn, &rf);
-    try expectContains(conn.send_buf[0..conn.send_len], "FAIL WEBAUTHN");
-
-    // Challenge was single-use: a second FINISH now reports NO_PENDING.
-    conn.send_len = 0;
-    try server.handleWebauthn(conn, &rf);
-    try expectContains(conn.send_buf[0..conn.send_len], "NO_PENDING");
-}
-
-// ── WEBAUTHN passkey-label exploit corpus ──────────────────────────────────
-//
-// The passkey label is user-controlled text that is stored durably (base64url,
-// so control bytes survive) and later reflected back to the caller on the
-// Event Spine (`WEBAUTHN CRED …`, `WEBAUTHN RENAMED …`). The attack class is
-// CWE-93 CRLF/command injection through a smuggled label, plus the robustness
-// gap of a control-laden label poisoning the durable record so LIST silently
-// drops that credential's line. These assert fail-closed: rejected at the
-// input boundary (BAD_LABEL), no poison stored, no forged wire line — and the
-// Event-Spine render firewall still holds as the last line of defence.
-
-/// Bind a throwaway ES256 passkey to `account` under `services`, returning the
-/// base64url credential id (borrowing `id_buf`). Keeps the exploit tests below
-/// focused on the label/ownership surface, not the full ceremony.
-fn waBindTestCred(
-    services: *services_mod.Services,
-    account: []const u8,
-    cred_id_raw: []const u8,
-    label: []const u8,
-    id_buf: []u8,
-) ![]const u8 {
-    const kp = WaEc.KeyPair.generate(std.testing.io);
-    const sec1 = kp.public_key.toUncompressedSec1();
-    var cose: [77]u8 = undefined;
-    waBuildCoseEs256(sec1[1..33].*, sec1[33..65].*, &cose);
-    const cred_id_b64 = try base64url.encode(id_buf, cred_id_raw);
-    try services.webauthnBind(account, cred_id_b64, &cose, 1, label, 1_700_000_000);
-    return cred_id_b64;
-}
-
-test "exploit: WEBAUTHN RENAME rejects a CRLF-smuggled label (no poison stored, no wire injection)" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "exploit-wa-rename.wal");
-    defer store.deinit();
-    var services = services_mod.Services.init(&store, null);
-    var scratch: [1024]u8 = undefined;
-    _ = try services.registerAccount("kain", "correct horse battery staple", &scratch);
-    var id_buf: [base64url.encodedLen("kain-key-01".len)]u8 = undefined;
-    const cred_id_b64 = try waBindTestCred(&services, "kain", "kain-key-01", "phone", &id_buf);
-
-    const origins = [_][]const u8{"https://chat.example"};
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .account_services = &services,
-        .crypto_io = std.testing.io,
-        .webauthn_rp_id = "chat.example",
-        .webauthn_origins = &origins,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const cid = try addTestLocalClient(server, "kain", "kain");
-    const conn = server.connFor(cid).?;
-
-    // A label carrying CR/LF and a forged trailing IRC command. The handler
-    // must reject it at the boundary — never store it, never render it.
-    conn.send_len = 0;
-    var lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    lv.params[0] = "RENAME";
-    lv.params[1] = cred_id_b64;
-    lv.params[2] = "pwn\r\nPRIVMSG #ops :hijacked-via-label";
-    lv.param_count = 3;
-    try server.handleWebauthn(conn, &lv);
-    const out = conn.send_buf[0..conn.send_len];
-
-    // Fail-closed: a clean BAD_LABEL reply, and NO forged command on the wire.
-    try expectContains(out, "BAD_LABEL");
-    try std.testing.expect(std.mem.indexOf(u8, out, "PRIVMSG") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "hijacked") == null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "RENAMED") == null);
-
-    // The durable label is UNCHANGED — no poison reached the store.
-    var cred: services_mod.Services.WebauthnCredential = .{};
-    try services.webauthnLookup(cred_id_b64, &cred);
-    try std.testing.expectEqualStrings("phone", cred.label());
-}
-
-test "exploit: WEBAUTHN REGISTER rejects a control-byte label before arming a challenge" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "exploit-wa-register.wal");
-    defer store.deinit();
-    var services = services_mod.Services.init(&store, null);
-    var scratch: [1024]u8 = undefined;
-    _ = try services.registerAccount("kain", "correct horse battery staple", &scratch);
-
-    const origins = [_][]const u8{"https://chat.example"};
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .account_services = &services,
-        .crypto_io = std.testing.io,
-        .webauthn_rp_id = "chat.example",
-        .webauthn_origins = &origins,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const cid = try addTestLocalClient(server, "kain", "kain");
-    const conn = server.connFor(cid).?;
-    try std.testing.expect(conn.webauthn_pending.kind == .none);
-
-    conn.send_len = 0;
-    var lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    lv.params[0] = "REGISTER";
-    lv.params[1] = "nul\x00and\x0anewline";
-    lv.param_count = 2;
-    try server.handleWebauthn(conn, &lv);
-
-    try expectContains(conn.send_buf[0..conn.send_len], "BAD_LABEL");
-    // Fail-closed: no challenge was minted, so a follow-up FINISH has nothing.
-    try std.testing.expect(conn.webauthn_pending.kind == .none);
-}
-
-test "exploit: WEBAUTHN RENAME cannot relabel another account's passkey (ownership gate)" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "exploit-wa-owner.wal");
-    defer store.deinit();
-    var services = services_mod.Services.init(&store, null);
-    var scratch: [1024]u8 = undefined;
-    _ = try services.registerAccount("mallory", "correct horse battery staple", &scratch);
-    _ = try services.registerAccount("kain", "hunter2 hunter2 hunter2 xy", &scratch);
-    var id_buf: [base64url.encodedLen("mallory-key-01".len)]u8 = undefined;
-    const victim_cred = try waBindTestCred(&services, "mallory", "mallory-key-01", "mallory-key", &id_buf);
-
-    const origins = [_][]const u8{"https://chat.example"};
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .account_services = &services,
-        .crypto_io = std.testing.io,
-        .webauthn_rp_id = "chat.example",
-        .webauthn_origins = &origins,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    // The attacker is logged in as kain and targets mallory's credential id.
-    const cid = try addTestLocalClient(server, "kain", "kain");
-    const conn = server.connFor(cid).?;
-
-    conn.send_len = 0;
-    var lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
-    lv.params[0] = "RENAME";
-    lv.params[1] = victim_cred;
-    lv.params[2] = "stolen";
-    lv.param_count = 3;
-    try server.handleWebauthn(conn, &lv);
-    try expectContains(conn.send_buf[0..conn.send_len], "NOT_OWNED");
-
-    // Mallory's label is untouched — no cross-account write.
-    var cred: services_mod.Services.WebauthnCredential = .{};
-    try services.webauthnLookup(victim_cred, &cred);
-    try std.testing.expectEqualStrings("mallory-key", cred.label());
-}
-
-test "exploit: webauthnReply drops a CRLF-bearing body (Event-Spine render firewall, last line of defence)" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "exploit-wa-firewall.wal");
-    defer store.deinit();
-    var services = services_mod.Services.init(&store, null);
-    var scratch: [1024]u8 = undefined;
-    _ = try services.registerAccount("kain", "correct horse battery staple", &scratch);
-
-    const origins = [_][]const u8{"https://chat.example"};
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .account_services = &services,
-        .crypto_io = std.testing.io,
-        .webauthn_rp_id = "chat.example",
-        .webauthn_origins = &origins,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const cid = try addTestLocalClient(server, "kain", "kain");
-    const conn = server.connFor(cid).?;
-
-    // Even if a future caller forgot the input-boundary guard and handed a body
-    // with embedded CR/LF straight to webauthnReply, the Event-Spine renderer
-    // must refuse it — nothing is appended to the connection.
-    conn.send_len = 0;
-    try server.webauthnReply(conn, "RENAMED x :evil\r\nPRIVMSG #ops :forged");
-    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
-
-    // A control-free body still renders as a normal EVENT line (guard is not
-    // over-broad — it drops only the hostile input).
-    conn.send_len = 0;
-    try server.webauthnReply(conn, "STATUS :0 passkey(s) registered");
-    try expectContains(conn.send_buf[0..conn.send_len], " EVENT kain WEBAUTHN STATUS :0 passkey(s) registered");
 }
 
 test "SETPASS cert recovery: 1-arg reset only on a cert-verified connection" {
@@ -116966,7 +108524,7 @@ fn applyTestRemoteSessionReplicaSnapshotWithAllocator(
     );
 }
 
-const ServerPeerTestBuffer = struct {
+pub const ServerPeerTestBuffer = struct {
     bytes: std.ArrayListUnmanaged(u8) = .empty,
 
     fn write(ctx: *anyopaque, bytes: []const u8) !void {
@@ -116974,11 +108532,11 @@ const ServerPeerTestBuffer = struct {
         try self.bytes.appendSlice(std.testing.allocator, bytes);
     }
 
-    fn sink(self: *ServerPeerTestBuffer) s2s_peer_mod.ByteSink {
+    pub fn sink(self: *ServerPeerTestBuffer) s2s_peer_mod.ByteSink {
         return .{ .ptr = self, .write_fn = write };
     }
 
-    fn deinit(self: *ServerPeerTestBuffer) void {
+    pub fn deinit(self: *ServerPeerTestBuffer) void {
         self.bytes.deinit(std.testing.allocator);
     }
 };
@@ -136611,517 +128169,6 @@ test "threaded server: WARD PREVIEW samples live subjects only for oper_spy, aud
     try expectContains(a.written(), " A other previewme ");
     try expectContains(a.written(), ":WARD PREVIEW realname live");
     try std.testing.expect(std.mem.indexOf(u8, a.written(), " B other ") == null);
-}
-
-test "threaded server: AUDIT UNDO restores the exact ward, refuses superseded and repeated undo, and keeps history" {
-    var server = Server.init(std.testing.allocator, multiOperTestConfig(0)) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const port = try server.boundPort();
-    var run = std.atomic.Value(bool).init(true);
-    var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ &server, &run });
-    defer {
-        run.store(false, .release);
-        if (connectLoopback(port)) |wfd| closeFd(wfd) else |_| {}
-        thr.join();
-    }
-    const clients = try std.testing.allocator.alloc(LiveClient, 3);
-    defer std.testing.allocator.free(clients);
-    const fd_a = connectLoopback(port) catch return error.SkipZigTest;
-    defer closeFd(fd_a);
-    const fd_b = connectLoopback(port) catch return error.SkipZigTest;
-    defer closeFd(fd_b);
-    const fd_v = connectLoopback(port) catch return error.SkipZigTest;
-    defer closeFd(fd_v);
-    clients[0] = .{ .fd = fd_a };
-    clients[1] = .{ .fd = fd_b };
-    clients[2] = .{ .fd = fd_v };
-    const a = &clients[0];
-    const b = &clients[1];
-    const v = &clients[2];
-
-    try saslPlainPrelude(fd_a, "admin", "onyx");
-    try writeAllFd(fd_a, "NICK A\r\nUSER a 0 * :A\r\n");
-    try recvUntil(a, " 381 A ", 300);
-    try saslPlainPrelude(fd_b, "oper", "onyx");
-    try writeAllFd(fd_b, "NICK B\r\nUSER b 0 * :B\r\n");
-    try recvUntil(b, " 381 B ", 300);
-    try writeAllFd(fd_v, "NICK V\r\nUSER v 0 * :V\r\n");
-    try recvUntil(v, " 001 V ", 300);
-
-    a.reset();
-    try writeAllFd(fd_a, "WARD ADD realname undome node quarantine 600 :first\r\n");
-    try recvUntil(a, "WARD ADD realname undome node/quarantine", 300);
-    const added = try awaitChangeId(a);
-    a.reset();
-    try writeAllFd(fd_a, "WARD DEL realname undome\r\n");
-    try recvUntil(a, "WARD DEL realname undome: removed", 300);
-    const deleted = try awaitChangeId(a);
-    try std.testing.expect(deleted > added);
-
-    var line: [96]u8 = undefined;
-    // The add is superseded by the still-effective delete.
-    b.reset();
-    try writeAllFd(fd_b, try std.fmt.bufPrint(&line, "AUDIT UNDO {d}\r\n", .{added}));
-    try recvUntil(b, "refused (conflict_superseded", 300);
-
-    // A different oper with only client_moderate reverses the delete.
-    b.reset();
-    try writeAllFd(fd_b, try std.fmt.bufPrint(&line, "AUDIT UNDO {d}\r\n", .{deleted}));
-    try recvUntil(b, "realname undome: restored", 300);
-    const restored = try awaitChangeId(b);
-    try std.testing.expect(restored > deleted);
-    a.reset();
-    try writeAllFd(fd_a, "WARD LIST realname\r\n");
-    try recvUntil(a, "WARD: end of list", 300);
-    try expectContains(a.written(), "WARD realname undome node/quarantine by A :first");
-    a.reset();
-    try writeAllFd(fd_a, "WARD TEST realname undome\r\n");
-    try recvUntil(a, "WARD TEST: matched realname undome (quarantine) :first", 300);
-
-    // An undo is applied once.
-    b.reset();
-    try writeAllFd(fd_b, try std.fmt.bufPrint(&line, "AUDIT UNDO {d}\r\n", .{deleted}));
-    try recvUntil(b, "refused (already_undone", 300);
-
-    // Redo is one more undo record.
-    a.reset();
-    try writeAllFd(fd_a, try std.fmt.bufPrint(&line, "AUDIT UNDO {d}\r\n", .{restored}));
-    try recvUntil(a, "realname undome: removed", 300);
-    const redone = try awaitChangeId(a);
-    a.reset();
-    try writeAllFd(fd_a, "WARD TEST realname undome\r\n");
-    try recvUntil(a, "WARD TEST: no match", 300);
-
-    // A non-oper cannot reach the command.
-    v.reset();
-    try writeAllFd(fd_v, try std.fmt.bufPrint(&line, "AUDIT UNDO {d}\r\n", .{redone}));
-    try recvUntil(v, " 481 V ", 300);
-
-    // History is appended, never deleted.
-    a.reset();
-    try writeAllFd(fd_a, "AUDIT 50\r\n");
-    try recvUntil(a, "End of audit", 300);
-    try expectContains(a.written(), " A ward_add undome ");
-    try expectContains(a.written(), " A ward_del undome ");
-    try expectContains(a.written(), " B undo undome ");
-    try expectContains(a.written(), " A undo undome ");
-    var reason: [64]u8 = undefined;
-    try expectContains(a.written(), try std.fmt.bufPrint(&reason, ":undo change={d} audit_seq=", .{deleted}));
-    a.reset();
-    try writeAllFd(fd_a, "AUDIT CHANGES\r\n");
-    try recvUntil(a, "CHANGE end of list (4)", 300);
-    var row: [128]u8 = undefined;
-    try expectContains(a.written(), try std.fmt.bufPrint(&row, "CHANGE {d} ward_del realname undome present->absent by A", .{deleted}));
-    try expectContains(a.written(), try std.fmt.bufPrint(&row, "undoes=- undone_by={d}", .{restored}));
-    try expectContains(a.written(), try std.fmt.bufPrint(&row, "CHANGE {d} undo realname undome present->absent by A", .{redone}));
-}
-
-test "AUDIT UNDO refuses a ward a peer rewrote and restores a replaced shun with its reason and expiry" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(server, "operator", null);
-    const conn = server.connFor(id).?;
-    try reconcileTestOper(&conn.session, oper_mod.OperPrivileges.initMany(&.{.client_moderate}), "ircop", "oper");
-    var cap_buf: [default_reply_bytes]u8 = undefined;
-    var capture = ReplyCapture{ .buf = &cap_buf };
-    conn.reply_capture = &capture;
-    defer conn.reply_capture = null;
-    var line: [64]u8 = undefined;
-
-    var undo_none = try irc_line.parseLine("AUDIT UNDO 1");
-    try server.handleAudit(conn, &undo_none);
-    try expectContains(capture.captured(), "AUDIT UNDO 1: refused (unknown_or_evicted");
-
-    var ward_add = try irc_line.parseLine("WARD ADD host peer.example node expel 0 :local");
-    try server.handleWard(conn, &ward_add);
-    const ledger = server.moderation_ledger orelse return error.TestUnexpectedResult;
-    const ward_change = ledger.at(ledger.len() - 1).?.change_id;
-    // A peer's mesh write on the same fact makes the local change unsafe to undo.
-    try std.testing.expect(server.applyRemoteWard(.{ .op = .add, .match = .host, .pattern = "peer.example", .action = .refuse, .reason = "peer", .set_by = "PeerOp", .created_ms = 1, .expires_ms = 0 }));
-    capture.len = 0;
-    var undo_ward = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{ward_change}));
-    try server.handleAudit(conn, &undo_ward);
-    try expectContains(capture.captured(), "refused (conflict_state_drift");
-    const kept = server.warden.find(.host, "peer.example") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("peer", kept.reason);
-    try std.testing.expectEqual(warden.Action.refuse, kept.action);
-
-    var shun_first = try irc_line.parseLine("SHUN quiet!*@x.example 600 :first");
-    try server.handleShun(conn, &shun_first, true);
-    const first_change = ledger.at(ledger.len() - 1).?.change_id;
-    var shun_second = try irc_line.parseLine("SHUN quiet!*@x.example :second");
-    try server.handleShun(conn, &shun_second, true);
-    const second_change = ledger.at(ledger.len() - 1).?.change_id;
-    try std.testing.expect(second_change > first_change);
-
-    var undo_second = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{second_change}));
-    try server.handleAudit(conn, &undo_second);
-    try std.testing.expectEqual(@as(usize, 1), server.shuns.count());
-    const restored = server.shuns.shuns.items[0];
-    try std.testing.expectEqualStrings("first", restored.reason);
-    try std.testing.expect(restored.expires_ms != 0);
-    // The undo is now the fact's newest effective change, so the first shun
-    // cannot be reversed past it.
-    capture.len = 0;
-    var undo_first = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{first_change}));
-    try server.handleAudit(conn, &undo_first);
-    try expectContains(capture.captured(), "refused (conflict_superseded");
-    try std.testing.expectEqual(@as(usize, 1), server.shuns.count());
-
-    var undo_records: usize = 0;
-    var undo_audits: usize = 0;
-    var i: usize = 0;
-    while (i < ledger.len()) : (i += 1) {
-        if (ledger.at(i).?.undoes != null) undo_records += 1;
-    }
-    i = 0;
-    while (i < server.oper_audit.len()) : (i += 1) {
-        if (server.oper_audit.at(i).?.action == .undo) undo_audits += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), undo_records);
-    try std.testing.expectEqual(@as(usize, 1), undo_audits);
-    try std.testing.expectEqual(@as(usize, 4), ledger.len());
-}
-
-test "AUDIT UNDO of a mesh ward waits for a second operator under the two-person rule" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const privs = oper_mod.OperPrivileges.initMany(&.{.client_moderate});
-    const op1 = server.connFor(try addTestLocalClient(server, "op1", "alpha")).?;
-    try reconcileTestOper(&op1.session, privs, "ircop", "oper");
-    const op2 = server.connFor(try addTestLocalClient(server, "op2", "beta")).?;
-    try reconcileTestOper(&op2.session, privs, "ircop", "oper");
-
-    try server.addWardLive(op1, .host, "mesh.example", .mesh, .expel, 0, "raid", .ward_add);
-    try server.deleteWardLive(op1, .host, "mesh.example");
-    const ledger = server.moderation_ledger orelse return error.TestUnexpectedResult;
-    const deleted = ledger.at(ledger.len() - 1).?.change_id;
-    server.config.two_person_rule = true;
-
-    var line: [64]u8 = undefined;
-    var undo = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{deleted}));
-    try server.handleAudit(op1, &undo);
-    try std.testing.expect(server.warden.find(.host, "mesh.example") == null);
-    try std.testing.expect(server.two_person_pending != null);
-    try std.testing.expectEqual(@as(?u64, null), ledger.find(deleted).?.undone_by);
-
-    try server.handleAudit(op2, &undo);
-    const restored = server.warden.find(.host, "mesh.example") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(warden.Scope.mesh, restored.scope);
-    try std.testing.expectEqualStrings("raid", restored.reason);
-    try std.testing.expect(ledger.find(deleted).?.undone_by != null);
-    try std.testing.expect(server.two_person_pending == null);
-}
-
-test "AUDIT UNDO reverses channel +b/+e/+I/+Z changes with their prior setter and refuses superseded, drifted, peer-changed and re-created lists" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const chanop_id = try addTestLocalClient(server, "chanop", null);
-    const chanop = server.connFor(chanop_id).?;
-    const oper_id = try addTestLocalClient(server, "operator", null);
-    const oper = server.connFor(oper_id).?;
-    try reconcileTestOper(&oper.session, oper_mod.OperPrivileges.initMany(&.{ .client_moderate, .audit_read }), "ircop", "oper");
-    var cap_buf: [4096]u8 = undefined;
-    var capture = ReplyCapture{ .buf = &cap_buf };
-    oper.reply_capture = &capture;
-    defer oper.reply_capture = null;
-    var line: [96]u8 = undefined;
-
-    _ = try server.world.join("#undo", worldIdFromClient(chanop_id));
-    const mask = "*!*@bad.example";
-
-    // +b then -b by the chanop: two channel-list records, ids in the list space.
-    var ban_add = try irc_line.parseLine("MODE #undo +b *!*@bad.example");
-    try server.handleMode(chanop_id, chanop, &ban_add);
-    const set_entry = (server.world.bansOf("#undo") orelse return error.TestUnexpectedResult)[0];
-    const orig_setter = try std.testing.allocator.dupe(u8, set_entry.setter);
-    defer std.testing.allocator.free(orig_setter);
-    const orig_set_at = set_entry.set_at;
-    const list_ledger = server.moderation_list_ledger orelse return error.TestUnexpectedResult;
-    try std.testing.expect(server.moderation_ledger == null);
-    const added = list_ledger.at(list_ledger.len() - 1).?;
-    const add_id = added.change_id;
-    try std.testing.expect(moderation_undo.isChannelListId(add_id));
-    try std.testing.expectEqual(svc_operaudit.Action.mode, added.action);
-    try std.testing.expect(!added.before.present and added.after.present);
-    // The +b is paired with the "ban change" audit entry it already writes.
-    try std.testing.expect(added.audit_seq != 0);
-    var ban_del = try irc_line.parseLine("MODE #undo -b *!*@bad.example");
-    try server.handleMode(chanop_id, chanop, &ban_del);
-    const del_id = list_ledger.at(list_ledger.len() - 1).?.change_id;
-    try std.testing.expect(del_id > add_id);
-    try std.testing.expectEqual(@as(usize, 0), server.world.bansOf("#undo").?.len);
-
-    var undo_add = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{add_id}));
-    try server.handleAudit(oper, &undo_add);
-    try expectContains(capture.captured(), "refused (conflict_superseded");
-
-    // Undoing the removal restores the exact entry: original setter and time.
-    chanop.send_len = 0;
-    var undo_del = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{del_id}));
-    try server.handleAudit(oper, &undo_del);
-    const restored = server.world.bansOf("#undo") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(usize, 1), restored.len);
-    try std.testing.expectEqualStrings(mask, restored[0].mask);
-    try std.testing.expectEqualStrings(orig_setter, restored[0].setter);
-    try std.testing.expectEqual(orig_set_at, restored[0].set_at);
-    // Local members see the change as a MODE line from the undoing operator.
-    try expectContains(chanop.send_buf[0..chanop.send_len], " MODE #undo +b *!*@bad.example");
-    try std.testing.expect(list_ledger.find(del_id).?.undone_by != null);
-
-    capture.len = 0;
-    try server.handleAudit(oper, &undo_del);
-    try expectContains(capture.captured(), "refused (already_undone");
-    try std.testing.expectEqual(@as(usize, 1), server.world.bansOf("#undo").?.len);
-
-    // +e changed afterwards by a path the ledger does not record: drift.
-    var ex_add = try irc_line.parseLine("MODE #undo +e *!*@friend.example");
-    try server.handleMode(chanop_id, chanop, &ex_add);
-    const ex_id = list_ledger.at(list_ledger.len() - 1).?.change_id;
-    try std.testing.expect(try server.world.removeExempt("#undo", "*!*@friend.example"));
-    capture.len = 0;
-    var undo_ex = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{ex_id}));
-    try server.handleAudit(oper, &undo_ex);
-    try expectContains(capture.captured(), "refused (conflict_state_drift");
-
-    // +I that a peer rewrote over the mesh: refused even though the peer put
-    // back identical-looking content.
-    var inv_add = try irc_line.parseLine("MODE #undo +I *!*@guest.example");
-    try server.handleMode(chanop_id, chanop, &inv_add);
-    const inv_id = list_ledger.at(list_ledger.len() - 1).?.change_id;
-    const inv_entry = server.world.invexOf("#undo").?[0];
-    const inv_setter = try std.testing.allocator.dupe(u8, inv_entry.setter);
-    defer std.testing.allocator.free(inv_setter);
-    const Delta = struct { present: bool, kind: channel_list_event.ListKind, channel: []const u8, mask: []const u8, setter: []const u8, set_at: i64 };
-    try std.testing.expect(server.applyRemoteChannelList(Delta{ .present = false, .kind = .invex, .channel = "#undo", .mask = "*!*@guest.example", .setter = "PeerOp", .set_at = 1 }));
-    try std.testing.expect(server.applyRemoteChannelList(Delta{ .present = true, .kind = .invex, .channel = "#undo", .mask = "*!*@guest.example", .setter = inv_setter, .set_at = inv_entry.set_at }));
-    // An unchanged re-burst marks nothing new and changes nothing.
-    try std.testing.expect(!server.applyRemoteChannelList(Delta{ .present = true, .kind = .invex, .channel = "#undo", .mask = "*!*@guest.example", .setter = inv_setter, .set_at = 1 }));
-    try std.testing.expect(list_ledger.find(inv_id).?.externally_changed);
-    capture.len = 0;
-    var undo_inv = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{inv_id}));
-    try server.handleAudit(oper, &undo_inv);
-    try expectContains(capture.captured(), "refused (conflict_state_drift");
-    try std.testing.expectEqual(@as(usize, 1), server.world.invexOf("#undo").?.len);
-
-    // +Z, then the channel is destroyed and re-created under the same name:
-    // the old change cannot be replayed into the new channel.
-    var quiet_add = try irc_line.parseLine("MODE #undo +Z *!*@loud.example");
-    try server.handleMode(chanop_id, chanop, &quiet_add);
-    const quiet_id = list_ledger.at(list_ledger.len() - 1).?.change_id;
-    try std.testing.expectEqual(@as(usize, 1), server.world.mutesOf("#undo").?.len);
-    try server.world.part("#undo", worldIdFromClient(chanop_id));
-    try std.testing.expect(!server.world.channelExists("#undo"));
-    _ = try server.world.join("#undo", worldIdFromClient(chanop_id));
-    capture.len = 0;
-    var undo_quiet = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{quiet_id}));
-    try server.handleAudit(oper, &undo_quiet);
-    try expectContains(capture.captured(), "refused (conflict_state_drift");
-    try std.testing.expectEqual(@as(usize, 0), server.world.bansOf("#undo").?.len);
-    try std.testing.expectEqual(@as(usize, 0), server.world.mutesOf("#undo").?.len);
-
-    // History: every change is listed, the undo links its original, and the
-    // .undo audit entry names it. Nothing was deleted.
-    capture.len = 0;
-    var changes = try irc_line.parseLine("AUDIT CHANGES 50");
-    try server.handleAudit(oper, &changes);
-    var row: [160]u8 = undefined;
-    try expectContains(capture.captured(), try std.fmt.bufPrint(&row, "CHANGE {d} mode +b #undo *!*@bad.example present->absent by chanop", .{del_id}));
-    try expectContains(capture.captured(), "+I #undo *!*@guest.example absent->present by chanop");
-    try expectContains(capture.captured(), "(peer-changed)");
-    try expectContains(capture.captured(), "CHANGE end of list (6)");
-    var undo_audits: usize = 0;
-    var i: usize = 0;
-    while (i < server.oper_audit.len()) : (i += 1) {
-        const entry = server.oper_audit.at(i).?;
-        if (entry.action != .undo) continue;
-        undo_audits += 1;
-        var reason: [64]u8 = undefined;
-        try std.testing.expect(std.mem.startsWith(u8, entry.reason, try std.fmt.bufPrint(&reason, "undo change={d} ", .{del_id})));
-    }
-    try std.testing.expectEqual(@as(usize, 1), undo_audits);
-    try std.testing.expectEqual(@as(usize, 6), list_ledger.len());
-}
-
-test "AUDIT UNDO answers AKILL and GLINE as explicitly non-reversible and keeps channel-list undo operator-only" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const oper = server.connFor(try addTestLocalClient(server, "operator", null)).?;
-    try reconcileTestOper(&oper.session, oper_mod.OperPrivileges.initMany(&.{.client_moderate}), "ircop", "oper");
-    var cap_buf: [default_reply_bytes]u8 = undefined;
-    var capture = ReplyCapture{ .buf = &cap_buf };
-    oper.reply_capture = &capture;
-    defer oper.reply_capture = null;
-
-    var akill = try irc_line.parseLine("AUDIT UNDO akill");
-    try server.handleAudit(oper, &akill);
-    try expectContains(capture.captured(), "AUDIT UNDO: akill is not reversible: no AKILL/GLINE store exists");
-    try expectContains(capture.captured(), "mesh-scope WARDs");
-    capture.len = 0;
-    var gline = try irc_line.parseLine("AUDIT UNDO GLINE");
-    try server.handleAudit(oper, &gline);
-    try expectContains(capture.captured(), "AUDIT UNDO: gline is not reversible");
-    capture.len = 0;
-    var kill = try irc_line.parseLine("AUDIT UNDO kill");
-    try server.handleAudit(oper, &kill);
-    try expectContains(capture.captured(), "AUDIT UNDO: kill is not reversible");
-    // A reversible label is not an id.
-    capture.len = 0;
-    var label = try irc_line.parseLine("AUDIT UNDO ward_del");
-    try server.handleAudit(oper, &label);
-    try expectContains(capture.captured(), "Usage: AUDIT UNDO <change-id>");
-    // A channel-list id before any list change resolves to unknown, not to
-    // the ward ledger.
-    capture.len = 0;
-    var line: [96]u8 = undefined;
-    var list_id = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{moderation_undo.channel_list_id_base + 1}));
-    try server.handleAudit(oper, &list_id);
-    try expectContains(capture.captured(), "refused (unknown_or_evicted");
-    try std.testing.expect(server.moderation_ledger == null and server.moderation_list_ledger == null);
-
-    // A chanop without client_moderate cannot undo its own channel's changes.
-    const chanop_id = try addTestLocalClient(server, "chanop", null);
-    const chanop = server.connFor(chanop_id).?;
-    _ = try server.world.join("#own", worldIdFromClient(chanop_id));
-    var ban = try irc_line.parseLine("MODE #own +b *!*@x.example");
-    try server.handleMode(chanop_id, chanop, &ban);
-    const ledger = server.moderation_list_ledger orelse return error.TestUnexpectedResult;
-    const id = ledger.at(ledger.len() - 1).?.change_id;
-    chanop.send_len = 0;
-    var undo = try irc_line.parseLine(try std.fmt.bufPrint(&line, "AUDIT UNDO {d}", .{id}));
-    try server.handleAudit(chanop, &undo);
-    try expectContains(chanop.send_buf[0..chanop.send_len], " 481 ");
-    try std.testing.expectEqual(@as(usize, 1), server.world.bansOf("#own").?.len);
-    try std.testing.expectEqual(@as(?u64, null), ledger.find(id).?.undone_by);
-}
-
-// --- Exploit corpus (Part A / §1B, CWE-93): the fantasy-bot reply sink. Unlike
-// the per-conn reply builders (guarded by emitReplyLine), fantasyReply delivers
-// via `broadcastChannel` + mesh relay and reflects EXTERNAL-FEED content
-// (!weather/!news bodies). Client args are IRC-line-parsed so cannot carry raw
-// CR/LF, but a compromised/hostile feed value is NOT line-parsed — a control
-// byte there could inject a second wire line into the channel broadcast AND the
-// S2S relay. The guard drops such a reply whole; clean feed content is
-// byte-identical. This drives the real sink end-to-end and asserts fail-closed.
-
-test "exploit: fantasyReply drops CRLF-smuggled external-feed content (broadcast + relay sink)" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    const id = try addTestLocalClient(server, "victim", null);
-    const conn = server.connFor(id).?;
-    _ = try server.world.join("#room", worldIdFromClient(id));
-
-    // Hostile feed values: a full CRLF forging an OPER/KILL line, a lone CR, a
-    // lone LF, and an embedded NUL. Every one must be dropped — nothing delivered.
-    const hostile = [_][]const u8{
-        "sunny 25C\r\n:onyx 001 victim :forged welcome",
-        "cloudy\rKILL victim :forged",
-        "rain\nPRIVMSG #room :forged spoof",
-        "wind \x00 gust",
-    };
-    for (hostile) |feed| {
-        conn.send_len = 0;
-        server.fantasyReply("#room", feed);
-        // Fail-closed: the whole reply is dropped, so no bytes (and thus no forged
-        // wire line the feed smuggled) reach the channel member.
-        try std.testing.expectEqual(@as(usize, 0), conn.send_len);
-        try assertNoInjectedWireLine(conn.send_buf[0..conn.send_len]);
-    }
-
-    // A clean feed body is delivered byte-for-byte (guard is transparent).
-    conn.send_len = 0;
-    server.fantasyReply("#room", "sunny 25C, light breeze");
-    const out = conn.send_buf[0..conn.send_len];
-    try expectContains(out, " PRIVMSG #room :sunny 25C, light breeze\r\n");
-    try assertNoInjectedWireLine(out);
-}
-
-test "fantasy weather arrives as one channel PRIVMSG" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    server.config.geo_enabled = true;
-    server.config.weather_units = "imperial";
-    server.geo.opts.weather_enabled = true;
-    // Keep the test off the network. start() returns while a pause epoch is set.
-    server.geo.lazy_pause_epoch = 1;
-
-    const id = try addTestLocalClient(server, "victim", null);
-    const conn = server.connFor(id).?;
-    _ = try server.world.join("#room", worldIdFromClient(id));
-
-    server.geo.testingReadyWeather("Austin", 22, 20, "Partly cloudy", "Austin");
-    server.handleFantasyWeather(conn, "#room", "Austin");
-    const cached = conn.send_buf[0..conn.send_len];
-    try expectContains(cached, " PRIVMSG #room :Weather - Austin: 72°F, Partly cloudy, wind 12 mph\r\n");
-    try std.testing.expect(std.mem.indexOf(u8, cached, " NOTICE ") == null);
-    try std.testing.expectEqual(@as(u32, 0), server.fantasy_wait_live.load(.acquire));
-
-    conn.send_len = 0;
-    server.handleFantasyWeather(conn, "#room", "paris");
-    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
-    try std.testing.expect(server.geo.thread == null);
-    try std.testing.expectEqual(@as(u32, 1), server.fantasy_wait_live.load(.acquire));
-    server.drainFantasyWaitsLocked();
-    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
-
-    server.geo.testingReadyWeather("paris", 22, 20, "Partly cloudy", "Paris");
-    server.drainFantasyWaitsLocked();
-    const fetched = conn.send_buf[0..conn.send_len];
-    try expectContains(fetched, " PRIVMSG #room :Weather - Paris: 72°F, Partly cloudy, wind 12 mph\r\n");
-    try std.testing.expect(std.mem.indexOf(u8, fetched, "Fetching") == null);
-    try std.testing.expectEqual(@as(u32, 0), server.fantasy_wait_live.load(.acquire));
-
-    conn.send_len = 0;
-    server.handleFantasyWeather(conn, "#room", "rome");
-    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
-    server.geo.testingFailFetch(.weather, "rome");
-    server.drainFantasyWaitsLocked();
-    const failed = conn.send_buf[0..conn.send_len];
-    try expectContains(failed, " PRIVMSG #room :Weather for rome is unavailable right now.\r\n");
-    try std.testing.expect(std.mem.indexOf(u8, failed, " NOTICE ") == null);
-    const failed_len = conn.send_len;
-    server.drainFantasyWaitsLocked();
-    try std.testing.expectEqual(failed_len, conn.send_len);
-    try std.testing.expectEqual(@as(u32, 0), server.fantasy_wait_live.load(.acquire));
 }
 
 // --- Exploit corpus (Part B / P2, §1A, CWE-20,190,770): the client wire parser
@@ -159106,7 +150153,7 @@ test "wsCarryable: any open adapter carries, incl. mid-frame; handshake/pending 
     try std.testing.expect(!wsCarryable(ws));
 }
 
-const UpgradeFixtureAuthority = enum {
+pub const UpgradeFixtureAuthority = enum {
     mesh_clock,
     property,
     replica_store,
@@ -189099,148 +180146,73 @@ test "Helix adopt: a refused durable guest-id reservation is logged, counted and
     try std.testing.expect(server.guest_id_reserve_logged == null);
 }
 
-test "CompletionHandler.onCompletion short-circuits .other without acquiring world.lockWrite" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    const server = createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer {
-        server.deinit();
-        allocator.destroy(server);
+pub const TestSupport = if (builtin.is_test) struct {
+    pub const CompletionHandler = SelfFile.CompletionHandler;
+    pub const ReplyCapture = SelfFile.ReplyCapture;
+    pub const LiveClient = SelfFile.LiveClient;
+    pub const Reactor = SelfFile.Reactor;
+    pub const ServerPeerTestBuffer = SelfFile.ServerPeerTestBuffer;
+    pub const SessionReplayTestPair = SelfFile.SessionReplayTestPair;
+    pub const DurableDevicePlan = SelfFile.DurableDevicePlan;
+
+    pub const createTestServer = SelfFile.createTestServer;
+    pub const addTestLocalClient = SelfFile.addTestLocalClient;
+    pub const reconcileTestOper = SelfFile.reconcileTestOper;
+    pub const expectContains = SelfFile.expectContains;
+    pub const countOccurrences = SelfFile.countOccurrences;
+    pub const joinTestMedia = SelfFile.joinTestMedia;
+    pub const multiOperTestConfig = SelfFile.multiOperTestConfig;
+    pub const connectLoopback = SelfFile.connectLoopback;
+    pub const closeFd = SelfFile.closeFd;
+    pub const writeAllFd = SelfFile.writeAllFd;
+    pub const saslPlainPrelude = SelfFile.saslPlainPrelude;
+    pub const recvUntil = SelfFile.recvUntil;
+    pub const awaitChangeId = SelfFile.awaitChangeId;
+    pub const assertNoInjectedWireLine = SelfFile.assertNoInjectedWireLine;
+
+    pub fn getCurrentReactor() ?*SelfFile.Reactor {
+        return current_reactor;
     }
-    // Hold world.lockWrite on the same thread: if .other attempted to acquire
-    // the non-recursive world lock, this call would deadlock immediately.
-    server.world.lockWrite();
-    defer server.world.unlockWrite();
-    var handler = CompletionHandler{ .server = server };
-    handler.onCompletion(.other);
-    try std.testing.expect(handler.err == null);
-}
 
-test "PRIVACY and VHOST PREVIEW report visibility and linkability without mutating state or leaking real IP" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    defer current_reactor = null;
-    const allocator = std.testing.allocator;
-    const server = createTestServer(allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .cloak_key = cloak.SecretKey.init(@as([cloak.key_len]u8, @splat(0x73))),
-        .cloak_anon_epoch_secs = 14 * 86_400,
-        .cloak_account = true,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer {
-        server.deinit();
-        allocator.destroy(server);
+    pub fn setCurrentReactor(reactor: ?*SelfFile.Reactor) void {
+        current_reactor = reactor;
     }
-    current_reactor = &server.reactors[0];
-    const id = try addTestLocalClient(server, "Alice", null);
-    const conn = server.connFor(id).?;
-    conn.session.registration.registered = true;
-    conn.send_armed = true;
-    server.applyAcceptedAddress(conn, .{ .ipv4 = .{ 203, 0, 113, 55 } });
-    const initial_host = try allocator.dupe(u8, conn.session.host());
-    defer allocator.free(initial_host);
-    try std.testing.expect(std.mem.endsWith(u8, initial_host, ".opq4.onyx"));
 
-    const priv_cur = try irc_line.parseLine("PRIVACY");
-    try server.handlePrivacy(conn, &priv_cur);
-    try expectContains(conn.send_buf[0..conn.send_len], "PRIVACY PREVIEW kind=current");
-    try expectContains(conn.send_buf[0..conn.send_len], "rotation_days=14");
-    try std.testing.expect(std.mem.indexOf(u8, conn.send_buf[0..conn.send_len], "203.0.113.55") == null);
-    try std.testing.expectEqualStrings(initial_host, conn.session.host());
-
-    conn.send_len = 0;
-    const login_prev = try irc_line.parseLine("VHOST PREVIEW LOGIN Alice");
-    try server.handleVhost(id, conn, &login_prev);
-    try expectContains(conn.send_buf[0..conn.send_len], "kind=login host=alice.users.onyx source=account_cloak linkability=account_linked");
-    try std.testing.expectEqualStrings(initial_host, conn.session.host());
-}
-
-test "PRESET CREATE and APPLY enforce exact modes, history-policy, and Q01 concealment" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    defer current_reactor = null;
-    const allocator = std.testing.allocator;
-    const server = createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer {
-        server.deinit();
-        allocator.destroy(server);
+    pub fn clearCurrentReactor() void {
+        current_reactor = null;
     }
-    current_reactor = &server.reactors[0];
-    const alice_id = try addTestLocalClient(server, "Alice", "alice");
-    const bob_id = try addTestLocalClient(server, "Bob", "bob");
-    const alice = server.connFor(alice_id).?;
-    const bob = server.connFor(bob_id).?;
-    alice.session.registration.registered = true;
-    bob.session.registration.registered = true;
-    alice.send_armed = true;
-    bob.send_armed = true;
 
-    const create_p = try irc_line.parseLine("PRESET CREATE #secret_room private");
-    try server.handlePreset(alice_id, alice, &create_p);
-    try std.testing.expect(server.world.channelExists("#secret_room"));
-    try std.testing.expect(server.world.channelHasFlag("#secret_room", .secret));
-    try std.testing.expect(server.world.channelHasFlag("#secret_room", .invite_only));
-    try std.testing.expect(server.world.channelHasFlag("#secret_room", .no_external));
-    try std.testing.expect(server.world.channelHasFlag("#secret_room", .topic_ops));
-    const pol = try server.props.getProp(.{ .kind = .channel, .id = "#secret_room" }, "history-policy");
-    try std.testing.expectEqualStrings("members", pol.value);
-
-    // Q01 concealment: non-member Bob gets 403 ERR_NOSUCHCHANNEL on secret #secret_room
-    // identical to an absent #missing_room.
-    const apply_secret = try irc_line.parseLine("PRESET APPLY #secret_room public");
-    try server.handlePreset(bob_id, bob, &apply_secret);
-    const bob_secret = try allocator.dupe(u8, bob.send_buf[0..bob.send_len]);
-    defer allocator.free(bob_secret);
-    bob.send_len = 0;
-
-    const apply_missing = try irc_line.parseLine("PRESET APPLY #missing_room public");
-    try server.handlePreset(bob_id, bob, &apply_missing);
-    try expectContains(bob_secret, " 403 Bob #secret_room :No such channel");
-    try expectContains(bob.send_buf[0..bob.send_len], " 403 Bob #missing_room :No such channel");
-}
-
-test "MEDIA ABR enforces stateful hysteresis and keyframe cooldown across reports" {
-    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    defer current_reactor = null;
-    const allocator = std.testing.allocator;
-    const server = createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer {
-        server.deinit();
-        allocator.destroy(server);
+    pub fn setTestDpropCommitHooks(fail: ?*usize, alloc_idx: ?*const usize) void {
+        test_dprop_commit_fail_index = fail;
+        test_dprop_commit_alloc_index = alloc_idx;
     }
-    current_reactor = &server.reactors[0];
-    server.start();
 
-    const id = try addTestLocalClient(server, "Viewer", null);
-    _ = try server.world.join("#abr", worldIdFromClient(id));
-    const conn = server.connFor(id).?;
-    conn.send_armed = true;
-    try joinTestMedia(server, id, conn, "MEDIA JOIN #abr voice");
-    try server.native_media.register("#abr", "Viewer", .voice, 21, .{});
-    defer server.native_media.unregister("#abr", "Viewer");
+    pub const default_sendq_cap = SelfFile.default_sendq_cap;
+    pub const e2ee_group_initial_retry_ms = SelfFile.e2ee_group_initial_retry_ms;
+    pub const server_name = SelfFile.server_name;
+    pub const adoptUpgradePiecesForTest = SelfFile.adoptUpgradePiecesForTest;
+    pub const appendCurrentMandatoryUpgradeStateForTest = SelfFile.appendCurrentMandatoryUpgradeStateForTest;
+    pub const buildConfiguredDurableDeviceCandidate = SelfFile.buildConfiguredDurableDeviceCandidate;
+    pub const buildSignedEntityProp = SelfFile.buildSignedEntityProp;
+    pub const commitDurableDeviceFactForBootTest = SelfFile.commitDurableDeviceFactForBootTest;
+    pub const copyTestSendQ = SelfFile.copyTestSendQ;
+    pub const enrollTestE2eeDevice = SelfFile.enrollTestE2eeDevice;
+    pub const initServerTestPeer = SelfFile.initServerTestPeer;
+    pub const monitorIdFromClient = SelfFile.monitorIdFromClient;
+    pub const pumpServerTestPeers = SelfFile.pumpServerTestPeers;
+    pub const rejectDurableUpgradePiecesForTest = SelfFile.rejectDurableUpgradePiecesForTest;
+    pub const rejectUpgradePiecesForTest = SelfFile.rejectUpgradePiecesForTest;
+    pub const replaceUpgradeFixtureAuthority = SelfFile.replaceUpgradeFixtureAuthority;
+    pub const resetTestSendQ = SelfFile.resetTestSendQ;
+    pub const ringTokenEql = SelfFile.ringTokenEql;
+    pub const tokenFromId = SelfFile.tokenFromId;
+    pub const validateDurableDeviceBoot = SelfFile.validateDurableDeviceBoot;
+} else struct {};
 
-    // First congested report admits a keyframe and selects layer 0.
-    conn.send_len = 0;
-    const first = try irc_line.parseLine("MEDIA ABR #abr 300 200 10 20");
-    try server.handleMedia(id, conn, &first);
-    try expectContains(conn.send_buf[0..conn.send_len], "keyframe=true");
-    try expectContains(conn.send_buf[0..conn.send_len], "spatial<=0");
-
-    // Immediate repeated congested report within cooldown suppresses keyframe spam.
-    conn.send_len = 0;
-    const spam = try irc_line.parseLine("MEDIA ABR #abr 300 200 10 20");
-    try server.handleMedia(id, conn, &spam);
-    try expectContains(conn.send_buf[0..conn.send_len], "keyframe=false");
-    try std.testing.expect(server.media_abr.total_keyframes_suppressed >= 1);
+comptime {
+    if (builtin.is_test) {
+        _ = @import("server/tests_features.zig");
+        _ = @import("server/tests_audit_undo.zig");
+        _ = @import("server/tests_e2ee.zig");
+    }
 }
