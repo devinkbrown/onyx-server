@@ -27,9 +27,11 @@ test "CompletionHandler.onCompletion short-circuits .other without acquiring wor
     // the non-recursive world lock, this call would deadlock immediately.
     server.world.lockWrite();
     defer server.world.unlockWrite();
+    const before_skipped = server.stats.completion_other_skipped_total.load(.acquire);
     var handler = ts.CompletionHandler{ .server = server };
     handler.onCompletion(.other);
     try std.testing.expect(handler.err == null);
+    try std.testing.expectEqual(before_skipped + 1, server.stats.completion_other_skipped_total.load(.acquire));
 }
 
 test "PRIVACY and VHOST PREVIEW report visibility and linkability without mutating state or leaking real IP" {
@@ -156,4 +158,184 @@ test "MEDIA ABR enforces stateful hysteresis and keyframe cooldown across report
     try server.handleMedia(id, conn, &spam);
     try ts.expectContains(conn.send_buf[0..conn.send_len], "keyframe=false");
     try std.testing.expect(server.media_abr.total_keyframes_suppressed >= 1);
+}
+
+test "MEDIA SOUNDCHECK, HEALTH, LAYOUT, and CONTENT return advisor verdicts under membership gate" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer ts.clearCurrentReactor();
+    const allocator = std.testing.allocator;
+    const server = ts.createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    ts.setCurrentReactor(&server.reactors[0]);
+    server.start();
+
+    const id = try ts.addTestLocalClient(server, "Caller", null);
+    _ = try server.world.join("#adv", srv.worldIdFromClient(id));
+    const conn = server.connFor(id).?;
+    conn.send_armed = true;
+    try ts.joinTestMedia(server, id, conn, "MEDIA JOIN #adv voice");
+
+    conn.send_len = 0;
+    const sc = try irc_line.parseLine("MEDIA SOUNDCHECK #adv peak=-10 noise=-58 rtt=25 jitter=4 loss=0");
+    try server.handleMedia(id, conn, &sc);
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "SOUNDCHECK #adv grade=excellent");
+
+    conn.send_len = 0;
+    const hl = try irc_line.parseLine("MEDIA HEALTH #adv");
+    try server.handleMedia(id, conn, &hl);
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "HEALTH #adv Caller grade=");
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "HEALTH-END #adv count=1");
+
+    conn.send_len = 0;
+    const ly = try irc_line.parseLine("MEDIA LAYOUT #adv grid tiles=4 kbps=1600");
+    try server.handleMedia(id, conn, &ly);
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "LAYOUT #adv mode=grid");
+
+    conn.send_len = 0;
+    const ct = try irc_line.parseLine("MEDIA CONTENT #adv text");
+    try server.handleMedia(id, conn, &ct);
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "CONTENT #adv kind=text fps=5");
+}
+
+test "MESH REHEARSE, DIAG BUNDLE, CONFIG PREVIEW, SESSION HEALTH/INSPECT, HELP SEARCH, and validation cache" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer ts.clearCurrentReactor();
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const proposed_toml = "server_name = \"boot.test\"\n[limits]\nnick_delay = 5000\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "preview.toml", .data = proposed_toml });
+    const cfg_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/preview.toml", .{tmp.sub_path});
+    defer allocator.free(cfg_path);
+
+    const server = ts.createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = io,
+        .config_path = cfg_path,
+        .boot_config_text = "server_name = \"boot.test\"\n[limits]\nnick_delay = 1000\n",
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    ts.setCurrentReactor(&server.reactors[0]);
+
+    const id = try ts.addTestLocalClient(server, "OpUser", "opacct");
+    const conn = server.connFor(id).?;
+    conn.session.registration.registered = true;
+    conn.send_armed = true;
+
+    // Hot validation cache tracks misses then hits without leaking into Prometheus until queried.
+    try std.testing.expect(server.isChannelNameCached("#hotroom"));
+    try std.testing.expect(server.isChannelNameCached("#hotroom"));
+    try std.testing.expectEqual(@as(u64, 1), server.validation_cache.hits());
+    try std.testing.expectEqual(@as(u64, 1), server.validation_cache.misses());
+    try std.testing.expectEqual(@as(u64, 1), server.stats.validation_cache_hits_total.load(.acquire));
+
+    // MESH REHEARSE subcommands
+    for ([_][]const u8{
+        "MESH REHEARSE TOPOLOGY",
+        "MESH REHEARSE LOSS drop=25",
+        "MESH REHEARSE DRAIN rate=100",
+        "MESH REHEARSE BUDGETS",
+    }) |cmd| {
+        conn.send_len = 0;
+        const p = try irc_line.parseLine(cmd);
+        try server.handleMesh(conn, &p);
+        try ts.expectContains(conn.send_buf[0..conn.send_len], "MESH REHEARSE ");
+    }
+
+    // CONFIG PREVIEW (read-only diff)
+    conn.send_len = 0;
+    const cfg_p = try irc_line.parseLine("CONFIG PREVIEW");
+    try server.handleConfig(conn, &cfg_p);
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "CONFIG PREVIEW field limits.nick_delay: reloadable");
+
+    // DIAG BUNDLE includes validation cache and .other skip telemetry.
+    conn.send_len = 0;
+    const diag_p = try irc_line.parseLine("DIAG BUNDLE");
+    try server.handleDiag(conn, &diag_p);
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "DIAG BUNDLE perf");
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "valcache_hits=1");
+    try std.testing.expect(std.mem.indexOf(u8, conn.send_buf[0..conn.send_len], "sst_") == null);
+
+    // SESSION HEALTH & SESSION INSPECT expose summary without raw bearer tokens.
+    server.trackSession(id, conn);
+    conn.send_len = 0;
+    const sh = try irc_line.parseLine("SESSION HEALTH");
+    try server.handleSession(id, conn, &sh);
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "SESSION HEALTH account=opacct status=healthy attachments=1 attached=1");
+    try std.testing.expect(std.mem.indexOf(u8, conn.send_buf[0..conn.send_len], "sst_") == null);
+
+    conn.send_len = 0;
+    const si = try irc_line.parseLine("SESSION INSPECT");
+    try server.handleSession(id, conn, &si);
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "SESSION INSPECT account=opacct status=healthy current_attached=true");
+
+    // HELP SEARCH delegates safely through help_catalog.
+    conn.send_len = 0;
+    const hs = try irc_line.parseLine("HELP SEARCH mesh");
+    try server.handleHelp(conn, &hs);
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "MESH");
+}
+
+test "threaded server: CONFIG and DIAG enforce operator privileges on module dispatch" {
+    const Server = srv.Server;
+    var server = Server.init(std.testing.allocator, ts.multiOperTestConfig(0)) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    const port = try server.boundPort();
+    var run = std.atomic.Value(bool).init(true);
+    var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ &server, &run });
+    defer {
+        run.store(false, .release);
+        if (ts.connectLoopback(port)) |wfd| ts.closeFd(wfd) else |_| {}
+        thr.join();
+    }
+
+    const clients = try std.testing.allocator.alloc(ts.LiveClient, 2);
+    defer std.testing.allocator.free(clients);
+    const fd_op = ts.connectLoopback(port) catch return error.SkipZigTest;
+    defer ts.closeFd(fd_op);
+    const fd_user = ts.connectLoopback(port) catch return error.SkipZigTest;
+    defer ts.closeFd(fd_user);
+    clients[0] = .{ .fd = fd_op };
+    clients[1] = .{ .fd = fd_user };
+    const op = &clients[0];
+    const usr = &clients[1];
+
+    try ts.saslPlainPrelude(fd_op, "admin", "onyx");
+    try ts.writeAllFd(fd_op, "NICK OpDoc\r\nUSER op 0 * :Op\r\n");
+    try ts.recvUntil(op, " 381 OpDoc ", 300);
+
+    try ts.writeAllFd(fd_user, "NICK Plain\r\nUSER p 0 * :Plain\r\n");
+    try ts.recvUntil(usr, " 001 Plain ", 300);
+
+    usr.reset();
+    try ts.writeAllFd(fd_user, "DIAG BUNDLE\r\n");
+    try ts.recvUntil(usr, " 481 Plain ", 300);
+    usr.reset();
+    try ts.writeAllFd(fd_user, "CONFIG PREVIEW\r\n");
+    try ts.recvUntil(usr, " 481 Plain ", 300);
+
+    op.reset();
+    try ts.writeAllFd(fd_op, "DIAG BUNDLE\r\n");
+    try ts.recvUntil(op, "DIAG BUNDLE perf", 300);
+    op.reset();
+    try ts.writeAllFd(fd_op, "MESH REHEARSE TOPOLOGY\r\n");
+    try ts.recvUntil(op, "MESH REHEARSE TOPOLOGY", 300);
 }

@@ -11,6 +11,7 @@ const media_crypto_scope = @import("media_crypto_scope.zig");
 const base64url = @import("../proto/base64url.zig");
 const client_model = @import("client.zig");
 const media_room = @import("media_room.zig");
+const media_quality_advisor = @import("media_quality_advisor.zig");
 const world_model = @import("world.zig");
 const platform = @import("../substrate/platform.zig");
 const undertow_media = @import("../substrate/undertow/media.zig");
@@ -93,6 +94,9 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
     }
     if (std.ascii.eqlIgnoreCase(sub, "STATS")) {
         try self.mediaStats(conn, channel);
+        return;
+    }
+    if (try media_quality_advisor.handleSubcommand(self, conn, channel, sub, parsed.paramSlice())) {
         return;
     }
     if (std.ascii.eqlIgnoreCase(sub, "CONSENT")) {
@@ -553,6 +557,6 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
         else
             try self.failReply(conn, "MEDIA", "NOT_PUBLISHING", "You are not publishing that kind");
     } else {
-        try self.failReply(conn, "MEDIA", "INVALID_SUBCOMMAND", "Use JOIN, LEAVE, MUTE, UNMUTE, SPEAKING, BREAKOUT, POS, HAND, QUEUE, REACT, CAPTION, TRANSCRIPT, CONSENT, RECORD, QUALITY, E2EE-HANDSHAKE, E2EE-GROUPKEY, or ROSTER");
+        try self.failReply(conn, "MEDIA", "INVALID_SUBCOMMAND", "Use JOIN, LEAVE, MUTE, UNMUTE, SPEAKING, BREAKOUT, POS, HAND, QUEUE, REACT, CAPTION, TRANSCRIPT, CONSENT, RECORD, QUALITY, SOUNDCHECK, HEALTH, LAYOUT, CONTENT, E2EE-HANDSHAKE, E2EE-GROUPKEY, or ROSTER");
     }
 }

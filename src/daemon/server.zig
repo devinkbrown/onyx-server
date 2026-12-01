@@ -511,6 +511,9 @@ pub const ircx_saccess = @import("../proto/ircx_saccess.zig");
 const elist = @import("../proto/elist.zig");
 const userip = @import("../proto/userip.zig");
 pub const server_stats = @import("server_stats.zig");
+const validation_cache_mod = @import("server/validation_cache.zig");
+const mesh_rehearsal = @import("mesh_rehearsal.zig");
+const server_doctor_cmd = @import("server_doctor_cmd.zig");
 pub const command_usage = @import("command_usage.zig");
 pub const metrics_http = @import("metrics_http.zig");
 pub const history_http = @import("history_http.zig");
@@ -6023,6 +6026,8 @@ pub const LinuxServer = struct {
     /// Observability: allocation-free runtime counters (totals + gauges), bumped
     /// inline on the hot path and rendered on demand (STATS z / Prometheus).
     stats: server_stats.Stats = .{},
+    /// Bounded inline validation cache (T05) memoizing hot identifier verdicts.
+    validation_cache: validation_cache_mod.Cache = .{},
     /// Four bounded latency series. Each live reactor records in its own slot;
     /// reactor 0 merges the slots for the published /metrics snapshot.
     latency_stats: server_stats.LatencyStats,
@@ -18876,7 +18881,7 @@ pub const LinuxServer = struct {
         // This exception is only for the immutable shape authored by
         // `injectWebhookPost`; a keyed peer must not obtain a general nick-home
         // bypass by putting `webhook` in an arbitrary DM/NOTICE/DATA prefix.
-        if (msg.verb != .privmsg or !world_model.isChannelName(msg.target) or
+        if (msg.verb != .privmsg or !self.isChannelNameCached(msg.target) or
             msg.min_rank != 0 or msg.recipient.len != 0 or msg.data_tag.len != 0)
             return false;
         const bang = std.mem.indexOfScalar(u8, msg.source_prefix, '!') orelse return false;
@@ -29717,6 +29722,14 @@ pub const LinuxServer = struct {
     /// cloned-channel path. CREATE pre-seats its founder to bypass inherited
     /// +i/+k gates; `prejoined_create` preserves that bypass while still treating
     /// the seat as a new logical JOIN for rendering, persistence, and mesh sync.
+    pub fn isChannelNameCached(self: *LinuxServer, name: []const u8) bool {
+        return self.validation_cache.isValidChannelName(name, &self.stats);
+    }
+
+    pub fn isValidNickCached(self: *LinuxServer, nick: []const u8) bool {
+        return self.validation_cache.isValidNick(nick, &self.stats);
+    }
+
     pub fn joinOneWith(
         self: *LinuxServer,
         id: client_model.ClientId,
@@ -29729,7 +29742,7 @@ pub const LinuxServer = struct {
     ) !void {
         // Reject malformed or over-long channel names (CHANNELLEN, advertised in
         // ISUPPORT and enforced here — the name validator checks only the prefix).
-        if (!world_model.isChannelName(channel) or channel.len > self.config.channellen) {
+        if (!self.isChannelNameCached(channel) or channel.len > self.config.channellen) {
             try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
             return;
         }
@@ -48084,7 +48097,17 @@ pub const LinuxServer = struct {
     /// HELP / HELPOP [topic] — static help topics (704/705/706, 524 if unknown).
     /// Defaults to the HELP index topic when no argument is given.
     pub fn handleHelp(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        const topic = if (parsed.param_count >= 1 and parsed.paramSlice()[0].len != 0)
+        var search_buf: [help_catalog.max_query_len + 1]u8 = undefined;
+        const topic = if (parsed.param_count >= 1 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[0], "SEARCH")) blk: {
+            if (parsed.param_count < 2 or parsed.paramSlice()[1].len == 0) {
+                try self.noticeTo(conn, "Usage: HELP SEARCH <query>");
+                return;
+            }
+            break :blk server_doctor_cmd.formatHelpSearchTopic(parsed.paramSlice()[1], &search_buf) orelse {
+                try self.noticeTo(conn, "Usage: HELP SEARCH <query>");
+                return;
+            };
+        } else if (parsed.param_count >= 1 and parsed.paramSlice()[0].len != 0)
             parsed.paramSlice()[0]
         else
             "HELP";
@@ -53920,6 +53943,9 @@ pub const LinuxServer = struct {
         // every other form stays with session_sid.parseCommand below.
         if (session_attachment_revoke.parseCommand(parsed.paramSlice())) |selector|
             return self.handleSessionAttachmentRevoke(id, conn, account, selector);
+        if (parsed.param_count >= 1 and (std.ascii.eqlIgnoreCase(parsed.paramSlice()[0], "HEALTH") or std.ascii.eqlIgnoreCase(parsed.paramSlice()[0], "INSPECT"))) {
+            return server_doctor_cmd.handleSessionDoctor(self, id, conn, account, parsed.paramSlice());
+        }
         // Validate the complete command before inventory, selector-cache, or
         // credential state can change. DROP has no implicit logical/ALL scope.
         const command = session_sid.parseCommand(parsed.paramSlice()) catch |err| {
@@ -64856,7 +64882,18 @@ pub const LinuxServer = struct {
         if (parsed.param_count >= 1 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[0], "PROP")) {
             return self.meshPropWitness(conn, parsed);
         }
+        if (parsed.param_count >= 1 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[0], "REHEARSE")) {
+            return mesh_rehearsal.handleCommand(self, conn, parsed);
+        }
         return oper_cmd.handleMesh(self, conn, parsed);
+    }
+
+    pub fn handleConfig(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+        return server_doctor_cmd.handleConfig(self, conn, parsed);
+    }
+
+    pub fn handleDiag(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+        return server_doctor_cmd.handleDiag(self, conn, parsed);
     }
 
     /// Oper `MESH PROP` witness. The line is the stored origin node and HLC
@@ -70870,7 +70907,10 @@ pub const CompletionHandler = struct {
         // No-op completions (cancel ACKs, ENOENTs, unknown ring events) touch
         // zero shared World state and do not retire media endpoints; skip the
         // outer World write lock entirely so shard churn cannot contend on it.
-        if (completion == .other) return;
+        if (completion == .other) {
+            self.server.stats.onCompletionOtherSkipped();
+            return;
+        }
         // Never abandon the remainder of a CQE batch after one handler error.
         // Later CQEs may be the exact RECV/SEND ownership releases that make a
         // connection safe to close or a Helix snapshot exact. Preserve only the
@@ -92495,6 +92535,7 @@ pub const TestSupport = if (builtin.is_test) struct {
 
 comptime {
     if (builtin.is_test) {
+        _ = validation_cache_mod;
         _ = @import("server/tests_features.zig");
         _ = @import("server/tests_audit_undo.zig");
         _ = @import("server/tests_e2ee.zig");

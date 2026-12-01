@@ -143,6 +143,14 @@ fn nethealth(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
     try x.server.handleNethealth(x.conn);
 }
+fn configCmd(c: *anyopaque, _: I) anyerror!void {
+    const x = Core.from(c);
+    try x.server.handleConfig(x.conn, x.parsed);
+}
+fn diagCmd(c: *anyopaque, _: I) anyerror!void {
+    const x = Core.from(c);
+    try x.server.handleDiag(x.conn, x.parsed);
+}
 
 pub const module = registry.Module{
     .id = "oper.security",
@@ -186,5 +194,7 @@ pub const module = registry.Module{
         .{ .name = "NETSTAT", .access = .oper, .handler = mesh, .summary = "alias of MESH" },
         .{ .name = "ROUTE", .access = .oper, .handler = route, .summary = "mesh routing table" },
         .{ .name = "NETHEALTH", .access = .oper, .handler = nethealth, .summary = "mesh node liveness (Ripple view)" },
+        .{ .name = "CONFIG", .access = .oper, .handler = configCmd, .summary = "preview pending configuration changes safely" },
+        .{ .name = "DIAG", .access = .oper, .handler = diagCmd, .summary = "emit redacted operator diagnostic bundle" },
     },
 };

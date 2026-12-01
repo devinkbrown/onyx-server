@@ -12,6 +12,7 @@ separate system described in [the module system](MODULE-SYSTEM.md).
 | `src/daemon/server/irc_line.zig` | Pure IRC line parser (`MAXPARA`, `MAX_LINE_BODY`, `LineView`, `parseLine`) | Stateful tag/prefix/param bounds stay canonical with `ParsedLine = irc_line.LineView`. |
 | `src/daemon/server/portable.zig` | Portable non-Linux reactor (`PortableServer`, `PortableConn`, `PortableChan`) | Parity loop for non-Linux/OpenBSD/Windows targets; selected via `Server`. |
 | `src/daemon/server/stats_publish.zig` | Periodic web-stats, `chanstats` JSON, and status JSON publishing (`maybeWriteStats`, `tallyRegisteredLocalClients`) | Invoked from timer maintenance under `world.lockWrite`; best-effort atomic file writes. |
+| `src/daemon/server/validation_cache.zig` | Bounded inline memoization cache for hot identifier validation (`isValidChannelName`, `isValidNick`, `isValidHostname`) (T05) | Fixed 256-slot zero-allocation cache keyed by category + exact bytes so collisions never misclassify. |
 | `src/daemon/server/fantasy_cmd.zig` | Channel fantasy bot (`!weather`, `!forecast`, `!news`, `!localnews`, `!setweather`) and `GEOIP`/`geoTag` | Preserves CRLF control-byte guard on `fantasyReply` before broadcast and mesh relay. |
 | `src/daemon/server/audit_cmd.zig` | `AUDIT` / `AUDIT PROOF` / `AUDIT CHANGES` / `AUDIT UNDO` handlers and `recordModerationAudit` | Keeps ProofMark verification, two-person mesh ward checks, and atomic undo ledger commits. |
 | `src/daemon/server/e2ee_cmd.zig` | `E2EEGROUP` and `E2EEKEY` command handlers and operator quiesce barrier (`E2EEGROUP ON/OFF/STATUS`) | Retains ADS1 delivery custody and signed OGC1/E2EE origin admission order. |
@@ -39,6 +40,9 @@ separate system described in [the module system](MODULE-SYSTEM.md).
 | `src/daemon/privacy_preview.zig` | Read-only `PRIVACY` / `VHOST PREVIEW` visibility, linkability, and rotation-cadence evaluator (P07) | Never mutates state, queries account existence, or reveals moderation internals (`+b/+e/+I/+Z`, ACCESS, SACCESS, AKICK, WARD). |
 | `src/daemon/channel_presets.zig` | Transparent `PRESET` catalog and `LIST`/`INSPECT`/`CREATE`/`APPLY` handlers (Q03) | Delegates channel creation, mode checks, `history-policy`, and Q01 concealment to `handleCreate`/`handleMode`/`handleProp`. |
 | `src/daemon/media_abr_controller.zig` | Stateful per-receiver simulcast hysteresis, upgrade dwell, and keyframe/report rate governor (C03/C07) | Keeps transient ABR state separate from Helix-serialized `media_room.Quality`. |
+| `src/daemon/media_quality_advisor.zig` | `MEDIA SOUNDCHECK`, `MEDIA HEALTH`, `MEDIA LAYOUT`, and `MEDIA CONTENT` evaluators and handlers (V01/V05/V06/V11/C04/C06/C07) | Invoked from `media_cmd.zig` under membership/concealment gates; combines `media_room.Quality` and `media_abr_controller.ReceiverState`. |
+| `src/daemon/mesh_rehearsal.zig` | `MESH REHEARSE` non-mutating topology audit, loss/partition simulation, drain readiness, and budget checks (M01/M05/M10/M12) | Oper-gated via `MESH`; never mutates active S2S links, sockets, or Helix state. |
+| `src/daemon/server_doctor_cmd.zig` | `CONFIG PREVIEW`, `DIAG BUNDLE`, `SESSION HEALTH/INSPECT`, and `HELP SEARCH` topic helpers (Q02/Q07/Q08/Q09/T07/T08) | Scrubs all diagnostic lines with `credential_redaction`; `SESSION HEALTH/INSPECT` never exposes raw bearer tokens. |
 
 ## Choosing a home for a change
 

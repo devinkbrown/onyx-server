@@ -196,6 +196,9 @@ pub const Stats = struct {
     bytes_out_total: AtomicU64 = .init(0),
     errors_total: AtomicU64 = .init(0),
     quits_total: AtomicU64 = .init(0),
+    completion_other_skipped_total: AtomicU64 = .init(0),
+    validation_cache_hits_total: AtomicU64 = .init(0),
+    validation_cache_misses_total: AtomicU64 = .init(0),
 
     session_publications: [@typeInfo(SessionPublication).@"enum".field_names.len]AtomicU64 =
         @splat(.init(0)),
@@ -272,6 +275,18 @@ pub const Stats = struct {
         _ = self.quits_total.fetchAdd(1, .monotonic);
     }
 
+    pub fn onCompletionOtherSkipped(self: *Stats) void {
+        _ = self.completion_other_skipped_total.fetchAdd(1, .monotonic);
+    }
+
+    pub fn onValidationCacheHit(self: *Stats) void {
+        _ = self.validation_cache_hits_total.fetchAdd(1, .monotonic);
+    }
+
+    pub fn onValidationCacheMiss(self: *Stats) void {
+        _ = self.validation_cache_misses_total.fetchAdd(1, .monotonic);
+    }
+
     /// One metric's identity for rendering: Prometheus name, HELP text, type, and
     /// the live value. `prom` is the metric name; `irc` is the short token used
     /// in the oper STATS dump.
@@ -283,7 +298,7 @@ pub const Stats = struct {
         value: i128,
     };
 
-    fn rows(self: *const Stats) [21]Row {
+    fn rows(self: *const Stats) [24]Row {
         return .{
             .{ .prom = "onyx_connections_total", .irc = "conns", .help = "Total client connections accepted", .kind = .counter, .value = self.connections_total.load(.acquire) },
             .{ .prom = "onyx_connections_active", .irc = "conns_active", .help = "Currently open client connections", .kind = .gauge, .value = self.connections_active.load(.acquire) },
@@ -296,6 +311,9 @@ pub const Stats = struct {
             .{ .prom = "onyx_bytes_out_total", .irc = "bytes_out", .help = "Total bytes queued to clients", .kind = .counter, .value = self.bytes_out_total.load(.acquire) },
             .{ .prom = "onyx_quits_total", .irc = "quits", .help = "Total client disconnects", .kind = .counter, .value = self.quits_total.load(.acquire) },
             .{ .prom = "onyx_errors_total", .irc = "errors", .help = "Total recoverable hot-path errors", .kind = .counter, .value = self.errors_total.load(.acquire) },
+            .{ .prom = "onyx_completion_other_skipped_total", .irc = "other_skipped", .help = "Ring completions (.other) skipped without acquiring World lock", .kind = .counter, .value = self.completion_other_skipped_total.load(.acquire) },
+            .{ .prom = "onyx_validation_cache_hits_total", .irc = "valcache_hits", .help = "Bounded inline validation cache hits", .kind = .counter, .value = self.validation_cache_hits_total.load(.acquire) },
+            .{ .prom = "onyx_validation_cache_misses_total", .irc = "valcache_misses", .help = "Bounded inline validation cache misses", .kind = .counter, .value = self.validation_cache_misses_total.load(.acquire) },
             .{ .prom = "onyx_session_tracking_token_created_total", .irc = "session_tracking_token_created", .help = "Initial session tracking bearer rows accepted; resets on exec", .kind = .counter, .value = self.sessionPublicationCount(.tracking_token_created) },
             .{ .prom = "onyx_session_offer_mutation_total", .irc = "session_offer_mutation", .help = "Signed OFFERs accepted for local mutation; resets on exec", .kind = .counter, .value = self.sessionPublicationCount(.offer_mutation) },
             .{ .prom = "onyx_session_offer_renewal_total", .irc = "session_offer_renewal", .help = "Signed OFFERs accepted for scheduled renewal; resets on exec", .kind = .counter, .value = self.sessionPublicationCount(.offer_renewal) },
@@ -586,8 +604,19 @@ test "forEachLine emits one token line per metric" {
     };
     var c = Collector{};
     try s.forEachLine(&c, Collector.emit);
-    try testing.expectEqual(@as(usize, 21), c.count);
+    try testing.expectEqual(@as(usize, 24), c.count);
     try testing.expect(c.saw_conns);
+
+    s.onCompletionOtherSkipped();
+    s.onValidationCacheHit();
+    s.onValidationCacheHit();
+    s.onValidationCacheMiss();
+    var p_out: std.ArrayList(u8) = .empty;
+    defer p_out.deinit(testing.allocator);
+    try s.writePrometheus(testing.allocator, &p_out);
+    try testing.expect(std.mem.indexOf(u8, p_out.items, "onyx_completion_other_skipped_total 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, p_out.items, "onyx_validation_cache_hits_total 2\n") != null);
+    try testing.expect(std.mem.indexOf(u8, p_out.items, "onyx_validation_cache_misses_total 1\n") != null);
 }
 
 test "GAP-O1 fixed histograms preserve counts sums and peer health" {
