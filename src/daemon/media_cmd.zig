@@ -240,10 +240,11 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
             try self.failReply(conn, "MEDIA", "BAD_ABR", "Invalid ABR report");
             return;
         };
-        const selected = Server.mediaAbrSelection(hint) catch {
+        const eval = self.evaluateMediaAbr(channel, nick, hint) catch {
             try self.failReply(conn, "MEDIA", "BAD_ABR", "No active simulcast layer");
             return;
         };
+        const selected = eval.selection;
         self.native_media.setSelection(channel, nick, .{ .max_spatial = selected.spatial, .max_temporal = @intCast(selected.temporal) });
         _ = self.media_plane.setReceiverSpatial(channel, nick, selected.spatial);
         const stored = self.media_rooms.setQuality(channel, nick, .{
@@ -260,7 +261,7 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
             return;
         }
         var detail_buf: [160]u8 = undefined;
-        const keyframe = if (hint.request_keyframe) "true" else "false";
+        const keyframe = if (eval.request_keyframe) "true" else "false";
         const detail = std.fmt.bufPrint(&detail_buf, "action={s} bitrate={d} fec={d} keyframe={s} spatial<={d} temporal<={d}", .{
             Server.mediaAbrActionName(hint.action),
             hint.target_bitrate_kbps,

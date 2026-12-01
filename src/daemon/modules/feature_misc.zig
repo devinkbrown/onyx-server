@@ -12,6 +12,10 @@ fn vhost(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
     try x.server.handleVhost(x.id, x.conn, x.parsed);
 }
+fn privacy(c: *anyopaque, _: I) anyerror!void {
+    const x = Core.from(c);
+    try x.server.handlePrivacy(x.conn, x.parsed);
+}
 fn privs(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
     try x.server.handlePrivs(x.conn);
@@ -95,6 +99,7 @@ pub const module = registry.Module{
     .id = "feature.misc",
     .commands = &.{
         .{ .name = "VHOST", .handler = vhost },
+        .{ .name = "PRIVACY", .access = .registered, .handler = privacy, .summary = "Preview public host visibility and account linkability before changing identity" },
         .{ .name = "PRIVS", .handler = privs },
         .{ .name = "FILTER", .handler = filter },
         .{ .name = "POLICY", .handler = policyCmd, .summary = "List or roll back ward, filter, class, and ban generations" },

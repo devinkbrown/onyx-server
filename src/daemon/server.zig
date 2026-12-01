@@ -187,6 +187,9 @@ const help_db = @import("../proto/help_db.zig");
 const help_catalog = @import("help_catalog.zig");
 const existence_privacy = @import("existence_privacy.zig");
 const permission_explain = @import("permission_explain.zig");
+const privacy_preview = @import("privacy_preview.zig");
+const vhost_cmd = @import("vhost_cmd.zig");
+const channel_presets = @import("channel_presets.zig");
 const lotus = @import("../proto/lotus.zig");
 const search_index_mod = @import("search_index.zig");
 const history_durable = @import("history_durable.zig");
@@ -300,6 +303,7 @@ const usermode = @import("../proto/usermode.zig");
 const content_filter_mod = @import("content_filter.zig");
 const media_record = @import("media_record.zig");
 const media_room = @import("media_room.zig");
+const media_abr_controller = @import("media_abr_controller.zig");
 const media_routing = @import("../substrate/media_routing.zig");
 const media_plane_mod = @import("media_plane.zig");
 const native_media_link = @import("native_media_link.zig");
@@ -6480,6 +6484,8 @@ pub const LinuxServer = struct {
     content_filter: content_filter_mod.ContentFilter,
     /// Per-channel media rooms (Onyx Server media SFU control plane): who is in each call.
     media_rooms: media_room.MediaRooms,
+    /// Stateful per-receiver simulcast ABR hysteresis & keyframe/feedback rate governor (C03/C07).
+    media_abr: media_abr_controller.Controller,
     /// One active strict-recording journal per channel, keyed by owned
     /// channel name. Guarded by `media_recorder_mu`; the Writer itself is
     /// only driven from the maintenance reactor (single consumer), while
@@ -7545,6 +7551,7 @@ pub const LinuxServer = struct {
                 .max_participants = config.media_max_participants,
                 .max_breakout_bytes = config.media_sfu_max_breakout_label_bytes,
             }),
+            .media_abr = media_abr_controller.Controller.init(allocator, .{}),
             .media_plane = prepared_media_plane,
             .native_media = native_media_mod.NativeMediaTransport.initConfig(allocator, config.media_max_participants),
             .memo = memo_mod.MemoBox.initWithConfig(allocator, config.memo_config),
@@ -7836,6 +7843,7 @@ pub const LinuxServer = struct {
                 self.native_media.unregister(row.channelSlice(), row.nickSlice());
                 self.bridgeUnregister(row.channelSlice(), row.nickSlice());
                 self.media_rooms.clearParticipantProfile(row.channelSlice(), row.nickSlice());
+                self.media_abr.removeParticipant(row.channelSlice(), row.nickSlice());
                 _ = self.media_rooms.leaveAll(row.channelSlice(), row.nickSlice());
             }
             try owner.domain.releaseUnusedLegacyRetirementCredit(row.channelSlice(), row.client);
@@ -10741,6 +10749,7 @@ pub const LinuxServer = struct {
         self.finalizeAllMediaRecorders();
         self.media_physical_attachments.deinit(self.allocator);
         self.media_rooms.deinit();
+        self.media_abr.deinit();
         self.media_plane.deinit();
         self.native_media.deinit();
         {
@@ -14961,9 +14970,69 @@ pub const LinuxServer = struct {
         conn.host_presentation = next;
     }
 
-    fn setPresentedHost(conn: *ConnState, host: []const u8, source: host_presentation_snapshot.Source) void {
+    pub fn setPresentedHost(conn: *ConnState, host: []const u8, source: host_presentation_snapshot.Source) void {
         conn.session.setVisibleHost(host);
         recordHostPresentation(conn, source);
+    }
+
+    pub const HostPreview = struct {
+        host: []const u8,
+        source: host_presentation_snapshot.Source,
+    };
+
+    /// Pure read-only mirror of `applyVisibleHost` into `buf` without mutating
+    /// connection state. Used by `VHOST OFF`, `VHOST PREVIEW`, and `PRIVACY`.
+    pub fn previewDefaultHostWithSource(self: *LinuxServer, conn: *const ConnState, buf: []u8) ?HostPreview {
+        const addr = conn.peer_addr orelse return null;
+        var ipbuf: [cloak.max_cloak_len]u8 = undefined;
+        const ip_text = addrText(addr, &ipbuf) orelse return null;
+        // Loopback stays the conventional "localhost" (cloaking 127.x / ::1 is
+        // pointless); matches captureClientHost so the registration re-apply
+        // never overrides it with a cloaked 127.0.0.1.
+        if (std.mem.startsWith(u8, ip_text, "127.") or std.mem.eql(u8, ip_text, "0:0:0:0:0:0:0:1")) {
+            return .{ .host = default_host, .source = .generated_address };
+        }
+        if (self.config.cloak_key) |key| {
+            // Per-account cloak: a logged-in client shows a stable, friendly
+            // `<account>.users.<suffix>` that follows them across IPs/devices.
+            if (self.config.cloak_account) {
+                if (conn.session.account()) |acct| {
+                    if (cloak.cloakAccount(buf, acct, self.config.cloak_suffix)) |ac| {
+                        return .{ .host = ac, .source = .generated_account };
+                    } else |_| {}
+                }
+            }
+            // Auth-split (P0-1): an ANONYMOUS (not-logged-in) client, when anon
+            // epoch rotation is enabled, gets an OPAQUE cloak salted by the
+            // current wall-clock epoch.
+            if (self.config.cloak_anon_epoch_secs != 0 and conn.session.account() == null) {
+                return .{ .host = self.anonVisibleCloak(ip_text, self.anonCloakEpoch(), buf), .source = .generated_address };
+            }
+            // Cloak the IP ITSELF — never the reverse-DNS name.
+            const opts = cloak.Options{ .suffix = self.config.cloak_suffix };
+            const cloaked = if (self.config.cloak_opaque)
+                cloak.cloakOpaqueV3(buf, &key, ip_text, opts)
+            else
+                cloak.cloak(buf, &key, ip_text, self.cloakGeo(ip_text), opts);
+            return .{ .host = cloaked catch self.hiddenCloakHost(buf), .source = .generated_address };
+        }
+        // No cloak key configured: show the reverse-DNS name when the operator
+        // enabled rDNS, else the raw IP (their explicit non-cloaking choice).
+        if (self.config.rdns) |res| {
+            if (res.lookup(addr, buf)) |name| return .{ .host = name, .source = .generated_address };
+        }
+        if (ip_text.len > buf.len) return null;
+        @memcpy(buf[0..ip_text.len], ip_text);
+        return .{ .host = buf[0..ip_text.len], .source = .generated_address };
+    }
+
+    pub fn previewDefaultHost(self: *LinuxServer, conn: *const ConnState, buf: []u8) []const u8 {
+        const preview = self.previewDefaultHostWithSource(conn, buf) orelse return conn.session.host();
+        return preview.host;
+    }
+
+    pub fn isGeneratedCloakHost(self: *const LinuxServer, host: []const u8) bool {
+        return self.generatedCloakHost(host, "");
     }
 
     fn personaHostSource(self: *const LinuxServer, account: []const u8, host: []const u8) host_presentation_snapshot.Source {
@@ -14984,64 +15053,9 @@ pub const LinuxServer = struct {
     }
 
     fn applyVisibleHost(self: *LinuxServer, conn: *ConnState) void {
-        const addr = conn.peer_addr orelse return;
-        var ipbuf: [cloak.max_cloak_len]u8 = undefined;
-        const ip_text = addrText(addr, &ipbuf) orelse return;
-        // Loopback stays the conventional "localhost" (cloaking 127.x / ::1 is
-        // pointless); matches captureClientHost so the registration re-apply
-        // never overrides it with a cloaked 127.0.0.1.
-        if (std.mem.startsWith(u8, ip_text, "127.") or std.mem.eql(u8, ip_text, "0:0:0:0:0:0:0:1")) {
-            setPresentedHost(conn, default_host, .generated_address);
-            return;
-        }
-        if (self.config.cloak_key) |key| {
-            var cbuf: [cloak.max_cloak_len]u8 = undefined;
-            // Per-account cloak: a logged-in client shows a stable, friendly
-            // `<account>.users.<suffix>` that follows them across IPs/devices.
-            // Explicit VHOST personas set the host directly (not recomputed here),
-            // so they still win. Falls through to the IP cloak on an unusable
-            // account label or for logged-out clients.
-            if (self.config.cloak_account) {
-                if (conn.session.account()) |acct| {
-                    if (cloak.cloakAccount(&cbuf, acct, self.config.cloak_suffix)) |ac| {
-                        setPresentedHost(conn, ac, .generated_account);
-                        return;
-                    } else |_| {}
-                }
-            }
-            // Auth-split (P0-1): an ANONYMOUS (not-logged-in) client, when anon
-            // epoch rotation is enabled, gets an OPAQUE cloak salted by the
-            // current wall-clock epoch — so a static-IP anonymous user is neither
-            // linkable across epochs nor leaks subnet co-membership. Logged-in
-            // clients skip this (account() != null) and fall through to the stable
-            // account/hierarchical cloak, keeping subnet-bannability. Moderation of
-            // anonymous abuse shifts to account bans + registration friction.
-            if (self.config.cloak_anon_epoch_secs != 0 and conn.session.account() == null) {
-                setPresentedHost(conn, self.anonVisibleCloak(ip_text, self.anonCloakEpoch(), &cbuf), .generated_address);
-                return;
-            }
-            // Cloak the IP ITSELF — never the reverse-DNS name, which would leak
-            // the ISP's registrable domain (`....comcast.net`). rDNS still resolves
-            // (for the oper-only real-host WHOIS line); it just never feeds the
-            // public cloak. Opaque mode emits one 128-bit token over the whole
-            // address; hierarchical mode mixes in GeoIP country + ASN as ban-able
-            // labels. A cloak failure stays a generic hidden host, never the IP.
-            const opts = cloak.Options{ .suffix = self.config.cloak_suffix };
-            const cloaked = if (self.config.cloak_opaque)
-                cloak.cloakOpaqueV3(&cbuf, &key, ip_text, opts)
-            else
-                cloak.cloak(&cbuf, &key, ip_text, self.cloakGeo(ip_text), opts);
-            setPresentedHost(conn, cloaked catch self.hiddenCloakHost(&cbuf), .generated_address);
-        } else {
-            // No cloak key configured: show the reverse-DNS name when the operator
-            // enabled rDNS, else the raw IP (their explicit non-cloaking choice).
-            var hostbuf: [cloak.max_cloak_len]u8 = undefined;
-            var base: []const u8 = ip_text;
-            if (self.config.rdns) |res| {
-                if (res.lookup(addr, &hostbuf)) |name| base = name;
-            }
-            setPresentedHost(conn, base, .generated_address);
-        }
+        var buf: [cloak.max_cloak_len]u8 = undefined;
+        const preview = self.previewDefaultHostWithSource(conn, &buf) orelse return;
+        setPresentedHost(conn, preview.host, preview.source);
     }
 
     /// Look up the GeoIP country + origin ASN for a client IP so the cloak can
@@ -32308,6 +32322,23 @@ pub const LinuxServer = struct {
         return !self.world.isMember(channel, viewer_wid);
     }
 
+    pub fn channelHiddenForQuery(self: *LinuxServer, id: client_model.ClientId, channel: []const u8) bool {
+        return self.channelHiddenFromWhois(channel, worldIdFromClient(id));
+    }
+
+    pub fn synthCommand(command: []const u8, params: []const []const u8) irc_line.LineView {
+        var view = irc_line.LineView{ .raw = "", .command = command };
+        const n = @min(params.len, view.params.len);
+        for (params[0..n], 0..) |param, i| view.params[i] = param;
+        view.param_count = n;
+        return view;
+    }
+
+    /// `PRESET` command — delegated to `channel_presets.zig` (Q03).
+    pub fn handlePreset(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+        return channel_presets.handle(self, id, conn, parsed);
+    }
+
     /// Q01: true when `channel` must answer client `id` exactly like a missing
     /// channel: absent, or concealed (the `channelHiddenFromWhois` predicate)
     /// from a non-member. `override_active` is only the carve-out the calling
@@ -36116,20 +36147,20 @@ pub const LinuxServer = struct {
         return !invalid_claim;
     }
 
-    fn grantDurablePersona(self: *LinuxServer, account: []const u8, name: []const u8, host: []const u8, source: guise_mod.Source) !void {
+    pub fn grantDurablePersona(self: *LinuxServer, account: []const u8, name: []const u8, host: []const u8, source: guise_mod.Source) !void {
         if (self.generatedCloakHost(host, "")) return error.ReservedCloakHost;
         try self.guises.grant(account, name, host, source, self.nowMs());
         self.snapshotVhosts();
     }
 
-    fn claimDurablePersona(self: *LinuxServer, account: []const u8, host: []const u8) !guise_mod.Offer {
+    pub fn claimDurablePersona(self: *LinuxServer, account: []const u8, host: []const u8) !guise_mod.Offer {
         if (self.generatedCloakHost(host, "")) return error.ReservedCloakHost;
         const offer = try self.guises.claim(account, host, self.nowMs());
         self.snapshotVhosts();
         return offer;
     }
 
-    fn addDurableOffer(self: *LinuxServer, template: []const u8, label: []const u8) !void {
+    pub fn addDurableOffer(self: *LinuxServer, template: []const u8, label: []const u8) !void {
         try self.guises.addOffer(template, label);
         self.snapshotVhosts();
     }
@@ -69747,6 +69778,7 @@ pub const LinuxServer = struct {
                 self.native_media.unregister(channel, nick);
                 self.bridgeUnregister(channel, nick);
                 self.media_rooms.clearParticipantProfile(channel, nick);
+                self.media_abr.removeParticipant(channel, nick);
                 const left = self.media_rooms.leaveAll(channel, nick);
                 if (left or routing == .cleared) {
                     if (routing == .none and !legacy_pending and !own_publication) try self.broadcastMediaEvent(channel, "LEAVE", nick, "");
@@ -69766,6 +69798,7 @@ pub const LinuxServer = struct {
                     self.native_media.unregister(channel, nick);
                     self.bridgeUnregister(channel, nick);
                     self.media_rooms.clearParticipantProfile(channel, nick);
+                    self.media_abr.removeParticipant(channel, nick);
                 }
             },
         }
@@ -70381,6 +70414,16 @@ pub const LinuxServer = struct {
         const layers = mediaAbrLayers();
         const target_bps = if (hint.action == .pause) layers[0].bitrate_bps else mediaAbrTargetBps(hint.target_bitrate_kbps);
         return simulcast_select.selectStable(&layers, target_bps, null, 50_000);
+    }
+
+    pub fn evaluateMediaAbr(
+        self: *LinuxServer,
+        channel: []const u8,
+        nick: []const u8,
+        hint: undertow_media.AbrHint,
+    ) !media_abr_controller.Evaluation {
+        const layers = mediaAbrLayers();
+        return self.media_abr.evaluate(&layers, channel, nick, hint, self.nowMs());
     }
 
     /// The peer's RFC 8122 DTLS-SRTP request, parsed from a MEDIA OFFER/ANSWER's
@@ -71179,253 +71222,46 @@ pub const LinuxServer = struct {
         try queueNumeric(conn, .RPL_PRIVS, &.{ conn.session.displayName(), if (class.len > 0) class else "operator" }, buf[0..n]);
     }
 
-    /// `VHOST <newhost>` — oper-only visible-host override. Updates the caller's
-    /// visible host and broadcasts a native CHGHOST to common-channel members who
-    /// negotiated the chghost cap (others see the new host on the next message).
+    /// `VHOST` command family — delegated to `vhost_cmd.zig`.
     pub fn handleVhost(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        if (parsed.param_count < 1 or parsed.paramSlice()[0].len == 0) {
-            return self.vhostList(id, conn); // bare VHOST shows the wardrobe
-        }
-        const p = parsed.paramSlice();
-        // Guise wardrobe (self-service): LIST/USE/OFF/CLAIM, plus REQUEST to ask.
-        if (std.ascii.eqlIgnoreCase(p[0], "LIST")) {
-            return self.vhostList(id, conn);
-        } else if (std.ascii.eqlIgnoreCase(p[0], "USE")) {
-            return self.handleVhostUse(id, conn, p);
-        } else if (std.ascii.eqlIgnoreCase(p[0], "OFF")) {
-            return self.handleVhostOff(id, conn);
-        } else if (std.ascii.eqlIgnoreCase(p[0], "CLAIM")) {
-            return self.handleVhostClaim(id, conn, p);
-        } else if (std.ascii.eqlIgnoreCase(p[0], "REQUEST")) {
-            return self.handleVhostRequest(conn, p);
-        } else if (std.ascii.eqlIgnoreCase(p[0], "OFFERLIST")) {
-            return self.handleVhostOfferList(conn);
-        } else if (std.ascii.eqlIgnoreCase(p[0], "APPROVE") or std.ascii.eqlIgnoreCase(p[0], "DENY")) {
-            return self.handleVhostReview(id, conn, p);
-        } else if (std.ascii.eqlIgnoreCase(p[0], "OFFER")) {
-            return self.handleVhostOffer(conn, p);
-        } else if (std.ascii.eqlIgnoreCase(p[0], "SET")) {
-            return self.handleVhostSet(conn, p);
-        }
-        // Bare `VHOST <host>` — oper immediate self-set (kept for convenience).
-        if (!conn.session.isOper()) {
-            try self.noticeTo(conn, "Usage: VHOST LIST|USE <name>|OFF|CLAIM <host>|REQUEST <host>|OFFERLIST");
-            return;
-        }
-        const new_host = parsed.paramSlice()[0];
-        if (self.generatedCloakHost(new_host, "")) return self.failReply(conn, "VHOST", "RESERVED_HOST", "Host is reserved for automatic cloaking");
-        const user = conn.session.username();
-        chghost.validateHost(new_host) catch {
-            try self.failReply(conn, "VHOST", "INVALID_HOST", "Invalid host");
-            return;
-        };
-
-        // Build the CHGHOST line from the OLD prefix before mutating the host.
-        var prefix_buf: ClientPrefixBuffer = undefined;
-        const old_prefix = clientPrefix(conn, &prefix_buf);
-        // old_prefix is nick!user@oldhost; split it back into a chghost.Prefix.
-        const bang = std.mem.indexOfScalar(u8, old_prefix, '!') orelse return;
-        const at = std.mem.indexOfScalarPos(u8, old_prefix, bang + 1, '@') orelse return;
-        const pfx = chghost.Prefix{
-            .nick = old_prefix[0..bang],
-            .user = old_prefix[bang + 1 .. at],
-            .host = old_prefix[at + 1 ..],
-        };
-        var line_buf: [default_reply_bytes]u8 = undefined;
-        const body = chghost.buildChghostLine(&line_buf, pfx, user, new_host) catch {
-            try self.failReply(conn, "VHOST", "INVALID_HOST", "Invalid host");
-            return;
-        };
-        var msg_buf: [default_reply_bytes]u8 = undefined;
-        const msg = std.fmt.bufPrint(&msg_buf, "{s}\r\n", .{body}) catch return;
-
-        // Apply the new visible host, then fan the CHGHOST out.
-        setPresentedHost(conn, new_host, .operator);
-        try self.notifyCommonChannels(id, msg, .chghost, id, conn.session.displayName());
-        if (conn.session.hasCap(.chghost)) try appendToConn(conn, msg);
-        var note_buf: [default_reply_bytes]u8 = undefined;
-        const note = std.fmt.bufPrint(&note_buf, ":{s} NOTICE {s} :Your host is now {s}\r\n", .{ self.serverName(), conn.session.displayName(), new_host }) catch return;
-        try emitReplyLine(conn, note);
+        return vhost_cmd.handle(self, id, conn, parsed);
     }
 
-    /// `VHOST REQUEST <host>` — a logged-in user asks for a vhost; queued for oper
-    /// review. No effect until an oper APPROVEs.
+    /// `PRIVACY` command — delegated to `privacy_preview.zig` (P07).
+    pub fn handlePrivacy(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+        return privacy_preview.handle(self, conn, parsed.paramSlice());
+    }
+
     pub fn handleVhostRequest(self: *LinuxServer, conn: *ConnState, p: []const []const u8) !void {
-        const account = conn.session.account() orelse {
-            try self.failReply(conn, "VHOST", "ACCOUNT_REQUIRED", "Log in before requesting a vhost");
-            return;
-        };
-        if (p.len < 2 or p[1].len == 0) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"VHOST"}, "Usage: VHOST REQUEST <host>");
-            return;
-        }
-        const want = p[1];
-        if (self.generatedCloakHost(want, "")) return self.failReply(conn, "VHOST", "RESERVED_HOST", "Host is reserved for automatic cloaking");
-        chghost.validateHost(want) catch {
-            try self.failReply(conn, "VHOST", "INVALID_HOST", "Invalid host");
-            return;
-        };
-        self.host_requests.submit(account, want, self.nowMs()) catch {
-            try self.failReply(conn, "VHOST", "TEMPORARILY_UNAVAILABLE", "Could not queue request");
-            return;
-        };
-        try self.noticeTo(conn, "VHOST request submitted; pending operator approval");
+        return vhost_cmd.handleRequest(self, conn, p);
     }
 
-    /// `VHOST LIST|APPROVE <account>|DENY <account> [:reason]` — oper review side.
     pub fn handleVhostReview(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, p: []const []const u8) !void {
-        _ = id;
-        if (!conn.session.isOper()) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied- You're not an IRC operator");
-            return;
-        }
-        if (std.ascii.eqlIgnoreCase(p[0], "LIST")) {
-            var buf: [128]host_request_mod.Request = undefined;
-            const pending = self.host_requests.pendingList(&buf) catch &.{};
-            for (pending) |r| {
-                var b: [default_reply_bytes]u8 = undefined;
-                const line = std.fmt.bufPrint(&b, ":{s} NOTICE {s} :VHOST pending {s} -> {s}\r\n", .{ self.serverName(), conn.session.displayName(), r.account, r.vhost }) catch continue;
-                try emitReplyLine(conn, line);
-            }
-            try self.noticeTo(conn, "VHOST: end of pending list");
-            return;
-        }
-        if (p.len < 2 or p[1].len == 0) {
-            try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"VHOST"}, "Usage: VHOST APPROVE|DENY <account> [:reason]");
-            return;
-        }
-        const account = p[1];
-        if (std.ascii.eqlIgnoreCase(p[0], "DENY")) {
-            const reason = if (p.len >= 3) p[2] else "denied";
-            self.host_requests.deny(account, reason, self.nowMs()) catch {
-                try self.noticeTo(conn, "VHOST: no such pending request");
-                return;
-            };
-            try self.noticeTo(conn, "VHOST request denied");
-            return;
-        }
-        // APPROVE: record approval, then apply to any online sessions of the
-        // account immediately (offline accounts pick it up on next login).
-        const req = self.host_requests.get(account) orelse {
-            try self.noticeTo(conn, "VHOST: no such pending request");
-            return;
-        };
-        if (self.generatedCloakHost(req.vhost, "")) return self.failReply(conn, "VHOST", "RESERVED_HOST", "Host is reserved for automatic cloaking");
-        self.host_requests.approve(account, self.nowMs()) catch {
-            try self.noticeTo(conn, "VHOST: could not approve");
-            return;
-        };
-        var hbuf: [128]u8 = undefined;
-        const host = std.fmt.bufPrint(&hbuf, "{s}", .{req.vhost}) catch return;
-        // Record the approved host as a switchable "granted" persona.
-        self.grantDurablePersona(account, "granted", host, .granted) catch {};
-        _ = self.applyVhostToAccount(account, host);
-        try self.noticeTo(conn, "VHOST approved and applied");
+        return vhost_cmd.handleReview(self, id, conn, p);
     }
 
-    /// `VHOST LIST` (or bare VHOST) — show the caller's persona wardrobe and the
-    /// operator-published offer templates they can CLAIM.
-    fn vhostList(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) !void {
-        _ = id;
-        if (conn.session.account()) |account| {
-            for (self.guises.personas(account)) |p| {
-                var b: [default_reply_bytes]u8 = undefined;
-                const line = std.fmt.bufPrint(&b, ":{s} NOTICE {s} :VHOST persona {s} = {s} ({s})\r\n", .{ self.serverName(), conn.session.displayName(), p.name, p.host, p.source.token() }) catch continue;
-                try emitReplyLine(conn, line);
-            }
-        }
-        for (self.guises.offerList()) |o| {
-            var b: [default_reply_bytes]u8 = undefined;
-            const line = std.fmt.bufPrint(&b, ":{s} NOTICE {s} :VHOST offer {s} :{s}\r\n", .{ self.serverName(), conn.session.displayName(), o.template, o.label }) catch continue;
-            try emitReplyLine(conn, line);
-        }
-        try self.noticeTo(conn, "VHOST: USE <name> to wear a persona, CLAIM <host> for an offer, REQUEST <host> to ask");
-    }
-
-    /// `VHOST USE <name>` — instantly wear one of your granted personas.
     pub fn handleVhostUse(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, p: []const []const u8) !void {
-        const account = conn.session.account() orelse return self.failReply(conn, "VHOST", "ACCOUNT_REQUIRED", "Log in to use personas");
-        if (p.len < 2 or p[1].len == 0) return self.noticeTo(conn, "Usage: VHOST USE <name>");
-        const persona = self.guises.find(account, p[1]) orelse return self.noticeTo(conn, "VHOST: no such persona (try VHOST LIST)");
-        if (persona.source == .claimed and !guise_mod.claimedHostBelongsToAccount(account, persona.host))
-            return self.failReply(conn, "VHOST", "HOST_NOT_YOURS", "Self-claimed host no longer belongs to this account");
-        if (self.generatedCloakHost(persona.host, "")) return self.failReply(conn, "VHOST", "RESERVED_HOST", "Host is reserved for automatic cloaking");
-        try applyVhostLine(self, id, conn, persona.host);
+        return vhost_cmd.handleUse(self, id, conn, p);
     }
 
-    /// `VHOST OFF` restores the configured public cloak, while CHGHOST still
-    /// carries the old persona prefix. The real address remains private.
     pub fn handleVhostOff(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) !void {
-        var old_buf: [cloak.max_cloak_len]u8 = undefined;
-        const old = conn.session.host();
-        if (old.len > old_buf.len) return;
-        @memcpy(old_buf[0..old.len], old);
-        const old_intent = conn.host_presentation;
-        self.applyVisibleHost(conn);
-        const next_source = conn.host_presentation.source;
-        var next_buf: [cloak.max_cloak_len]u8 = undefined;
-        const next = conn.session.host();
-        if (next.len > next_buf.len) return;
-        @memcpy(next_buf[0..next.len], next);
-        conn.session.setVisibleHost(old_buf[0..old.len]);
-        conn.host_presentation = old_intent;
-        try self.applyVhostLineWithSource(id, conn, next_buf[0..next.len], next_source);
+        return vhost_cmd.handleOff(self, id, conn);
     }
 
-    /// `VHOST CLAIM <host>` — self-service a host matching an operator offer
-    /// template; it becomes a `.claimed` persona and is worn immediately.
     pub fn handleVhostClaim(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, p: []const []const u8) !void {
-        const account = conn.session.account() orelse return self.failReply(conn, "VHOST", "ACCOUNT_REQUIRED", "Log in to claim a vhost");
-        if (p.len < 2 or p[1].len == 0) return self.noticeTo(conn, "Usage: VHOST CLAIM <host>");
-        const host = p[1];
-        chghost.validateHost(host) catch return self.failReply(conn, "VHOST", "INVALID_HOST", "Invalid host");
-        _ = self.claimDurablePersona(account, host) catch |err| switch (err) {
-            // Self-service CLAIM is account-bound: a user may only claim a host
-            // that spells their own account, and not one another account wears.
-            error.NotYours => return self.failReply(conn, "VHOST", "HOST_NOT_YOURS", "You may only claim a vhost whose leading label is your account name"),
-            error.HostClaimedByOther => return self.failReply(conn, "VHOST", "HOST_TAKEN", "That host is already claimed by another account"),
-            else => return self.noticeTo(conn, "VHOST: no operator offer matches that host"),
-        };
-        try applyVhostLine(self, id, conn, host);
+        return vhost_cmd.handleClaim(self, id, conn, p);
     }
 
-    /// `VHOST OFFERLIST` — show offer templates (any user).
     pub fn handleVhostOfferList(self: *LinuxServer, conn: *ConnState) !void {
-        for (self.guises.offerList()) |o| {
-            var b: [default_reply_bytes]u8 = undefined;
-            const line = std.fmt.bufPrint(&b, ":{s} NOTICE {s} :VHOST offer {s} :{s}\r\n", .{ self.serverName(), conn.session.displayName(), o.template, o.label }) catch continue;
-            try emitReplyLine(conn, line);
-        }
-        try self.noticeTo(conn, "VHOST: end of offer list");
+        return vhost_cmd.handleOfferList(self, conn);
     }
 
-    /// `VHOST OFFER <template> [:label]` — oper publishes a claimable template.
     pub fn handleVhostOffer(self: *LinuxServer, conn: *ConnState, p: []const []const u8) !void {
-        if (!conn.session.isOper()) return queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied- You're not an IRC operator");
-        if (p.len < 2 or p[1].len == 0) return self.noticeTo(conn, "Usage: VHOST OFFER <template> [:label]");
-        const label = if (p.len >= 3) p[2] else "vhost offer";
-        self.addDurableOffer(p[1], label) catch return self.noticeTo(conn, "VHOST: could not add offer (duplicate or limit)");
-        var b: [default_reply_bytes]u8 = undefined;
-        const note = std.fmt.bufPrint(&b, "VHOST OFFER {s}", .{p[1]}) catch return;
-        try self.publishOperEvent(.oper_action, .notice, note);
+        return vhost_cmd.handleOffer(self, conn, p);
     }
 
-    /// `VHOST SET <account> <host> [name]` — oper assigns a fully custom vhost to
-    /// an account as a `.granted` persona, applied live. The robust escape hatch
-    /// for hosts no offer template covers.
     pub fn handleVhostSet(self: *LinuxServer, conn: *ConnState, p: []const []const u8) !void {
-        if (!conn.session.isOper()) return queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied- You're not an IRC operator");
-        if (p.len < 3 or p[1].len == 0 or p[2].len == 0) return self.noticeTo(conn, "Usage: VHOST SET <account> <host> [name]");
-        const account = p[1];
-        const host = p[2];
-        const name = if (p.len >= 4) p[3] else "oper";
-        chghost.validateHost(host) catch return self.failReply(conn, "VHOST", "INVALID_HOST", "Invalid host");
-        self.grantDurablePersona(account, name, host, .granted) catch return self.noticeTo(conn, "VHOST: could not set (limit or invalid)");
-        _ = self.applyVhostToAccount(account, host);
-        var b: [default_reply_bytes]u8 = undefined;
-        const note = std.fmt.bufPrint(&b, "VHOST SET {s} -> {s}", .{ account, host }) catch return;
-        try self.publishOperEvent(.oper_action, .notice, note);
-        try self.noticeTo(conn, "VHOST set and applied");
+        return vhost_cmd.handleSet(self, conn, p);
     }
 
     /// On login, apply (and consume) an approved vhost request for the account.
@@ -71444,7 +71280,7 @@ pub const LinuxServer = struct {
     }
 
     /// Apply `new_host` to every online session of `account` (CHGHOST fan-out).
-    fn applyVhostToAccount(self: *LinuxServer, account: []const u8, new_host: []const u8) bool {
+    pub fn applyVhostToAccount(self: *LinuxServer, account: []const u8, new_host: []const u8) bool {
         if (!self.claimedPersonaAllowsHost(account, new_host)) return false;
         if (self.generatedCloakHost(new_host, "")) return false;
         // Account vhost approval is account-wide, while physical attachments
@@ -71493,12 +71329,12 @@ pub const LinuxServer = struct {
     }
 
     /// Set a client's visible host and fan a CHGHOST out to common channels.
-    fn applyVhostLine(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, new_host: []const u8) !void {
+    pub fn applyVhostLine(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, new_host: []const u8) !void {
         const source = if (conn.session.account()) |account| self.personaHostSource(account, new_host) else .unknown;
         return self.applyVhostLineWithSource(id, conn, new_host, source);
     }
 
-    fn applyVhostLineWithSource(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, new_host: []const u8, source: host_presentation_snapshot.Source) !void {
+    pub fn applyVhostLineWithSource(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, new_host: []const u8, source: host_presentation_snapshot.Source) !void {
         if (conn.session.account()) |account| {
             if (!self.claimedPersonaAllowsHost(account, new_host)) return error.NotYours;
         }
@@ -76528,7 +76364,7 @@ pub const LinuxServer = struct {
         self.notifyCommonChannels(id, msg, .account_notify, id, conn.session.displayName()) catch {};
     }
 
-    fn notifyCommonChannels(
+    pub fn notifyCommonChannels(
         self: *LinuxServer,
         id: client_model.ClientId,
         msg: []const u8,
@@ -84386,6 +84222,10 @@ const CompletionHandler = struct {
     err: ?anyerror = null,
 
     pub fn onCompletion(self: *CompletionHandler, completion: ringlane.Completion) void {
+        // No-op completions (cancel ACKs, ENOENTs, unknown ring events) touch
+        // zero shared World state and do not retire media endpoints; skip the
+        // outer World write lock entirely so shard churn cannot contend on it.
+        if (completion == .other) return;
         // Never abandon the remainder of a CQE batch after one handler error.
         // Later CQEs may be the exact RECV/SEND ownership releases that make a
         // connection safe to close or a Helix snapshot exact. Preserve only the
@@ -189257,4 +189097,150 @@ test "Helix adopt: a refused durable guest-id reservation is logged, counted and
     try std.testing.expect(conn.guest_revision != 0);
     try std.testing.expectEqual(@as(u64, 0), server.guest_unpublished_no_id.load(.acquire));
     try std.testing.expect(server.guest_id_reserve_logged == null);
+}
+
+test "CompletionHandler.onCompletion short-circuits .other without acquiring world.lockWrite" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const server = createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    // Hold world.lockWrite on the same thread: if .other attempted to acquire
+    // the non-recursive world lock, this call would deadlock immediately.
+    server.world.lockWrite();
+    defer server.world.unlockWrite();
+    var handler = CompletionHandler{ .server = server };
+    handler.onCompletion(.other);
+    try std.testing.expect(handler.err == null);
+}
+
+test "PRIVACY and VHOST PREVIEW report visibility and linkability without mutating state or leaking real IP" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer current_reactor = null;
+    const allocator = std.testing.allocator;
+    const server = createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .cloak_key = cloak.SecretKey.init(@as([cloak.key_len]u8, @splat(0x73))),
+        .cloak_anon_epoch_secs = 14 * 86_400,
+        .cloak_account = true,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    current_reactor = &server.reactors[0];
+    const id = try addTestLocalClient(server, "Alice", null);
+    const conn = server.connFor(id).?;
+    conn.session.registration.registered = true;
+    conn.send_armed = true;
+    server.applyAcceptedAddress(conn, .{ .ipv4 = .{ 203, 0, 113, 55 } });
+    const initial_host = try allocator.dupe(u8, conn.session.host());
+    defer allocator.free(initial_host);
+    try std.testing.expect(std.mem.endsWith(u8, initial_host, ".opq4.onyx"));
+
+    const priv_cur = try irc_line.parseLine("PRIVACY");
+    try server.handlePrivacy(conn, &priv_cur);
+    try expectContains(conn.send_buf[0..conn.send_len], "PRIVACY PREVIEW kind=current");
+    try expectContains(conn.send_buf[0..conn.send_len], "rotation_days=14");
+    try std.testing.expect(std.mem.indexOf(u8, conn.send_buf[0..conn.send_len], "203.0.113.55") == null);
+    try std.testing.expectEqualStrings(initial_host, conn.session.host());
+
+    conn.send_len = 0;
+    const login_prev = try irc_line.parseLine("VHOST PREVIEW LOGIN Alice");
+    try server.handleVhost(id, conn, &login_prev);
+    try expectContains(conn.send_buf[0..conn.send_len], "kind=login host=alice.users.onyx source=account_cloak linkability=account_linked");
+    try std.testing.expectEqualStrings(initial_host, conn.session.host());
+}
+
+test "PRESET CREATE and APPLY enforce exact modes, history-policy, and Q01 concealment" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer current_reactor = null;
+    const allocator = std.testing.allocator;
+    const server = createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    current_reactor = &server.reactors[0];
+    const alice_id = try addTestLocalClient(server, "Alice", "alice");
+    const bob_id = try addTestLocalClient(server, "Bob", "bob");
+    const alice = server.connFor(alice_id).?;
+    const bob = server.connFor(bob_id).?;
+    alice.session.registration.registered = true;
+    bob.session.registration.registered = true;
+    alice.send_armed = true;
+    bob.send_armed = true;
+
+    const create_p = try irc_line.parseLine("PRESET CREATE #secret_room private");
+    try server.handlePreset(alice_id, alice, &create_p);
+    try std.testing.expect(server.world.channelExists("#secret_room"));
+    try std.testing.expect(server.world.channelHasFlag("#secret_room", .secret));
+    try std.testing.expect(server.world.channelHasFlag("#secret_room", .invite_only));
+    try std.testing.expect(server.world.channelHasFlag("#secret_room", .no_external));
+    try std.testing.expect(server.world.channelHasFlag("#secret_room", .topic_ops));
+    const pol = try server.props.getProp(.{ .kind = .channel, .id = "#secret_room" }, "history-policy");
+    try std.testing.expectEqualStrings("members", pol.value);
+
+    // Q01 concealment: non-member Bob gets 403 ERR_NOSUCHCHANNEL on secret #secret_room
+    // identical to an absent #missing_room.
+    const apply_secret = try irc_line.parseLine("PRESET APPLY #secret_room public");
+    try server.handlePreset(bob_id, bob, &apply_secret);
+    const bob_secret = try allocator.dupe(u8, bob.send_buf[0..bob.send_len]);
+    defer allocator.free(bob_secret);
+    bob.send_len = 0;
+
+    const apply_missing = try irc_line.parseLine("PRESET APPLY #missing_room public");
+    try server.handlePreset(bob_id, bob, &apply_missing);
+    try expectContains(bob_secret, " 403 Bob #secret_room :No such channel");
+    try expectContains(bob.send_buf[0..bob.send_len], " 403 Bob #missing_room :No such channel");
+}
+
+test "MEDIA ABR enforces stateful hysteresis and keyframe cooldown across reports" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer current_reactor = null;
+    const allocator = std.testing.allocator;
+    const server = createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    current_reactor = &server.reactors[0];
+    server.start();
+
+    const id = try addTestLocalClient(server, "Viewer", null);
+    _ = try server.world.join("#abr", worldIdFromClient(id));
+    const conn = server.connFor(id).?;
+    conn.send_armed = true;
+    try joinTestMedia(server, id, conn, "MEDIA JOIN #abr voice");
+    try server.native_media.register("#abr", "Viewer", .voice, 21, .{});
+    defer server.native_media.unregister("#abr", "Viewer");
+
+    // First congested report admits a keyframe and selects layer 0.
+    conn.send_len = 0;
+    const first = try irc_line.parseLine("MEDIA ABR #abr 300 200 10 20");
+    try server.handleMedia(id, conn, &first);
+    try expectContains(conn.send_buf[0..conn.send_len], "keyframe=true");
+    try expectContains(conn.send_buf[0..conn.send_len], "spatial<=0");
+
+    // Immediate repeated congested report within cooldown suppresses keyframe spam.
+    conn.send_len = 0;
+    const spam = try irc_line.parseLine("MEDIA ABR #abr 300 200 10 20");
+    try server.handleMedia(id, conn, &spam);
+    try expectContains(conn.send_buf[0..conn.send_len], "keyframe=false");
+    try std.testing.expect(server.media_abr.total_keyframes_suppressed >= 1);
 }

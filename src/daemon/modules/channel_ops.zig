@@ -52,6 +52,10 @@ fn chanbadwords(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
     try x.server.handleChanbadwords(x.id, x.conn, x.parsed);
 }
+fn preset(c: *anyopaque, _: I) anyerror!void {
+    const x = Core.from(c);
+    try x.server.handlePreset(x.id, x.conn, x.parsed);
+}
 
 pub const module = registry.Module{
     .id = "channel.ops",
@@ -67,5 +71,6 @@ pub const module = registry.Module{
         .{ .name = "CREATE", .handler = create },
         .{ .name = "RENAME", .handler = rename },
         .{ .name = "CHANBADWORDS", .handler = chanbadwords },
+        .{ .name = "PRESET", .access = .registered, .handler = preset, .summary = "List, inspect, create, or apply transparent channel permission presets" },
     },
 };

@@ -20,6 +20,10 @@ separate system described in [the module system](MODULE-SYSTEM.md).
 | `src/daemon/attachment_delivery_spool.zig` | Live spool owner, record model, policy, strict checkpoint codec and tests | The entry owns its current definitions. Prepared batches/transfers must remain with the same spool and no-fail commit boundary. |
 | `src/daemon/mail_sender.zig` | One mail worker, message assembly, relay resolution, socket/TLS exchange, snapshots, and retained failure-journal checks | Accepted jobs and ambiguous failure receipts stay with the worker; private journal identity and publication order remain unchanged. |
 | `src/daemon/http_fetch.zig` | Request policy, URL parsing, TLS exchange, DNS resolution, native sockets, and Windows resolver ABI | Preserve resolved-address pinning, TLS identity, native callback lifetime, and owned socket cleanup. |
+| `src/daemon/vhost_cmd.zig` | `VHOST` command dispatch and Guise persona subcommands; delegates `PREVIEW` to `privacy_preview.zig` | `LinuxServer.handleVhost` is the thunk; preserves Guise and durable vhost ownership in `server.zig`. |
+| `src/daemon/privacy_preview.zig` | Read-only `PRIVACY` / `VHOST PREVIEW` visibility, linkability, and rotation-cadence evaluator (P07) | Never mutates state, queries account existence, or reveals moderation internals (`+b/+e/+I/+Z`, ACCESS, SACCESS, AKICK, WARD). |
+| `src/daemon/channel_presets.zig` | Transparent `PRESET` catalog and `LIST`/`INSPECT`/`CREATE`/`APPLY` handlers (Q03) | Delegates channel creation, mode checks, `history-policy`, and Q01 concealment to `handleCreate`/`handleMode`/`handleProp`. |
+| `src/daemon/media_abr_controller.zig` | Stateful per-receiver simulcast hysteresis, upgrade dwell, and keyframe/report rate governor (C03/C07) | Keeps transient ABR state separate from Helix-serialized `media_room.Quality`. |
 
 ## Choosing a home for a change
 
