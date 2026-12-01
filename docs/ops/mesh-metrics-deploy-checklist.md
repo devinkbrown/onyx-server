@@ -61,6 +61,18 @@ link:
 | `onyx_session_replica_{entries,tombstones,...}` | Replica table and tombstone occupancy against their caps. |
 | `onyx_resource_*` | `[resources]` memory budget and refusals. |
 
+Counters added through `0.12.0` (`src/daemon/server_stats.zig`, `[28]Row`):
+
+| Counter | Meaning |
+|---|---|
+| `onyx_completion_other_skipped_total` | Ring completions (`.other`) skipped without acquiring the `World` lock. |
+| `onyx_validation_cache_hits_total` | Bounded inline `validation_cache` (`isValidChannelName`/`isValidNick`/`isValidHostname`) hits. |
+| `onyx_validation_cache_misses_total` | Bounded inline `validation_cache` misses (including keys over 64 bytes). |
+| `onyx_rate_budget_throttled_total` | Total admissions throttled by the 5-tier `rate_budget_governor`. |
+| `onyx_media_sfu_plans_total` | Total `MEDIA` SFU planner subcommands (`CODECS`, `PRIORITY`, `RECOVERY`, `STAGE`, `METRICS`) handled. |
+| `onyx_mesh_rehearsals_total` | Total `MESH REHEARSE` and `MESH AUTOPILOT`/`MATRIX`/`REPAIR-PLAN` diagnostics executed. |
+| `onyx_ircx_extended_ops_total` | Total extended IRCX v2 directory, inspector, and advisor operations (`IRCX <subcommand>`). |
+
 ## Helix refused for "remote visible identity"
 
 `UPGRADE refused — remote visible identity and physical notification frontiers

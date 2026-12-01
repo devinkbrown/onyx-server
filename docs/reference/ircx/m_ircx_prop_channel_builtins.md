@@ -2,11 +2,15 @@
 
 _The channel properties Onyx Server knows by name — computed built-ins, mode-linked keys, the secret key ladder, and the server-policy properties._
 
-Channel properties are served by `LinuxServer.handleProp` in
-[`src/daemon/server.zig`](../../../src/daemon/server.zig) over the store in
+Channel properties are served by `handleProp` in
+[`src/daemon/server/ircx_cmd.zig`](../../../src/daemon/server/ircx_cmd.zig)
+and [`src/daemon/ircx_prop_inspector.zig`](../../../src/daemon/ircx_prop_inspector.zig)
+over the store in
 [`src/proto/ircx_prop_store.zig`](../../../src/proto/ircx_prop_store.zig). The
-known-key table is `ircx_prop_store.ChannelPropKey` / `channelPropInfo`;
-computed reads are `channelBuiltinGet`; validated writes are
+known-key table is `ircx_prop_store.ChannelPropKey` / `channelPropInfo`
+(reconciled at comptime with `ircx_prop_inspector.schema_catalog`);
+computed reads are `channelBuiltinGet` (delegating the 6 inspector built-ins to
+`channelBuiltinInspectGet`); validated writes are
 `channelBuiltinSet`. All of these are addressed through the
 [`PROP`](m_ircx_prop.md) command and require IRCX mode (else `421`).
 
@@ -15,10 +19,12 @@ computed reads are `channelBuiltinGet`; validated writes are
 `OID`, `NAME`, `CREATION`, `MEMBERCOUNT`, `MEMBERLIMIT`, `LANGUAGE`,
 `FOUNDERKEY`, `OWNERKEY`, `HOSTKEY`, `VOICEKEY`, `MEMBERKEY`, `PICS`, `TOPIC`,
 `SUBJECT`, `CLIENT`, `ONJOIN`, `ONPART`, `LAG`, `ACCOUNT`, `CLIENTGUID`,
-`SERVICEPATH`, `no-ai`, `local-only`, `server-ai-ok`, `history-policy`. Generic
-policy keys such as `encryption-policy`, `SLOWMODE` and
-`membership-visibility` have additional live consumer rules; they are not all
-members of the named built-in enum.
+`SERVICEPATH`, `no-ai`, `local-only`, `server-ai-ok`, `history-policy`,
+`encryption-policy`, `EPHEMERAL`, `SLOWMODE`, `SLOWVOICE`, `RETAIN`, `PINS`,
+`membership-visibility`, `onyx_server.topics`, plus the 6 read-only inspector
+built-ins `ACCESSCOUNT`, `ACCESSLEVEL`, `SECURITY`, `MODES`, `CLONEFAMILY`,
+and `WHISPERPOLICY`. Use `PROP * SCHEMA [key]` to inspect each key's bounds
+and minimum setter tier at runtime.
 
 `ONJOIN` is sent only to the client that just joined, as a `PRIVMSG` with the
 channel name as the sender. `ONPART` is sent only to the client that just
@@ -36,9 +42,19 @@ control byte is dropped instead of being split into a second wire command.
 | `MEMBERCOUNT` | `world.memberCount` | live; read-only |
 | `MEMBERLIMIT` | channel `+l` | host-settable; write links to `MODE +l` |
 | `MEMBERKEY` | channel `+k` | secret; write links to `MODE +k` |
+| `ACCESSCOUNT` | `access.list` | live count of channel ACL rules; read-only |
+| `ACCESSLEVEL` | `access.matchHostmaskWithCloak` | caller's effective IRCX `ACCESS` level or `NONE`; read-only |
+| `SECURITY` | `e2ee`/`history-policy`/AI/`sealed` | combined `e2ee=.. hist=.. ai=.. sealed=..` summary; read-only |
+| `MODES` | `world.channelModeString` + ext flags | active flags rendered as `MODEX` names (or `PUBLIC`); read-only |
+| `CLONEFAMILY` | channel `+d`/`+E` | `cloneable`, `clone`, or `standalone`; read-only |
+| `WHISPERPOLICY` | channel `+w`/`+x` | `allowed`, `allowed,auditorium`, `blocked_nowhisper`, or `blocked_nowhisper,auditorium`; read-only |
 
 Setting `MEMBERKEY`/`MEMBERLIMIT` writes through to live channel state and
 broadcasts the equivalent `MODE` so every member's mode view stays in sync.
+Writes or deletes targeting the 6 read-only inspector built-ins fail closed
+with `ERR_NOACCESS 913` (`isReadOnlyBuiltinProp`). Concealed `+s`/`+p`/`+h`
+channels return `null` from `channelBuiltinInspectGet` for unauthorized
+non-members so existence is never leaked.
 
 ### Secret key ladder (per-tier read gate)
 

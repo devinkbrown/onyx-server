@@ -57,11 +57,21 @@ acceptance tests.
 
 ## Current release status
 
-The source manifest is **0.11.8**, deployed to both production nodes by Helix
-on **2026-11-25**. Kernel TLS receive handling now preserves genuine TCP timeout
-and reset reasons instead of misreporting them as TLS record failures; this does
-not establish the cause of the historical network timeouts. The release also
-includes client-contract revision 4 and the Elm client roadmap. Exact running
+The source manifest is **0.12.0** (prepared **2026-12-01**). It expands the
+modular `src/daemon/server/` extraction (bringing `src/daemon/server.zig` to
+**56,843** lines), adds the bounded `validation_cache` and 5-tier
+`rate_budget_governor`, and introduces IRCX v2 directory/inspector/advisor
+commands (`IRCX CAPS|LIMITS|STATS|DIRECTORY|ROOM|DATA-POLICY|TAGS|INSPECT|CLONES|AUDITORIUM|BLUEPRINT`,
+plus extended `MODEX`, `ACCESS`, `SACCESS`, `PROP`, `EVENT` subcommands and 6
+read-only built-in channel properties), `PRESET`, `PRIVACY` / `PRIVACY AUDIT`,
+`POLICY SIMULATE`, `MEDIA` SFU planners and quality advisors, `MESH REHEARSE`
+and `MESH AUTOPILOT|MATRIX|REPAIR-PLAN`, `CONFIG PREVIEW|AUDIT`,
+`DIAG BUNDLE|LATENCY|MEMORY|SECURITY|HELIX`, `SESSION HEALTH|INSPECT`,
+`HELP SEARCH`, and 7 additional Prometheus counters in `server_stats.zig`
+(`[28]Row`).
+
+Live dual-node production (`eshmaki.me` and `ircx.us`) remains on the
+previously accepted **0.11.8** deployment (**2026-11-25**). Exact running
 revisions and hashes, service paths, acceptance scope and rollback facts live in
 [production status](docs/ops/onyx-server-paths.md) and the
 [0.11.8 release record](docs/audit/release-0.11.8-2026-11-25.md).

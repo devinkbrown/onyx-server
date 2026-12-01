@@ -11,6 +11,71 @@ A source-only line is dated when the manifest changes and says so.
 
 ---
 
+## 0.12.0 — Modular server extraction, IRCX v2 advisors, SFU/mesh planners, and diagnostics (source, 2026-12-01)
+
+- **Modular extraction and hot-path governance:**
+  - Extracted 20+ command, session, S2S, media, and test modules under
+    `src/daemon/server/`, reducing `src/daemon/server.zig` to `56,843` lines.
+  - Added `src/daemon/server/validation_cache.zig`: fixed 256-slot zero-allocation
+    inline memoization cache for channel names, nicknames (`isValidNickCached`),
+    and hostnames, verifying exact byte equality before serving a hit.
+  - Added `src/daemon/rate_budget_governor.zig`: 5-tier token bucket governor
+    (`unregistered`, `registered`, `verified`, `channel_op`, `oper`) and
+    hysteresis SendQ shedding watermark classifier (`none` through `critical`).
+- **IRCX v2 directory, advisors, and channel governance:**
+  - `IRCX` extended subcommands (`CAPS`, `LIMITS`, `STATS`, `DIRECTORY`, `ROOM`,
+    `DATA-POLICY`, `TAGS`, `INSPECT`, `CLONES`, `AUDITORIUM`, `BLUEPRINT`) via
+    `ircx_directory.zig`, `ircx_data_router.zig`, and `ircx_clone_manager.zig`.
+    Bare `IRCX` and `ISIRCX` (`800 RPL_IRCX`) remain unchanged; `IRCX STATS` is
+    oper-only (`481`), concealed `+h`/`+s` channels fail closed (`403`), and
+    diagnostic lines scrub secrets via `credential_redaction`.
+  - `MODEX` extended subcommands (`MODEX CATALOG`, `MODEX <#channel> EXPLAIN`,
+    `MODEX [#channel] PRESET <LIST|PREVIEW|APPLY> [name]`) with five presets
+    (`open-community`, `auditorium-stage`, `moderated-desk`, `private-vault`,
+    `lockdown`).
+  - `ACCESS` & `SACCESS` advisors (`ircx_access_advisor.zig`, `permission_explain.zig`):
+    added `ACCESS <#channel> <CHECK|RULECHECK|AUDIT|TEMPLATE|EXPORT|EXPLAIN|PREVIEW>`
+    and `SACCESS AUDIT` / `ACCESS * AUDIT`.
+  - `PROP` inspector & built-ins (`ircx_prop_inspector.zig`): added
+    `PROP <#channel|*> SCHEMA [key]`, `PROP <#channel> AUDIT`,
+    `PROP <#channel> TEMPLATE <LIST|PREVIEW|APPLY> [name]`, and
+    `PROP <#channel> DIFF <#other>`, plus 6 read-only built-in channel
+    properties (`ACCESSCOUNT`, `ACCESSLEVEL`, `SECURITY`, `MODES`,
+    `CLONEFAMILY`, `WHISPERPOLICY`) guarded against writes/deletes. Secret
+    `*KEY` properties and `read.marker/*` keys remain excluded from diff/inspect.
+  - `EVENT` advisor (`ircx_event_advisor.zig`): added `EVENT CATALOG`,
+    `EVENT PRESET <LIST|PREVIEW|APPLY> [name] [mask]`, and `EVENT SUMMARY`,
+    preserving `GAP-P11` (`USER` events and oper presets stay strictly oper-only;
+    `TACCESS`, `BTPROP`, and `OPFORCE` remain unwired).
+  - `PRESET` (`channel_presets.zig`): added `PRESET <LIST|INSPECT|CREATE|APPLY>`
+    with `public`, `private`, `announce`, `stage`, and `members` bundles.
+- **Privacy, policy simulation, and operator/self-service diagnostics:**
+  - `PRIVACY` (`privacy_preview.zig`, `cloak_audit_cmd.zig`): read-only host
+    visibility/linkability preview (`CURRENT`, `OFF`/`DEFAULT`, `PERSONA`,
+    `LOGIN`, `HOST`) and cloak posture audit (`PRIVACY AUDIT [#channel|self]`).
+  - `POLICY SIMULATE <channel> <nick|mask> <speak|join|nick|tagmsg|media> [text]`
+    (`moderation_simulator.zig`): oper-only non-mutating policy dry-run.
+  - `CONFIG <PREVIEW|AUDIT>`, `DIAG <BUNDLE|LATENCY|MEMORY|SECURITY|HELIX>`,
+    `SESSION <HEALTH|INSPECT>`, and `HELP SEARCH <query>` (`server_doctor_cmd.zig`,
+    `oper_doctor_suite.zig`), scrubbing all diagnostic output with
+    `credential_redaction` and never exposing raw bearer tokens.
+- **Media SFU and mesh advisors:**
+  - `MEDIA` quality advisors (`media_quality_advisor.zig`: `SOUNDCHECK`,
+    `HEALTH`, `LAYOUT`, `CONTENT`) and SFU planners (`media_sfu_planner.zig`:
+    `CODECS`, `PRIORITY`, `RECOVERY`, `STAGE`, `METRICS`).
+  - `MESH` rehearsal (`mesh_rehearsal.zig`: `MESH REHEARSE <TOPOLOGY|LOSS|DRAIN|BUDGETS>`)
+    and autopilot/repair (`mesh_autopilot.zig`: `MESH <AUTOPILOT|MATRIX|REPAIR-PLAN>`).
+- **Metrics (`server_stats.zig`, `[28]Row`):** added `onyx_completion_other_skipped_total`,
+  `onyx_validation_cache_hits_total`, `onyx_validation_cache_misses_total`,
+  `onyx_rate_budget_throttled_total`, `onyx_media_sfu_plans_total`,
+  `onyx_mesh_rehearsals_total`, and `onyx_ircx_extended_ops_total`.
+- **Verification (pre-release source gates):** Debug and ReleaseSafe `test-mod`
+  each passed `79/79` (0 skip, 0 fail, 0 leak); `test-ircx` passed `376/376`;
+  `test-media` executed `872` (`837` pass, `35` skip, `0` fail); `test-smoke`
+  executed `2551` (`2510` pass, `41` skip, `0` fail).
+
+---
+
 ## 0.11.8 — Preserve genuine transport errors under kernel TLS (2026-11-25)
 
 - Kernel TLS RX now sends only `EIO` and `EKEYEXPIRED` to the typed control

@@ -116,39 +116,50 @@ The channel command module registers the base membership and moderation commands
 - Example: `CREATE #new`
 - Sources: `src/daemon/modules/channel_ops.zig`, `src/proto/ircx_create.zig`, `src/daemon/server.zig`
 
+## PRESET
+
+- Syntax: `PRESET <LIST|INSPECT <name>|CREATE <#channel> <name>|APPLY <#channel> <name>>`
+- Description: Transparent, inspectable channel creation and permission bundles (`public`, `private`, `announce`, `stage`, `members`). Each preset maps directly to explicit live channel modes and an optional `history-policy` property (`hidden_privileges=none`), delegating `CREATE`, `MODE`, and `PROP` checks and concealment to the standard channel handlers.
+- Privileges: Registered client (`CREATE` and `APPLY` inherit normal channel creation, mode, and property operator gates).
+- Parameters: Subcommand, optional channel name, and preset name.
+- Replies: Server notices for `LIST`/`INSPECT` plus normal `CREATE`/`JOIN`/`MODE`/`PROP` replies on `CREATE`/`APPLY`.
+- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOSUCHCHANNEL 403`, `ERR_CHANOPRIVSNEEDED 482`, `FAIL PRESET` on unknown preset.
+- Example: `PRESET CREATE #team private`
+- Sources: `src/daemon/modules/channel_ops.zig`, `src/daemon/channel_presets.zig`, `src/daemon/server/query_who_cmd.zig`, `src/daemon/server.zig`
+
 ## PROP
 
-- Syntax: `PROP <entity> [<key[,key...]> [:<value>]]`
-- Description: IRCX property list/get/set/delete. One parameter lists properties for an entity, two parameters get one or more comma-separated keys, and three parameters set a value; an empty trailing value deletes. Channel built-ins such as `MEMBERKEY`/`MEMBERLIMIT` write through to live channel state before generic PROP storage.
-- Privileges: Registered client; writes require operator status for channel/member entities, self-ownership for user entities, or server operator status.
-- Parameters: Entity id (`#channel`, nick, or channel-member entity), optional key list, optional value.
-- Replies: `RPL_PROPLIST 818`, `RPL_PROPEND 819`; successful built-in writes may also broadcast equivalent `MODE`.
-- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOACCESS 913`, `ERR_BADVALUE 906`.
+- Syntax: `PROP <entity> [<key[,key...]> [:<value>]]` | `PROP <#channel|*> SCHEMA [key]` | `PROP <#channel> AUDIT` | `PROP <#channel> TEMPLATE <LIST|PREVIEW|APPLY> [name]` | `PROP <#channel> DIFF <#other>`
+- Description: IRCX property list/get/set/delete plus schema, audit, template, and diff inspection (`ircx_prop_inspector.zig`). One parameter lists properties for an entity, two parameters get one or more comma-separated keys, and three parameters set a value; an empty trailing value deletes. Channel built-ins such as `MEMBERKEY`/`MEMBERLIMIT` write through to live channel state before generic PROP storage, and six read-only computed inspector built-ins (`ACCESSCOUNT`, `ACCESSLEVEL`, `SECURITY`, `MODES`, `CLONEFAMILY`, `WHISPERPOLICY`) return live state and reject writes/deletes.
+- Privileges: Registered client; writes and `TEMPLATE APPLY` require operator status for channel/member entities, self-ownership for user entities, or server operator status.
+- Parameters: Entity id (`#channel`, nick, or channel-member entity), optional key list, optional value, or inspector subcommand.
+- Replies: `RPL_PROPLIST 818`, `RPL_PROPEND 819`; successful built-in writes may also broadcast equivalent `MODE`; notices for `SCHEMA`/`AUDIT`/`TEMPLATE`/`DIFF`.
+- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOSUCHCHANNEL 403`, `ERR_NOACCESS 913`, `ERR_BADVALUE 906`.
 - IRCX key ladder: secret channel keys are read-gated per tier: `FOUNDERKEY` requires founder, `OWNERKEY` owner, `HOSTKEY` operator, `VOICEKEY` voice, and `MEMBERKEY` any member; server operators can read all. On keyed JOIN, the current handler reads `FOUNDERKEY`, `OWNERKEY`, and `HOSTKEY` as raw secret props and grants founder, owner, or operator status respectively when the presented key matches.
 - Example: `PROP #zig SUBJECT :Onyx Server development`
-- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/server.zig`, `src/proto/ircx_prop_store.zig`
+- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/server/ircx_cmd.zig`, `src/daemon/ircx_prop_inspector.zig`, `src/daemon/server.zig`, `src/proto/ircx_prop_store.zig`
 
 ## ACCESS
 
-- Syntax: `ACCESS <#channel> <ADD|DELETE|LIST|CLEAR> [level] [mask] [duration] [:reason]` or `ACCESS <#channel> EXPLAIN [nick|* [JOIN|SPEAK]]`
-- Description: IRCX per-channel access masks. `ADD` stores a level/mask with optional duration and reason, `DELETE` removes one level/mask, `LIST` returns matching entries, and `CLEAR` removes matching entries. Matching `DENY` entries block JOIN; matching grant entries can auto-apply member status on JOIN. `EXPLAIN` is read-only: it reports why JOIN (the default) or SPEAK (channel PRIVMSG) is allowed or denied, as `ACCESS EXPLAIN result=… rule=… expiry=… details=…` notices. SPEAK follows the live send path (silence, override, `+n`, `+m`, `+M`, `+b`, `+Z`, slowmode); content rules (`+c/+C/+T`) and E2EE policy depend on the message and are reported as not evaluated. Explaining another nick requires `audit_read`. Masks, issuers and reasons are shown only to a requester allowed to read that rule, and network silence (GAG, quarantine, SHUN) only to `audit_read`; everyone else sees `silence=not_disclosed` (`src/daemon/permission_explain.zig`). A concealed channel the caller cannot see answers every channel command exactly as a missing channel does (`src/daemon/existence_privacy.zig`).
-- Privileges: Registered client; server operators can manage any channel. `FOUNDER` entries require founder, `OWNER` entries require owner or founder, and `HOST`/`VOICE`/`GRANT`/`DENY` entries require channel operator or higher.
+- Syntax: `ACCESS <#channel> <ADD|DELETE|LIST|CLEAR> [level] [mask] [duration] [:reason]` | `ACCESS <#channel> <CHECK|RULECHECK> <nick|mask>` | `ACCESS <#channel> AUDIT` | `ACCESS <#channel> TEMPLATE <LIST|PREVIEW|APPLY> [name]` | `ACCESS <#channel> EXPORT` | `ACCESS <#channel> EXPLAIN [nick|* [JOIN|SPEAK]]` | `ACCESS <#channel> PREVIEW <level> <mask> [timeout] <subject...>` | `ACCESS * AUDIT`
+- Description: IRCX per-channel access masks. `ADD` stores a level/mask with optional duration and reason, `DELETE` removes one level/mask, `LIST` returns matching entries, and `CLEAR` removes matching entries. Matching `DENY` entries block JOIN; matching grant entries can auto-apply member status on JOIN. `CHECK`/`RULECHECK` evaluates matching rules for a nick/mask; `AUDIT` reports shadowed/redundant/broad-wildcard/expiring rules (`ACCESS * AUDIT` audits `SACCESS`); `TEMPLATE` lists/previews/applies curated rule templates; `EXPORT` emits redacted rules; `PREVIEW` dry-runs a candidate rule against supplied subjects; `EXPLAIN` reports why JOIN (the default) or SPEAK (channel PRIVMSG) is allowed or denied, as `ACCESS EXPLAIN result=… rule=… expiry=… details=…` notices. SPEAK follows the live send path (silence, override, `+n`, `+m`, `+M`, `+b`, `+Z`, slowmode); content rules (`+c/+C/+T`) and E2EE policy depend on the message and are reported as not evaluated. Explaining another nick requires `audit_read`. Masks, issuers and reasons are shown only to a requester allowed to read that rule, and network silence (GAG, quarantine, SHUN) only to `audit_read`; everyone else sees `silence=not_disclosed` (`src/daemon/permission_explain.zig`). A concealed channel the caller cannot see answers every channel command exactly as a missing channel does (`src/daemon/existence_privacy.zig`).
+- Privileges: Registered client; server operators can manage any channel. `FOUNDER` entries require founder, `OWNER` entries require owner or founder, and `HOST`/`VOICE`/`GRANT`/`DENY` entries require channel operator or higher (`TEMPLATE APPLY` requires owner/oper; `ACCESS * AUDIT` requires oper `service_admin`).
 - Parameters: Channel, subcommand, optional level (`FOUNDER`, `OWNER`, `HOST`, `VOICE`, `GRANT`, `DENY`), optional hostmask, optional duration seconds, optional reason.
-- Replies: `RPL_ACCESSADD 801`, `RPL_ACCESSDELETE 802`, `RPL_ACCESSSTART 803`, `RPL_ACCESSENTRY 804`, `RPL_ACCESSEND 805`.
-- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_CHANOPRIVSNEEDED 482`, `ERR_NOPRIVILEGES 481`.
+- Replies: `RPL_ACCESSADD 801`, `RPL_ACCESSDELETE 802`, `RPL_ACCESSSTART 803`, `RPL_ACCESSENTRY 804`, `RPL_ACCESSEND 805`; notices for advisor/explain/preview subcommands.
+- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOSUCHCHANNEL 403`, `ERR_CHANOPRIVSNEEDED 482`, `ERR_NOPRIVILEGES 481`.
 - Example: `ACCESS #zig ADD VOICE *!*@trusted.example 3600 :temporary voice`
-- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/server.zig`, `src/proto/ircx_access_store.zig`
+- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/server/ircx_cmd.zig`, `src/daemon/ircx_access_advisor.zig`, `src/daemon/server.zig`, `src/proto/ircx_access_store.zig`
 
 ## MODEX
 
-- Syntax: `MODEX <#channel[,nick]> [+|-<named-mode> ...]`
-- Description: IRCX named-mode front-end. Bare `MODEX #channel` queries active base and IRCX extension modes as names. Set forms translate named channel/member modes to regular mode letters and delegate to the normal MODE engine, except named extension flags without core-mode storage are applied directly and broadcast as `MODE`.
+- Syntax: `MODEX <#channel[,nick]> [+|-<named-mode> ...]` | `MODEX CATALOG` | `MODEX <#channel> EXPLAIN` | `MODEX [#channel] PRESET <LIST|PREVIEW|APPLY> [name]`
+- Description: IRCX named-mode front-end. Bare `MODEX #channel` queries active base and IRCX extension modes as names. Set forms translate named channel/member modes to regular mode letters and delegate to the normal MODE engine, except named extension flags without core-mode storage are applied directly and broadcast as `MODE`. Extended subcommands (`ircx_directory.zig`) list the named-mode catalog (`CATALOG`), explain active flags (`EXPLAIN`), and list/preview/apply five mode presets (`PRESET`).
 - Privileges: Registered client; queries require the target channel to exist; mutations use the normal channel-mode privilege gates, with server-operator-only gates for `CLONE`, `REGISTERED`, and `SERVICE`.
-- Parameters: Channel target, or `#channel,nick` for member status names; optional signed named mode tokens.
-- Replies: `RPL_MODEXLIST 826`, `RPL_MODEXEND 827`, or normal `MODE` broadcasts.
+- Parameters: Channel target, or `#channel,nick` for member status names; optional signed named mode tokens or `CATALOG`/`EXPLAIN`/`PRESET`.
+- Replies: `RPL_MODEXLIST 826`, `RPL_MODEXEND 827`, normal `MODE` broadcasts, or server notices for `CATALOG`/`EXPLAIN`/`PRESET`.
 - Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOSUCHCHANNEL 403`, `ERR_NOTONCHANNEL 442`, `ERR_CHANOPRIVSNEEDED 482`, `ERR_NOPRIVILEGES 481`.
 - Example: `MODEX #zig +AUTHONLY +FREETARGET`
-- Sources: `src/daemon/modules/ircx.zig`, `src/proto/ircx_modex.zig`, `src/daemon/server.zig`
+- Sources: `src/daemon/modules/ircx.zig`, `src/proto/ircx_modex.zig`, `src/daemon/server/ircx_cmd.zig`, `src/daemon/ircx_directory.zig`, `src/daemon/server.zig`
 
 ## RENAME
 

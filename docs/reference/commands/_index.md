@@ -6,7 +6,7 @@ Onyx Server is a pure-Zig 0.17.0 clean-room IRC daemon, built from first princip
 
 Registry commands default to registered-client access unless the command table sets `.access = .any` or `.access = .oper` (`src/daemon/registry.zig`). Registry dispatch maps too few parameters to `ERR_NEEDMOREPARAMS 461`, denied oper commands to `ERR_NOPRIVILEGES 481`, denied registered commands to `ERR_NOTREGISTERED 451`, and disabled feature-gated commands to `ERR_UNKNOWNCOMMAND 421` (`src/daemon/server.zig`). Numeric names and codes are verified against `src/proto/numeric.zig` and the server-local enum (`src/daemon/server.zig`).
 
-Last reconciled **2026-11-06** against the 0.10.0 enabled module manifest and command registry. Compatibility aliases are listed individually below even when they share one handler or reference page.
+Last reconciled **2026-12-01** against the **0.12.0** enabled module manifest and command registry. Compatibility aliases are listed individually below even when they share one handler or reference page.
 
 | Command | Summary | Reference |
 |---|---|---|
@@ -38,6 +38,7 @@ Last reconciled **2026-11-06** against the 0.10.0 enabled module manifest and co
 | `TOPIC` | Query or set channel topic. | [channels.md](channels.md#topic) |
 | `KNOCK` | Request entry to a channel. | [channels.md](channels.md#knock) |
 | `CREATE` | IRCX create-or-join channel. | [channels.md](channels.md#create) |
+| `PRESET` | Transparent channel permission presets (`LIST`, `INSPECT`, `CREATE`, `APPLY`). | [channels.md](channels.md#preset) |
 | `RENAME` | Rename a channel. | [channels.md](channels.md#rename) |
 | `CHANNEL AKICK` | Registered-channel auto-kick list (services-managed). | [channels.md](channels.md#akick) |
 | `CLEAR` | Mass-kick below a keep rank. | [channels.md](channels.md#clear) |
@@ -52,7 +53,7 @@ Last reconciled **2026-11-06** against the 0.10.0 enabled module manifest and co
 | `WHOWAS` | Query WHOWAS history. | [queries.md](queries.md#whowas) |
 | `AWAY` | Set or clear away state. | [queries.md](queries.md#away) |
 | `SETNAME` | Change realname and notify capable peers. | [queries.md](queries.md#setname) |
-| `HELP` | Return built-in help text. | [queries.md](queries.md#help) |
+| `HELP` | Return built-in help text (`HELP ?query` or `HELP SEARCH <query>`). | [queries.md](queries.md#help) |
 | `HELPOP` | Alias of `HELP`. | [queries.md](queries.md#helpop) |
 | `AUTOJOIN` | Manage account autojoin list. | [queries.md](queries.md#autojoin) |
 | `GROUP` | Account grouping query/management handler. | [queries.md](queries.md#group) |
@@ -95,6 +96,8 @@ Last reconciled **2026-11-06** against the 0.10.0 enabled module manifest and co
 | `TESTMASK` | Count clients matching hostmask. | [oper-moderation.md](oper-moderation.md#testmask) |
 | `USERIP` | Show nick IP-style data. | [oper-moderation.md](oper-moderation.md#userip) |
 | `DEBUG` | Dump flight recorder. | [oper-moderation.md](oper-moderation.md#debug) |
+| `CONFIG` | Oper dry-run configuration preview (`PREVIEW`) and posture audit (`AUDIT`). | [oper-moderation.md](oper-moderation.md#config) |
+| `DIAG` | Oper live diagnostics (`BUNDLE`, `LATENCY`, `MEMORY`, `SECURITY`, `HELIX`). | [oper-moderation.md](oper-moderation.md#diag) |
 | `GEOIP` | Oper MaxMind lookup. | [oper-moderation.md](oper-moderation.md#geoip) |
 | `CLONES` | Oper clone cluster report. | [oper-moderation.md](oper-moderation.md#clones) |
 | `RESV` | Reserve channel-name glob. | [oper-moderation.md](oper-moderation.md#resv) |
@@ -104,7 +107,7 @@ Last reconciled **2026-11-06** against the 0.10.0 enabled module manifest and co
 | `FORCEJOIN` | Force a user to join. | [oper-moderation.md](oper-moderation.md#forcejoin) |
 | `FORCEPART` | Force a user to part. | [oper-moderation.md](oper-moderation.md#forcepart) |
 | `FORCETOPIC` | Force channel topic. | [oper-moderation.md](oper-moderation.md#forcetopic) |
-| `MESH` | Mesh peer report, log, grants, quorum summary, and one property witness. | [mesh-ops.md](mesh-ops.md#mesh) |
+| `MESH` | Mesh peer report, log, grants, admission, property witness, rehearsal, and autopilot (`REHEARSE`, `AUTOPILOT`, `MATRIX`, `REPAIR-PLAN`). | [mesh-ops.md](mesh-ops.md#mesh) |
 | `NETSTAT` | Alias of `MESH`. | [mesh-ops.md](mesh-ops.md#netstat) |
 | `ROUTE` | Mesh route report. | [mesh-ops.md](mesh-ops.md#route) |
 | `NETHEALTH` | Mesh liveness report. | [mesh-ops.md](mesh-ops.md#nethealth) |
@@ -122,7 +125,7 @@ Last reconciled **2026-11-06** against the 0.10.0 enabled module manifest and co
 | `GHOST` | Disconnect stale nick after account password check. | [accounts-services.md](accounts-services.md#ghost) |
 | `CHANNEL` | Real server channel services command. | [accounts-services.md](accounts-services.md#channel) |
 | `CS` | Alias of `CHANNEL`. | [accounts-services.md](accounts-services.md#cs) |
-| `SESSION` | List, token, or resume account sessions. | [accounts-services.md](accounts-services.md#session) |
+| `SESSION` | List, token, resume, drop, revoke, or inspect (`HEALTH`/`INSPECT`) account sessions. | [accounts-services.md](accounts-services.md#session) |
 | `CERTADD` | Bind TLS client certificate fingerprint. | [accounts-services.md](accounts-services.md#certadd) |
 | `CERTLIST` | List bound TLS client certificate fingerprints. | [accounts-services.md](accounts-services.md#certlist) |
 | `CERTDEL` | Remove a bound TLS client certificate fingerprint. | [accounts-services.md](accounts-services.md#certdel) |
@@ -131,20 +134,21 @@ Last reconciled **2026-11-06** against the 0.10.0 enabled module manifest and co
 | `IDENTITY` | Manage portable self-signed account identity keys. | [accounts-services.md](accounts-services.md#identity) |
 | `MEMO` | Offline account messages. | [accounts-services.md](accounts-services.md#memo) |
 | `VHOST` | Vhost wardrobe, requests, offers, and oper set. | [accounts-services.md](accounts-services.md#vhost) |
+| `PRIVACY` | Read-only host visibility/linkability preview and cloak posture audit (`AUDIT`). | [accounts-services.md](accounts-services.md#privacy) |
 | `PRIVS` | Show oper class and privileges. | [accounts-services.md](accounts-services.md#privs) |
 | `FILTER` | Oper content filter list/add/delete. | [accounts-services.md](accounts-services.md#filter) |
-| `IRCX` | Enable/report IRCX mode. | [ircx.md](ircx.md#ircx) |
+| `IRCX` | Enable/report IRCX mode or run IRCX v2 directory/inspector subcommands. | [ircx.md](ircx.md#ircx) |
 | `ISIRCX` | Report IRCX support. | [ircx.md](ircx.md#isircx) |
 | `DATA` | IRCX typed directed message. | [ircx.md](ircx.md#data) |
 | `REQUEST` | Alias family of `DATA`. | [ircx.md](ircx.md#request) |
 | `REPLY` | Alias family of `DATA`. | [ircx.md](ircx.md#reply) |
 | `WHISPER` | IRCX channel-scoped private message. | [ircx.md](ircx.md#whisper) |
-| `PROP` | IRCX property get/list/set/delete. | [ircx.md](ircx.md#prop) |
-| `ACCESS` | IRCX channel access list. | [ircx.md](ircx.md#access) |
-| `EVENT` | Event Spine subscriptions and broadcast. | [ircx.md](ircx.md#event) |
-| `MODEX` | IRCX named-mode front-end. | [ircx.md](ircx.md#modex) |
+| `PROP` | IRCX property get/list/set/delete, schema, audit, template, and diff. | [ircx.md](ircx.md#prop) |
+| `ACCESS` | IRCX channel access list, explain, preview, check, audit, template, and export. | [ircx.md](ircx.md#access) |
+| `EVENT` | Event Spine subscriptions, catalog, presets, summary, and broadcast. | [ircx.md](ircx.md#event) |
+| `MODEX` | IRCX named-mode front-end, catalog, explain, and presets. | [ircx.md](ircx.md#modex) |
 | `LISTX` | IRCX extended channel list. | [ircx.md](ircx.md#listx) |
-| `MEDIA` | Media control plane. | [media.md](media.md#media) |
+| `MEDIA` | Media control plane, SFU planners, and quality advisors. | [media.md](media.md#media) |
 | `ACTIVITY` | Activity/presence updates. | [media.md](media.md#activity) |
 
 ## Additional account, operator and feature commands
@@ -169,7 +173,7 @@ Last reconciled **2026-11-06** against the 0.10.0 enabled module manifest and co
 | `RESETPASS` | Email-code password reset. | [accounts-services.md](accounts-services.md#resetpass) |
 | `SEARCH` | Search retained message history (already documented in messaging). | [messaging.md](messaging.md#search) |
 | `SESSIONS` | Oper filtered connection inventory. | [oper-moderation.md](oper-moderation.md#sessions) |
-| `SACCESS` | Operator server-access deny/gag/grant/hold rules. | [oper-moderation.md](oper-moderation.md#saccess) |
+| `SACCESS` | Operator server-access deny/gag/grant/hold rules and `AUDIT`. | [oper-moderation.md](oper-moderation.md#saccess) |
 | `SESSIONTOKEN` | TLS account-authentication token issuance. | [accounts-services.md](accounts-services.md#sessiontoken) |
 | `SETPASS` | Change or certificate-recover an account password. | [accounts-services.md](accounts-services.md#setpass) |
 | `SPAMTRAP` | Operator spam-trap registry. | [oper-moderation.md](oper-moderation.md#spamtrap) |
@@ -194,7 +198,7 @@ Last reconciled **2026-11-06** against the 0.10.0 enabled module manifest and co
 | `DEFER` | Schedule a channel message or operator mode. | [automation-policy.md](automation-policy.md#defer) |
 | `HOLD` | Release or drop held first messages. | [automation-policy.md](automation-policy.md#hold) |
 | `OUTHOOK` | Manage outbound Event Spine webhook destinations. | [automation-policy.md](automation-policy.md#outhook) |
-| `POLICY` | Inspect policy generations or roll back the retained last change. | [automation-policy.md](automation-policy.md#policy) |
+| `POLICY` | Inspect policy generations, simulate moderation verdicts (`SIMULATE`), or roll back the retained last change. | [automation-policy.md](automation-policy.md#policy) |
 | `QUARANTINE` | Move a live local client to a quarantine channel. | [automation-policy.md](automation-policy.md#quarantine) |
 | `UNFURL` | Opt into or request a bounded HTTPS preview when enabled. | [automation-policy.md](automation-policy.md#unfurl) |
 

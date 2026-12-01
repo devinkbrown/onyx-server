@@ -199,9 +199,15 @@ SESSION TOKEN
 SESSION RESUME <credential>
 SESSION DROP <#n|sid=<32-hex>>
 SESSION REVOKE group=<32-hex>
+SESSION HEALTH
+SESSION INSPECT
 ```
 
 The caller must be a registered client authenticated to the owning account.
+`HEALTH` and `INSPECT` (`server_doctor_cmd.handleSessionDoctor`) provide
+caller self-service attachment diagnostics (status `healthy`/`syncing`/`revoked`,
+attached/detached/portable/dirty counts, and current connection attachment
+state) without ever reading or exposing raw bearer tokens or resume envelopes.
 `TOKEN` reveals the current local resume credential; composite issuance can return
 `srm2l.<group>.<attachment>` instead of the bare logical 32-hex token. `MTOKEN`
 may be returned by `SESSION TOKEN` as `SESSION MTOKEN <credential> expires=<unix-seconds>`.
@@ -444,14 +450,25 @@ handlers in `server.zig`, and [the living session contract](../../design/session
 
 ## VHOST
 
-- Syntax: `VHOST [LIST|USE <name>|OFF|CLAIM <host>|REQUEST <host>|OFFERLIST|APPROVE <account>|DENY <account> [:reason]|OFFER <template> [:label]|SET <account> <host> [name]|<host>]`
-- Description: Manages visible host personas. Bare `VHOST` lists the wardrobe and offers. Users can request, claim, use, or turn off personas. Opers can approve/deny requests, publish offers, set account personas, or set their own host with bare `VHOST <host>`. Applying a vhost broadcasts native `CHGHOST` to capable common-channel peers; `CHGHOST` itself is not a registered command.
-- Privileges: Registered client for list/use/off/claim/request/offerlist; account login required for persona actions; oper required for approve/deny/offer/set/bare host set.
+- Syntax: `VHOST [LIST|USE <name>|OFF|CLAIM <host>|REQUEST <host>|OFFERLIST|APPROVE <account>|DENY <account> [:reason]|OFFER <template> [:label]|SET <account> <host> [name]|PREVIEW [subcommand]|<host>]`
+- Description: Manages visible host personas. Bare `VHOST` lists the wardrobe and offers. Users can request, claim, use, turn off, or preview (`VHOST PREVIEW`, delegated to `privacy_preview.zig`) personas. Opers can approve/deny requests, publish offers, set account personas, or set their own host with bare `VHOST <host>`. Applying a vhost broadcasts native `CHGHOST` to capable common-channel peers; `CHGHOST` itself is not a registered command.
+- Privileges: Registered client for list/use/off/claim/request/offerlist/preview; account login required for persona actions; oper required for approve/deny/offer/set/bare host set.
 - Parameters: Subcommand-specific.
 - Replies: Server notices; native `CHGHOST` lines to capable clients when a host changes.
 - Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOPRIVILEGES 481`, `FAIL VHOST ACCOUNT_REQUIRED`, `INVALID_HOST`, `TEMPORARILY_UNAVAILABLE`; other validation failures as notices.
 - Example: `VHOST REQUEST staff.example`
-- Sources: `src/daemon/modules/feature_misc.zig`, `src/daemon/server.zig`
+- Sources: `src/daemon/modules/feature_misc.zig`, `src/daemon/vhost_cmd.zig`, `src/daemon/privacy_preview.zig`, `src/daemon/server.zig`
+
+## PRIVACY
+
+- Syntax: `PRIVACY [CURRENT|OFF|DEFAULT|PERSONA <name>|LOGIN <account>|HOST <host>|AUDIT [#channel|self]]`
+- Description: Read-only privacy visibility preview and cloak posture audit. Preview forms (`privacy_preview.zig`) explain public host visibility, linkability class (`none`, `account_linked`, `custom_persona`, `operator_assigned`), real-address hiding, operator real-host visibility, and anonymous cloak rotation cadence without mutating state, probing account existence, or exposing moderation internals. `PRIVACY AUDIT [#channel|self]` (`cloak_audit_cmd.zig`) evaluates cloak key configuration, domain separation, WHOWAS posture, and channel-member raw-IP exposure. Concealed (`+s`/`+p`/`+h`) channels fail closed for non-members with `ERR_NOSUCHCHANNEL 403`, and emitted lines pass through `credential_redaction.redactInto`.
+- Privileges: Registered client (`PRIVACY PERSONA` requires account login; `PRIVACY AUDIT #channel` requires the channel to exist and not be concealed from the caller).
+- Parameters: Optional preview selector or `AUDIT [#channel|self]`.
+- Replies: Server notices with redacted preview or cloak audit details.
+- Errors: `ERR_NOSUCHCHANNEL 403`, `FAIL PRIVACY` codes (`INVALID_USAGE`, `ACCOUNT_REQUIRED`, `PERSONA_NOT_FOUND`, `HOST_NOT_YOURS`, `RESERVED_HOST`, `INVALID_HOST`, `INVALID_ACCOUNT`, `ACCOUNT_CLOAK_DISABLED`, `CLOAK_UNAVAILABLE`).
+- Example: `PRIVACY AUDIT self`
+- Sources: `src/daemon/modules/feature_misc.zig`, `src/daemon/privacy_preview.zig`, `src/daemon/cloak_audit_cmd.zig`, `src/daemon/server.zig` (`handlePrivacy`)
 
 ## PRIVS
 

@@ -4,8 +4,10 @@ _Index of Onyx Server's IRCX command family, with a cross-check of the live surf
 
 Onyx Server implements IRCX as built-in Zig server commands registered in the SerpentRegistry module table
 [`src/daemon/modules/ircx.zig`](../../../src/daemon/modules/ircx.zig) as a thin
-thunk over a `LinuxServer.handle*` method in
-[`src/daemon/server.zig`](../../../src/daemon/server.zig). Protocol parsing,
+thunk over `LinuxServer.handle*` / `src/daemon/server/ircx_cmd.zig` and the
+IRCX advisor/inspector modules (`ircx_directory.zig`, `ircx_data_router.zig`,
+`ircx_clone_manager.zig`, `ircx_access_advisor.zig`, `ircx_prop_inspector.zig`,
+`ircx_event_advisor.zig`). Protocol parsing,
 stores, and reply builders live under [`src/proto/`](../../../src/proto/).
 
 Except for discovery, IRCX commands are **gated behind IRCX mode**: a session
@@ -27,10 +29,14 @@ Discovery itself works before registration.
 | [m_ircx_auditorium.md](m_ircx_auditorium.md) | `+x AUDITORIUM`, `+h HIDDEN` | `auditorium.zig` / channel model |
 
 Other IRCX-family commands registered in the module: `IRCX`/`ISIRCX`
-(discovery), `DATA`/`REQUEST`/`REPLY` (typed directed messaging), `WHISPER`
+(discovery, plus extended `IRCX <CAPS|LIMITS|STATS|DIRECTORY|ROOM|DATA-POLICY|TAGS|INSPECT|CLONES|AUDITORIUM|BLUEPRINT>`),
+`DATA`/`REQUEST`/`REPLY` (typed directed messaging), `WHISPER`
 (channel-scoped private message, `+w NOWHISPER` / `923`), `MODEX` (named channel
-modes), and `LISTX` (extended `LIST`). `CREATE` lives with the channel-ops
-module.
+modes, plus `CATALOG`/`EXPLAIN`/`PRESET`), and `LISTX` (extended `LIST`).
+`CREATE` lives with the channel-ops module. Extended IRCX v2 directory/advisor
+calls increment `onyx_ircx_extended_ops_total` and fail closed (`403`) on
+concealed `+s`/`+p`/`+h` channels; legacy `TACCESS`, `BTPROP`, and `OPFORCE`
+remain unwired (`GAP-P11`).
 
 ## Authoritative material
 

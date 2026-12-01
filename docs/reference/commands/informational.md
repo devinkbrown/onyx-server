@@ -126,25 +126,25 @@ The `query.info` module registers the stateless server-information commands (`sr
 
 ## HELP
 
-- Syntax: `HELP [topic]`
-- Description: Returns the static help topic for `topic`, or the HELP index when no topic is supplied.
+- Syntax: `HELP [topic]` | `HELP ?<query>` | `HELP SEARCH <query>`
+- Description: Returns the static help topic for `topic`, the HELP index when no topic is supplied, or a bounded case-insensitive topic search (`HELP ?<query>` or `HELP SEARCH <query>` via `server_doctor_cmd.formatHelpSearchTopic`), gated by the caller's live access/IRCX/module capabilities.
 - Privileges: Registered client.
-- Parameters: Optional topic name.
+- Parameters: Optional topic name, `?query`, or `SEARCH <query>`.
 - Replies: `RPL_HELPSTART 704`, `RPL_HELPTXT 705`, `RPL_ENDOFHELP 706`.
-- Errors: `ERR_HELPNOTFOUND 524` for unknown topics.
-- Example: `HELP JOIN`
-- Sources: `src/daemon/modules/user_query.zig`, `src/daemon/server.zig`, `src/proto/help_db.zig`
+- Errors: `ERR_HELPNOTFOUND 524` for unknown topics; usage notice on invalid `HELP SEARCH` query.
+- Example: `HELP JOIN` or `HELP SEARCH mesh`
+- Sources: `src/daemon/modules/user_query.zig`, `src/daemon/server_doctor_cmd.zig`, `src/daemon/help_catalog.zig`, `src/daemon/server.zig`, `src/proto/help_db.zig`
 
 ## HELPOP
 
-- Syntax: `HELPOP [topic]`
-- Description: Alias path for HELP topic lookup using the same static topic database and reply numerics.
+- Syntax: `HELPOP [topic]` | `HELPOP ?<query>` | `HELPOP SEARCH <query>`
+- Description: Alias path for HELP topic lookup and search using the same topic database, capability gate, and reply numerics.
 - Privileges: Registered client.
-- Parameters: Optional topic name.
+- Parameters: Optional topic name, `?query`, or `SEARCH <query>`.
 - Replies: Same as `HELP`.
 - Errors: Same as `HELP`.
 - Example: `HELPOP OPER`
-- Sources: `src/daemon/modules/user_query.zig`, `src/daemon/server.zig`, `src/proto/help_db.zig`
+- Sources: `src/daemon/modules/user_query.zig`, `src/daemon/server_doctor_cmd.zig`, `src/daemon/help_catalog.zig`, `src/daemon/server.zig`, `src/proto/help_db.zig`
 
 ## STATS
 

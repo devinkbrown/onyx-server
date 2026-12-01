@@ -299,6 +299,28 @@ The `oper.security` module registers the core oper and moderation commands (`src
 - Example: `DEBUG`
 - Sources: `src/daemon/modules/oper_security.zig`, `src/daemon/server.zig`
 
+## CONFIG
+
+- Syntax: `CONFIG <PREVIEW|AUDIT>`
+- Description: Oper-only read-only configuration diagnostics. `CONFIG PREVIEW` (`server_doctor_cmd.zig`) compares `boot_config_text` and `applied_config_text` against the current on-disk configuration file via `config_change_preview` without mutating state or printing secret values. `CONFIG AUDIT` (`oper_doctor_suite.zig`) grades TLS, SASL plaintext policy, secured S2S posture, cloaking, connection caps/timeouts, resource memory budget, and media DTLS-SRTP settings (`hardened`, `advisory`, or `needs_attention`). All emitted lines pass through `credential_redaction.redactInto`.
+- Privileges: Oper (`.access = .oper`).
+- Parameters: `PREVIEW` (default) or `AUDIT`.
+- Replies: Server notices with redacted configuration preview or audit findings.
+- Errors: `ERR_NOPRIVILEGES 481`.
+- Example: `CONFIG AUDIT`
+- Sources: `src/daemon/modules/oper_security.zig`, `src/daemon/server_doctor_cmd.zig`, `src/daemon/oper_doctor_suite.zig`, `src/daemon/server.zig`
+
+## DIAG
+
+- Syntax: `DIAG <BUNDLE|LATENCY|MEMORY|SECURITY|HELIX>`
+- Description: Oper-only live runtime diagnostics. `DIAG BUNDLE` (`server_doctor_cmd.zig`) summarizes reactor shards, active/total connections, users, channels, mesh health/quorum/outbox, media rooms, ABR suppressions, `.other` completion skips, and `validation_cache` hit/miss counters. `LATENCY`, `MEMORY`, `SECURITY`, and `HELIX` (`oper_doctor_suite.zig`) report HDR histogram latency percentiles (`tls_handshake`, `privmsg_fanout`, `mooring_rtt`, `media_relay`), memory-budget utilization and cache hit ratio, security posture grading, and Helix continuity readiness. All emitted lines pass through `credential_redaction.redactInto`.
+- Privileges: Oper (`.access = .oper`).
+- Parameters: `BUNDLE`, `LATENCY`, `MEMORY`, `SECURITY`, or `HELIX`.
+- Replies: Server notices with redacted diagnostic metrics and posture grades.
+- Errors: `ERR_NOPRIVILEGES 481`.
+- Example: `DIAG HELIX`
+- Sources: `src/daemon/modules/oper_security.zig`, `src/daemon/server_doctor_cmd.zig`, `src/daemon/oper_doctor_suite.zig`, `src/daemon/server.zig`
+
 ## GEOIP
 
 - Syntax: `GEOIP <ip>`
@@ -345,14 +367,14 @@ The `oper.security` module registers the core oper and moderation commands (`src
 
 ## SACCESS
 
-- Syntax: `SACCESS ADD <DENY|GAG|GRANT|NOCHANNEL|NONICK|HOLDNICK> <mask> [duration] [:reason] | SACCESS <DEL|DELETE> <type> <mask> | SACCESS LIST [type] | SACCESS CLEAR [type]`
-- Description: Server-level IRCX access policy. `DENY`, `GAG`, and `GRANT` match hostmasks; `NOCHANNEL` forbids channel-name masks; `NONICK` blocks nick masks; `HOLDNICK` reserves nick masks while allowing operators and `GRANT`-exempt clients to use them. This is the nick-side forbid system, alongside channel `RESV` and server-name `JUPE`.
+- Syntax: `SACCESS ADD <DENY|GAG|GRANT|NOCHANNEL|NONICK|HOLDNICK> <mask> [duration] [:reason] | SACCESS <DEL|DELETE> <type> <mask> | SACCESS LIST [type] | SACCESS CLEAR [type] | SACCESS AUDIT`
+- Description: Server-level IRCX access policy. `DENY`, `GAG`, and `GRANT` match hostmasks; `NOCHANNEL` forbids channel-name masks; `NONICK` blocks nick masks; `HOLDNICK` reserves nick masks while allowing operators and `GRANT`-exempt clients to use them. `SACCESS AUDIT` (and `ACCESS * AUDIT` via `ircx_access_advisor.zig`) audits live server-access entries for wildcard risks, duplicates, and expiry health. This is the nick-side forbid system, alongside channel `RESV` and server-name `JUPE`.
 - Privileges: Oper plus `service_admin` privilege.
 - Parameters: Subcommand, entry type, mask, optional duration, optional reason.
-- Replies: IRCX access numerics `RPL_ACCESSADD 801`, `RPL_ACCESSDELETE 802`, `RPL_ACCESSSTART 803`, `RPL_ACCESSENTRY 804`, and `RPL_ACCESSEND 805`.
+- Replies: IRCX access numerics `RPL_ACCESSADD 801`, `RPL_ACCESSDELETE 802`, `RPL_ACCESSSTART 803`, `RPL_ACCESSENTRY 804`, and `RPL_ACCESSEND 805`; server notices for `AUDIT`.
 - Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOPRIVILEGES 481`, `ERR_TOOMANYACCESSES 916`. Enforcement can emit `ERR_ERRONEUSNICKNAME 432` for `NONICK`/`HOLDNICK` and `ERR_UNAVAILRESOURCE 437` for `NOCHANNEL`.
 - Example: `SACCESS ADD HOLDNICK Staff-* 0 :staff namespace`
-- Sources: `src/daemon/modules/ircx.zig`, `src/proto/ircx_saccess.zig`, `src/daemon/server.zig`
+- Sources: `src/daemon/modules/ircx.zig`, `src/proto/ircx_saccess.zig`, `src/daemon/server/ircx_cmd.zig`, `src/daemon/ircx_access_advisor.zig`, `src/daemon/server.zig`
 
 ## JUPE
 

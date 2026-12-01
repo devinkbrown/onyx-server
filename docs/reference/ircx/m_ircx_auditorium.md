@@ -6,7 +6,9 @@ These named channel modes live in the Zig channel model. The mode letters and MO
 [`src/proto/chanmode_ext.zig`](../../../src/proto/chanmode_ext.zig); the
 auditorium visibility predicates are in
 [`src/proto/auditorium.zig`](../../../src/proto/auditorium.zig); enforcement is
-in [`src/daemon/server.zig`](../../../src/daemon/server.zig). Set them with
+in [`src/daemon/server.zig`](../../../src/daemon/server.zig); and live rank/visibility
+inspection (`IRCX AUDITORIUM <#channel>`) lives in
+[`src/daemon/ircx_clone_manager.zig`](../../../src/daemon/ircx_clone_manager.zig). Set them with
 either `MODE` or the IRCX [`MODEX`](README.md) named-mode form.
 
 ## Syntax
@@ -16,6 +18,7 @@ MODE  <channel> +x | -x        # AUDITORIUM
 MODE  <channel> +h | -h        # HIDDEN
 MODEX <channel> +AUDITORIUM    # named-mode equivalent
 MODEX <channel> +HIDDEN
+IRCX AUDITORIUM <channel>      # inspect caller rank, visibility, and speaker/audience counts
 ```
 
 ## Behavior
@@ -43,11 +46,13 @@ separate total denial (numeric 923) and is not an operator exception.
 
 ### `+h` HIDDEN (`chanmode_ext` letter `h`)
 
-`HIDDEN` marks the channel as unlisted: it is skipped from `LIST`/`LISTX`, the
+`HIDDEN` marks the channel as unlisted: it is skipped from `LIST`/`LISTX`, `IRCX DIRECTORY`, the
 busiest-channels directory, and the home-view pulse unless the requester is a
 member (mirroring `+s SECRET`, but a distinct flag). It is stored on the channel
 record (`world.isHidden` / `setHidden`) and rendered as the state-flag diff `h`
-in `MODE` output.
+in `MODE` output. `IRCX AUDITORIUM <#channel>` also fails closed with
+`403 ERR_NOSUCHCHANNEL` for concealed (`+s`/`+p`/`+h`) channels and refuses
+outsiders when `membership-visibility=sealed` is set (`FAIL IRCX MEMBERSHIP_SEALED`).
 
 ## Examples
 

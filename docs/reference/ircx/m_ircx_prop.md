@@ -4,9 +4,9 @@ _The IRCX `PROP` command — get, list, set, and delete properties on channels, 
 
 `PROP` is a real server command registered in
 [`src/daemon/modules/ircx.zig`](../../../src/daemon/modules/ircx.zig), handled
-by `LinuxServer.handleProp` in
-[`src/daemon/server.zig`](../../../src/daemon/server.zig). The line parser,
-property store, access ladder, and reply builders live in
+by [`src/daemon/server/ircx_cmd.zig`](../../../src/daemon/server/ircx_cmd.zig)
+and [`src/daemon/ircx_prop_inspector.zig`](../../../src/daemon/ircx_prop_inspector.zig).
+The line parser, property store, access ladder, and reply builders live in
 [`src/proto/ircx_prop_store.zig`](../../../src/proto/ircx_prop_store.zig).
 Computed user properties come from
 [`src/proto/ircx_prop_providers.zig`](../../../src/proto/ircx_prop_providers.zig).
@@ -22,6 +22,10 @@ PROP <entity>                       # list every property on the entity
 PROP <entity> <key[,key…]>          # get one or more properties
 PROP <entity> <key> :<value>        # set a property
 PROP <entity> <key> :               # empty trailing value = delete
+PROP <#channel|*> SCHEMA [key]      # inspect property schema & limits
+PROP <#channel> AUDIT               # audit channel props & security posture
+PROP <#channel> TEMPLATE <LIST|PREVIEW|APPLY> [name]
+PROP <#channel> DIFF <#other>       # compare public properties & MODEX modes
 ```
 
 `<entity>` is resolved by shape (`ircx_prop_store.Entity.fromId`):
@@ -42,9 +46,24 @@ PROP <entity> <key> :               # empty trailing value = delete
   `819 RPL_PROPEND`. An invalid value returns `906 ERR_BADVALUE`.
 - **Computed and linked built-ins** are answered ahead of the generic store:
   channel `NAME/OID/CREATION/MEMBERCOUNT/MEMBERLIMIT/MEMBERKEY` reflect live
-  state, and setting `MEMBERKEY`/`MEMBERLIMIT` writes through to the `+k`/`+l`
-  channel mode and broadcasts the equivalent `MODE`. See
+  state, setting `MEMBERKEY`/`MEMBERLIMIT` writes through to the `+k`/`+l`
+  channel mode and broadcasts the equivalent `MODE`, and 6 read-only inspector
+  built-ins (`ACCESSCOUNT`, `ACCESSLEVEL`, `SECURITY`, `MODES`, `CLONEFAMILY`,
+  `WHISPERPOLICY`) report live channel posture while rejecting writes/deletes. See
   [built-in channel properties](m_ircx_prop_channel_builtins.md).
+- **Schema, audit, template, and diff** (`ircx_prop_inspector.zig`):
+  - `SCHEMA [key]`: lists property scope, `min_setter`, `max_bytes`, `read_only`,
+    `sensitive`, and `linked_mode` from `schema_catalog`.
+  - `AUDIT`: grades metadata/policy posture (`healthy`, `caution`, `warning`)
+    and flags `LAG`/`SLOWMODE` overlap.
+  - `TEMPLATE <LIST|PREVIEW|APPLY> [name]`: lists, previews, or transactionally
+    preflights and applies curated property bundles (`public-lounge`,
+    `support-desk`, `e2ee-vault`, `stage-broadcast`, `ephemeral-warroom`).
+  - `DIFF <#other>`: compares MODEX named modes and public properties across
+    two visible channels.
+  - Concealed `+s`/`+p`/`+h` channels fail closed (`403 ERR_NOSUCHCHANNEL`),
+    secret `*KEY` and internal `read.marker/*` values are excluded, and all
+    emitted lines pass through `credential_redaction`.
 - **Secret keys.** The `*KEY` family (`FOUNDERKEY/OWNERKEY/HOSTKEY/VOICEKEY/
   MEMBERKEY`) is read-gated per tier (`maySeeSecretKey`): the store hides
   secrets unconditionally, so authorized reads go through `getPropRaw`/

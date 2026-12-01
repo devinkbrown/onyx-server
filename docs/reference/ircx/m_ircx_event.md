@@ -4,11 +4,11 @@ _The IRCX `EVENT` command — client/operator subscription control over Onyx Ser
 
 `EVENT` is a built-in server command registered in the SerpentRegistry module table
 [`src/daemon/modules/ircx.zig`](../../../src/daemon/modules/ircx.zig) as a thin
-thunk over `LinuxServer.handleEvent` in
-[`src/daemon/server.zig`](../../../src/daemon/server.zig). It is an IRCX-family
-command: the session must first opt in with `IRCX`/`ISIRCX`/`MODE ISIRCX`, or
-the dispatch gate rejects it with `421 ERR_UNKNOWNCOMMAND` (`IRCX command
-requires ISIRCX`).
+thunk over [`src/daemon/server/event_cmd.zig`](../../../src/daemon/server/event_cmd.zig)
+and [`src/daemon/ircx_event_advisor.zig`](../../../src/daemon/ircx_event_advisor.zig).
+It is an IRCX-family command: the session must first opt in with
+`IRCX`/`ISIRCX`/`MODE ISIRCX`, or the dispatch gate rejects it with
+`421 ERR_UNKNOWNCOMMAND` (`IRCX command requires ISIRCX`).
 
 ## Syntax
 
@@ -18,6 +18,9 @@ EVENT ADD    <type> [<subject-mask>]
 EVENT CHANGE <type> <subject-mask>
 EVENT DELETE|DEL <type>
 EVENT CLEAR  [<type>]
+EVENT CATALOG
+EVENT PRESET <LIST|PREVIEW|APPLY> [name] [mask]
+EVENT SUMMARY
 
 # operator-only sub-verbs
 EVENT BROADCAST :<message>
@@ -39,10 +42,21 @@ defaults to `*`.
   IRCX plane is token-routed by type and deliberately kept separate from the
   operator Event-Spine category mask, so a `USER` subscriber receives only
   `USER` events.
-- **Client vs operator scope.** Ordinary clients may subscribe only to the
-  channel-scoped `MEDIA` type (the call-presence feed for channels they are in).
-  `CHANNEL/MEMBER/USER`, plus `BROADCAST` and `OBSERVE`, are operator-only; the
+- **Client vs operator scope (`GAP-P11`).** Ordinary clients may subscribe to
+  channel-scoped types (`CHANNEL`, `MEMBER`, `MEDIA`), while `USER`, Event Spine
+  category feeds, `BROADCAST`, and `OBSERVE` are strictly operator-only; the
   operator path additionally requires the `event_subscribe` privilege.
+- **`CATALOG`, `PRESET`, and `SUMMARY`** (`ircx_event_advisor.zig`):
+  - `EVENT CATALOG` lists the IRCX subscription types (`CHANNEL`, `MEMBER`,
+    `MEDIA`, oper-only `USER`) and, for operators, all Event Spine categories
+    and severities.
+  - `EVENT PRESET <LIST|PREVIEW|APPLY> [name] [mask]` offers curated bundles:
+    client-available `channel-watch` and `media-watch`, plus oper-only
+    `oper-security`, `oper-mesh`, and `oper-full`. Requesting `USER` or an oper
+    preset as a non-oper fails closed with `481 ERR_NOPRIVILEGES` and zero
+    session mutation (`GAP-P11`).
+  - `EVENT SUMMARY` renders the caller's active IRCX subscriptions and (for
+    operators) active Event Spine categories, minimum severity, and scoped masks.
 - **`EVENT BROADCAST`** sends an operator announce (the former WALLOPS, folded
   into the Event Spine) to every announce-subscribed operator as
   `:<server> EVENT <oper> <message>`.

@@ -6,14 +6,14 @@ The IRCX module registers the discovery, typed-messaging, property, access, even
 
 ## IRCX
 
-- Syntax: `IRCX`
-- Description: Enables IRCX mode on the session and reports IRCX support. It also works before registration, through the pre-registration path.
-- Privileges: Registered client or pre-registration client.
-- Parameters: None.
-- Replies: `RPL_IRCX 800` with state, version, live SASL package list (`PLAIN,SCRAM-SHA-256,EXTERNAL`), max message size, and option list.
-- Errors: None specific.
-- Example: `IRCX`
-- Sources: `src/daemon/server.zig`, `src/daemon/modules/ircx.zig`, `src/daemon/server.zig`
+- Syntax: `IRCX` or `IRCX <CAPS|LIMITS|STATS|DIRECTORY|ROOM|DATA-POLICY|TAGS|INSPECT|CLONES|AUDITORIUM|BLUEPRINT> [args...]`
+- Description: With no parameters, enables IRCX mode on the session and reports IRCX support (also works before registration). With a subcommand, dispatches Onyx IRCX v2 discovery and inspection (`ircx_directory.zig`, `ircx_data_router.zig`, `ircx_clone_manager.zig`) and increments `onyx_ircx_extended_ops_total`: `CAPS` reports the full IRCX v2 matrix; `LIMITS` reports configured protocol/channel caps; `STATS` reports live oper-only IRCX counters; `DIRECTORY [lang=<tag>] [min=<n>] [cloneable] [auditorium] [e2ee] [substring]` lists up to 64 visible channels; `ROOM <#channel>` and `DATA-POLICY <#channel>` summarize room/policy posture; `TAGS [tag]` explains `DATA`/`REQUEST`/`REPLY` tag classes; `INSPECT <#channel>` emits a chanop/oper unified mode/access/prop/policy audit; `CLONES [#channel]` lists `+d`/`+E` clone trees and next-slot plans; `AUDITORIUM <#channel>` shows rank-filtered `+x`/`+w` visibility; `BLUEPRINT <LIST|PREVIEW> [name]` inspects curated channel templates (`lounge`, `auditorium`, `support`, `e2ee-vault`, `clone-pool`). Concealed `+s`/`+p`/`+h` channels fail closed with `ERR_NOSUCHCHANNEL 403`, secret `*KEY` values are never disclosed, and emitted lines are scrubbed via `credential_redaction`.
+- Privileges: Registered or pre-registration client for bare `IRCX`; registered client for extended subcommands; `IRCX STATS` requires oper (`481`); `IRCX INSPECT` requires channel operator or oper (`482`).
+- Parameters: None for mode opt-in, or extended subcommand and arguments.
+- Replies: `RPL_IRCX 800` for bare `IRCX`; server notices for extended subcommands.
+- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOSUCHCHANNEL 403`, `ERR_CHANOPRIVSNEEDED 482`, `ERR_NOPRIVILEGES 481`, `ERR_BADVALUE 906`, `ERR_BADCOMMAND`.
+- Example: `IRCX` or `IRCX ROOM #zig`
+- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/ircx_directory.zig`, `src/daemon/ircx_data_router.zig`, `src/daemon/ircx_clone_manager.zig`, `src/daemon/server.zig`
 
 ## ISIRCX
 
@@ -82,33 +82,38 @@ The IRCX module registers the discovery, typed-messaging, property, access, even
 
 ## PROP
 
-- Syntax: `PROP <entity> [<key[,key...]> [:<value>]]`
-- Description: IRCX property list/get/set/delete. One parameter lists all; two gets keys; three sets a value, and an empty trailing value deletes. Built-in channel properties such as `NAME`, `OID`, `CREATION`, `MEMBERCOUNT`, `MEMBERLIMIT`, and write-through `MEMBERKEY`/`MEMBERLIMIT` reflect live channel state. `LAG` is `0`, `1`, or `2` seconds between one member's channel messages, including voice, channel operators, and network operators. A longer `SLOWMODE` still wins for senders that `SLOWMODE` covers; voice and network operators stay exempt from `SLOWMODE` only. `ONJOIN` is delivered only to the joining client as a `PRIVMSG` whose sender is the channel name. `ONPART` is delivered only to the parting client as a `NOTICE` from that same sender. The stored characters `\` and `n` start another line. A stored control byte is not delivered. Policy properties including `history-policy`, AI consent flags (`no-ai`, `local-only`, `server-ai-ok`), and `encryption-policy` persist through the ordinary signed PROP store; `encryption-policy=required` rejects plaintext channel messages unless they carry the negotiated `+onyx/e2ee` client tag.
-- Privileges: Registered client; writes require channel operator/owner, user self-ownership, or oper.
-- Parameters: Entity, optional key list, optional value.
-- Replies: `RPL_PROPLIST 818`, `RPL_PROPEND 819`; mode broadcasts for linked built-ins.
-- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOACCESS 913`, `ERR_BADVALUE 906`.
-- Example: `PROP #zig MEMBERCOUNT`
-- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/server.zig`
+- Syntax: `PROP <entity> [<key[,key...]> [:<value>]]` | `PROP <#channel|*> SCHEMA [key]` | `PROP <#channel> AUDIT` | `PROP <#channel> TEMPLATE <LIST|PREVIEW|APPLY> [name]` | `PROP <#channel> DIFF <#other>`
+- Description: IRCX property list/get/set/delete plus schema, audit, template, and diff inspection (`ircx_prop_inspector.zig`). One parameter lists all; two gets keys; three sets a value, and an empty trailing value deletes. Built-in channel properties such as `NAME`, `OID`, `CREATION`, `MEMBERCOUNT`, `MEMBERLIMIT`, and write-through `MEMBERKEY`/`MEMBERLIMIT`, plus 6 read-only inspector built-ins (`ACCESSCOUNT`, `ACCESSLEVEL`, `SECURITY`, `MODES`, `CLONEFAMILY`, `WHISPERPOLICY`), reflect live channel state; writes or deletes against read-only built-ins are rejected. `LAG` is `0`, `1`, or `2` seconds between one member's channel messages, including voice, channel operators, and network operators. A longer `SLOWMODE` still wins for senders that `SLOWMODE` covers; voice and network operators stay exempt from `SLOWMODE` only. `ONJOIN` is delivered only to the joining client as a `PRIVMSG` whose sender is the channel name. `ONPART` is delivered only to the parting client as a `NOTICE` from that same sender. The stored characters `\` and `n` start another line. A stored control byte is not delivered. Policy properties including `history-policy`, AI consent flags (`no-ai`, `local-only`, `server-ai-ok`), and `encryption-policy` persist through the ordinary signed PROP store; `encryption-policy=required` rejects plaintext channel messages unless they carry the negotiated `+onyx/e2ee` client tag. `SCHEMA`/`AUDIT`/`TEMPLATE`/`DIFF` scrub outputs with `credential_redaction`, fail closed on concealed channels (`403`), and never expose secret `*KEY` values or `read.marker/*` keys.
+- Privileges: Registered client; writes and `TEMPLATE APPLY` require channel operator/owner, user self-ownership, or oper.
+- Parameters: Entity, optional key list, optional value, or inspector subcommand (`SCHEMA`, `AUDIT`, `TEMPLATE`, `DIFF`).
+- Replies: `RPL_PROPLIST 818`, `RPL_PROPEND 819`; mode broadcasts for linked built-ins; server notices for `SCHEMA`/`AUDIT`/`TEMPLATE`/`DIFF`.
+- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOSUCHCHANNEL 403`, `ERR_NOACCESS 913`, `ERR_BADVALUE 906`.
+- Example: `PROP #zig MEMBERCOUNT` or `PROP #zig SCHEMA SECURITY`
+- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/server/ircx_cmd.zig`, `src/daemon/ircx_prop_inspector.zig`, `src/daemon/server.zig`
 
 ## ACCESS
 
-- Syntax: `ACCESS <#channel> <ADD|DELETE|LIST|CLEAR> [level [mask [timeout] [:reason]]]`
-- Description: IRCX per-channel access list for `FOUNDER`, `OWNER`, `HOST`, `VOICE`, `DENY`, and `GRANT` levels. `ADD` accepts an optional numeric timeout before the optional reason; the timeout is stored and rendered in list entries. Management requires channel authority or oper. Successful add/delete/clear mutations are recorded in the ProofMark audit ring and published on the operator Event Spine with `proof=<id>` when the daemon has a signing identity.
-- Privileges: Registered client with channel management access, or oper.
-- Parameters: Channel, subcommand, optional level/mask selector, optional timeout, optional reason.
-- Replies: `RPL_ACCESSADD 801`, `RPL_ACCESSDELETE 802`, `RPL_ACCESSSTART 803`, `RPL_ACCESSENTRY 804`, `RPL_ACCESSEND 805`.
-- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_CHANOPRIVSNEEDED 482`, `ERR_NOPRIVILEGES 481`.
+- Syntax: `ACCESS <#channel> <ADD|DELETE|LIST|CLEAR> [level [mask [timeout] [:reason]]]` | `ACCESS <#channel> <CHECK|RULECHECK> <nick|mask>` | `ACCESS <#channel> AUDIT` | `ACCESS <#channel> TEMPLATE <LIST|PREVIEW|APPLY> [name]` | `ACCESS <#channel> EXPORT` | `ACCESS <#channel> EXPLAIN [nick|* [JOIN|SPEAK]]` | `ACCESS <#channel> PREVIEW <level> <mask> [timeout] <subject...>` | `ACCESS * AUDIT`
+- Description: IRCX per-channel access list for `FOUNDER`, `OWNER`, `HOST`, `VOICE`, `DENY`, and `GRANT` levels. `ADD` accepts an optional numeric timeout before the optional reason; the timeout is stored and rendered in list entries. Management requires channel authority or oper. Successful add/delete/clear and `TEMPLATE APPLY` mutations are recorded in the ProofMark audit ring and published on the operator Event Spine with `proof=<id>` when the daemon has a signing identity. Extended advisor subcommands (`ircx_access_advisor.zig`) provide non-mutating rule matching (`CHECK`/`RULECHECK`), conflict/wildcard/expiry auditing (`AUDIT`, `ACCESS * AUDIT` for `SACCESS`), curated rule templates (`TEMPLATE`: `open-community`, `staff-moderated`, `auditorium-stage`, `private-team`, `lockdown-readonly`), redacted rule export (`EXPORT`), and join/speak permission explanation (`EXPLAIN`, `PREVIEW`).
+- Privileges: Registered client with channel management access, or oper (`TEMPLATE APPLY` requires owner/oper; `ACCESS * AUDIT` requires oper `service_admin`).
+- Parameters: Channel, subcommand, optional level/mask/template/subject selector, optional timeout, optional reason.
+- Replies: `RPL_ACCESSADD 801`, `RPL_ACCESSDELETE 802`, `RPL_ACCESSSTART 803`, `RPL_ACCESSENTRY 804`, `RPL_ACCESSEND 805`; server notices for advisor subcommands.
+- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOSUCHCHANNEL 403`, `ERR_CHANOPRIVSNEEDED 482`, `ERR_NOPRIVILEGES 481`.
 - Example: `ACCESS #zig ADD HOST *!*@trusted.example 0 :trusted`
-- Sources: `src/daemon/modules/ircx.zig`, `src/proto/ircx_access_store.zig`, `src/daemon/server.zig`
+- Sources: `src/daemon/modules/ircx.zig`, `src/proto/ircx_access_store.zig`, `src/daemon/server/ircx_cmd.zig`, `src/daemon/ircx_access_advisor.zig`, `src/daemon/server.zig`
 
 ## EVENT
 
-- Syntax: `EVENT <ADD|DEL|LIST|BROADCAST|OBSERVE|SEVERITY|REPLAY|STATS> ...`
-- Description: Event Spine control. `ADD`/`DEL` manage the caller's oper event
+- Syntax: `EVENT <ADD|DEL|LIST|BROADCAST|OBSERVE|SEVERITY|REPLAY|STATS|CATALOG|PRESET|SUMMARY> ...`
+- Description: Event Spine control. `ADD`/`DEL` manage the caller's IRCX or oper event
   category mask, `LIST` renders subscriptions, `BROADCAST` sends an oper
   announcement, `OBSERVE` manages standing operator observation filters, and
-  `SEVERITY`/`REPLAY`/`STATS` tune or inspect the operator feed. A standing
+  `SEVERITY`/`REPLAY`/`STATS` tune or inspect the operator feed. `CATALOG`,
+  `PRESET <LIST|PREVIEW|APPLY> [name] [mask]`, and `SUMMARY` (`ircx_event_advisor.zig`)
+  expose discoverable IRCX event types (`CHANNEL`, `MEMBER`, `MEDIA`, oper-only `USER`)
+  and subscription presets (`channel-watch`, `media-watch`, oper-only `oper-security`,
+  `oper-mesh`, `oper-full`). `GAP-P11` stays strictly enforced: `USER` events and oper
+  presets return `481 ERR_NOPRIVILEGES` for non-opers. A standing
   `OBSERVE` mask matches lifecycle records (connect, quit, nick, oper-up)
   network-wide: an event raised on any mesh node fans out to every node,
   rendered with the originating server name, so an operator sees matching
@@ -116,23 +121,23 @@ The IRCX module registers the discovery, typed-messaging, property, access, even
   structured history records and `EVENT STATS JSON` returns a stable counters
   object plus an `operator_surfaces` capability map for operator UIs. WALLOPS
   functionality rides `EVENT BROADCAST`; it is not a `+w` user-mode path.
-- Privileges: Oper checked inside handler.
-- Parameters: Subcommand; categories or observe arguments as needed.
+- Privileges: `CHANNEL`/`MEMBER`/`MEDIA` subscriptions, `CATALOG`, `SUMMARY`, and client presets (`channel-watch`, `media-watch`) are available to registered IRCX clients; `USER`, Event Spine categories, `BROADCAST`, `OBSERVE`, `SEVERITY`, `REPLAY`, `STATS`, and oper presets require oper.
+- Parameters: Subcommand; categories, preset, or observe arguments as needed.
 - Replies: Raw `EVENT LIST` lines, raw Event Spine observe/broadcast `EVENT` lines, and server notices.
 - Errors: `ERR_NOPRIVILEGES 481`, `ERR_NEEDMOREPARAMS 461`.
 - Example: `EVENT BROADCAST :network maintenance`
-- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/server.zig`
+- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/server/event_cmd.zig`, `src/daemon/ircx_event_advisor.zig`, `src/daemon/server.zig`
 
 ## MODEX
 
-- Syntax: `MODEX <#channel> [named-mode changes...]`
-- Description: IRCX named-mode front-end. With no changes, lists active named modes. With changes, translates names to mode letters and delegates to the normal `MODE` engine.
-- Privileges: Registered client; actual mutations inherit `MODE` gates.
-- Parameters: Channel and optional named mode changes.
-- Replies: `RPL_MODEXLIST 826`, `RPL_MODEXEND 827`, or normal `MODE` replies/broadcasts.
-- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOSUCHCHANNEL 403`, plus delegated `MODE` errors.
-- Example: `MODEX #zig +AUTHONLY`
-- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/server.zig`
+- Syntax: `MODEX <#channel> [named-mode changes...]` | `MODEX CATALOG` | `MODEX <#channel> EXPLAIN` | `MODEX [#channel] PRESET <LIST|PREVIEW|APPLY> [name]`
+- Description: IRCX named-mode front-end. With no changes, lists active named modes. With changes, translates names to mode letters and delegates to the normal `MODE` engine. Extended subcommands (`ircx_directory.zig`) list the full named-mode catalog (`CATALOG`), explain every active flag on a visible channel (`EXPLAIN`), and list/preview/apply five mode presets (`PRESET`: `open-community`, `auditorium-stage`, `moderated-desk`, `private-vault`, `lockdown`).
+- Privileges: Registered client; actual mutations and `PRESET APPLY` inherit `MODE` / channel-operator gates.
+- Parameters: Channel and optional named mode changes, or `CATALOG`/`EXPLAIN`/`PRESET`.
+- Replies: `RPL_MODEXLIST 826`, `RPL_MODEXEND 827`, normal `MODE` replies/broadcasts, or server notices for `CATALOG`/`EXPLAIN`/`PRESET`.
+- Errors: `ERR_NEEDMOREPARAMS 461`, `ERR_NOSUCHCHANNEL 403`, `ERR_NOTONCHANNEL 442`, `ERR_CHANOPRIVSNEEDED 482`, plus delegated `MODE` errors.
+- Example: `MODEX #zig +AUTHONLY` or `MODEX #zig EXPLAIN`
+- Sources: `src/daemon/modules/ircx.zig`, `src/daemon/server/ircx_cmd.zig`, `src/daemon/ircx_directory.zig`, `src/daemon/server.zig`
 
 ## LISTX
 
