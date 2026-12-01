@@ -15,6 +15,7 @@ const config_change_preview = @import("config_change_preview.zig");
 const credential_redaction = @import("credential_redaction.zig");
 const help_catalog = @import("help_catalog.zig");
 const client_model = @import("client.zig");
+const oper_doctor_suite = @import("oper_doctor_suite.zig");
 const platform = @import("../substrate/platform.zig");
 
 pub const SessionHealthSummary = struct {
@@ -57,8 +58,9 @@ fn emitRedacted(self: anytype, conn: anytype, raw: []const u8) !void {
 pub fn handleConfig(self: anytype, conn: anytype, parsed: anytype) !void {
     const params = parsed.paramSlice();
     const sub = if (params.len >= 1) params[0] else "PREVIEW";
+    if (try oper_doctor_suite.handleConfigSubcommand(self, conn, sub, params)) return;
     if (!std.ascii.eqlIgnoreCase(sub, "PREVIEW")) {
-        try self.noticeTo(conn, "Usage: CONFIG PREVIEW");
+        try self.noticeTo(conn, "Usage: CONFIG <PREVIEW|AUDIT>");
         return;
     }
     const path = self.config.config_path orelse {
@@ -91,8 +93,11 @@ pub fn handleConfig(self: anytype, conn: anytype, parsed: anytype) !void {
 /// T05 validation cache hit/miss counters, and `.other` completion fast-path skips.
 pub fn handleDiag(self: anytype, conn: anytype, parsed: anytype) !void {
     const params = parsed.paramSlice();
+    if (params.len >= 1) {
+        if (try oper_doctor_suite.handleDiagSubcommand(self, conn, params[0], params)) return;
+    }
     if (params.len >= 1 and !std.ascii.eqlIgnoreCase(params[0], "BUNDLE")) {
-        try self.noticeTo(conn, "Usage: DIAG BUNDLE");
+        try self.noticeTo(conn, "Usage: DIAG <BUNDLE|LATENCY|MEMORY|SECURITY|HELIX>");
         return;
     }
     const health = self.currentNodeHealth();

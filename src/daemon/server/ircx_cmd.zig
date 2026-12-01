@@ -16,8 +16,11 @@ const cloak = @import("../../proto/cloak.zig");
 const dispatch = @import("../dispatch.zig");
 const e2ee_policy = @import("../../proto/e2ee_policy.zig");
 const extended_monitor_store = @import("../../proto/extended_monitor_store.zig");
+const ircx_access_advisor = @import("../ircx_access_advisor.zig");
 const ircx_access_store = @import("../../proto/ircx_access_store.zig");
+const ircx_directory = @import("../ircx_directory.zig");
 const ircx_modex = @import("../../proto/ircx_modex.zig");
+const ircx_prop_inspector = @import("../ircx_prop_inspector.zig");
 const ircx_prop_providers = @import("../../proto/ircx_prop_providers.zig");
 const ircx_prop_store = @import("../../proto/ircx_prop_store.zig");
 const mesh_clock_mod = @import("../../substrate/undertow/mesh_clock.zig");
@@ -97,6 +100,7 @@ const validDurableDeviceValue = server_mod.LinuxServer.validDurableDeviceValue;
 /// MODE engine (which gates + broadcasts). A bare MODEX queries active modes
 /// (RPL_MODEXLIST 826 + RPL_MODEXEND 827).
 pub fn handleModex(self: anytype, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+    if (try ircx_directory.handleModexExtended(self, id, conn, parsed.paramSlice())) return;
     var changes_buf: [ircx_modex.DEFAULT_MAX_CHANGES]ircx_modex.ModeChange = undefined;
     const req = ircx_modex.parseParams(parsed.paramSlice(), &changes_buf) catch {
         try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"MODEX"}, "Invalid MODEX");
@@ -265,6 +269,7 @@ fn handleServerAccessRequest(self: anytype, conn: *ConnState, req: ircx_saccess.
 }
 
 pub fn handleSaccess(self: anytype, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+    if (try ircx_access_advisor.handleSaccessExtended(self, conn, parsed)) return;
     const req = ircx_saccess.parseSaccess(parsed.paramSlice()) catch {
         try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"SACCESS"}, "Invalid SACCESS");
         return;
@@ -605,6 +610,7 @@ pub fn remindAccessExpiringIssuers(self: anytype) void {
 }
 
 pub fn handleAccess(self: anytype, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+    if (try ircx_access_advisor.handleAccessExtended(self, id, conn, parsed)) return;
     if (parsed.param_count >= 2 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[1], "EXPLAIN"))
         return handleAccessExplain(self, id, conn, parsed.paramSlice());
     if (parsed.param_count >= 2 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[1], "PREVIEW"))
@@ -945,7 +951,7 @@ pub fn fanUserPropNotify(self: anytype, target_nick: []const u8, line: []const u
 /// (live count), MEMBERLIMIT (the +l limit), MEMBERKEY (the +k key). MEMBERKEY
 /// is secret and reached only after the caller's per-tier read gate passes.
 /// Returns a value rendered into `buf`, or null to fall through to the store.
-fn channelBuiltinGet(self: anytype, entity: ircx_prop_store.Entity, key: []const u8, buf: []u8) ?[]const u8 {
+fn channelBuiltinGet(self: anytype, id: client_model.ClientId, conn: *ConnState, entity: ircx_prop_store.Entity, key: []const u8, buf: []u8) ?[]const u8 {
     if (entity.kind != .channel) return null;
     if (std.ascii.eqlIgnoreCase(key, "NAME")) return entity.id;
     if (std.ascii.eqlIgnoreCase(key, "OID")) {
@@ -976,6 +982,9 @@ fn channelBuiltinGet(self: anytype, entity: ircx_prop_store.Entity, key: []const
         if (k.len > buf.len) return null;
         @memcpy(buf[0..k.len], k);
         return buf[0..k.len];
+    }
+    if (ircx_prop_inspector.channelBuiltinInspectGet(self, id, conn, entity, key, buf)) |val| {
+        return val;
     }
     return null;
 }
@@ -1603,6 +1612,7 @@ fn propEmitEnd(conn: *ConnState, entity: ircx_prop_store.Entity) !void {
 /// Replies are RPL_PROPLIST 818 + RPL_PROPEND 819. Writes are gated by
 /// channel-operator (channel/member entities) or self (user entities).
 pub fn handleProp(self: anytype, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+    if (try ircx_prop_inspector.handlePropExtended(self, id, conn, parsed)) return;
     // The daemon's LineView keeps only folded params, so preserve the
     // historical PROP behavior: an empty final param means delete.
     const req = ircx_prop_store.parseParamsBounded(.{}, parsed.paramSlice(), true) catch {
@@ -1643,8 +1653,8 @@ pub fn handleProp(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
                 // Computed/linked built-ins (NAME/MEMBERCOUNT/MEMBERLIMIT and
                 // the linked +k MEMBERKEY) reflect live channel state, ahead of
                 // the generic store.
-                var bbuf: [64]u8 = undefined;
-                if (channelBuiltinGet(self, q.entity, key, &bbuf)) |val| {
+                var bbuf: [256]u8 = undefined;
+                if (channelBuiltinGet(self, id, conn, q.entity, key, &bbuf)) |val| {
                     try propEmitBuiltin(conn, q.entity, key, val);
                     continue;
                 }
@@ -1725,6 +1735,10 @@ pub fn handleProp(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
                 try queueNumeric(conn, .ERR_NOACCESS, &.{m.entity.id}, "Cannot set that property");
                 return;
             }
+            if (m.entity.kind == .channel and ircx_prop_inspector.isReadOnlyBuiltinProp(m.key)) {
+                try queueNumeric(conn, .ERR_NOACCESS, &.{m.entity.id}, "Cannot set that property");
+                return;
+            }
             const setter = ircx_prop_store.Setter{ .id = conn.session.displayName(), .access = access };
             const ev = self.props.setProp(m.entity, m.key, m.value, setter) catch {
                 try queueNumeric(conn, .ERR_NOACCESS, &.{m.entity.id}, "Cannot set that property");
@@ -1787,6 +1801,10 @@ pub fn handleProp(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
                 self.auditOverrideUse(conn, "PROP", k.entity.id, detail);
             }
             if (k.entity.kind == .user and k.key.len != 0 and isReadOnlyGeoUserBuiltinKey(k.key)) {
+                try queueNumeric(conn, .ERR_NOACCESS, &.{k.entity.id}, "Cannot delete that property");
+                return;
+            }
+            if (k.entity.kind == .channel and k.key.len != 0 and ircx_prop_inspector.isReadOnlyBuiltinProp(k.key)) {
                 try queueNumeric(conn, .ERR_NOACCESS, &.{k.entity.id}, "Cannot delete that property");
                 return;
             }

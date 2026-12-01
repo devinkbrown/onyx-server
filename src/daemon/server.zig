@@ -189,6 +189,7 @@ const help_catalog = @import("help_catalog.zig");
 pub const existence_privacy = @import("existence_privacy.zig");
 pub const permission_explain = @import("permission_explain.zig");
 const privacy_preview = @import("privacy_preview.zig");
+const cloak_audit_cmd = @import("cloak_audit_cmd.zig");
 const vhost_cmd = @import("vhost_cmd.zig");
 pub const channel_presets = @import("channel_presets.zig");
 pub const lotus = @import("../proto/lotus.zig");
@@ -512,7 +513,9 @@ pub const elist = @import("../proto/elist.zig");
 const userip = @import("../proto/userip.zig");
 pub const server_stats = @import("server_stats.zig");
 const validation_cache_mod = @import("server/validation_cache.zig");
+pub const rate_budget_governor = @import("rate_budget_governor.zig");
 const mesh_rehearsal = @import("mesh_rehearsal.zig");
+const mesh_autopilot = @import("mesh_autopilot.zig");
 pub const server_doctor_cmd = @import("server_doctor_cmd.zig");
 pub const command_usage = @import("command_usage.zig");
 pub const metrics_http = @import("metrics_http.zig");
@@ -6004,6 +6007,8 @@ pub const LinuxServer = struct {
     stats: server_stats.Stats = .{},
     /// Bounded inline validation cache (T05) memoizing hot identifier verdicts.
     validation_cache: validation_cache_mod.Cache = .{},
+    /// Five-tier rate budget governor and SendQ shedding classifier (Q03/Q04/Q10).
+    rate_governor: rate_budget_governor.Governor = .{},
     /// Four bounded latency series. Each live reactor records in its own slot;
     /// reactor 0 merges the slots for the published /metrics snapshot.
     latency_stats: server_stats.LatencyStats,
@@ -21506,7 +21511,7 @@ pub const LinuxServer = struct {
             self.registration_nick_fallback_seq +%= 1;
             const tag: u16 = @truncate((@as(u64, @bitCast(self.nowMs())) *% 0x9E3779B97F4A7C15) >> 48 ^ self.registration_nick_fallback_seq);
             const candidate = std.fmt.bufPrint(&candidate_buf, "{s}-{x:0>4}", .{ stem, tag }) catch return false;
-            if (!isValidNick(candidate)) return false;
+            if (!self.isValidNickCached(candidate)) return false;
             if (self.saccess.matchNick(candidate) != null) continue;
             if (self.world.findNick(candidate) != null) continue;
             if (self.registrationNickBlock(conn, candidate) != null) continue;
@@ -27223,6 +27228,12 @@ pub const LinuxServer = struct {
 
     pub fn isValidNickCached(self: *LinuxServer, nick: []const u8) bool {
         return self.validation_cache.isValidNick(nick, &self.stats);
+    }
+
+    pub fn admitRateBudget(self: *LinuxServer, key: u64, tier: rate_budget_governor.Tier, cost: u32) bool {
+        const ok = self.rate_governor.admit(key, tier, cost, self.nowMs());
+        if (!ok) self.stats.onRateBudgetThrottled();
+        return ok;
     }
 
     pub fn joinOneWith(
@@ -40509,7 +40520,7 @@ pub const LinuxServer = struct {
 
     const ircx_cmd = @import("server/ircx_cmd.zig");
 
-    pub fn handleModex(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+    pub fn handleModex(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) anyerror!void {
         return ircx_cmd.handleModex(self, id, conn, parsed);
     }
 
@@ -41412,7 +41423,7 @@ pub const LinuxServer = struct {
         ircx_cmd.registerChannelTopic(self, channel, label);
     }
 
-    pub fn handleProp(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+    pub fn handleProp(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) anyerror!void {
         return ircx_cmd.handleProp(self, id, conn, parsed);
     }
 
@@ -46133,9 +46144,13 @@ pub const LinuxServer = struct {
         return vhost_cmd.handle(self, id, conn, parsed);
     }
 
-    /// `PRIVACY` command — delegated to `privacy_preview.zig` (P07).
+    /// `PRIVACY` command — delegated to `cloak_audit_cmd.zig` (`AUDIT`) or `privacy_preview.zig` (P07).
     pub fn handlePrivacy(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
-        return privacy_preview.handle(self, conn, parsed.paramSlice());
+        const params = parsed.paramSlice();
+        if (params.len >= 1 and std.ascii.eqlIgnoreCase(params[0], "AUDIT")) {
+            return cloak_audit_cmd.handle(self, conn, params);
+        }
+        return privacy_preview.handle(self, conn, params);
     }
 
     pub fn handleVhostRequest(self: *LinuxServer, conn: *ConnState, p: []const []const u8) !void {
@@ -50440,6 +50455,9 @@ pub const LinuxServer = struct {
         }
         if (parsed.param_count >= 1 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[0], "REHEARSE")) {
             return mesh_rehearsal.handleCommand(self, conn, parsed);
+        }
+        if (parsed.param_count >= 1 and mesh_autopilot.handlesSubcommand(parsed.paramSlice()[0])) {
+            return mesh_autopilot.handleCommand(self, conn, parsed);
         }
         return oper_cmd.handleMesh(self, conn, parsed);
     }
@@ -56810,6 +56828,7 @@ comptime {
     if (builtin.is_test) {
         _ = validation_cache_mod;
         _ = @import("server/tests_features.zig");
+        _ = @import("server/tests_features_phase2.zig");
         _ = @import("server/tests_audit_undo.zig");
         _ = @import("server/tests_e2ee.zig");
         _ = @import("server/tests_managed_core.zig");

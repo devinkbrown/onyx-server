@@ -207,7 +207,7 @@ pub fn handleNickChange(self: anytype, id: client_model.ClientId, conn: *ConnSta
         return;
     }
     const newnick = parsed.paramSlice()[0];
-    if (!isValidNick(newnick)) {
+    if (!self.isValidNickCached(newnick)) {
         const shown = if (ident_utf8.containsIdentifierSpoof(newnick)) "*" else newnick;
         try queueNumeric(conn, .ERR_ERRONEUSNICKNAME, &.{shown}, "Erroneous nickname");
         return;

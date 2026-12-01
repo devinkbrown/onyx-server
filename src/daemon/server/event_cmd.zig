@@ -13,6 +13,7 @@ const cloak = @import("../../proto/cloak.zig");
 const dispatch = @import("../dispatch.zig");
 const event_history_mod = @import("../event_history.zig");
 const event_spine = @import("../event_spine.zig");
+const ircx_event_advisor = @import("../ircx_event_advisor.zig");
 const ircx_prop_store = @import("../../proto/ircx_prop_store.zig");
 const monitor = @import("../../proto/monitor.zig");
 const observe_event = @import("../../proto/observe_event.zig");
@@ -124,6 +125,10 @@ pub fn handleEvent(self: anytype, conn: *ConnState, parsed: *const irc_line.Line
 
     if (std.ascii.eqlIgnoreCase(params[0], "STATS")) {
         return handleEventStats(self, conn, is_oper, params);
+    }
+
+    if (try ircx_event_advisor.handleEventAdvisor(self, conn, is_oper, params)) {
+        return;
     }
 
     if (std.ascii.eqlIgnoreCase(params[0], "ADD")) {

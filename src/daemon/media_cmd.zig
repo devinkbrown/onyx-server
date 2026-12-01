@@ -12,6 +12,7 @@ const base64url = @import("../proto/base64url.zig");
 const client_model = @import("client.zig");
 const media_room = @import("media_room.zig");
 const media_quality_advisor = @import("media_quality_advisor.zig");
+const media_sfu_planner = @import("media_sfu_planner.zig");
 const world_model = @import("world.zig");
 const platform = @import("../substrate/platform.zig");
 const undertow_media = @import("../substrate/undertow/media.zig");
@@ -97,6 +98,9 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
         return;
     }
     if (try media_quality_advisor.handleSubcommand(self, conn, channel, sub, parsed.paramSlice())) {
+        return;
+    }
+    if (try media_sfu_planner.handleSubcommand(self, conn, channel, sub, parsed.paramSlice())) {
         return;
     }
     if (std.ascii.eqlIgnoreCase(sub, "CONSENT")) {

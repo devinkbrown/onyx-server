@@ -6,10 +6,15 @@
 //! LISTX). Thin thunks over existing LinuxServer handlers. See 17-module-system.md.
 const registry = @import("../registry.zig");
 const Core = @import("../module_core.zig").Core;
+const ircx_directory = @import("../ircx_directory.zig");
 const I = registry.CommandInvocation;
 
 fn ircxOn(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
+    if (x.parsed.param_count >= 1) {
+        try ircx_directory.handleIrcxExtended(x.server, x.id, x.conn, x.parsed);
+        return;
+    }
     try x.server.handleIrcx(x.conn, true);
 }
 fn ircxQuery(c: *anyopaque, _: I) anyerror!void {

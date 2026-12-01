@@ -199,6 +199,10 @@ pub const Stats = struct {
     completion_other_skipped_total: AtomicU64 = .init(0),
     validation_cache_hits_total: AtomicU64 = .init(0),
     validation_cache_misses_total: AtomicU64 = .init(0),
+    rate_budget_throttled_total: AtomicU64 = .init(0),
+    media_sfu_plans_total: AtomicU64 = .init(0),
+    mesh_rehearsals_total: AtomicU64 = .init(0),
+    ircx_extended_ops_total: AtomicU64 = .init(0),
 
     session_publications: [@typeInfo(SessionPublication).@"enum".field_names.len]AtomicU64 =
         @splat(.init(0)),
@@ -287,6 +291,22 @@ pub const Stats = struct {
         _ = self.validation_cache_misses_total.fetchAdd(1, .monotonic);
     }
 
+    pub fn onRateBudgetThrottled(self: *Stats) void {
+        _ = self.rate_budget_throttled_total.fetchAdd(1, .monotonic);
+    }
+
+    pub fn onMediaSfuPlan(self: *Stats) void {
+        _ = self.media_sfu_plans_total.fetchAdd(1, .monotonic);
+    }
+
+    pub fn onMeshRehearsal(self: *Stats) void {
+        _ = self.mesh_rehearsals_total.fetchAdd(1, .monotonic);
+    }
+
+    pub fn onIrcxExtendedOp(self: *Stats) void {
+        _ = self.ircx_extended_ops_total.fetchAdd(1, .monotonic);
+    }
+
     /// One metric's identity for rendering: Prometheus name, HELP text, type, and
     /// the live value. `prom` is the metric name; `irc` is the short token used
     /// in the oper STATS dump.
@@ -298,7 +318,7 @@ pub const Stats = struct {
         value: i128,
     };
 
-    fn rows(self: *const Stats) [24]Row {
+    fn rows(self: *const Stats) [28]Row {
         return .{
             .{ .prom = "onyx_connections_total", .irc = "conns", .help = "Total client connections accepted", .kind = .counter, .value = self.connections_total.load(.acquire) },
             .{ .prom = "onyx_connections_active", .irc = "conns_active", .help = "Currently open client connections", .kind = .gauge, .value = self.connections_active.load(.acquire) },
@@ -324,6 +344,10 @@ pub const Stats = struct {
             .{ .prom = "onyx_session_retry_completed_total", .irc = "session_retry_completed", .help = "Dirty token publication retries completed; resets on exec", .kind = .counter, .value = self.sessionPublicationCount(.retry_completed) },
             .{ .prom = "onyx_session_fanout_queued_total", .irc = "session_fanout_queued", .help = "Replica records encoded into live secured fanout; resets on exec", .kind = .counter, .value = self.sessionPublicationCount(.fanout_queued) },
             .{ .prom = "onyx_session_replay_queued_total", .irc = "session_replay_queued", .help = "Retained replica records admitted to secured replay queues; resets on exec", .kind = .counter, .value = self.sessionPublicationCount(.replay_queued) },
+            .{ .prom = "onyx_rate_budget_throttled_total", .irc = "rate_throttled", .help = "Total admissions throttled by the 5-tier rate budget governor", .kind = .counter, .value = self.rate_budget_throttled_total.load(.acquire) },
+            .{ .prom = "onyx_media_sfu_plans_total", .irc = "media_sfu_plans", .help = "Total MEDIA SFU advisor and planner subcommands handled", .kind = .counter, .value = self.media_sfu_plans_total.load(.acquire) },
+            .{ .prom = "onyx_mesh_rehearsals_total", .irc = "mesh_rehearsals", .help = "Total MESH rehearsal and autopilot diagnostics executed", .kind = .counter, .value = self.mesh_rehearsals_total.load(.acquire) },
+            .{ .prom = "onyx_ircx_extended_ops_total", .irc = "ircx_ext_ops", .help = "Total extended IRCX v2 directory, inspector, and advisor operations", .kind = .counter, .value = self.ircx_extended_ops_total.load(.acquire) },
         };
     }
 
@@ -604,19 +628,27 @@ test "forEachLine emits one token line per metric" {
     };
     var c = Collector{};
     try s.forEachLine(&c, Collector.emit);
-    try testing.expectEqual(@as(usize, 24), c.count);
+    try testing.expectEqual(@as(usize, 28), c.count);
     try testing.expect(c.saw_conns);
 
     s.onCompletionOtherSkipped();
     s.onValidationCacheHit();
     s.onValidationCacheHit();
     s.onValidationCacheMiss();
+    s.onRateBudgetThrottled();
+    s.onMediaSfuPlan();
+    s.onMeshRehearsal();
+    s.onIrcxExtendedOp();
     var p_out: std.ArrayList(u8) = .empty;
     defer p_out.deinit(testing.allocator);
     try s.writePrometheus(testing.allocator, &p_out);
     try testing.expect(std.mem.indexOf(u8, p_out.items, "onyx_completion_other_skipped_total 1\n") != null);
     try testing.expect(std.mem.indexOf(u8, p_out.items, "onyx_validation_cache_hits_total 2\n") != null);
     try testing.expect(std.mem.indexOf(u8, p_out.items, "onyx_validation_cache_misses_total 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, p_out.items, "onyx_rate_budget_throttled_total 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, p_out.items, "onyx_media_sfu_plans_total 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, p_out.items, "onyx_mesh_rehearsals_total 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, p_out.items, "onyx_ircx_extended_ops_total 1\n") != null);
 }
 
 test "GAP-O1 fixed histograms preserve counts sums and peer health" {

@@ -11,6 +11,7 @@ const server_mod = @import("../server.zig");
 const client_model = @import("../client.zig");
 const cron = @import("../../substrate/cron.zig");
 const kick = @import("../../proto/kick.zig");
+const moderation_simulator = @import("../moderation_simulator.zig");
 const protocol_inventory = @import("../../proto/protocol_inventory.zig");
 const schedule_snapshot = @import("../helix/schedule_snapshot.zig");
 const svc_clonescan = @import("../svc_clonescan.zig");
@@ -907,6 +908,9 @@ pub fn handlePolicy(self: anytype, conn: *ConnState, parsed: *const irc_line.Lin
         return;
     }
     const sub = if (parsed.param_count >= 1) parsed.paramSlice()[0] else "LIST";
+    if (std.ascii.eqlIgnoreCase(sub, "SIMULATE")) {
+        return moderation_simulator.handleCommand(self, conn, parsed);
+    }
     if (std.ascii.eqlIgnoreCase(sub, "ROLLBACK")) {
         if (self.policy_undo == null) {
             try self.noticeTo(conn, "POLICY: nothing to roll back");
