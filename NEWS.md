@@ -11,7 +11,7 @@ A source-only line is dated when the manifest changes and says so.
 
 ---
 
-## 0.12.0 — Modular server extraction, IRCX v2 advisors, SFU/mesh planners, and diagnostics (source, 2026-12-01)
+## 0.12.0 — Modular server extraction, IRCX v2 advisors, SFU/mesh planners, and diagnostics (2026-12-01)
 
 - **Modular extraction and hot-path governance:**
   - Extracted 20+ command, session, S2S, media, and test modules under
@@ -69,10 +69,15 @@ A source-only line is dated when the manifest changes and says so.
   `onyx_validation_cache_hits_total`, `onyx_validation_cache_misses_total`,
   `onyx_rate_budget_throttled_total`, `onyx_media_sfu_plans_total`,
   `onyx_mesh_rehearsals_total`, and `onyx_ircx_extended_ops_total`.
-- **Verification (pre-release source gates):** Debug and ReleaseSafe `test-mod`
+- **Verification & deployment:** Debug and ReleaseSafe `test-mod`
   each passed `79/79` (0 skip, 0 fail, 0 leak); `test-ircx` passed `376/376`;
   `test-media` executed `872` (`837` pass, `35` skip, `0` fail); `test-smoke`
-  executed `2551` (`2510` pass, `41` skip, `0` fail).
+  executed `2551` (`2510` pass, `41` skip, `0` fail). Deployed `0.12.0+9c5798b6f322`
+  (ReleaseSafe, SHA-256 `e3c5b108…`) to both production nodes by Helix (`ircx.us`
+  first, PID `2980332` and epoch `12` kept; `eshmaki.me` second, PID `26437`,
+  epoch `15`, and ACME schedule carried); `mesh_health_smoke.py` and bidirectional
+  `mesh_chat_smoke.py` both passed. See the
+  [release record](docs/audit/release-0.12.0-2026-12-01.md).
 
 ---
 

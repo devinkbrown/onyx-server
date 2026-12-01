@@ -2,7 +2,7 @@
 
 This is the source-backed entry point for the **0.12.0** feature surface, reconciled
 on **2026-12-01**. It links canonical detailed references instead of maintaining a
-second implementation manual. The [0.11.8 release record](../audit/release-0.11.8-2026-11-25.md)
+second implementation manual. The [0.12.0 release record](../audit/release-0.12.0-2026-12-01.md)
 separately records the latest accepted Linux fleet deployment. Source availability, configured
 enablement, client support and live acceptance are distinct claims.
 
@@ -108,5 +108,5 @@ Follow [development](../development.md), [testing](../guide/testing.md),
 cached filters accelerate iteration; only complete source-bound full-suite
 receipts establish a ship gate. External interoperability checks and native
 platform acceptance have separate scopes. The production revision and test-only
-revision need not be the same; the [release record](../audit/release-0.11.8-2026-11-25.md)
+revision need not be the same; the [release record](../audit/release-0.12.0-2026-12-01.md)
 records both rather than implying that every later documentation commit was deployed.

@@ -70,10 +70,10 @@ After toolkit changes:
 
 Metrics: `:9130/metrics` — `links_active` = established Mooring; `tcp_active` = TCP only.  
 Health: `MESH_SSH_PEER=trev@ircx.us python3 tools/mesh_health_smoke.py http://127.0.0.1:9130/metrics`  
-As verified on 2026-11-13, both nodes run `0.11.7+1de9c39c19bf` with artifact SHA-256
-`517c17bf0ea67066748a11d3921ad0610d144457a440499aee4977b9c00a4a77` and report
+As verified on 2026-12-01, both nodes run `0.12.0+9c5798b6f322` with artifact SHA-256
+`e3c5b108801c354ae3c2519e26797d16b5d592340a287a049f94fffe60a68306` and report
 `links_active=1`, `peers_up=1`, and `partitioned=0`. The source manifest is
-`0.11.7` (`build.zig.zon`) and this image is deployed with `[tls] ktls="txrx"`
+`0.12.0` (`build.zig.zon`) and this image is deployed with `[tls] ktls="txrx"`
 on both nodes. Details and refresh commands:
 `docs/ops/onyx-server-paths.md`, `docs/ops/mesh-metrics-deploy-checklist.md`, and
 skill `onyx-server-mesh-ops`.

@@ -4,7 +4,7 @@
 
 This is the canonical current-topology document. It was refreshed from the
 running processes, `/proc/<pid>/exe`, executable hashes, and loopback metrics
-on **2026-11-25**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
+on **2026-12-01**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
 ircx.us supervises it with systemd. Re-run the commands below after any
 deployment; release notes preserve the exact historical inputs and are not
 substitutes for this table.
@@ -21,7 +21,34 @@ substitutes for this table.
 | **WebTransport** | UDP `:4433` | UDP `:4433` |
 | **Operational log** | `/home/kain/onyx-server-run/onyx-server.log` (`0600`) | journal for `onyx-server.service` |
 
-## Verified fleet baseline (2026-11-25, 0.11.8)
+## Verified fleet baseline (2026-12-01, 0.12.0)
+
+| Evidence | eshmaki.me | ircx.us |
+|---|---|---|
+| Running image | `0.12.0+9c5798b6f322` | `0.12.0+9c5798b6f322` |
+| Running and on-disk executable SHA-256 | `e3c5b108801c354ae3c2519e26797d16b5d592340a287a049f94fffe60a68306` | same |
+| Restart | Helix with `[acme]` enabled, PID 26437 kept | Helix first, PID 2980332 kept |
+| Presence issuer epoch | 15 (commit gen 89), kept | 12 (commit gen 20), kept |
+| `links_active` / `peers_up` / `partitioned` | `1 / 1 / 0` (`tcp_active=1`) | `1 / 1 / 0` (`tcp_active=1`) |
+
+Both live configs were unchanged (`[tls] ktls = "txrx"`, `anon_cloak_rotation=30d`,
+`account_cloak=on`) and passed `--check-config` (`config OK`) before reload.
+Node 1 (`ircx.us`) reloaded first via `sudo -n systemctl reload onyx-server.service`
+(`41` capsules sealed, `kTLS TX+RX offload ACTIVE (txrx)`, `2 TLS, 0 wss` re-attached);
+Node 2 (`eshmaki.me`) reloaded second via `sudo -n rc-service onyx-server reload`
+(`40` capsules sealed, `ACME schedule carried (next check in 21223s, 38 completed,
+last not_due)`, `kTLS TX+RX offload ACTIVE (txrx)`, `2 TLS, 0 wss` re-attached).
+Both re-established `mesh S2S established (helix-resume)`, loopback `:9130/metrics`
+exposes all 4 new `0.12.0` counters, and both `tools/mesh_health_smoke.py`
+(`registered_tls_errors_total=0`) and bidirectional `tools/mesh_chat_smoke.py`
+(`#root`, `ALL CHECKS PASSED`) exited `0`.
+
+Rollback binaries on both nodes: `onyx-server.0.11.8-a967ea8d` (SHA-256
+`a967ea8d9d882f1b81db6520bd64d46106897a9ae2ad144797a9ba98518491ad`).
+The [0.12.0 release record](../audit/release-0.12.0-2026-12-01.md) pins source,
+compiler, verification counts, artifact metadata, and live acceptance.
+
+## Previous baseline (2026-11-25, 0.11.8)
 
 | Evidence | eshmaki.me | ircx.us |
 |---|---|---|
