@@ -489,7 +489,7 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, 
         // Even with a free nick, a fresh row can acquire signed inventory or
         // channel authority before the browser presents its exact credential.
         // Delay minting that row until the client chooses fresh SESSION TOKEN.
-        exact_only = recoverable;
+        exact_only = exact_only or (recoverable and self.config.session_resume_composite_issuance);
     }
 
     // Leave guest rooms under the genuine guest prefix. In particular a mesh
