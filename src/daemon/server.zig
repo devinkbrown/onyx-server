@@ -3280,6 +3280,9 @@ pub const ConnState = struct {
     /// a generated pre-resume nick.
     resume_autojoin_deferred: bool = false,
     resume_autojoin_deadline_ms: i64 = 0,
+    /// Verified password identity awaiting an explicit exact credential. No
+    /// public account is bound until the snapshot and attachment commit.
+    password_attachment_proof: client_model.FixedString(account_register.MAX_ACCOUNT_BYTES) = .{},
     /// A retryable RESUME result must survive Onyx's normal `RESUME` then
     /// `TOKEN` pipeline. Suppress the next TOKEN response once so the client
     /// does not overwrite the still-valid old credential. A second explicit
@@ -20999,13 +21002,14 @@ pub const LinuxServer = struct {
         // physical attachment. SESSION/CAP/QUIT remain available; PING returned
         // above so clients can keep the handshake transport alive.
         if (conn.resume_autojoin_deferred and
-            conn.session.hasCap(.onyx_e2ee) and
-            !self.attachmentHasReusableSession(id) and
+            (conn.password_attachment_proof.len != 0 or
+                (conn.session.hasCap(.onyx_e2ee) and !self.attachmentHasReusableSession(id))) and
             !std.ascii.eqlIgnoreCase(parsed.command, "SESSION") and
             !std.ascii.eqlIgnoreCase(parsed.command, "CAP") and
             !std.ascii.eqlIgnoreCase(parsed.command, "QUIT"))
         {
-            try self.failReply(conn, "SESSION", "RESUME_PENDING", "complete exact SESSION RESUME before IRC participation");
+            const command = if (conn.password_attachment_proof.len != 0) parsed.command else "SESSION";
+            try self.failReply(conn, command, "RESUME_PENDING", "complete exact SESSION RESUME before IRC participation");
             return;
         }
 
@@ -22663,6 +22667,7 @@ pub const LinuxServer = struct {
                 const mc = &slot.value;
                 if (mc.s2s != null or mc.s2s_secured != null) continue; // skip peer links
                 if (!mc.session.registered()) continue;
+                if (mc.password_attachment_proof.len != 0) continue;
                 if (mc.session_mesh_announce_pending) {
                     generation_complete = false;
                     continue;
@@ -30246,13 +30251,20 @@ pub const LinuxServer = struct {
         // one-shot deferral latch can return early.
         if (restored) self.noteSessionCredentialResumed(id, conn);
         if (!conn.resume_autojoin_deferred) return;
+        const password_reclaim = conn.password_attachment_proof.len != 0;
+        if (password_reclaim) {
+            conn.password_attachment_proof = .{};
+            // The guest route was already retired. The local self NICK is
+            // needed, but a mesh alias rename would resurrect the old route.
+            conn.session_mesh_announce_nick_change = false;
+        }
         conn.resume_autojoin_deferred = false;
         conn.resume_autojoin_deadline_ms = 0;
         // The one-shot TOKEN preservation is meaningful only inside this bounded
         // retry window. Expiry (or any explicit finish) releases both latches so
         // a stale WARN cannot refuse every later Helix UPGRADE indefinitely.
         conn.preserve_resume_credential_once = false;
-        if (!restored) self.applyAutojoin(id, conn);
+        if (!restored and !password_reclaim) self.applyAutojoin(id, conn);
     }
 
     /// T09: a successful resume reused an existing credential instead of
@@ -30292,18 +30304,21 @@ pub const LinuxServer = struct {
             const conn = entry.value;
             if (conn.resume_autojoin_deferred) {
                 if (now < conn.resume_autojoin_deadline_ms) continue;
-                if (conn.session.hasCap(.onyx_e2ee) and
-                    conn.session.account() != null and
-                    !self.attachmentHasReusableSession(entry.id))
+                const password_reclaim = conn.password_attachment_proof.len != 0;
+                if (password_reclaim or
+                    (conn.session.hasCap(.onyx_e2ee) and
+                        conn.session.account() != null and
+                        !self.attachmentHasReusableSession(entry.id)))
                 {
+                    conn.password_attachment_proof = .{};
                     conn.resume_autojoin_deferred = false;
                     conn.resume_autojoin_deadline_ms = 0;
                     conn.preserve_resume_credential_once = false;
-                    retainCloseReason(conn, "E2EE exact session resume expired");
+                    retainCloseReason(conn, if (password_reclaim) "Exact session resume expired" else "E2EE exact session resume expired");
                     conn.closing = true;
                     self.failReply(
                         conn,
-                        "E2EEGROUP",
+                        if (password_reclaim) "SESSION" else "E2EEGROUP",
                         "SESSION_UNAVAILABLE",
                         "exact session resume window expired",
                     ) catch {};
@@ -44486,6 +44501,30 @@ pub const LinuxServer = struct {
     }
 
     pub fn handleSession(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+        const pending_account = conn.password_attachment_proof;
+        if (pending_account.len != 0) {
+            const params = parsed.paramSlice();
+            if (self.nowMs() >= conn.resume_autojoin_deadline_ms or
+                params.len != 2 or !std.ascii.eqlIgnoreCase(params[0], "RESUME"))
+                return self.failReply(conn, "SESSION", "RESUME_PENDING", "Complete exact SESSION RESUME before IRC participation");
+            _ = session_resume_credential.decode(params[1]) catch
+                return self.failReply(conn, "SESSION", "INVALID_TOKEN", "An exact session credential is required");
+            const prior_factor = conn.session.auth_factor;
+            conn.session.auth_factor = .password;
+            defer if (conn.session.account() == null) {
+                conn.session.auth_factor = prior_factor;
+            };
+            const account = pending_account.slice();
+            try self.handleSessionResume(id, conn, account, parsed);
+            if (conn.password_attachment_proof.len == 0 and !conn.closing) {
+                self.restoreAccountMetadata(conn, account);
+                self.restoreAccountSilence(conn, account);
+                try self.deliverMemo(conn);
+                self.deliverWelcome(conn);
+                self.emitClientRegistered(id, conn);
+            }
+            return;
+        }
         return session_lifecycle_cmd.handleSession(self, id, conn, parsed);
     }
 
@@ -44882,6 +44921,21 @@ pub const LinuxServer = struct {
 
     pub const ExactAttachmentResumeOutcome = session_replica_sync.ExactAttachmentResumeOutcome;
     pub fn restoreExactAttachment(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, account: []const u8, session_token: sessions_mod.Token, attachment_id: sessions_mod.AttachmentId) ExactAttachmentResumeOutcome {
+        if (conn.password_attachment_proof.len != 0) {
+            // A snapshot-less rebind cannot install the authenticated identity.
+            // Check the exact row before allowing any attachment mutation.
+            const row = self.sessions.findAttachmentSessionInAccount(account, session_token, attachment_id) orelse return .missing;
+            if (row.attached) {
+                const old = self.connFor(clientIdFromMonitor(row.client)) orelse return .retryable;
+                return if (old.closing) .retryable else .busy;
+            }
+            const bytes = (self.sessions.copyDetachedAttachmentSnapshotInAccount(self.allocator, account, session_token, attachment_id) catch
+                return .retryable) orelse return .missing;
+            defer self.allocator.free(bytes);
+            var snap = migration_relay.Snapshot.decode(self.allocator, bytes) catch return .retryable;
+            defer snap.deinit(self.allocator);
+            if (!std.mem.eql(u8, snap.account, account) or !std.mem.eql(u8, snap.nick, account)) return .missing;
+        }
         return session_replica_sync.restoreExactAttachment(self, id, conn, account, session_token, attachment_id);
     }
 
@@ -47555,7 +47609,7 @@ pub const LinuxServer = struct {
     fn ordinaryGuestEligible(self: *const LinuxServer, conn: *const ConnState) bool {
         if (conn.s2s != null or conn.s2s_secured != null) return false;
         if (!conn.session.registered()) return false;
-        if (conn.session.account() != null) return false;
+        if (conn.session.account() != null or conn.password_attachment_proof.len != 0) return false;
         if (self.config.node_identity == null) return false;
         const nick = conn.session.displayName();
         return nick.len != 0 and !std.mem.eql(u8, nick, "*");

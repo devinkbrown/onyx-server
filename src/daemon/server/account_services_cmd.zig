@@ -368,6 +368,34 @@ fn attachUnavailable(self: anytype, conn: *ConnState) !void {
     return self.failReply(conn, "IDENTIFY", "ATTACH_UNAVAILABLE", "The account's canonical session could not be attached; retry sign-in");
 }
 
+fn hasCanonicalDetachedAttachment(self: anytype, account: []const u8, rows: []const sessions_mod.Session) bool {
+    for (rows) |row| {
+        const attachment = row.attachment_id orelse continue;
+        if (row.attached or self.sessionAttachmentFenced(row.token, attachment.raw)) continue;
+        const bytes = (self.sessions.copyDetachedAttachmentSnapshotInAccount(self.allocator, account, row.token, attachment) catch
+            return false) orelse continue;
+        defer self.allocator.free(bytes);
+        var snapshot = migration_relay.Snapshot.decode(self.allocator, bytes) catch continue;
+        defer snapshot.deinit(self.allocator);
+        if (std.mem.eql(u8, snapshot.account, account) and std.mem.eql(u8, snapshot.nick, account)) return true;
+    }
+    return false;
+}
+
+fn beginExactPasswordAttachment(self: anytype, conn: *ConnState, account: []const u8) !void {
+    var proof = conn.password_attachment_proof;
+    proof.set(account) catch return failAccountAttachAfterGuestRetirement(self, conn);
+    var buf: [default_reply_bytes]u8 = undefined;
+    const reply = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :You are now identified as {s}\r\n", .{ self.serverName(), conn.session.displayName(), account }) catch
+        return failAccountAttachAfterGuestRetirement(self, conn);
+    try emitReplyLine(conn, reply);
+    conn.password_attachment_proof = proof;
+    conn.resume_autojoin_deferred = true;
+    conn.resume_autojoin_deadline_ms = self.nowMs() + 2_000;
+    loginRecordSuccess(self, conn, account);
+    recordAccountLogin(self, conn, account, .password, conn.session.tls_certfp orelse "");
+}
+
 fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8) !void {
     const id = idFromToken(conn.token);
     const wid = worldIdFromClient(id);
@@ -383,17 +411,30 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8) 
 
     var local_snapshot: ?[]u8 = null;
     defer if (local_snapshot) |bytes| self.allocator.free(bytes);
-    const source: ?PasswordAttachSource = switch (self.externalResumeCandidate(cid, account, account)) {
+    var exact_only = false;
+    var closing_canonical = false;
+    var detached_mesh_canonical = false;
+    var source: ?PasswordAttachSource = switch (self.externalResumeCandidate(cid, account, account)) {
         .none => null,
-        .ambiguous, .blocked => return attachUnavailable(self, conn),
+        .ambiguous => return attachUnavailable(self, conn),
+        .blocked => blk: {
+            exact_only = true;
+            break :blk null;
+        },
         .local => |token| local: {
             for (rows) |row| {
                 if (!row.attached or row.client == cid or !std.crypto.timing_safe.eql(sessions_mod.Token, row.token, token)) continue;
                 const source_id = clientIdFromMonitor(row.client);
                 const sibling = self.connFor(source_id) orelse continue;
-                if (sibling.closing or !sibling.session.registered() or sibling.s2s != null or sibling.s2s_secured != null) continue;
+                if (!sibling.session.registered() or sibling.s2s != null or sibling.s2s_secured != null) continue;
                 const sibling_account = sibling.session.account() orelse continue;
                 if (!std.mem.eql(u8, sibling_account, account) or !std.mem.eql(u8, sibling.session.displayName(), account)) continue;
+                if (sibling.closing) {
+                    if (row.attachment_id) |attachment| {
+                        if (!self.sessionAttachmentFenced(row.token, attachment.raw)) closing_canonical = true;
+                    }
+                    continue;
+                }
                 local_snapshot = self.encodeMigrationSnapshot(source_id, sibling) orelse return attachUnavailable(self, conn);
                 break :local .{ .token = token, .snapshot = local_snapshot.?, .kind = .join_existing };
             }
@@ -405,41 +446,46 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8) 
             const entry = pending.getLive(token, now) orelse return attachUnavailable(self, conn);
             if (!self.stagedSessionReplicaTrusted(&self.session_replica_store, token, entry) or
                 !std.mem.eql(u8, entry.account, account)) return attachUnavailable(self, conn);
-            if (!self.tokenHasLiveMeshAttachmentLease(token, now)) break :mesh null;
+            if (!self.tokenHasLiveMeshAttachmentLease(token, now)) {
+                detached_mesh_canonical = true;
+                break :mesh null;
+            }
             break :mesh .{ .token = token, .snapshot = entry.snapshot, .kind = .{ .adopt_verified = true } };
         },
     };
 
     if (self.world.findNick(account)) |owner| {
-        if (!owner.eql(wid) and
-            (source == null or !self.nickHeldBySameAccount(account, account, wid))) return attachUnavailable(self, conn);
+        if (!owner.eql(wid)) {
+            if (!self.nickHeldBySameAccount(account, account, wid)) return attachUnavailable(self, conn);
+            if (source == null) exact_only = true;
+        }
     }
     if (self.findRemoteWhois(account)) |remote| {
-        if (source == null or !std.ascii.eqlIgnoreCase(remote.account, account)) return attachUnavailable(self, conn);
+        if (!std.ascii.eqlIgnoreCase(remote.account, account)) return attachUnavailable(self, conn);
+        if (source == null) exact_only = true;
+    }
+    // At capacity a new sibling would evict a detached device. Give an
+    // exact claimant a chance to replace only the physical row it proves.
+    if (rows.len >= self.config.session_max_per_account) {
+        exact_only = true;
+        source = null;
     }
     if (source) |live| {
-        // A new sibling must not evict a detached device's exact credential.
-        // An ordinary login without a live sibling may still present its own
-        // exact credential during the existing bounded recovery window.
-        if (rows.len >= self.config.session_max_per_account) return attachUnavailable(self, conn);
         if (self.sessionAttachmentFenced(live.token, null)) return attachUnavailable(self, conn);
         var snapshot = migration_relay.Snapshot.decode(self.allocator, live.snapshot) catch return attachUnavailable(self, conn);
         defer snapshot.deinit(self.allocator);
         if (!std.mem.eql(u8, snapshot.account, account) or !std.mem.eql(u8, snapshot.nick, account))
             return attachUnavailable(self, conn);
     } else {
-        if (rows.len >= self.config.session_max_per_account) {
-            for (rows) |row| {
-                if (!row.attached and row.attachment_id != null) break;
-            } else return attachUnavailable(self, conn);
-        }
         if (self.meshNickHomeNode(account) != null or self.localRenderedNickOccupiedExcept(account, &.{id}))
-            return attachUnavailable(self, conn);
+            exact_only = true;
         switch (self.liveAttachedReplicaForNick(account)) {
             .none => {},
-            .exact, .unresolved => return attachUnavailable(self, conn),
+            .exact, .unresolved => exact_only = true,
         }
     }
+    if (exact_only and !closing_canonical and !detached_mesh_canonical and
+        !hasCanonicalDetachedAttachment(self, account, rows)) return attachUnavailable(self, conn);
 
     // Leave guest rooms under the genuine guest prefix. In particular a mesh
     // restore must never rename a shared-room guest alias into the account.
@@ -466,6 +512,7 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8) 
     }
 
     const live = source orelse {
+        if (exact_only) return beginExactPasswordAttachment(self, conn, account);
         if (!(self.claimAccountAttachNick(id, conn, account) catch false)) return failAccountAttachAfterGuestRetirement(self, conn);
         return finishPasswordIdentify(self, conn, account);
     };

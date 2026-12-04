@@ -3346,6 +3346,76 @@ test "threaded server: cap-bound detached EXTERNAL registration preserves and re
     try std.testing.expectEqual(@as(usize, 1), server.sessions.sessionsInto("admin", &rows).len);
 }
 
+test "password account attachment at capacity waits for exact detached proof" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer server_mod.current_reactor = null;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(allocator, std.testing.io, tmp.dir, "password-attachment-recovery.wal");
+    defer store.deinit();
+    var services = services_mod.Services.init(&store, null);
+    const account = "test-recover";
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount(account, "correcthorse", &scratch);
+    const server = try createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = std.testing.io,
+        .account_services = &services,
+        .session_max_per_account = 1,
+        .session_resume_composite_issuance = true,
+    });
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    server_mod.current_reactor = &server.reactors[0];
+    try server.ensureModuleRuntime();
+    const old = try addTestLocalClient(server, account, account);
+    const old_cid = monitorIdFromClient(old);
+    const handle = server.sessions.resumeHandleForClient(account, old_cid).?;
+    const attachment = handle.attachment_id.?;
+    const snapshot = try (migration_relay.Snapshot{
+        .nick = account,
+        .account = account,
+        .umodes = "+i",
+        .channels = &.{"#password-restore"},
+        .channel_modes = &.{0},
+    }).encode(allocator);
+    defer allocator.free(snapshot);
+    const old_conn = server.connFor(old).?;
+    old_conn.session.registration.registered = true;
+    old_conn.closing = true;
+
+    const next = try addTestLocalClient(server, "ClaimantGuest", null);
+    const claimant = server.connFor(next).?;
+    claimant.is_tls = true;
+    claimant.session.registration.registered = true;
+    claimant.session.addCap(.standard_replies);
+    const claimant_wid = worldIdFromClient(next);
+    try server.processLiveLine(next, claimant, "IDENTIFY *ATTACH test-recover correcthorse");
+    try expectContains(claimant.send_buf[0..claimant.send_len], "NOTICE ClaimantGuest :You are now identified as test-recover");
+    try std.testing.expect(claimant.session.account() == null);
+    try std.testing.expect(!server.sessions.containsClient(account, monitorIdFromClient(next)));
+    try std.testing.expect(server.world.findNick(account).?.eql(worldIdFromClient(old)));
+    try server.processLiveLine(next, claimant, "JOIN #password-restore");
+    try expectContains(claimant.send_buf[0..claimant.send_len], "FAIL JOIN RESUME_PENDING");
+    try std.testing.expect(!server.world.isMember("#password-restore", claimant_wid));
+
+    try std.testing.expect(server.sessions.markDetachedWithSnapshot(account, old_cid, snapshot));
+    server.world.unregisterNick(worldIdFromClient(old));
+    const exact_credential = try session_resume_credential.encodeLocal(handle.token, attachment);
+    var line: [256]u8 = undefined;
+    try server.processLiveLine(next, claimant, try std.fmt.bufPrint(&line, "SESSION RESUME {s}", .{&exact_credential}));
+    try expectContains(claimant.send_buf[0..claimant.send_len], "SESSION RESUME: exact session restored");
+    try std.testing.expectEqualStrings(account, claimant.session.account().?);
+    try std.testing.expect(server.world.isMember("#password-restore", claimant_wid));
+    try std.testing.expect(server.sessions.clientHasAttachment(account, monitorIdFromClient(next), handle.token, attachment));
+    var rows: [2]sessions_mod.Session = undefined;
+    try std.testing.expectEqual(@as(usize, 1), server.sessions.sessionsInto(account, &rows).len);
+}
+
 test "threaded server: EXTERNAL registration blocks on missing stale or mismatched mesh projection" {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
     const Scenario = enum { missing, stale_revision, mismatched_snapshot };
