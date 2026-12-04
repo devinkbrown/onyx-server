@@ -1377,3 +1377,14 @@ requires the in-call consent path.
 | Operator account name length | `128` bytes | `src/daemon/oper.zig` |
 | Operator class name length | `64` bytes | `src/daemon/oper.zig` |
 | Operator group inheritance depth | `32` links | `src/daemon/operator_groups.zig` |
+
+
+## `[community_reporting]`
+
+Private community reporting is disabled by default. On Linux, configure
+`directory`, `recipient` and `reviewer_account` together. The
+directory must already be private and owned by the daemon. The recipient
+label is disclosed to members and the named account alone can review the
+queue. This is startup-only configuration. See
+[private community reporting](protocol/community-reporting.md) for
+transport, retention, and operational requirements.
