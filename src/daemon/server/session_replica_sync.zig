@@ -298,7 +298,19 @@ pub fn broadcastSessionMigration(self: anytype, token: session_migrate.Token, wi
             if (!link.established()) continue;
             const pid = slotClientId(reactor, i, slot.gen);
             link.sendSessionMigrate(wire) catch continue;
-            if (!self.flushSecuredS2sOutboundTo(pid, link)) continue;
+            if (!self.flushSecuredS2sOutboundTo(pid, link)) {
+                // A foreign owner deliberately retains the complete encrypted
+                // record and drains it from its wake turn (see
+                // flushSecuredS2sOutboundTo). The capsule was therefore
+                // successfully offered to this peer even though no foreign
+                // thread touched SendQ, mirroring relayLegacyToPeers.
+                // Skipping the route here strands reverse delivery: the
+                // home node later demands this exact route (or a peer-origin
+                // OFFER) before accepting that peer's messages for its own
+                // session token.
+                const foreign_owner = pid.shard != self.rx().shard_id;
+                if (!foreign_owner or !slot.value.ownsActiveMeshLink(link)) continue;
+            }
             if (link.peerShortId()) |peer| self.recordSessionReplicaRoute(token, peer);
         }
     }

@@ -501,7 +501,7 @@ test "GAP-K2 a revocation is visible on the other node after anti-entropy" {
     const KeyTransSend = struct {
         peer: *s2s_peer_mod.S2sPeer,
         sink: s2s_peer_mod.ByteSink,
-        fn sendKeyTransHead(bridge: *@This(), wire: []const u8) !void {
+        pub fn sendKeyTransHead(bridge: *@This(), wire: []const u8) !void {
             try bridge.peer.sendKeyTransHead(bridge.sink, wire);
         }
     };

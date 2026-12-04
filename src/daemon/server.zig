@@ -11521,7 +11521,7 @@ pub const LinuxServer = struct {
     /// Registered local (non-S2S) clients and opers across EVERY reactor.
     /// `rx().clients` is shard-local; LUSERS peaks and the public stats page
     /// must report the node total. World lock already held by the timer.
-    pub fn tallyRegisteredLocalClients(self: *LinuxServer) struct { clients: u64, opers: u64 } {
+    pub fn tallyRegisteredLocalClients(self: *LinuxServer) stats_publish_mod.LocalClientTally {
         return stats_publish_mod.tallyRegisteredLocalClients(self);
     }
 
@@ -14705,7 +14705,7 @@ pub const LinuxServer = struct {
 
     /// Add `points` of penalty to a peer's reputation (no-op when disabled or the
     /// peer address is unknown). Best-effort: decay-math errors are swallowed.
-    fn penalizePeer(self: *LinuxServer, conn: *const ConnState, points: f64) void {
+    pub fn penalizePeer(self: *LinuxServer, conn: *const ConnState, points: f64) void {
         if (!self.reputationOn()) return;
         if (conn.peer_addr) |addr| {
             _ = self.reputation.penalize(addr, points, self.nowU64()) catch return;
@@ -23787,7 +23787,7 @@ pub const LinuxServer = struct {
     /// to the local store, then fan each applied change out to local IRCX clients
     /// (mirroring a local change's visibility) in addition to the on-demand
     /// PROP GET reply path.
-    fn drainEntityPropChanges(self: *LinuxServer, conn: *const ConnState, link: anytype) void {
+    pub fn drainEntityPropChanges(self: *LinuxServer, conn: *const ConnState, link: anytype) void {
         if (!conn.ownsActiveMeshLink(link)) return;
         const changes = link.takeEntityPropChanges() catch return;
         const remote = link.remoteName();
@@ -27866,7 +27866,7 @@ pub const LinuxServer = struct {
         return out[0..target.len];
     }
 
-    fn readMarkerPropKey(target: []const u8, out: *[entity_prop_event.max_key_len]u8) []const u8 {
+    pub fn readMarkerPropKey(target: []const u8, out: *[entity_prop_event.max_key_len]u8) []const u8 {
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(target, &digest, .{});
         @memcpy(out[0..read_marker_prop_prefix.len], read_marker_prop_prefix);
@@ -28397,7 +28397,7 @@ pub const LinuxServer = struct {
         try history_durable.replaceAll(HistoryStore, svc.store, &self.history);
     }
 
-    fn snapshotDurableHistory(self: *LinuxServer) void {
+    pub fn snapshotDurableHistory(self: *LinuxServer) void {
         const svc = self.account_services orelse return;
         history_durable.replaceAll(HistoryStore, svc.store, &self.history) catch |err| {
             srvLog("onyx-server: history durable snapshot failed ({s})\n", .{@errorName(err)});
@@ -29108,7 +29108,7 @@ pub const LinuxServer = struct {
     /// epoch milliseconds (the unit the Lotus history ring is keyed on). Returns
     /// null on any malformed field. Uses the civil-from-days algorithm so it is
     /// allocation- and table-free.
-    fn markerToMillis(s: []const u8) ?u64 {
+    pub fn markerToMillis(s: []const u8) ?u64 {
         if (s.len < 24) return null;
         const year = std.fmt.parseInt(i64, s[0..4], 10) catch return null;
         const month = std.fmt.parseInt(i64, s[5..7], 10) catch return null;
@@ -33022,7 +33022,7 @@ pub const LinuxServer = struct {
             return scan.stop_at_first;
         }
 
-        fn ordered(scan: *const UpgradeContinuityScan) []const UpgradeContinuityBlocker {
+        pub fn ordered(scan: *const UpgradeContinuityScan) []const UpgradeContinuityBlocker {
             return scan.order[0..scan.order_len];
         }
     };
@@ -50233,7 +50233,7 @@ pub const LinuxServer = struct {
 
     /// Cadence for mesh RTT probes (status page "up · N ms"). Short enough that a
     /// hard-refreshed status page usually sees a sample within one load.
-    const peer_rtt_probe_interval_ms: i64 = if (builtin.is_test) 50 else 15_000;
+    pub const peer_rtt_probe_interval_ms: i64 = if (builtin.is_test) 50 else 15_000;
 
     /// An established S2S link is live only while its most recent application
     /// probe has recoverable inbound evidence. Kernel TCP state and successful

@@ -90,10 +90,12 @@ pub fn statsSlug(name: []const u8, out: *[64]u8) usize {
     return n;
 }
 
+pub const LocalClientTally = struct { clients: u64, opers: u64 };
+
 /// Registered local (non-S2S) clients and opers across EVERY reactor.
 /// `rx().clients` is shard-local; LUSERS peaks and the public stats page
 /// must report the node total. World lock already held by the timer.
-pub fn tallyRegisteredLocalClients(self: anytype) struct { clients: u64, opers: u64 } {
+pub fn tallyRegisteredLocalClients(self: anytype) LocalClientTally {
     var clients: u64 = 0;
     var opers: u64 = 0;
     for (self.reactors) |*r| {

@@ -4287,7 +4287,7 @@ test "SIGTERM and SIGINT pending requests survive the final upgrade exec boundar
     // panic, i.e. SIGABRT) and selects tests by index over stdin; the project's
     // verbose runner selects by --test-filter. Address the marked successor
     // test in whichever protocol the linked runner speaks.
-    const verbose_runner = @hasDecl(@import("../root"), "onyx_verbose_test_runner");
+    const verbose_runner = @hasDecl(@import("root"), "onyx_verbose_test_runner");
     const child_index: u32 = blk: {
         var found: ?usize = null;
         for (builtin.test_functions, 0..) |test_fn, i| {

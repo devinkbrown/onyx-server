@@ -1129,8 +1129,9 @@ test "Q04 EXPLAIN source expiry redaction suppresses absolute and permanent valu
     // Currently audit_read implies isOper, and legacy ACCESS read allows every
     // oper. Exercise the defensive denied-source branch directly, then use the
     // real response formatter; do not fake a contradictory live privilege set.
-    var entry = Server.JoinExplanation{ .rule = "access_deny", .expiry = .absolute_seconds, .seconds = 110, .mask = "PrivateMask", .issuer = "PrivateIssuer" };
-    Server.redactOtherSubjectExpiry(&entry, true, false);
+    const ircx_cmd = @import("ircx_cmd.zig");
+    var entry = ircx_cmd.JoinExplanation{ .rule = "access_deny", .expiry = .absolute_seconds, .seconds = 110, .mask = "PrivateMask", .issuer = "PrivateIssuer" };
+    ircx_cmd.redactOtherSubjectExpiry(&entry, true, false);
     try f.server.emitJoinExplanation(f.viewer(), entry, false);
     var reply = f.viewer().send_buf[0..f.viewer().send_len];
     try expectContains(reply, "expiry=unknown");
@@ -1138,14 +1139,14 @@ test "Q04 EXPLAIN source expiry redaction suppresses absolute and permanent valu
     try std.testing.expect(std.mem.indexOf(u8, reply, "PrivateMask") == null);
     resetTestSendQ(f.viewer());
     entry.expiry = .permanent;
-    Server.redactOtherSubjectExpiry(&entry, true, false);
+    ircx_cmd.redactOtherSubjectExpiry(&entry, true, false);
     try f.server.emitJoinExplanation(f.viewer(), entry, false);
     reply = f.viewer().send_buf[0..f.viewer().send_len];
     try expectContains(reply, "expiry=unknown");
     try std.testing.expect(std.mem.indexOf(u8, reply, "permanent") == null);
     entry.expiry = .absolute_seconds;
     entry.seconds = 110;
-    Server.redactOtherSubjectExpiry(&entry, false, false);
+    ircx_cmd.redactOtherSubjectExpiry(&entry, false, false);
     try std.testing.expectEqual(@as(u64, 110), entry.seconds);
     try std.testing.expectEqual(@as(@TypeOf(entry.expiry), .absolute_seconds), entry.expiry);
 }
