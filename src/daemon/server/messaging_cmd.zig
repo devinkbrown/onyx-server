@@ -1210,6 +1210,7 @@ pub fn messageOneLong(
         defer delivery_ids.deinit(self.allocator);
         var accepted_v2: ?AcceptedAuthoredRelayV2 = null;
         defer if (accepted_v2) |*accepted| accepted.deinit(self.allocator);
+        const sender_token = self.portableSessionTokenForClient(id, conn);
         if (self.authoredRelayV2Configured()) {
             self.collectChannelDeliveryIds(
                 chan,
@@ -1244,7 +1245,7 @@ pub fn messageOneLong(
                 eff_text,
                 .channel,
                 "",
-                self.portableSessionTokenForClient(id, conn),
+                sender_token,
                 (self.world.memberModes(chan, worldIdFromClient(id)) orelse
                     world_model.MemberModes.empty()).bits,
                 null,
@@ -1339,9 +1340,13 @@ pub fn messageOneLong(
                 var sig_buf: [message_relay.sig_len]u8 = undefined;
                 self.signRelayOrigin(&relay_msg, &pk_buf, &sig_buf);
                 if (accepted_v2) |accepted| self.forwardAcceptedRelayV2(accepted.wire);
+                const relay_scope: RelayScope = if (sender_token) |token|
+                    .{ .session_channel = .{ .channel = chan, .token = token, .account = relay_msg.account, .nick = relay_msg.source_nick } }
+                else
+                    .{ .channel = chan };
                 _ = self.relayLegacyToPeers(
                     relay_msg,
-                    .{ .channel = chan },
+                    relay_scope,
                     accepted_v2 != null,
                 ); // route_table: only peers with members
             }

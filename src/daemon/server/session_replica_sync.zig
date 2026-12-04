@@ -2249,7 +2249,9 @@ pub fn restoreAndBindMigrationSnapshotWithTicket(
     var exact_world_ids: std.ArrayList(world_model.ClientId) = .empty;
     defer exact_world_ids.deinit(self.allocator);
     for (session_rows) |row| {
-        if (!row.attached or !std.crypto.timing_safe.eql(sessions_mod.Token, row.token, session_token)) continue;
+        // A prepared bootstrap ticket includes the claimant's staged row.
+        // Its account is installed by this transaction after validating the other siblings.
+        if (row.client == cid or !row.attached or !std.crypto.timing_safe.eql(sessions_mod.Token, row.token, session_token)) continue;
         const sibling_id = clientIdFromMonitor(row.client);
         const sibling = self.connFor(sibling_id) orelse return false;
         if (sibling.closing or sibling.s2s != null or sibling.s2s_secured != null) return false;

@@ -18072,6 +18072,12 @@ pub const LinuxServer = struct {
     pub const RelayScope = union(enum) {
         all,
         channel: []const u8, // only peers that announced members of this channel
+        session_channel: struct {
+            channel: []const u8,
+            token: session_migrate.Token,
+            account: []const u8,
+            nick: []const u8,
+        },
         nick: []const u8, // only the peer whose route_table owns this nick
         /// A locally-held nick whose reusable logical session was replicated to
         /// authenticated mesh peers. Route-table ownership remains the ordinary
@@ -18163,6 +18169,7 @@ pub const LinuxServer = struct {
         return switch (scope) {
             .all => true,
             .channel => |ch| link.channelMembers(ch).len > 0,
+            .session_channel => |target| link.channelMembers(target.channel).len > 0,
             .nick => |nk| link.bestNickClaim(nk) != null,
             .session_nick => |target| link.bestNickClaim(target.nick) != null,
             .guest_next_hop => |target| link.remoteNodeId() == target.node and link.supportsGuestPresence(),
@@ -18179,6 +18186,14 @@ pub const LinuxServer = struct {
     fn relayWantedBySessionReplica(self: *LinuxServer, link: *secured_s2s_link.SecuredLink, scope: RelayScope) bool {
         const peer = link.peerShortId() orelse return false;
         return switch (scope) {
+            .session_channel => |target| blk: {
+                // One canonical roster row can hide a peer's physical sibling.
+                // Require that peer's live, signed room snapshot for this token.
+                const lease = self.session_replica_store.getAttachmentLease(target.token, peer) orelse break :blk false;
+                const now: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
+                const entry = self.sessionReplicaWithLiveLease(target.token, lease, now) orelse break :blk false;
+                break :blk self.proofFromSessionReplicaEntry(entry, target.token, target.account, target.nick, target.channel, now) != null;
+            },
             .session_nick => |value| self.session_replica_routes.contains(.{ .token = value.token, .peer = peer }) or
                 (if (value.also_token) |token| self.session_replica_routes.contains(.{ .token = token, .peer = peer }) else false),
             .guest_next_hop => |value| if (value.sender_token) |token|
@@ -43812,21 +43827,26 @@ pub const LinuxServer = struct {
         var it = self.session_replica_store.attachment_leases.iterator();
         while (it.next()) |slot| {
             if (!std.crypto.timing_safe.eql(sessions_mod.Token, slot.key_ptr.token, token)) continue;
-            const lease = slot.value_ptr.*;
-            if (lease.conflicted or now_ms > lease.expires_at_ms or
-                !self.sessionReplicaIssuerAllowed(lease.signer, lease.revision.origin_node)) continue;
-            // A newer detached image supersedes an earlier live witness even
-            // while that lease's TTL remains. Bind each witness to its OWN
-            // origin's current eligible offer; another origin may still attest
-            // live attachments when bestIdentity selects a different image.
-            const entry = self.sessionReplicaTrustedOrigin(token, lease.revision.origin_node) orelse continue;
-            if (entry.quarantine_until_ms != null or now_ms > entry.expires_at_ms or
-                lease.revision.compare(entry.revision) != .gt) continue;
-            const signed = session_replica_v2.decodeOffer(entry.wire) catch continue;
-            if (!std.crypto.timing_safe.eql([32]u8, lease.signer, signed.signer)) continue;
-            return true;
+            if (self.sessionReplicaWithLiveLease(token, slot.value_ptr, now_ms) != null) return true;
         }
         return false;
+    }
+
+    fn sessionReplicaWithLiveLease(
+        self: *const LinuxServer,
+        token: sessions_mod.Token,
+        lease: *const session_replica_v2.Store.AttachmentLeaseEntry,
+        now_ms: i64,
+    ) ?*const session_replica_v2.Store.Entry {
+        if (lease.conflicted or now_ms > lease.expires_at_ms or
+            !self.sessionReplicaIssuerAllowed(lease.signer, lease.revision.origin_node)) return null;
+        // A newer detached snapshot supersedes the lease even before it expires.
+        const entry = self.sessionReplicaTrustedOrigin(token, lease.revision.origin_node) orelse return null;
+        if (entry.quarantine_until_ms != null or now_ms > entry.expires_at_ms or
+            lease.revision.compare(entry.revision) != .gt) return null;
+        const signed = session_replica_v2.decodeOffer(entry.wire) catch return null;
+        if (!std.crypto.timing_safe.eql([32]u8, lease.signer, signed.signer)) return null;
+        return entry;
     }
 
     /// Select the canonical reusable session for a certificate-authenticated
