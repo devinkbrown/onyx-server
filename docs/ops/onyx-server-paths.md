@@ -4,7 +4,7 @@
 
 This is the canonical current-topology document. It was refreshed from the
 running processes, `/proc/<pid>/exe`, executable hashes, and loopback metrics
-on **2026-12-01**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
+on **2026-12-04**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
 ircx.us supervises it with systemd. Re-run the commands below after any
 deployment; release notes preserve the exact historical inputs and are not
 substitutes for this table.
@@ -20,6 +20,36 @@ substitutes for this table.
 | **WSS** | `:8080` | `:8080` |
 | **WebTransport** | UDP `:4433` | UDP `:4433` |
 | **Operational log** | `/home/kain/onyx-server-run/onyx-server.log` (`0600`) | journal for `onyx-server.service` |
+
+## Verified fleet baseline (2026-12-04, session recovery and community reporting)
+
+Both nodes run `0.12.0+23b0b698d942` from commit
+`23b0b698d942`. Two clean ReleaseSafe builds with Zig `0.17.0` produced
+the same 23,024,616-byte executable. Its SHA-256 matched the installed file
+and the running executable on each node:
+`9b0e9ebec1b2dd0648fb59b63c0f94a6af85fc012d358ce99c5b8375f5e90a50`.
+
+The full Debug suite passed 12,254 cases with 313 configured skips. All six
+community reporting cases also passed in ReleaseSafe. An isolated Chromium
+WSS client submitted a report, received its stored receipt, and verified
+read and resolution by the designated reviewer.
+
+ircx.us reloaded first and retained PID `2980332`. eshmaki.me reloaded
+second and retained PID `26437`. Both nodes passed the candidate configuration
+check. The live config files retained their hashes. Both nodes reported one
+secured mesh link, one peer up, zero partitions, and zero registered TLS
+errors after the rollout. The public status and room index returned valid
+JSON.
+
+Two CA-verified TLS connections stayed open through both reloads. In each
+direction the test room messages arrived exactly once with identical
+message IDs and timestamps. The signed-in attachment kept its session
+credential. A fresh password sign-in restored it after disconnect and
+received another cross-node message. The fixture account was removed.
+
+Both hosts retain `onyx-server.0.12.0-9c5798b6` for rollback. The opt-in
+report queue can be enabled once a staffed reviewer account and private
+storage directory are configured on each node.
 
 ## Verified fleet baseline (2026-12-01, 0.12.0)
 
