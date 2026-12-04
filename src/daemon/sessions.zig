@@ -67,6 +67,11 @@ const AttachMode = enum {
     bootstrap_no_evict,
 };
 
+const BootstrapTokenAttachMode = enum {
+    restore_legacy,
+    add_live_sibling,
+};
+
 const attachment_mint_attempts: usize = 4;
 
 pub const Config = struct {
@@ -3536,6 +3541,34 @@ pub const SessionStore = struct {
         signon_ms: i64,
         attachment_id: ?AttachmentId,
     ) ?PreparedBootstrapTokenAttach {
+        return self.prepareBootstrapTokenAttachInternal(account, client, token, kind, signon_ms, attachment_id, .restore_legacy);
+    }
+
+    /// Prepare a distinct physical sibling without selecting or evicting any
+    /// detached row. A local join requires a live row under the retained lock.
+    /// For `.adopt_verified`, the caller proves the live remote authority.
+    pub fn prepareLiveSiblingTokenAttach(
+        self: *SessionStore,
+        account: []const u8,
+        client: ClientId,
+        token: Token,
+        kind: TokenBindKind,
+        signon_ms: i64,
+        attachment_id: AttachmentId,
+    ) ?PreparedBootstrapTokenAttach {
+        return self.prepareBootstrapTokenAttachInternal(account, client, token, kind, signon_ms, attachment_id, .add_live_sibling);
+    }
+
+    fn prepareBootstrapTokenAttachInternal(
+        self: *SessionStore,
+        account: []const u8,
+        client: ClientId,
+        token: Token,
+        kind: TokenBindKind,
+        signon_ms: i64,
+        attachment_id: ?AttachmentId,
+        mode: BootstrapTokenAttachMode,
+    ) ?PreparedBootstrapTokenAttach {
         if (tokenIsSentinel(token)) return null;
         self.lock.lockExclusive();
         var keep_locked = false;
@@ -3553,6 +3586,8 @@ pub const SessionStore = struct {
         // Reject a duplicate runtime id even when case-variant account keys
         // exist. The ticket must represent a genuinely new claimant.
         var folded_row_count: usize = 0;
+        const requires_live_local = mode == .add_live_sibling and kind == .join_existing;
+        var has_live_local = false;
         if (self.folded_index.getPtr(account)) |folded| {
             for (folded.keys.items) |key| {
                 if (builtin.is_test) _ = self.folded_key_visits.fetchAdd(1, .monotonic);
@@ -3561,9 +3596,13 @@ pub const SessionStore = struct {
                 for (selected.items.items) |row| {
                     if (builtin.is_test) _ = self.folded_row_visits.fetchAdd(1, .monotonic);
                     if (row.client == client) return null;
+                    if (requires_live_local and row.attached and std.crypto.timing_safe.eql(Token, row.token, token))
+                        has_live_local = true;
                 }
             }
         }
+        if (requires_live_local and !has_live_local) return null;
+        if (mode == .add_live_sibling and folded_row_count >= self.cfg.max_sessions_per_account) return null;
 
         const existing_entry = self.accounts.getEntry(account);
         var staged_account_key: ?[]u8 = null;
@@ -3648,7 +3687,7 @@ pub const SessionStore = struct {
         var detached_source_list: ?*SessionList = null;
         var detached_source_index: ?usize = null;
         var detached_signon: i64 = std.math.minInt(i64);
-        if (existing_entry != null) {
+        if (mode == .restore_legacy and existing_entry != null) {
             for (list.items.items, 0..) |row, row_index| {
                 if (row.attached or row.snapshot == null or
                     !std.crypto.timing_safe.eql(Token, row.token, token)) continue;
@@ -8653,6 +8692,72 @@ test "prepared bootstrap joins a live token without publishing before commit" {
     prepared.finish();
     try testing.expect(s.clientHasToken("alice", 1, token));
     try testing.expect(s.clientHasToken("alice", 2, token));
+    try expectTokenIndexCoherent(&s);
+}
+
+test "prepared live sibling preserves detached exact attachment and refuses folded account cap" {
+    var s = SessionStore.initWithConfig(testing.allocator, .{ .max_sessions_per_account = 3 });
+    defer s.deinit();
+
+    const token = tok(0xD1);
+    const live_id = aid(1);
+    const detached_id = aid(2);
+    const sibling_id = aid(3);
+    _ = try s.attachWithAttachment("Alice", 1, token, live_id, 10);
+    _ = try s.attachWithAttachment("Alice", 2, token, detached_id, 20);
+    try testing.expect(s.markDetachedWithSnapshot("Alice", 2, "keep exact detached state"));
+
+    var prepared = s.prepareLiveSiblingTokenAttach("alice", 3, token, .join_existing, 30, sibling_id) orelse
+        return error.TestUnexpectedResult;
+    defer prepared.deinit();
+    try testing.expect(prepared.detachedSource() == null);
+    try testing.expectEqual(@as(usize, 3), prepared.accountRows().len);
+    const outcome = prepared.commit();
+    try testing.expect(outcome.evicted == null);
+    prepared.finish();
+
+    const sibling = s.findAttachmentSessionInAccount("alice", token, sibling_id) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(ClientId, 3), sibling.client);
+    try testing.expect(sibling.attached);
+    const original = s.findAttachmentSessionInAccount("Alice", token, live_id) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(ClientId, 1), original.client);
+    try testing.expect(original.attached);
+
+    try testing.expect(s.prepareLiveSiblingTokenAttach("Alice", 4, token, .join_existing, 40, aid(4)) == null);
+    try testing.expect(s.prepareLiveSiblingTokenAttach("ALICE", 5, token, .{ .adopt_verified = true }, 50, aid(5)) == null);
+    try testing.expect(s.resumeHandleForClient("Alice", 4) == null);
+    try testing.expect(s.resumeHandleForClient("ALICE", 5) == null);
+    const detached = s.findDetachedAttachmentSessionInAccount("Alice", token, detached_id) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(ClientId, 2), detached.client);
+    const saved = (try s.copyDetachedAttachmentSnapshotInAccount(testing.allocator, "Alice", token, detached_id)) orelse
+        return error.TestUnexpectedResult;
+    defer testing.allocator.free(saved);
+    try testing.expectEqualStrings("keep exact detached state", saved);
+    try expectTokenIndexCoherent(&s);
+}
+
+test "prepared live sibling accepts verified remote authority without consuming a detached local row" {
+    var s = SessionStore.init(testing.allocator);
+    defer s.deinit();
+
+    const token = tok(0xD2);
+    const detached_id = aid(1);
+    _ = try s.attachWithAttachment("alice", 1, token, detached_id, 10);
+    try testing.expect(s.markDetachedWithSnapshot("alice", 1, "keep local exact state"));
+    try testing.expect(s.prepareLiveSiblingTokenAttach("alice", 2, token, .join_existing, 20, aid(2)) == null);
+
+    var prepared = s.prepareLiveSiblingTokenAttach("alice", 2, token, .{ .adopt_verified = true }, 20, aid(2)) orelse
+        return error.TestUnexpectedResult;
+    defer prepared.deinit();
+    try testing.expect(prepared.resultPortable());
+    try testing.expect(prepared.detachedSource() == null);
+    const outcome = prepared.commit();
+    try testing.expect(outcome.evicted == null);
+    prepared.finish();
+
+    try testing.expect(s.findDetachedAttachmentSessionInAccount("alice", token, detached_id) != null);
+    try testing.expect(s.findAttachmentSessionInAccount("alice", token, aid(2)).?.attached);
     try expectTokenIndexCoherent(&s);
 }
 

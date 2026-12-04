@@ -9,6 +9,7 @@ const server_mod = @import("../server.zig");
 
 const appendToConn = server_mod.appendToConn;
 const channelNotice = server_mod.LinuxServer.channelNotice;
+const clientIdFromMonitor = server_mod.clientIdFromMonitor;
 const clientPrefix = server_mod.clientPrefix;
 const emitReplyLine = server_mod.emitReplyLine;
 const loginSession = server_mod.LinuxServer.loginSession;
@@ -31,6 +32,7 @@ const ircx_auth = server_mod.ircx_auth;
 const list = server_mod.list;
 const lockSpin = server_mod.lockSpin;
 const mail_sender = server_mod.mail_sender;
+const migration_relay = server_mod.migration_relay;
 const monitorIdFromClient = server_mod.monitorIdFromClient;
 const platform = server_mod.platform;
 const sasl = server_mod.sasl;
@@ -40,6 +42,7 @@ const sessions_mod = server_mod.sessions_mod;
 const srvLog = server_mod.srvLog;
 const svc_successor = server_mod.svc_successor;
 const who = server_mod.who;
+const worldIdFromClient = server_mod.worldIdFromClient;
 
 pub fn handleRegister(self: anytype, conn: *ConnState, parsed: *const irc_line.LineView) !void {
     if (!self.authenticationAvailable())
@@ -298,7 +301,9 @@ pub fn loginPrefixText(entry: services_mod.LoginAuditEntry, out: *[8]u8) []const
     return out[0..n];
 }
 
-/// `IDENTIFY <account> <password>` — authenticate to an existing account.
+/// `IDENTIFY <account> <password>` authenticates to an existing account.
+/// `IDENTIFY *ATTACH <account> <password> [<2fa-code>]` also adopts its live
+/// canonical nickname and logical session when available.
 pub fn handleIdentify(self: anytype, conn: *ConnState, parsed: *const irc_line.LineView) !void {
     if (!self.authenticationAvailable())
         return self.failReply(conn, "IDENTIFY", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
@@ -307,10 +312,21 @@ pub fn handleIdentify(self: anytype, conn: *ConnState, parsed: *const irc_line.L
         try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"IDENTIFY"}, "Usage: IDENTIFY <account> <password> [<2fa-code>]");
         return;
     }
-    const account = parsed.paramSlice()[0];
+    const args = parsed.paramSlice();
+    const attach = std.ascii.eqlIgnoreCase(args[0], "*ATTACH");
+    if (attach) {
+        if (args.len < 3 or args.len > 4)
+            return self.failReply(conn, "IDENTIFY", "INVALID_PARAMS", "Usage: IDENTIFY *ATTACH <account> <password> [<2fa-code>]");
+        if (!conn.is_tls)
+            return self.failReply(conn, "IDENTIFY", "TLS_REQUIRED", "Account attachment requires TLS");
+        if (!conn.session.registered() or conn.session.account() != null or conn.s2s != null or conn.s2s_secured != null)
+            return self.failReply(conn, "IDENTIFY", "ATTACH_REQUIRES_GUEST", "Account attachment requires an unauthenticated connection");
+    }
+    const account_index: usize = if (attach) 1 else 0;
+    const account = args[account_index];
     // Brute-force guard: refuse before attempting auth when locked out.
     if (loginLockedFor(self, conn, account)) |retry_ms| return rejectLoginLocked(self, conn, retry_ms);
-    _ = svc.identifyAccount(account, parsed.paramSlice()[1]) catch {
+    const verified = svc.identifyAccount(account, args[account_index + 1]) catch {
         loginRecordFailure(self, conn, account);
         try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account or password");
         return;
@@ -321,15 +337,175 @@ pub fn handleIdentify(self: anytype, conn: *ConnState, parsed: *const irc_line.L
     // against the brute-force throttle and never logs in.
     if (self.totpRequired(account)) {
         _ = self.totpActiveForAccount(account); // load the secret into the live store
-        const code = if (parsed.param_count >= 3) parsed.paramSlice()[2] else "";
+        const code_index = account_index + 2;
+        const code = if (args.len > code_index) args[code_index] else "";
         const ok = code.len != 0 and (self.totp.verify(account, code, totpUnixSeconds()) catch .bad_code) == .ok;
         if (!ok) {
             loginRecordFailure(self, conn, account);
-            return self.failReply(conn, "IDENTIFY", "TOTP_REQUIRED", "Two-factor code required: IDENTIFY <account> <password> <6-digit-code>");
+            const usage = if (attach)
+                "Two-factor code required: IDENTIFY *ATTACH <account> <password> <6-digit-code>"
+            else
+                "Two-factor code required: IDENTIFY <account> <password> <6-digit-code>";
+            return self.failReply(conn, "IDENTIFY", "TOTP_REQUIRED", usage);
         }
     }
     if (!self.authenticationAvailable())
         return self.failReply(conn, "IDENTIFY", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
+    if (attach) {
+        const canonical = verified.identified.name.asSlice();
+        return attachPasswordIdentity(self, conn, canonical);
+    }
+    return finishPasswordIdentify(self, conn, account);
+}
+
+const PasswordAttachSource = struct {
+    token: sessions_mod.Token,
+    snapshot: []const u8,
+    kind: sessions_mod.TokenBindKind,
+};
+
+fn attachUnavailable(self: anytype, conn: *ConnState) !void {
+    return self.failReply(conn, "IDENTIFY", "ATTACH_UNAVAILABLE", "The account's canonical session could not be attached; retry sign-in");
+}
+
+fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8) !void {
+    const id = idFromToken(conn.token);
+    const wid = worldIdFromClient(id);
+    const cid = monitorIdFromClient(id);
+    if (self.session_group_restart_required or !self.isValidNickCached(account) or
+        self.saccess.matchNick(account) != null or self.nickReservationBlocks(conn, account) != null)
+        return attachUnavailable(self, conn);
+
+    // The module dispatch holds the World write lock throughout selection and
+    // commit. This full account view also checks the sibling-attach capacity.
+    const rows = self.sessions.copySessionsAlloc(self.allocator, account) catch return attachUnavailable(self, conn);
+    defer self.allocator.free(rows);
+
+    var local_snapshot: ?[]u8 = null;
+    defer if (local_snapshot) |bytes| self.allocator.free(bytes);
+    const source: ?PasswordAttachSource = switch (self.externalResumeCandidate(cid, account, account)) {
+        .none => null,
+        .ambiguous, .blocked => return attachUnavailable(self, conn),
+        .local => |token| local: {
+            for (rows) |row| {
+                if (!row.attached or row.client == cid or !std.crypto.timing_safe.eql(sessions_mod.Token, row.token, token)) continue;
+                const source_id = clientIdFromMonitor(row.client);
+                const sibling = self.connFor(source_id) orelse continue;
+                if (sibling.closing or !sibling.session.registered() or sibling.s2s != null or sibling.s2s_secured != null) continue;
+                const sibling_account = sibling.session.account() orelse continue;
+                if (!std.mem.eql(u8, sibling_account, account) or !std.mem.eql(u8, sibling.session.displayName(), account)) continue;
+                local_snapshot = self.encodeMigrationSnapshot(source_id, sibling) orelse return attachUnavailable(self, conn);
+                break :local .{ .token = token, .snapshot = local_snapshot.?, .kind = .join_existing };
+            }
+            break :local null;
+        },
+        .mesh => |token| mesh: {
+            const pending = if (self.pending_migrations) |*entry| entry else return attachUnavailable(self, conn);
+            const now: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
+            const entry = pending.getLive(token, now) orelse return attachUnavailable(self, conn);
+            if (!self.stagedSessionReplicaTrusted(&self.session_replica_store, token, entry) or
+                !std.mem.eql(u8, entry.account, account)) return attachUnavailable(self, conn);
+            if (!self.tokenHasLiveMeshAttachmentLease(token, now)) break :mesh null;
+            break :mesh .{ .token = token, .snapshot = entry.snapshot, .kind = .{ .adopt_verified = true } };
+        },
+    };
+
+    if (self.world.findNick(account)) |owner| {
+        if (!owner.eql(wid) and
+            (source == null or !self.nickHeldBySameAccount(account, account, wid))) return attachUnavailable(self, conn);
+    }
+    if (self.findRemoteWhois(account)) |remote| {
+        if (source == null or !std.ascii.eqlIgnoreCase(remote.account, account)) return attachUnavailable(self, conn);
+    }
+    if (source) |live| {
+        // A new sibling must not evict a detached device's exact credential.
+        // An ordinary login without a live sibling may still present its own
+        // exact credential during the existing bounded recovery window.
+        if (rows.len >= self.config.session_max_per_account) return attachUnavailable(self, conn);
+        if (self.sessionAttachmentFenced(live.token, null)) return attachUnavailable(self, conn);
+        var snapshot = migration_relay.Snapshot.decode(self.allocator, live.snapshot) catch return attachUnavailable(self, conn);
+        defer snapshot.deinit(self.allocator);
+        if (!std.mem.eql(u8, snapshot.account, account) or !std.mem.eql(u8, snapshot.nick, account))
+            return attachUnavailable(self, conn);
+    } else {
+        if (rows.len >= self.config.session_max_per_account) {
+            for (rows) |row| {
+                if (!row.attached and row.attachment_id != null) break;
+            } else return attachUnavailable(self, conn);
+        }
+        if (self.meshNickHomeNode(account) != null or self.localRenderedNickOccupiedExcept(account, &.{id}))
+            return attachUnavailable(self, conn);
+        switch (self.liveAttachedReplicaForNick(account)) {
+            .none => {},
+            .exact, .unresolved => return attachUnavailable(self, conn),
+        }
+    }
+
+    // Leave guest rooms under the genuine guest prefix. In particular a mesh
+    // restore must never rename a shared-room guest alias into the account.
+    const channels = self.allocator.alloc([]const u8, self.world.channelCountOf(wid)) catch return attachUnavailable(self, conn);
+    defer self.allocator.free(channels);
+    const count = self.world.channelsOf(wid, channels);
+    for (channels[0..count]) |channel| {
+        // The last PART can free this name from World before its own output
+        // and mesh-announcement tail finishes.
+        var name_buf: [client_model.MAX_CHANNEL_NAME_BYTES]u8 = undefined;
+        if (channel.len > name_buf.len) return attachUnavailable(self, conn);
+        const name = name_buf[0..channel.len];
+        @memcpy(name, channel);
+        try self.partOne(id, conn, name, null);
+        if (conn.closing) return;
+    }
+    if (self.world.channelCountOf(wid) != 0) return attachUnavailable(self, conn);
+    if (!self.retireOrdinaryGuestForAccountBind(conn)) return attachUnavailable(self, conn);
+
+    const old_nick = conn.session.displayName();
+    if (!std.ascii.eqlIgnoreCase(old_nick, account)) {
+        self.publishWhoisGone(conn, old_nick);
+        self.announceMembership(server_mod.presence_channel, old_nick, 0, false, server_mod.LinuxServer.membershipIdentityOf(conn), "");
+    }
+
+    const live = source orelse {
+        if (!(self.claimAccountAttachNick(id, conn, account) catch false)) return failAccountAttachAfterGuestRetirement(self, conn);
+        return finishPasswordIdentify(self, conn, account);
+    };
+    // The validated snapshot installs the account, canonical nick and new
+    // physical attachment together. Supplying only the verified factor here
+    // keeps the predecessor guest anonymous throughout the transaction.
+    const previous_factor = conn.session.auth_factor;
+    conn.session.auth_factor = .password;
+    if (!self.restoreBootstrapLiveMigrationSnapshot(id, conn, account, live.token, live.snapshot, live.kind)) {
+        conn.session.auth_factor = previous_factor;
+        return failAccountAttachAfterGuestRetirement(self, conn);
+    }
+    if (conn.closing) return;
+    // Older peers already saw the genuine guest leave. Only release signed
+    // canonical membership, never an account-linked legacy NICK sidecar.
+    conn.session_mesh_announce_nick_change = false;
+    self.finishDeferredSessionAutojoin(id, conn, true);
+    if (self.refreshPortableSessionReplicas(id, conn, account, live.token))
+        self.flushDeferredSessionMeshAnnouncements(id, conn);
+    if (!try self.enforceE2eeSessionEligibility(id, conn)) return;
+    loginRecordSuccess(self, conn, account);
+    recordAccountLogin(self, conn, account, .password, conn.session.tls_certfp orelse "");
+    self.restoreAccountMetadata(conn, account);
+    self.restoreAccountSilence(conn, account);
+    var buf: [default_reply_bytes]u8 = undefined;
+    const reply = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :You are now attached as {s}\r\n", .{ self.serverName(), conn.session.displayName(), account }) catch return;
+    try emitReplyLine(conn, reply);
+    try self.deliverMemo(conn);
+    self.deliverWelcome(conn);
+    self.emitClientRegistered(id, conn);
+    self.evaluateNickProtection(conn);
+}
+
+fn failAccountAttachAfterGuestRetirement(self: anytype, conn: *ConnState) !void {
+    defer conn.closing = true;
+    server_mod.LinuxServer.retainCloseReason(conn, "Account attachment unavailable");
+    return attachUnavailable(self, conn);
+}
+
+fn finishPasswordIdentify(self: anytype, conn: *ConnState, account: []const u8) !void {
     if (!self.retireOrdinaryGuestForAccountBind(conn))
         return self.failReply(conn, "IDENTIFY", "TEMPORARILY_UNAVAILABLE", "Could not retire the previous guest route");
     recordAccountLogin(self, conn, account, .password, conn.session.tls_certfp orelse "");

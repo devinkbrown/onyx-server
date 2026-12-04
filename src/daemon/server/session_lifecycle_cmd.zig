@@ -998,12 +998,6 @@ pub fn handleSession(self: anytype, id: client_model.ClientId, conn: *ConnState,
             self.noteSessionCredentialReused();
             return;
         }
-        // Onyx sends RESUME then TOKEN in-order after 001. Reaching TOKEN with
-        // the deferral still set means no resume succeeded; release autojoin
-        // now instead of waiting for the timer. A retryable RESUME failure is
-        // handled above and deliberately preserves both the credential and
-        // deferral, preventing a temporary nick from joining account rooms.
-        self.finishDeferredSessionAutojoin(id, conn, false);
         if (self.sessions.resumeHandleForClient(account, cid)) |handle| {
             if (!tokenIsNull(handle.token)) {
                 if (self.session_group_restart_required or self.session_replica_store.groupRevokeForToken(handle.token) != null) {
@@ -1072,6 +1066,10 @@ pub fn handleSession(self: anytype, id: client_model.ClientId, conn: *ConnState,
                     ) catch return;
                     try self.noticeTo(conn, mline);
                 }
+                // Onyx sends RESUME then TOKEN in order. If this is a fresh
+                // login, release autojoin only after its credential and any
+                // signed mesh authority have been staged successfully.
+                self.finishDeferredSessionAutojoin(id, conn, false);
                 return;
             }
         }

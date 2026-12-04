@@ -41880,6 +41880,82 @@ pub const LinuxServer = struct {
         }
     }
 
+    /// Reserve the canonical nick for a fresh, explicitly authenticated
+    /// IDENTIFY ATTACH. The caller already verified the credentials, removed
+    /// the guest's room memberships and retired its published guest identity.
+    /// It holds the World write lock and installs the account immediately
+    /// after success, before publishing the authenticated identity.
+    pub fn claimAccountAttachNick(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, account: []const u8) !bool {
+        if (self.connFor(id) != conn or conn.closing or !conn.session.registered() or
+            conn.session.account() != null or conn.s2s != null or conn.s2s_secured != null) return false;
+        const wid = worldIdFromClient(id);
+        if (self.world.channelCountOf(wid) != 0 or !std.mem.allEqual(u8, &conn.guest_id, 0)) return false;
+
+        account_register.validateAccount(account) catch return false;
+        var nick_buf: [account_register.MAX_ACCOUNT_BYTES]u8 = undefined;
+        const nick = std.ascii.lowerString(nick_buf[0..account.len], account);
+        if (nick.len > self.config.nicklen or !self.isValidNickCached(nick) or
+            self.saccess.matchNick(nick) != null or self.nickReservationBlocks(conn, nick) != null) return false;
+        if (self.world.findNick(nick)) |holder| {
+            if (!holder.eql(wid)) return false;
+        }
+        if (self.localRenderedNickOccupiedExcept(nick, &.{id}) or self.meshNickHomeNode(nick) != null) return false;
+        switch (self.liveAttachedReplicaForNick(nick)) {
+            .none => {},
+            .exact, .unresolved => return false,
+        }
+        if (self.config.nick_delay_ms != 0 and !conn.session.isOper() and !conn.class_policy.nick_delay_exempt) {
+            if (self.nick_delay.check(nick, self.nowMs())) |held| {
+                const owner = held.owner orelse return false;
+                if (!std.ascii.eqlIgnoreCase(nick, owner)) return false;
+            }
+        }
+
+        const current = conn.session.displayName();
+        const owned_nick = self.world.nickOf(wid) orelse return false;
+        if (!std.mem.eql(u8, owned_nick, current)) return false;
+        if (std.mem.eql(u8, current, nick)) return true;
+        var old_buf: [client_model.MAX_NICK_BYTES]u8 = undefined;
+        const old = old_buf[0..current.len];
+        @memcpy(old, current);
+
+        const case_only = std.ascii.eqlIgnoreCase(old, nick);
+        const new_was_online = self.monitor.isOnline(nick);
+        const old_remains_online = self.localRenderedNickOccupiedExcept(old, &.{id});
+        var monitor_plan: ?PreparedMonitorTransition = null;
+        defer if (monitor_plan) |*plan| plan.deinit(self.allocator);
+        if (case_only) {
+            try self.monitor.reserveOnlineTransition(old, nick, true, new_was_online);
+        } else {
+            monitor_plan = try self.prepareMonitorOccupancyTransition(old, nick, new_was_online);
+        }
+
+        var world_plan = self.world.preparePhysicalIdentityRename(wid, nick) catch |err| switch (err) {
+            error.NickInUse, error.InvalidOwnerSet => return false,
+            else => return err,
+        };
+        defer world_plan.abort();
+        var prefix_buf: ClientPrefixBuffer = undefined;
+        var msg_buf: [default_reply_bytes]u8 = undefined;
+        const msg = try formatMessage(&msg_buf, clientPrefix(conn, &prefix_buf), "NICK", &.{}, nick);
+        if (conn.reply_capture) |capture| {
+            if (capture.overflowed or msg.len > capture.buf.len - capture.len) return error.OutputTooSmall;
+        }
+        // Secure custody of the complete self-echo before publishing the
+        // prepared World rename. Neither operation yields to another turn.
+        try appendToConn(conn, msg);
+        world_plan.commit();
+        conn.session.setNick(nick) catch unreachable;
+        if (self.config.nick_delay_ms != 0) self.nick_delay.release(nick);
+        conn.mesh_nick_hlc = self.nextMeshHlc();
+        if (monitor_plan) |*plan| {
+            self.applyPreparedMonitorOccupancyTransition(plan, old, nick, old_remains_online, new_was_online) catch {};
+        } else {
+            self.monitor.transitionOnlineSilent(old, nick, true) catch {};
+        }
+        return true;
+    }
+
     /// Re-evaluate nick protection after a connection (re)sets its nick: if the
     /// nick maps to a registered account this connection is NOT authenticated to,
     /// start the grace timer and warn; otherwise clear it. The sweep enforces.

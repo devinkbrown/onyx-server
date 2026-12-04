@@ -108,6 +108,7 @@ pub const isupport_tokens = [_][]const u8{
     // `MODE [nick] ISIRCX` with RPL_IRCX (800), but without this token mIRC never
     // probes and so never detects IRCX. Advertised first, as IRCX servers do.
     "IRCX",
+    "ACCOUNTATTACH",
     "NETWORK=" ++ network_name,
     "CHANTYPES=#&",
     "NICKLEN=64",

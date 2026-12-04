@@ -1705,14 +1705,12 @@ pub fn restoreBootstrapLiveMigrationSnapshot(
     if (!migrationRestorePreflight(self, id, conn, account, &snap)) return false;
     const signon: i64 = @intCast(@max(@as(i64, 0), self.nowMs()));
     const attachment_id = sessions_mod.AttachmentId.mint(self.config.crypto_io orelse return false) catch return false;
-    var ticket = self.sessions.prepareBootstrapTokenAttachWithAttachment(
-        account,
-        monitorIdFromClient(id),
-        session_token,
-        kind,
-        signon,
-        attachment_id,
-    ) orelse return false;
+    const client = monitorIdFromClient(id);
+    const ticket_for_login = if (conn.session.account() == null and conn.session.auth_factor == .password)
+        self.sessions.prepareLiveSiblingTokenAttach(account, client, session_token, kind, signon, attachment_id)
+    else
+        self.sessions.prepareBootstrapTokenAttachWithAttachment(account, client, session_token, kind, signon, attachment_id);
+    var ticket = ticket_for_login orelse return false;
     defer ticket.deinit();
     return restoreAndBindMigrationSnapshotWithTicket(
         self,
@@ -2427,19 +2425,34 @@ pub fn restoreAndBindMigrationSnapshotWithTicket(
 
     var desired_prefix_buf: ClientPrefixBuffer = undefined;
     const desired_prefix = clientPrefixParts(desired_session.displayName(), desired_session.username(), if (desired_session.host().len == 0) default_host else desired_session.host(), &desired_prefix_buf);
-    const claimant_was_member = self.allocator.alloc(bool, desired.len) catch return false;
-    defer self.allocator.free(claimant_was_member);
+    // Password attach has already verified a live canonical sibling.
+    // Its existing remote roster entry counts as the same room member.
+    const joining_live_account = conn.session.account() == null and conn.session.auth_factor == .password;
+    const remote_account_visible = if (joining_live_account)
+        if (self.findRemoteWhois(snap.nick)) |remote|
+            std.mem.eql(u8, remote.account, account)
+        else
+            false
+    else
+        false;
+    const remote_operator_visible = remote_account_visible and self.remoteHasOverridePrefix(account);
+    const prior_room = self.allocator.alloc(struct { claimant_member: bool, oper_visible: bool }, desired.len) catch return false;
+    defer self.allocator.free(prior_room);
     for (desired, 0..) |member, i| {
         const chan = member.channel;
-        claimant_was_member[i] = self.world.isMember(chan, wid);
-        var target_identity_was_member = false;
+        const remote_member = remote_account_visible and self.remoteMemberOfChannel(chan, snap.nick);
+        var target_identity_was_member = remote_member;
+        var oper_visible = remote_member and remote_operator_visible;
         for (surviving_target_identity_ids.items) |target_wid| {
-            if (self.world.isMember(chan, target_wid)) {
-                target_identity_was_member = true;
-                break;
+            if (!self.world.isMember(chan, target_wid)) continue;
+            target_identity_was_member = true;
+            if (!joining_live_account) break;
+            if (self.connFor(clientIdFromWorld(target_wid))) |sibling| {
+                oper_visible = oper_visible or sibling.session.hasPriv(.oper_override);
             }
         }
-        if (claimant_was_member[i] and
+        prior_room[i] = .{ .claimant_member = self.world.isMember(chan, wid), .oper_visible = oper_visible };
+        if (prior_room[i].claimant_member and
             (!nonexclusive_rename or target_identity_was_member)) continue;
         var plan = prepareResumeJoinPlan(
             self,
@@ -2648,7 +2661,7 @@ pub fn restoreAndBindMigrationSnapshotWithTicket(
         const nick_body = std.fmt.bufPrint(&nick_body_buf, ":{s}", .{snap.nick}) catch snap.nick;
         if (exclusive_rename) {
             for (desired, 0..) |member, i|
-                if (claimant_was_member[i]) self.recordHistoryEventSender(member.channel, old_prefix, "NICK", nick_body);
+                if (prior_room[i].claimant_member) self.recordHistoryEventSender(member.channel, old_prefix, "NICK", nick_body);
         }
     }
     if (monitor_case_only) {
@@ -2687,8 +2700,8 @@ pub fn restoreAndBindMigrationSnapshotWithTicket(
     // membership image), but existing peers still need the derived `*` prefix.
     if (conn.session.hasPriv(.oper_override)) {
         const resume_nick = conn.session.displayName();
-        for (desired) |member| {
-            self.emitOperPrefixMode(member.channel, resume_nick, true);
+        for (desired, prior_room) |member, prior| {
+            if (!prior.oper_visible) self.emitOperPrefixMode(member.channel, resume_nick, true);
         }
     }
     if (profile.override_activated) {

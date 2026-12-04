@@ -46,6 +46,8 @@ neutral hidden host without exposing an address hidden by the previous persona.
 - Example: `IDENTIFY alice correct-horse 492817`
 - Sources: `src/daemon/modules/accounts.zig`, `src/daemon/server.zig`, `src/daemon/services.zig`
 
+The `ACCOUNTATTACH` ISUPPORT token advertises `IDENTIFY *ATTACH <account> <password> [<2fa-code>]`. Use it over TLS from an unauthenticated connection to attach to the live session using the account’s canonical nickname. The server still requires the account password and any enabled second factor. A successful attachment adds a separate physical connection, preserves the existing client, restores the room state, and sends `You are now attached as <account>`. When no live canonical session exists and the nickname is available, the server signs the client in under the canonical nickname and accepts the browser’s saved exact resume credential. If the canonical identity or live session cannot be verified, the server refuses the attachment.
+
 ## TOTP
 
 - Syntax: `TOTP <ENROLL | CONFIRM <code> | DISABLE | STATUS>`
