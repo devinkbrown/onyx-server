@@ -21,7 +21,41 @@ substitutes for this table.
 | **WebTransport** | UDP `:4433` | UDP `:4433` |
 | **Operational log** | `/home/kain/onyx-server-run/onyx-server.log` (`0600`) | journal for `onyx-server.service` |
 
-## Verified fleet baseline (2026-12-04, session recovery and community reporting)
+## Verified fleet baseline (2026-12-04, canonical password attachment)
+
+Both nodes run `0.12.0+ee6970622719`. Two clean ReleaseSafe builds with Zig
+`0.17.0` produced the same 23,049,832-byte executable. The installed and running
+images on both nodes have SHA-256
+`a43968d4efe51083c7a8d0e18c398c43c745b6f280ff1647008316d86b115e1f`.
+
+The full Debug suite passed 12,260 cases with 313 configured skips. All four
+focused password-attachment cases passed in ReleaseSafe. The source-bound
+Chromium suites passed exact and legacy session recovery. The exact suite
+also confirmed that a browser can join the canonical session across nodes,
+see its existing rooms, send a message, and close while the other client
+stays connected. A room observer recorded zero duplicate identity events.
+
+The first rollout paused when eshmaki.me refused to seal its mandatory live
+state. During rollback, ircx.us restarted through systemd. On the successful
+retry, eshmaki.me used Helix with its original PID `26437`, carrying three
+TLS connections, one WebSocket connection, and its mesh link. The forward
+reload on ircx.us retained its new PID `327306`. Both configurations kept
+their hashes and passed the candidate validation. Both nodes reported one
+secured mesh link, one peer up, and zero partitions.
+
+Held, CA-verified TLS clients exchanged events with identical message IDs and
+timestamps across the final peer reload. The signed-in client kept its local
+credential and used it to resume after disconnect. A separate production
+fixture confirmed direct password attachment to an existing canonical session
+on the other node. The new attachment inherited the existing private test room
+and delivered chat once. Both observers recorded zero duplicate presence
+events. The temporary accounts were removed after acceptance.
+
+Both hosts retain `onyx-server.before-account-attach.23b0b698d942` as the
+previous image. Follow the [Helix rollback and custody runbook](../RUNBOOK.md#rollback)
+before using it.
+
+## Previous fleet baseline (2026-12-04, session recovery and community reporting)
 
 Both nodes run `0.12.0+23b0b698d942` from commit
 `23b0b698d942`. Two clean ReleaseSafe builds with Zig `0.17.0` produced

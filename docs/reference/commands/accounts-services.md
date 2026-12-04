@@ -48,7 +48,7 @@ neutral hidden host without exposing an address hidden by the previous persona.
 
 The `ACCOUNTATTACH` ISUPPORT token advertises `IDENTIFY *ATTACH <account> <password> [<2fa-code>]`. Use it over TLS from an unauthenticated connection. The server verifies the password and any enabled second factor. A live canonical session gains a separate physical connection, restores its rooms to the new client, and returns `You are now attached as <account>`.
 
-If the canonical session has detached, the server gives the verified connection a bounded window to send its saved exact `SESSION RESUME` credential. A client without a saved credential can send `SESSION TOKEN` to start a fresh attachment when the account nickname and another attachment slot are available. The server keeps the connection out of rooms until one of those operations succeeds.
+When exact credentials are enabled and the canonical session has detached, the server gives the verified connection a bounded window to send its saved exact `SESSION RESUME` credential. A client without a saved credential can send `SESSION TOKEN` to start a fresh attachment when the account nickname and another attachment slot are available. The server keeps the connection out of rooms until one of those operations succeeds.
 
 ## TOTP
 
