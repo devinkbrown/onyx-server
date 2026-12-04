@@ -2735,6 +2735,8 @@ pub const Config = struct {
     /// Account services (REGISTER/IDENTIFY/DROP/…) backed by the WAL store. Null =
     /// account management disabled. Borrowed; outlives the server (owned by main).
     account_services: ?*services_mod.Services = null,
+    /// Private, node-local report queue. Default configuration disables it.
+    community_reporting: @import("community_reporting.zig").Config = .{},
     /// Projection-free OCG2 observer, synchronously primed by the process owner
     /// with elapsed=0 before Server construction. Null keeps it wholly inert.
     /// Borrowed; owner must outlive the server.
@@ -3377,6 +3379,10 @@ pub const ConnState = struct {
     /// if never. The handler rate-limits searches against it (anti-abuse): a
     /// second SEARCH within `search_rate_limit_ms` is rejected with a FAIL.
     last_search_ms: i64 = 0,
+    /// Last disclosed reporting recipient/context on this process and socket.
+    /// Deliberately not carried across a Helix successor.
+    community_report_confirmation: ?[32]u8 = null,
+
     /// The client asked for link previews. Default refuse.
     unfurl_opt_in: bool = false,
     /// Set after the challenge ladder admits this connection. Not an account.
@@ -5959,6 +5965,8 @@ pub const LinuxServer = struct {
     /// Decaying per-IP penalty table. Only consulted/updated when Config's
     /// reputation_refuse_threshold is non-zero (otherwise reputation is off).
     reputation: ip_reputation_mod.IpReputation,
+    /// Bounded report submissions, owned under World like command admission.
+    community_report_admission: @import("community_reporting.zig").Admission = .{},
     /// Per-account abuse score. Separate from `flood_guard` token buckets.
     account_abuse: account_abuse_mod.AccountAbuse,
     /// Optional reactor seam (time/IO). Null = system monotonic clock.
@@ -19383,8 +19391,14 @@ pub const LinuxServer = struct {
     /// SCRAM additionally needs a per-connection CSPRNG hex server nonce —
     /// printable + comma-free per the SCRAM grammar) and the STS policy (so the
     /// `sts` cap is advertised on CAP LS when an operator enabled it).
+    fn communityReportingAvailable(self: *LinuxServer, tls: bool) bool {
+        return tls and self.config.community_reporting.enabled() and self.config.crypto_io != null and
+            self.config.account_services != null and self.authenticationAvailable();
+    }
+
     pub fn injectSessionState(self: *LinuxServer, conn: *ConnState) void {
         conn.session.password_sasl_allowed = conn.is_tls or self.config.allow_plaintext_password_sasl;
+        conn.session.setCommunityReportingAvailable(self.communityReportingAvailable(conn.is_tls));
         conn.session.configureMultiline(self.config.multiline_max_bytes, self.config.multiline_max_lines) catch {};
         if (!self.config.sasl_enabled) {
             if (self.config.sts_value) |v| conn.session.enableSts(v) catch {};
@@ -39228,6 +39242,18 @@ pub const LinuxServer = struct {
             if (!self.adoptTlsState(conn, ts)) {
                 self.rollbackInheritedClientBeforeRecv(id, snap.fd, close_fd_on_failure);
                 return false;
+            }
+            // REPORT is disabled until transport and current node policy
+            // are known. Restore its carried negotiation only now.
+            if (self.communityReportingAvailable(conn.is_tls)) {
+                conn.session.setCommunityReportingAvailable(true);
+                var caps = std.mem.tokenizeScalar(u8, snap.caps, ' ');
+                while (caps.next()) |cap| {
+                    if (std.mem.eql(u8, cap, "onyx/report")) {
+                        conn.session.addCap(.onyx_report);
+                        break;
+                    }
+                }
             }
         }
         // wss browser client: rebuild the WebSocket framing adapter, restoring

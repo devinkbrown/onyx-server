@@ -124,6 +124,7 @@ pub const Config = struct {
     dnsbl: Dnsbl = .{},
     mail: Mail = .{},
     webauthn: Webauthn = .{},
+    community_reporting: @import("community_reporting.zig").Config = .{},
 
     /// Durable local guest identity issuance. Provision explicitly before use;
     /// an absent path leaves this pipeline disabled.
@@ -1214,6 +1215,9 @@ pub const Config = struct {
         if (self.cloak.suffix) |value| allocator.free(value);
         if (self.cloak.mode) |value| allocator.free(value);
         if (self.guest_presence.issuer_path) |value| allocator.free(value);
+        if (self.community_reporting.directory) |value| allocator.free(value);
+        if (self.community_reporting.recipient) |value| allocator.free(value);
+        if (self.community_reporting.reviewer_account) |value| allocator.free(value);
         allocator.free(self.tls.dns_name);
         if (self.tls.cert_path) |value| allocator.free(value);
         if (self.tls.key_path) |value| allocator.free(value);
@@ -1552,6 +1556,16 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     if (cfg.guest_presence.issuer_path) |path| {
         if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.ParseError;
     }
+
+    // [community_reporting] is opt-in, with all three settings required.
+    if (doc.get("community_reporting")) |value| if (value.* != .table) return error.ParseError;
+    for ([_][]const u8{ "community_reporting.directory", "community_reporting.recipient", "community_reporting.reviewer_account" }) |key| {
+        if (doc.get(key)) |value| if (value.* != .string) return error.ParseError;
+    }
+    try setOpt(allocator, resolver, doc.getString("community_reporting.directory"), &cfg.community_reporting.directory);
+    try setOpt(allocator, resolver, doc.getString("community_reporting.recipient"), &cfg.community_reporting.recipient);
+    try setOpt(allocator, resolver, doc.getString("community_reporting.reviewer_account"), &cfg.community_reporting.reviewer_account);
+    if (!cfg.community_reporting.valid()) return error.ParseError;
 
     // [dnsbl]
     if (doc.getBool("dnsbl.enabled")) |b| cfg.dnsbl.enabled = b;

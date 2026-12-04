@@ -30,10 +30,10 @@ IRC commands, host modes and the Armor executable are different interfaces.
 
 ## Complete enabled command inventory
 
-The enabled module declarations currently contain **174 unique registered names
-including the `MODLIST` alias** (`173` module commands plus `1` alias). The lower
+The enabled module declarations currently contain **175 unique registered names
+including the `MODLIST` alias** (`174` module commands plus `1` alias). The lower
 connection table adds `PASS`, `USER`, `CAP`, `AUTHENTICATE` and `PING` beyond
-those names, for **179 distinct command spellings across these two tables**.
+those names, for **180 distinct command spellings across these two tables**.
 `NICK`, `PONG` and `QUIT` occur in both layers.
 Special preregistration routing (for example IRCX discovery or CHALLENGE answers)
 is controlled by the server and is not inferred from registry presence.
@@ -47,7 +47,7 @@ is controlled by the server and is not inferred from registry presence.
 | [ircx](../../src/daemon/modules/ircx.zig) | `IRCX`, `ISIRCX`, `DATA`, `REQUEST`, `REPLY`, `WHISPER`, `PROP`, `ACCESS`, `SACCESS`, `AUTH`, `EVENT`, `MODEX`, `LISTX` | [Reference](commands/ircx.md) |
 | [oper.security](../../src/daemon/modules/oper_security.zig) | `OPER`, `REHASH`, `GRANT`, `REVOKE`, `GRANTS`, `KILL`, `CLOSE`, `DRAIN`, `UNREJECT`, `WARD`, `SPAMTRAP`, `KLINE`, `DLINE`, `XLINE`, `SHUN`, `UNSHUN`, `ABUSE`, `GLOBAL`, `OPERMOTD`, `DIE`, `RESTART`, `CONNECT`, `SQUIT`, `TRACE`, `ETRACE`, `STATS`, `TESTLINE`, `TESTMASK`, `USERIP`, `DEBUG`, `AUDIT`, `SESSIONS`, `MESH`, `NETSTAT`, `ROUTE`, `NETHEALTH`, `CONFIG`, `DIAG` | [Reference](commands/oper-moderation.md) |
 | [user.query](../../src/daemon/modules/user_query.zig) | `ISON`, `USERHOST`, `WHOIS`, `LIST`, `WHO`, `WHOX`, `WHOWAS`, `AWAY`, `SETNAME`, `NICK`, `QUIT`, `ACCEPT`, `HELP`, `HELPOP`, `AUTOJOIN`, `GROUP`, `WELCOME` | [Reference](commands/queries.md) |
-| [feature.misc](../../src/daemon/modules/feature_misc.zig) | `VHOST`, `PRIVACY`, `PRIVS`, `FILTER`, `POLICY`, `OUTHOOK`, `BOTGRANT`, `DEFER`, `UNFURL`, `APPEAL`, `CHALLENGE`, `HOLD`, `QUARANTINE`, `BOTCMD`, `MEDIA`, `MEMO`, `WEBPUSH`, `ACTIVITY`, `GEOIP`, `SUMMON`, `PONG` | [Reference](commands/automation-policy.md) |
+| [feature.misc](../../src/daemon/modules/feature_misc.zig) | `VHOST`, `PRIVACY`, `PRIVS`, `FILTER`, `POLICY`, `OUTHOOK`, `BOTGRANT`, `DEFER`, `UNFURL`, `APPEAL`, `CHALLENGE`, `HOLD`, `QUARANTINE`, `BOTCMD`, `MEDIA`, `MEMO`, `REPORT`, `WEBPUSH`, `ACTIVITY`, `GEOIP`, `SUMMON`, `PONG` | [Reference](commands/automation-policy.md) |
 | [diag.introspect](../../src/daemon/modules/introspect.zig) | `MODULES`, `COMMANDS`, `OROWASM`, `MODLIST` | [Reference](commands/informational.md) |
 | [ops.upgrade](../../src/daemon/modules/upgrade.zig) | `UPGRADE` | [Reference](commands/mesh-ops.md) |
 | [services.ext](../../src/daemon/modules/services_ext.zig) | `RESV`, `UNRESV`, `JUPE`, `UNJUPE`, `FORCEOP`, `FORCEDEOP`, `FORCEJOIN`, `FORCEPART`, `FORCETOPIC`, `CLEAR`, `TEMPMODE`, `CLONES`, `SEEN` | [Reference](commands/oper-moderation.md) |
@@ -89,10 +89,10 @@ actual supplied file with the new binary and daemon user before deployment.
 ## Complete client CAP names
 
 The current immutable [live metadata table](../../src/proto/live_cap_metadata.zig)
-contains **47 names over 46 CapId values**. The two no-implicit-names spellings
+contains **48 names over 47 CapId values**. The two no-implicit-names spellings
 share one ID. SASL and STS advertisements depend on session/runtime policy.
 
-`server-time`, `message-tags`, `echo-message`, `sasl`, `multi-prefix`, `userhost-in-names`, `away-notify`, `setname`, `extended-join`, `invite-notify`, `account-tag`, `onyx/session-sync`, `onyx/bouncer`, `onyx/topics`, `onyx/e2ee`, `chghost`, `no-implicit-names`, `draft/no-implicit-names`, `draft/chathistory`, `draft/search`, `draft/message-redaction`, `draft/message-editing`, `draft/read-marker`, `draft/event-playback`, `draft/typing`, `draft/react`, `draft/reply`, `batch`, `bot`, `draft/channel-rename`, `extended-monitor`, `account-notify`, `draft/account-registration`, `draft/metadata-2`, `standard-replies`, `cap-notify`, `labeled-response`, `draft/pre-away`, `draft/channel-context`, `draft/multiline`, `sts`, `account-extban`, `utf8-only`, `draft/netsplit`, `draft/netjoin`, `onyx/2fa`, `onyx/privacy`.
+`server-time`, `message-tags`, `echo-message`, `sasl`, `multi-prefix`, `userhost-in-names`, `away-notify`, `setname`, `extended-join`, `invite-notify`, `account-tag`, `onyx/session-sync`, `onyx/bouncer`, `onyx/topics`, `onyx/e2ee`, `chghost`, `no-implicit-names`, `draft/no-implicit-names`, `draft/chathistory`, `draft/search`, `draft/message-redaction`, `draft/message-editing`, `draft/read-marker`, `draft/event-playback`, `draft/typing`, `draft/react`, `draft/reply`, `batch`, `bot`, `draft/channel-rename`, `extended-monitor`, `account-notify`, `draft/account-registration`, `draft/metadata-2`, `standard-replies`, `cap-notify`, `labeled-response`, `draft/pre-away`, `draft/channel-context`, `draft/multiline`, `sts`, `account-extban`, `utf8-only`, `draft/netsplit`, `draft/netjoin`, `onyx/2fa`, `onyx/privacy`, and opt-in `onyx/report`.
 
 [CAP behavior](protocol/caps.md) and [SASL/tag detail](ircv3-capabilities.md)
 describe values, atomic request handling and recipient gates. [ISUPPORT](protocol/isupport.md),

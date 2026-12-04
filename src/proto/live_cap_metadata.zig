@@ -49,6 +49,7 @@ pub const CapId = enum(u6) {
     netjoin,
     onyx_2fa,
     onyx_privacy,
+    onyx_report,
 };
 
 pub const CapSpec = struct {
@@ -197,4 +198,5 @@ pub const cap_specs = [_]CapSpec{
     // umode lists the receive and direct-message privacy letters. cmode lists
     // the extended channel moderation letters. Both sets are live gates.
     .{ .id = .onyx_privacy, .name = "onyx/privacy", .value_302 = "umode=DGIZTVW,cmode=cBK" },
+    .{ .id = .onyx_report, .name = "onyx/report" },
 };

@@ -26,6 +26,7 @@
 //!     SETPASS, GHOST and LOGIN (everything after the verb) at a command
 //!     position: line start, after a trailing-parameter ':', or after
 //!     "@tags", ":prefix" or a verb prefix such as "NS" or "WEBPUSH";
+//!   - private REPORT submissions and detail replies (all case fields and note);
 //!   - secret-named fields: key=value, TOML-style "key = value" and JSON
 //!     "key":"value" where the key is token/password/passwd/secret-like
 //!     (case-insensitive, see `isSecretKey`).
@@ -378,6 +379,13 @@ fn findCommand(text: []const u8, from: usize) ?Span {
                 const tok = skipBlanks(text, sub_end);
                 const e = scanUntilFieldEnd(text, tok);
                 if (e > tok) return .{ .start = tok, .end = e, .resume_at = p + 1 };
+            }
+        } else if (std.ascii.eqlIgnoreCase(word, "REPORT") and isCommandPosition(text, p)) {
+            const sub_end = scanUntilFieldEnd(text, param);
+            if (eqlAnyIgnoreCase(text[param..sub_end], &.{ "SUBMIT", "DETAIL" })) {
+                const start = skipBlanks(text, sub_end);
+                const e = scanUntilLineEnd(text, start);
+                if (e > start) return .{ .start = start, .end = e, .resume_at = e };
             }
         } else if (eqlAnyIgnoreCase(word, &remainder_verbs) and isCommandPosition(text, p)) {
             const e = scanUntilLineEnd(text, param);
@@ -890,4 +898,19 @@ test "credential_redaction: hostile inputs stay bounded and never leak an embedd
     var i: usize = 0;
     while (i + 3 <= input_buf.len) : (i += 3) @memcpy(input_buf[i .. i + 3], "eyJ");
     try testing.expectEqualStrings(input_buf[0..], redactInto(&input_buf, &out_buf));
+}
+
+test "community reporting details and submissions are redacted within IRC trace records" {
+    const canary = "private report evidence";
+    var buffer: [256]u8 = undefined;
+    for ([_][]const u8{
+        "REPORT SUBMIT req target harassment :" ++ canary,
+        "@label=1 REPORT SUBMIT req target harassment :" ++ canary,
+        ":irc.example NOTICE reviewer :REPORT DETAIL receipt open reporter target harassment :" ++ canary,
+        "event=rx line=REPORT SUBMIT req target harassment :" ++ canary,
+    }) |line| {
+        const redacted = redactInto(line, &buffer);
+        try std.testing.expect(std.mem.indexOf(u8, redacted, canary) == null);
+        try std.testing.expect(std.mem.indexOf(u8, redacted, redacted_marker) != null);
+    }
 }

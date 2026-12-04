@@ -319,6 +319,7 @@ pub fn mapToServerConfig(cfg: config_format.Config, base: server.Config) server.
     if (cfg.backup.interval_ms != 0) out.backup_interval_ms = cfg.backup.interval_ms;
     if (cfg.sasl.account_db) |db| out.account_store_path = db;
     out.guest_issuer_path = cfg.guest_presence.issuer_path orelse "";
+    out.community_reporting = cfg.community_reporting;
     // [metrics] — live Prometheus /metrics endpoint. Off unless a port is set;
     // the bind defaults to loopback and is only widened by an explicit address.
     if (cfg.metrics.listen != 0) {
@@ -3155,4 +3156,26 @@ test "M05 output caps: small SendQ classes still load and are named per output c
         if (w.class == .media and std.mem.eql(u8, w.name, "tiny")) media_warned = true;
     }
     try testing.expect(media_warned);
+}
+
+test "community reporting requires complete startup-only configuration" {
+    const allocator = testing.allocator;
+    const base: server.Config = .{ .port = 6680 };
+    const node = "[node]\nid = 1\n[listen]\nirc = 6680\n";
+    var off = try loadFromTextQuiet(allocator, node, base, .{});
+    defer off.deinit(allocator);
+    try testing.expect(!off.config.community_reporting.enabled());
+    try testing.expectError(error.ParseError, loadFromTextQuiet(allocator, node ++ "[community_reporting]\nrecipient = \"Care team\"\n", base, .{}));
+    try testing.expectError(error.ParseError, loadFromTextQuiet(allocator, node ++ "[community_reporting]\ndirectory = 9\n", base, .{}));
+    if (@import("builtin").os.tag != .linux) return;
+    var loaded = try loadFromTextQuiet(allocator, node ++
+        \\[community_reporting]
+        \\directory = "/var/lib/onyx/community-reports"
+        \\recipient = "Care team"
+        \\reviewer_account = "reviewer"
+    , base, .{});
+    defer loaded.deinit(allocator);
+    try testing.expect(loaded.config.community_reporting.enabled());
+    try testing.expectEqualStrings("Care team", loaded.config.community_reporting.recipient.?);
+    try testing.expect(loaded.config.community_reporting.canReview("Reviewer"));
 }

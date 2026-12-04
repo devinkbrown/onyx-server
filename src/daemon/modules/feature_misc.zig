@@ -72,6 +72,10 @@ fn memoCmd(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
     try x.server.handleMemo(x.conn, x.parsed);
 }
+fn communityReportCmd(c: *anyopaque, _: I) anyerror!void {
+    const x = Core.from(c);
+    try @import("../server/community_report_cmd.zig").handle(x.server, x.conn, x.parsed);
+}
 fn webpushCmd(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
     try x.server.handleWebpush(x.conn, x.parsed);
@@ -114,6 +118,7 @@ pub const module = registry.Module{
         .{ .name = "BOTCMD", .min_params = 1, .access = .registered, .handler = botcmdCmd, .summary = "Register or run a bot command. A speak grant allows it. Buttons are not part of this command" },
         .{ .name = "MEDIA", .feature = "media", .handler = media },
         .{ .name = "MEMO", .handler = memoCmd },
+        .{ .name = "REPORT", .min_params = 1, .access = .registered, .handler = communityReportCmd, .summary = "Private community report intake and authorized review" },
         .{ .name = "WEBPUSH", .handler = webpushCmd, .summary = "Browser push subscriptions (VAPID/SUBSCRIBE/UNSUBSCRIBE/LIST)" },
         .{ .name = "ACTIVITY", .handler = activity },
         .{ .name = "GEOIP", .min_params = 1, .access = .oper, .handler = geoipCmd, .summary = "GeoIP lookup of an IP (oper)" },

@@ -5,7 +5,7 @@ The immutable `CapId` and `cap_specs` definitions live in
 [`dispatch.zig`](../../../src/daemon/dispatch.zig) imports that table and owns
 session/runtime policy and `CapSession.handle`. `src/proto/cap.zig` is a separate
 codec/helper and is not the live daemon registry. The current metadata declares
-47 names over 46 IDs; the two no-implicit-names tokens share one ID.
+48 names over 47 IDs; the two no-implicit-names tokens share one ID.
 
 CAP LS emits the available names; CAP LS 302 adds effective values. SASL is
 omitted when no verifier is available, and STS is omitted without a runtime policy.
@@ -32,6 +32,7 @@ support evidence.
 | `onyx/session-sync` | none | Onyx Server vendor cap for sibling-device direct-message mirroring. | `src/daemon/dispatch.zig` |
 | `onyx/2fa` | `IDENTIFY` | Onyx Server vendor cap for two-factor identity assertion. | `src/proto/live_cap_metadata.zig` |
 | `onyx/privacy` | `umode=DGIZTVW,cmode=cBK` | Onyx Server vendor cap advertising the enforced privacy user/channel modes. | `src/proto/live_cap_metadata.zig` |
+| `onyx/report` | none | [Private community reporting](community-reporting.md), offered over TLS when configured. | `src/proto/live_cap_metadata.zig` |
 | `onyx/bouncer` | none | Onyx Server vendor cap for automatic history rewind on join/rejoin. | `src/daemon/dispatch.zig` |
 | `onyx/topics` | none | Onyx Server vendor cap for named conversations: clients can receive `+onyx/topic=<label>` without generic `message-tags`, and discover topic-filtered CHATHISTORY. | `src/daemon/dispatch.zig` (`onyx_topics`) |
 | `onyx/e2ee` | none | Onyx Server vendor cap for the `+onyx/e2ee` client tag used by encrypted-room policy. | `src/daemon/dispatch.zig` (`onyx_e2ee`) |
@@ -77,7 +78,7 @@ support evidence.
 
 ## Vendor caps
 
-The live vendor namespace is `onyx/*`, defined in `src/proto/live_cap_metadata.zig` (`cap_specs`, imported by `src/daemon/dispatch.zig`): `onyx/session-sync`, `onyx/bouncer`, `onyx/topics`, `onyx/e2ee`, `onyx/2fa` (302 value `IDENTIFY`), and `onyx/privacy` (302 value `umode=DGIZTVW,cmode=cBK`). No `ocean/*` capability appears in the live registry; do not document an Ocean vendor cap unless one is added to `cap_specs`.
+The live vendor namespace is `onyx/*`, defined in `src/proto/live_cap_metadata.zig` (`cap_specs`, imported by `src/daemon/dispatch.zig`): `onyx/session-sync`, `onyx/bouncer`, `onyx/topics`, `onyx/e2ee`, `onyx/2fa` (302 value `IDENTIFY`), `onyx/privacy` (302 value `umode=DGIZTVW,cmode=cBK`), and opt-in `onyx/report`. No `ocean/*` capability appears in the live registry; do not document an Ocean vendor cap unless one is added to `cap_specs`.
 
 ## Negotiation example
 

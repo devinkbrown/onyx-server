@@ -350,7 +350,7 @@ const CapSession = struct {
     /// Which capabilities this connection's runtime can actually serve. The
     /// full daemon keeps the complete set; smaller runtimes narrow it before
     /// the first CAP LS so advertised and requestable caps agree.
-    available: CapSet = .{ .bits = std.math.maxInt(u64) },
+    available: CapSet = .{ .bits = std.math.maxInt(u64) & ~capBit(.onyx_report) },
     /// A runtime that narrows CAP also uses the conservative 004/005 welcome
     /// profile. It must not advertise channel/user modes or query extensions
     /// that are implemented only by the full daemon.
@@ -817,6 +817,16 @@ pub const ClientSession = struct {
         self.cap.limited_runtime = true;
         self.cap.negotiated.bits &= available.bits;
         syncCapState(self);
+    }
+
+    /// Private reporting is advertised only for TLS sessions on a configured node.
+    pub fn setCommunityReportingAvailable(self: *ClientSession, enabled: bool) void {
+        if (enabled) {
+            self.cap.available.add(.onyx_report);
+        } else {
+            self.cap.available.remove(.onyx_report);
+            self.cap.negotiated.remove(.onyx_report);
+        }
     }
 
     /// The client's AWAY message, or null when not marked away.

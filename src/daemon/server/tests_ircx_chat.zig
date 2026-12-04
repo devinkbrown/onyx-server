@@ -13532,3 +13532,116 @@ test "threaded server: CHATHISTORY DM history follows accounts over reused nicks
     try recvUntil(&c, "BATCH -1", 200);
     try std.testing.expect(std.mem.indexOf(u8, c.written(), "admin-oper-secret") == null);
 }
+
+test "community reporting command accepts TLS-only private reports and separates reviewer authority" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    defer server_mod.current_reactor = null;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "reports", .fromMode(0o700));
+    const path = try tmp.dir.realPathFileAlloc(io, "reports", testing.allocator);
+    defer testing.allocator.free(path);
+    var store = try services_mod.OroStore.open(testing.allocator, io, tmp.dir, "accounts.wal");
+    defer store.deinit();
+    var services = services_mod.Services.init(&store, null);
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount("sender", "report-fixture-sender", &scratch);
+    _ = try services.registerAccount("reviewer", "report-fixture-reviewer", &scratch);
+    const server = createTestServer(testing.allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .account_services = &services,
+        .crypto_io = io,
+        .community_reporting = .{
+            .directory = path,
+            .recipient = "Community care",
+            .reviewer_account = "reviewer",
+        },
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        testing.allocator.destroy(server);
+    }
+    server_mod.current_reactor = &server.reactors[0];
+
+    const sender_id = try addTestLocalClient(server, "Sender", null);
+    const sender = server.connFor(sender_id).?;
+    sender.test_sendq_capture = true;
+    sender.session.registration.registered = true;
+    const reviewer_id = try addTestLocalClient(server, "Reviewer", "reviewer");
+    const reviewer = server.connFor(reviewer_id).?;
+    reviewer.test_sendq_capture = true;
+    reviewer.session.registration.registered = true;
+    const id = "034092da21ab287c034092da21ab287c";
+    const note = "Only the authorized queue reviewer can read this";
+    const submit = "REPORT SUBMIT " ++ id ++ " Person harassment :" ++ note;
+    try server.processLiveLine(sender_id, sender, "REPORT INFO");
+    try expectContains(sender.send_buf[0..sender.send_len], "FAIL REPORT UNAVAILABLE");
+
+    sender.is_tls = true;
+    reviewer.is_tls = true;
+    server.injectSessionState(sender);
+    server.injectSessionState(reviewer);
+    resetTestSendQ(sender);
+    try server.processLiveLine(sender_id, sender, "CAP LS 302");
+    try expectContains(sender.send_buf[0..sender.send_len], "onyx/report");
+    resetTestSendQ(sender);
+    try server.processLiveLine(sender_id, sender, "CAP REQ :onyx/report standard-replies");
+    try server.processLiveLine(reviewer_id, reviewer, "CAP REQ :onyx/report standard-replies");
+    try testing.expect(sender.session.hasCap(.onyx_report));
+    try testing.expect(reviewer.session.hasCap(.onyx_report));
+    resetTestSendQ(sender);
+    resetTestSendQ(reviewer);
+    try server.processLiveLine(sender_id, sender, "REPORT INFO");
+    try expectContains(sender.send_buf[0..sender.send_len], "REPORT INFO Community care");
+    resetTestSendQ(sender);
+    try server.processLiveLine(sender_id, sender, submit);
+    try expectContains(sender.send_buf[0..sender.send_len], "FAIL REPORT ACCOUNT_REQUIRED");
+
+    sender.session.loginAs("sender");
+    const original_recipient = server.config.community_reporting.recipient;
+    server.config.community_reporting.recipient = "Successor care team";
+    resetTestSendQ(sender);
+    try server.processLiveLine(sender_id, sender, submit);
+    try expectContains(sender.send_buf[0..sender.send_len], "FAIL REPORT INVALID_REQUEST");
+    try testing.expect(std.mem.indexOf(u8, sender.send_buf[0..sender.send_len], "REPORT STORED") == null);
+    server.config.community_reporting.recipient = original_recipient;
+    resetTestSendQ(sender);
+    try server.processLiveLine(sender_id, sender, submit);
+    const stored = sender.send_buf[0..sender.send_len];
+    try expectContains(stored, "REPORT STORED " ++ id);
+    try testing.expect(std.mem.indexOf(u8, stored, note) == null);
+    try testing.expectEqual(@as(usize, 0), reviewer.send_len);
+    const offset = std.mem.indexOf(u8, stored, "REPORT STORED " ++ id ++ " ").? + ("REPORT STORED " ++ id ++ " ").len;
+    const receipt = stored[offset..][0..32].*;
+    resetTestSendQ(sender);
+    try server.processLiveLine(sender_id, sender, "REPORT LIST");
+    try expectContains(sender.send_buf[0..sender.send_len], "FAIL REPORT REVIEW_DENIED");
+
+    try server.processLiveLine(reviewer_id, reviewer, "REPORT LIST");
+    try expectContains(reviewer.send_buf[0..reviewer.send_len], "REPORT CASE ");
+    try expectContains(reviewer.send_buf[0..reviewer.send_len], &receipt);
+    try expectContains(reviewer.send_buf[0..reviewer.send_len], "REPORT END");
+    try testing.expect(std.mem.indexOf(u8, reviewer.send_buf[0..reviewer.send_len], note) == null);
+    resetTestSendQ(reviewer);
+    try server.processLiveLine(reviewer_id, reviewer, "REPORT READ " ++ receipt);
+    try expectContains(reviewer.send_buf[0..reviewer.send_len], " open sender Person harassment :" ++ note);
+    resetTestSendQ(reviewer);
+    try server.processLiveLine(reviewer_id, reviewer, "REPORT RESOLVE " ++ receipt);
+    try expectContains(reviewer.send_buf[0..reviewer.send_len], "REPORT RESOLVED ");
+    resetTestSendQ(reviewer);
+    try server.processLiveLine(reviewer_id, reviewer, "REPORT LIST");
+    try testing.expect(std.mem.indexOf(u8, reviewer.send_buf[0..reviewer.send_len], "REPORT CASE ") == null);
+
+    resetTestSendQ(sender);
+    try server.processLiveLine(sender_id, sender, submit);
+    try expectContains(sender.send_buf[0..sender.send_len], &receipt);
+    resetTestSendQ(sender);
+    try server.processLiveLine(sender_id, sender, "REPORT SUBMIT " ++ id ++ " Person harassment :different");
+    try expectContains(sender.send_buf[0..sender.send_len], "FAIL REPORT REQUEST_CONFLICT");
+}
