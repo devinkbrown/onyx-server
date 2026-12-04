@@ -3358,7 +3358,11 @@ test "password account attachment expires the proof after account suspension" {
     try checkPasswordDetachedAttachment(.suspended);
 }
 
-fn checkPasswordDetachedAttachment(scenario: enum { exact, fresh, suspended }) !void {
+test "password account attachment expires the proof after password reset" {
+    try checkPasswordDetachedAttachment(.password_reset);
+}
+
+fn checkPasswordDetachedAttachment(scenario: enum { exact, fresh, suspended, password_reset }) !void {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
     const choose_fresh = scenario != .exact;
     defer server_mod.current_reactor = null;
@@ -3367,7 +3371,7 @@ fn checkPasswordDetachedAttachment(scenario: enum { exact, fresh, suspended }) !
     defer tmp.cleanup();
     var store = try services_mod.OroStore.open(allocator, std.testing.io, tmp.dir, "password-attachment-recovery.wal");
     defer store.deinit();
-    var services = services_mod.Services.init(&store, null);
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
     const account = "test-recover";
     var scratch: [1024]u8 = undefined;
     _ = try services.registerAccount(account, "correcthorse", &scratch);
@@ -3424,8 +3428,12 @@ fn checkPasswordDetachedAttachment(scenario: enum { exact, fresh, suspended }) !
     try expectContains(claimant.send_buf[0..claimant.send_len], "FAIL JOIN RESUME_PENDING");
     try std.testing.expect(!server.world.isMember("#password-restore", claimant_wid));
 
-    if (scenario == .suspended) {
-        _ = try services.setAccountSuspended(account, true, &scratch);
+    if (scenario == .suspended or scenario == .password_reset) {
+        if (scenario == .suspended) {
+            _ = try services.setAccountSuspended(account, true, &scratch);
+        } else {
+            try services.setAccountPasswordForced(account, "different-correcthorse", &scratch);
+        }
         try server.processLiveLine(next, claimant, "SESSION TOKEN");
         try expectContains(claimant.send_buf[0..claimant.send_len], "FAIL SESSION ACCOUNT_UNAVAILABLE");
         try std.testing.expect(claimant.closing);

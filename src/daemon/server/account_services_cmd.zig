@@ -326,7 +326,12 @@ pub fn handleIdentify(self: anytype, conn: *ConnState, parsed: *const irc_line.L
     const account = args[account_index];
     // Brute-force guard: refuse before attempting auth when locked out.
     if (loginLockedFor(self, conn, account)) |retry_ms| return rejectLoginLocked(self, conn, retry_ms);
-    const verified = svc.identifyAccount(account, args[account_index + 1]) catch {
+    var verifier_proof: services_mod.PasswordVerifierProof = .{};
+    const password = args[account_index + 1];
+    const verified = (if (attach)
+        svc.identifyAccountForAttachment(account, password, &verifier_proof)
+    else
+        svc.identifyAccount(account, password)) catch {
         loginRecordFailure(self, conn, account);
         try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account or password");
         return;
@@ -354,7 +359,7 @@ pub fn handleIdentify(self: anytype, conn: *ConnState, parsed: *const irc_line.L
         return self.failReply(conn, "IDENTIFY", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
     if (attach) {
         const canonical = verified.identified.name.asSlice();
-        return attachPasswordIdentity(self, conn, canonical, totp_required);
+        return attachPasswordIdentity(self, conn, canonical, totp_required, verifier_proof);
     }
     return finishPasswordIdentify(self, conn, account, true);
 }
@@ -383,8 +388,12 @@ fn hasCanonicalDetachedAttachment(self: anytype, account: []const u8, rows: []co
     return false;
 }
 
-fn beginExactPasswordAttachment(self: anytype, conn: *ConnState, account: []const u8, totp_verified: bool) !void {
-    var proof: @TypeOf(conn.password_attachment_proof) = .{ .totp_verified = totp_verified };
+fn beginExactPasswordAttachment(self: anytype, conn: *ConnState, account: []const u8, totp_verified: bool, verifier_proof: services_mod.PasswordVerifierProof) !void {
+    var proof: @TypeOf(conn.password_attachment_proof) = .{
+        .totp_verified = totp_verified,
+        .verifier = verifier_proof,
+        .deadline_ms = self.nowMs() +| 2_000,
+    };
     proof.account.set(account) catch return failAccountAttachAfterGuestRetirement(self, conn);
     var buf: [default_reply_bytes]u8 = undefined;
     const reply = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :You are now identified as {s}\r\n", .{ self.serverName(), conn.session.displayName(), account }) catch
@@ -392,11 +401,11 @@ fn beginExactPasswordAttachment(self: anytype, conn: *ConnState, account: []cons
     try emitReplyLine(conn, reply);
     conn.password_attachment_proof = proof;
     conn.resume_autojoin_deferred = true;
-    conn.resume_autojoin_deadline_ms = self.nowMs() + 2_000;
+    conn.resume_autojoin_deadline_ms = proof.deadline_ms;
     loginRecordSuccess(self, conn, account);
 }
 
-fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, totp_verified: bool) !void {
+fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, totp_verified: bool, verifier_proof: services_mod.PasswordVerifierProof) !void {
     const id = idFromToken(conn.token);
     const wid = worldIdFromClient(id);
     const cid = monitorIdFromClient(id);
@@ -517,7 +526,7 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, 
     }
 
     const live = source orelse {
-        if (exact_only) return beginExactPasswordAttachment(self, conn, account, totp_verified);
+        if (exact_only) return beginExactPasswordAttachment(self, conn, account, totp_verified, verifier_proof);
         if (!(self.claimAccountAttachNick(id, conn, account) catch false)) return failAccountAttachAfterGuestRetirement(self, conn);
         return finishPasswordIdentify(self, conn, account, true);
     };

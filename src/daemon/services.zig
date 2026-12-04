@@ -287,6 +287,12 @@ pub const ChannelSetField = union(enum) { flags: u32, mlock: []const u8 };
 pub const AccessAction = enum { query, grant, revoke };
 pub const AkickAction = enum { add, remove, query };
 pub const AccountRef = struct { name: AccountName };
+
+/// Opaque snapshot of the credential verified in the original password turn.
+/// Password updates generate a new salt, invalidating a pending attachment.
+pub const PasswordVerifierProof = struct {
+    salt: [salt_len]u8 = @splat(0),
+};
 pub const ChannelRef = struct { name: ChannelName };
 
 // ── Registered-channel boolean settings (CHANNEL SET) ───────────────────────
@@ -510,6 +516,10 @@ const AccountRecord = struct {
     email: Email = Email.empty(),
     email_verified: bool = false,
     flags: u32 = 0,
+
+    fn allowsPasswordLogin(self: AccountRecord) bool {
+        return (self.flags & (account_flag_suspended | account_flag_forbidden | account_flag_passkey_only)) == 0;
+    }
 
     fn info(self: AccountRecord) AccountInfo {
         return .{ .name = self.name, .email = self.email, .email_verified = self.email_verified, .flags = self.flags };
@@ -3081,14 +3091,27 @@ pub const Services = struct {
     }
 
     pub fn identifyAccount(self: *Services, name: []const u8, password: []const u8) ServiceError!CommandResult {
-        return self.identifyAccountChecked(name, password);
+        return self.identifyAccountChecked(name, password, null);
+    }
+
+    pub fn identifyAccountForAttachment(self: *Services, name: []const u8, password: []const u8, proof: *PasswordVerifierProof) ServiceError!CommandResult {
+        return self.identifyAccountChecked(name, password, proof);
+    }
+
+    pub fn passwordAttachmentProofMatches(self: *Services, account: []const u8, proof: PasswordVerifierProof) bool {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        if (self.store.preparedWritesPoisoned()) return false;
+        const record = self.loadAccount(account) catch return false;
+        return record.allowsPasswordLogin() and !self.accountForbiddenUnlocked(account) and
+            std.crypto.timing_safe.eql([salt_len]u8, record.salt, proof.salt);
     }
 
     /// Password login that records one audit row. Password checks that are not
     /// logins stay on `identifyAccount` and write nothing. `mechanism` is forced
     /// to password. `at_ms == 0` is stamped from the services clock.
     pub fn identifyAccountWithAudit(self: *Services, name: []const u8, password: []const u8, entry: LoginAuditEntry) ServiceError!CommandResult {
-        const result = try self.identifyAccountChecked(name, password);
+        const result = try self.identifyAccountChecked(name, password, null);
         switch (result) {
             .identified => |id| {
                 var stamped = entry;
@@ -3100,7 +3123,7 @@ pub const Services = struct {
         return result;
     }
 
-    fn identifyAccountChecked(self: *Services, name: []const u8, password: []const u8) ServiceError!CommandResult {
+    fn identifyAccountChecked(self: *Services, name: []const u8, password: []const u8, proof: ?*PasswordVerifierProof) ServiceError!CommandResult {
         self.lock.lockShared();
         defer self.lock.unlockShared();
 
@@ -3116,8 +3139,8 @@ pub const Services = struct {
         // A suspended OR admin-forbidden account cannot authenticate: FORBID must
         // lock the owner out of every credential path, matching issueSessionToken
         // and validateSessionToken which already reject both flags.
-        if ((record.flags & (account_flag_suspended | account_flag_forbidden)) != 0) return error.AuthFailed;
-        if ((record.flags & account_flag_passkey_only) != 0) return error.AuthFailed;
+        if (!record.allowsPasswordLogin()) return error.AuthFailed;
+        if (proof) |out| out.* = .{ .salt = record.salt };
         return .{ .identified = .{ .name = record.name } };
     }
 

@@ -3285,6 +3285,8 @@ pub const ConnState = struct {
     password_attachment_proof: struct {
         account: client_model.FixedString(account_register.MAX_ACCOUNT_BYTES) = .{},
         totp_verified: bool = false,
+        verifier: services_mod.PasswordVerifierProof = .{},
+        deadline_ms: i64 = 0,
     } = .{},
     /// A retryable RESUME result must survive Onyx's normal `RESUME` then
     /// `TOKEN` pipeline. Suppress the next TOKEN response once so the client
@@ -30321,8 +30323,9 @@ pub const LinuxServer = struct {
         while (it.next()) |entry| {
             const conn = entry.value;
             if (conn.resume_autojoin_deferred) {
-                if (now < conn.resume_autojoin_deadline_ms) continue;
                 const password_reclaim = conn.password_attachment_proof.account.len != 0;
+                const deadline = if (password_reclaim) conn.password_attachment_proof.deadline_ms else conn.resume_autojoin_deadline_ms;
+                if (now < deadline) continue;
                 if (password_reclaim or
                     (conn.session.hasCap(.onyx_e2ee) and
                         conn.session.account() != null and
@@ -44528,14 +44531,14 @@ pub const LinuxServer = struct {
         if (proof.account.len != 0) {
             const params = parsed.paramSlice();
             const account = proof.account.slice();
-            if (self.nowMs() >= conn.resume_autojoin_deadline_ms)
+            if (self.nowMs() >= proof.deadline_ms)
                 return self.failReply(conn, "SESSION", "RESUME_PENDING", "The exact recovery window expired; retry sign-in");
             const svc = self.account_services orelse
                 return self.failReply(conn, "SESSION", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
-            if (!self.authenticationAvailable())
-                return self.failReply(conn, "SESSION", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
-            if (!svc.accountIsRegistered(account) or svc.accountAuthBlocked(account) or
-                !svc.passwordMechanismsAllowed(account) or (!proof.totp_verified and self.totpRequired(account)))
+            if (self.session_group_restart_required or !self.authenticationAvailable())
+                return self.failReply(conn, "SESSION", "TEMPORARILY_UNAVAILABLE", "Account or session storage requires recovery");
+            if (!svc.passwordAttachmentProofMatches(account, proof.verifier) or
+                (!proof.totp_verified and self.totpRequired(account)))
             {
                 conn.password_attachment_proof = .{};
                 retainCloseReason(conn, "Account authentication changed");
