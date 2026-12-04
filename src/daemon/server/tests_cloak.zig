@@ -3347,7 +3347,20 @@ test "threaded server: cap-bound detached EXTERNAL registration preserves and re
 }
 
 test "password account attachment at capacity waits for exact detached proof" {
+    try checkPasswordDetachedAttachment(.exact);
+}
+
+test "password account attachment can explicitly start fresh with a free slot and nickname" {
+    try checkPasswordDetachedAttachment(.fresh);
+}
+
+test "password account attachment expires the proof after account suspension" {
+    try checkPasswordDetachedAttachment(.suspended);
+}
+
+fn checkPasswordDetachedAttachment(scenario: enum { exact, fresh, suspended }) !void {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const choose_fresh = scenario != .exact;
     defer server_mod.current_reactor = null;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3363,7 +3376,7 @@ test "password account attachment at capacity waits for exact detached proof" {
         .port = 0,
         .crypto_io = std.testing.io,
         .account_services = &services,
-        .session_max_per_account = 1,
+        .session_max_per_account = if (choose_fresh) 2 else 1,
         .session_resume_composite_issuance = true,
     });
     defer {
@@ -3387,6 +3400,10 @@ test "password account attachment at capacity waits for exact detached proof" {
     const old_conn = server.connFor(old).?;
     old_conn.session.registration.registered = true;
     old_conn.closing = true;
+    if (choose_fresh) {
+        try std.testing.expect(server.sessions.markDetachedWithSnapshot(account, old_cid, snapshot));
+        server.world.unregisterNick(worldIdFromClient(old));
+    }
 
     const next = try addTestLocalClient(server, "ClaimantGuest", null);
     const claimant = server.connFor(next).?;
@@ -3398,10 +3415,39 @@ test "password account attachment at capacity waits for exact detached proof" {
     try expectContains(claimant.send_buf[0..claimant.send_len], "NOTICE ClaimantGuest :You are now identified as test-recover");
     try std.testing.expect(claimant.session.account() == null);
     try std.testing.expect(!server.sessions.containsClient(account, monitorIdFromClient(next)));
-    try std.testing.expect(server.world.findNick(account).?.eql(worldIdFromClient(old)));
+    if (choose_fresh) {
+        try std.testing.expect(server.world.findNick(account) == null);
+    } else {
+        try std.testing.expect(server.world.findNick(account).?.eql(worldIdFromClient(old)));
+    }
     try server.processLiveLine(next, claimant, "JOIN #password-restore");
     try expectContains(claimant.send_buf[0..claimant.send_len], "FAIL JOIN RESUME_PENDING");
     try std.testing.expect(!server.world.isMember("#password-restore", claimant_wid));
+
+    if (scenario == .suspended) {
+        _ = try services.setAccountSuspended(account, true, &scratch);
+        try server.processLiveLine(next, claimant, "SESSION TOKEN");
+        try expectContains(claimant.send_buf[0..claimant.send_len], "FAIL SESSION ACCOUNT_UNAVAILABLE");
+        try std.testing.expect(claimant.closing);
+        try std.testing.expect(claimant.session.account() == null);
+        try std.testing.expect(!server.sessions.containsClient(account, monitorIdFromClient(next)));
+        return;
+    }
+
+    try server.processLiveLine(next, claimant, "SESSION TOKEN");
+    if (choose_fresh) {
+        try expectContains(claimant.send_buf[0..claimant.send_len], "NOTICE test-recover :SESSION TOKEN srm2l.");
+        try std.testing.expectEqualStrings(account, claimant.session.account().?);
+        try std.testing.expect(server.world.findNick(account).?.eql(claimant_wid));
+        try std.testing.expect(!server.world.isMember("#password-restore", claimant_wid));
+        const old_row = server.sessions.findAttachmentSessionInAccount(account, handle.token, attachment).?;
+        try std.testing.expect(!old_row.attached);
+        var rows: [2]sessions_mod.Session = undefined;
+        try std.testing.expectEqual(@as(usize, 2), server.sessions.sessionsInto(account, &rows).len);
+        return;
+    }
+    try expectContains(claimant.send_buf[0..claimant.send_len], "FAIL SESSION RESUME_PENDING");
+    try std.testing.expect(!server.sessions.containsClient(account, monitorIdFromClient(next)));
 
     try std.testing.expect(server.sessions.markDetachedWithSnapshot(account, old_cid, snapshot));
     server.world.unregisterNick(worldIdFromClient(old));

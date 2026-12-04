@@ -335,7 +335,8 @@ pub fn handleIdentify(self: anytype, conn: *ConnState, parsed: *const irc_line.L
     // as the 3rd parameter. A correct password with a missing/incorrect code
     // is a FAILED login (an attacker may hold the password) — it counts
     // against the brute-force throttle and never logs in.
-    if (self.totpRequired(account)) {
+    const totp_required = self.totpRequired(account);
+    if (totp_required) {
         _ = self.totpActiveForAccount(account); // load the secret into the live store
         const code_index = account_index + 2;
         const code = if (args.len > code_index) args[code_index] else "";
@@ -353,9 +354,9 @@ pub fn handleIdentify(self: anytype, conn: *ConnState, parsed: *const irc_line.L
         return self.failReply(conn, "IDENTIFY", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
     if (attach) {
         const canonical = verified.identified.name.asSlice();
-        return attachPasswordIdentity(self, conn, canonical);
+        return attachPasswordIdentity(self, conn, canonical, totp_required);
     }
-    return finishPasswordIdentify(self, conn, account);
+    return finishPasswordIdentify(self, conn, account, true);
 }
 
 const PasswordAttachSource = struct {
@@ -382,9 +383,9 @@ fn hasCanonicalDetachedAttachment(self: anytype, account: []const u8, rows: []co
     return false;
 }
 
-fn beginExactPasswordAttachment(self: anytype, conn: *ConnState, account: []const u8) !void {
-    var proof = conn.password_attachment_proof;
-    proof.set(account) catch return failAccountAttachAfterGuestRetirement(self, conn);
+fn beginExactPasswordAttachment(self: anytype, conn: *ConnState, account: []const u8, totp_verified: bool) !void {
+    var proof: @TypeOf(conn.password_attachment_proof) = .{ .totp_verified = totp_verified };
+    proof.account.set(account) catch return failAccountAttachAfterGuestRetirement(self, conn);
     var buf: [default_reply_bytes]u8 = undefined;
     const reply = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :You are now identified as {s}\r\n", .{ self.serverName(), conn.session.displayName(), account }) catch
         return failAccountAttachAfterGuestRetirement(self, conn);
@@ -393,10 +394,9 @@ fn beginExactPasswordAttachment(self: anytype, conn: *ConnState, account: []cons
     conn.resume_autojoin_deferred = true;
     conn.resume_autojoin_deadline_ms = self.nowMs() + 2_000;
     loginRecordSuccess(self, conn, account);
-    recordAccountLogin(self, conn, account, .password, conn.session.tls_certfp orelse "");
 }
 
-fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8) !void {
+fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, totp_verified: bool) !void {
     const id = idFromToken(conn.token);
     const wid = worldIdFromClient(id);
     const cid = monitorIdFromClient(id);
@@ -483,9 +483,14 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8) 
             .none => {},
             .exact, .unresolved => exact_only = true,
         }
+        const recoverable = closing_canonical or detached_mesh_canonical or
+            hasCanonicalDetachedAttachment(self, account, rows);
+        if (exact_only and !recoverable) return attachUnavailable(self, conn);
+        // Even with a free nick, a fresh row can acquire signed inventory or
+        // channel authority before the browser presents its exact credential.
+        // Delay minting that row until the client chooses fresh SESSION TOKEN.
+        exact_only = recoverable;
     }
-    if (exact_only and !closing_canonical and !detached_mesh_canonical and
-        !hasCanonicalDetachedAttachment(self, account, rows)) return attachUnavailable(self, conn);
 
     // Leave guest rooms under the genuine guest prefix. In particular a mesh
     // restore must never rename a shared-room guest alias into the account.
@@ -512,9 +517,9 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8) 
     }
 
     const live = source orelse {
-        if (exact_only) return beginExactPasswordAttachment(self, conn, account);
+        if (exact_only) return beginExactPasswordAttachment(self, conn, account, totp_verified);
         if (!(self.claimAccountAttachNick(id, conn, account) catch false)) return failAccountAttachAfterGuestRetirement(self, conn);
-        return finishPasswordIdentify(self, conn, account);
+        return finishPasswordIdentify(self, conn, account, true);
     };
     // The validated snapshot installs the account, canonical nick and new
     // physical attachment together. Supplying only the verified factor here
@@ -552,7 +557,7 @@ fn failAccountAttachAfterGuestRetirement(self: anytype, conn: *ConnState) !void 
     return attachUnavailable(self, conn);
 }
 
-fn finishPasswordIdentify(self: anytype, conn: *ConnState, account: []const u8) !void {
+pub fn finishPasswordIdentify(self: anytype, conn: *ConnState, account: []const u8, announce_proof: bool) !void {
     if (!self.retireOrdinaryGuestForAccountBind(conn))
         return self.failReply(conn, "IDENTIFY", "TEMPORARILY_UNAVAILABLE", "Could not retire the previous guest route");
     recordAccountLogin(self, conn, account, .password, conn.session.tls_certfp orelse "");
@@ -576,9 +581,11 @@ fn finishPasswordIdentify(self: anytype, conn: *ConnState, account: []const u8) 
     self.publishAuthenticatedIdentity(idFromToken(conn.token), conn);
     self.restoreAccountMetadata(conn, account);
     self.restoreAccountSilence(conn, account);
-    var buf: [default_reply_bytes]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :You are now identified as {s}\r\n", .{ self.serverName(), conn.session.displayName(), account }) catch return;
-    try emitReplyLine(conn, line);
+    if (announce_proof) {
+        var buf: [default_reply_bytes]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :You are now identified as {s}\r\n", .{ self.serverName(), conn.session.displayName(), account }) catch return;
+        try emitReplyLine(conn, line);
+    }
     try self.elevateOperFromAccount(conn);
     self.trackSession(idFromToken(conn.token), conn);
     self.armBoundedExactResumeHoldIfNeeded(idFromToken(conn.token), conn);
