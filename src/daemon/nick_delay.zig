@@ -7,6 +7,9 @@
 //!
 //! A nick is held when its owner exits (disconnect / QUIT). During the hold:
 //!   - the owning account (when the releaser was authenticated) may reclaim it,
+//!   - a reconnect from the releaser's own network address may reclaim it
+//!     (the caller decides which addresses are eligible; loopback/proxy
+//!     sources must never be offered as a releaser address),
 //!   - server operators bypass the hold entirely,
 //!   - a connection-class flagged `nick_delay_exempt` bypasses it,
 //!   - everyone else is refused until the hold expires.
@@ -101,10 +104,19 @@ pub const NickDelay = struct {
         /// Owning account (owned copy), or null when the releasing user was
         /// anonymous. Only this account may reclaim the nick during the hold.
         owner: ?[]u8,
+        /// Network address of the releasing connection, when the caller offered
+        /// one. Process-local convenience only: it is not carried through an
+        /// upgrade checkpoint, so a restored hold falls back to the stricter
+        /// account-only reclaim.
+        releaser: ?Address = null,
     };
 
+    /// Opaque fixed-width releaser address: family tag (4 or 6) then the
+    /// address bytes, zero-padded.
+    pub const Address = [17]u8;
+
     /// A live hold, returned by `check`. `owner` is null for an anonymous holder.
-    pub const Held = struct { owner: ?[]const u8 };
+    pub const Held = struct { owner: ?[]const u8, releaser: ?Address = null };
 
     /// Longest nick handled (the daemon NICKLEN ceiling). Anything longer is
     /// never a valid nick, so it is never held.
@@ -134,6 +146,12 @@ pub const NickDelay = struct {
     /// Hold `nick` until `expires_ms`, recording `owner` (account) when any.
     /// Replaces any prior hold for the same (case-insensitive) nick.
     pub fn hold(self: *NickDelay, nick: []const u8, expires_ms: i64, owner: ?[]const u8) !void {
+        return self.holdFrom(nick, expires_ms, owner, null);
+    }
+
+    /// `hold`, also recording the releasing connection's network address so a
+    /// reconnect from that same address may reclaim the nick.
+    pub fn holdFrom(self: *NickDelay, nick: []const u8, expires_ms: i64, owner: ?[]const u8, releaser: ?Address) !void {
         var kb: [max_nick]u8 = undefined;
         const key = fold(&kb, nick) orelse return;
 
@@ -142,12 +160,12 @@ pub const NickDelay = struct {
 
         if (self.held.getPtr(key)) |e| {
             if (e.owner) |old| self.allocator.free(old);
-            e.* = .{ .expires_ms = expires_ms, .owner = owner_copy };
+            e.* = .{ .expires_ms = expires_ms, .owner = owner_copy, .releaser = releaser };
             return;
         }
         const key_copy = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(key_copy);
-        try self.held.put(self.allocator, key_copy, .{ .expires_ms = expires_ms, .owner = owner_copy });
+        try self.held.put(self.allocator, key_copy, .{ .expires_ms = expires_ms, .owner = owner_copy, .releaser = releaser });
     }
 
     /// The live hold for `nick` at `now`, or null when it is not held. An expired
@@ -161,7 +179,7 @@ pub const NickDelay = struct {
             self.releaseKey(key);
             return null;
         }
-        return .{ .owner = e.owner };
+        return .{ .owner = e.owner, .releaser = e.releaser };
     }
 
     /// Explicitly drop any hold for `nick` (a legitimate reclaim / re-register).
@@ -569,4 +587,27 @@ fn testRechecksum(bytes: []u8) void {
     var digest: [checkpoint_checksum_len]u8 = undefined;
     checkpointChecksum(bytes[0 .. bytes.len - checkpoint_checksum_len], &digest);
     @memcpy(bytes[bytes.len - checkpoint_checksum_len ..], &digest);
+}
+
+test "releaser address is recorded, replaced, and not carried through a checkpoint" {
+    var nd = NickDelay.init(std.testing.allocator);
+    defer nd.deinit();
+    var addr: NickDelay.Address = @splat(0);
+    addr[0] = 4;
+    addr[1..5].* = .{ 203, 0, 113, 9 };
+    try nd.holdFrom("Inkwell", 1000, null, addr);
+    const held = nd.check("inkwell", 10).?;
+    try std.testing.expect(held.owner == null);
+    try std.testing.expectEqualSlices(u8, &addr, &held.releaser.?);
+
+    // A later plain hold (e.g. RECOVER) drops the address.
+    try nd.hold("inkwell", 1000, "acct");
+    try std.testing.expect(nd.check("inkwell", 10).?.releaser == null);
+
+    try nd.holdFrom("inkwell", 1000, null, addr);
+    const bytes = try nd.exportUpgradeCheckpoint(std.testing.allocator, 60_000);
+    defer std.testing.allocator.free(bytes);
+    var restored = try NickDelay.restoreUpgradeCheckpoint(std.testing.allocator, 60_000, bytes);
+    defer restored.deinit();
+    try std.testing.expect(restored.check("inkwell", 10).?.releaser == null);
 }

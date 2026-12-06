@@ -205,7 +205,7 @@ pub fn handleTagmsg(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         // Channel TAGMSG is a first-class mesh event. Relay the sanitized
         // client-only tags with the SAME origin HLC used above; receivers
         // filter tags per-capability before delivery and store eligible
-        // typing/reaction events under the same msgid.
+        // reaction events under the same msgid (typing is never stored).
         var relay_msg = s2s_link.RelayMessage{
             .verb = .tagmsg,
             .target = target,

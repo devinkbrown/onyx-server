@@ -645,6 +645,51 @@ pub fn mapStsBootConfig(cfg: config_format.Config) StsBootConfig {
     };
 }
 
+/// Neutral projection of `[filehost]` (Comic Chat art host). `server.Config`
+/// carries no file-host fields; the server writer consumes this from `Loaded`.
+/// String fields borrow `parsed` — keep the owning `Loaded` alive.
+pub const FilehostBootConfig = struct {
+    enabled: bool = false,
+    port: u16 = 0,
+    /// Host byte order; loopback default.
+    bind_addr: u32 = 0x7f00_0001,
+    dir: []const u8 = "",
+    public_url_base: []const u8 = "",
+    max_body: u32 = 512 * 1024,
+    account_quota_bytes: u64 = 8 * 1024 * 1024,
+    total_quota_bytes: u64 = 1024 * 1024 * 1024,
+    ticket_ttl_secs: u32 = 120,
+};
+
+pub fn mapFilehostBootConfig(cfg: config_format.Config) FilehostBootConfig {
+    const f = cfg.filehost;
+    return .{
+        .enabled = f.enabled,
+        .port = f.listen,
+        .bind_addr = if (f.bind) |b| parseIp4Host(b) orelse 0x7f00_0001 else 0x7f00_0001,
+        .dir = f.dir orelse "",
+        .public_url_base = f.public_url_base orelse "",
+        .max_body = f.max_body,
+        .account_quota_bytes = f.account_quota_bytes,
+        .total_quota_bytes = f.total_quota_bytes,
+        .ticket_ttl_secs = f.ticket_ttl_secs,
+    };
+}
+
+/// Refusal reason for an enabled-but-incomplete `[filehost]`, else null.
+pub fn filehostConfigError(cfg: config_format.Config) ?[]const u8 {
+    const f = cfg.filehost;
+    if (!f.enabled) return null;
+    if (f.listen == 0) return "[filehost] enabled requires a nonzero listen port";
+    if (f.dir == null or f.dir.?.len == 0) return "[filehost] enabled requires dir";
+    const base = f.public_url_base orelse return "[filehost] enabled requires public_url_base";
+    if (!(std.mem.startsWith(u8, base, "https://") or std.mem.startsWith(u8, base, "http://")) or base.len > 256)
+        return "[filehost] public_url_base must be an http(s) origin of at most 256 bytes";
+    if (f.bind) |b| if (parseIp4Host(b) == null) return "[filehost] bind must be an IPv4 address";
+    if (f.account_quota_bytes > f.total_quota_bytes) return "[filehost] account_quota_bytes exceeds total_quota_bytes";
+    return null;
+}
+
 /// Parse `text` and overlay it onto `base`. Returns the mapped Config plus the
 /// owned parsed config (caller must `deinit` it AFTER it is done using the
 /// returned Config, since string fields are borrowed). On parse failure returns
@@ -1324,6 +1369,8 @@ pub const Loaded = struct {
     acme: AcmeBootConfig = .{},
     /// Neutral IRCv3 STS boot projection; `main.zig` consumes this to enable STS.
     sts: StsBootConfig = .{},
+    /// `[filehost]` projection (strings borrow `parsed`).
+    filehost: FilehostBootConfig = .{},
     /// Parsed `[io]` flags. `sqpoll` is copied onto `config.features`.
     /// `defer_taskrun` is stored here and refused with `sqpoll` before
     /// boot. The live ring never requests `DEFER_TASKRUN`.
@@ -1378,6 +1425,10 @@ fn loadFromTextImpl(
     if (workloadQuotaError(parsed)) |err| {
         if (!quiet) dlog.log("onyx-server: refusing config: [quota] {s}: {s}\n", .{ @errorName(err), workloadQuotaErrorReason(err) });
         return error.WorkloadQuotaInvalid;
+    }
+    if (filehostConfigError(parsed)) |reason| {
+        if (!quiet) dlog.log("onyx-server: refusing config: {s}\n", .{reason});
+        return error.FilehostConfigInvalid;
     }
 
     // Role-based operator groups: build a transient registry from `[[oper_groups]]`
@@ -1465,6 +1516,7 @@ fn loadFromTextImpl(
         .tls = mapTlsBootConfig(parsed),
         .acme = mapAcmeBootConfig(parsed),
         .sts = mapStsBootConfig(parsed),
+        .filehost = mapFilehostBootConfig(parsed),
         .io = mapIoBootConfig(parsed),
         .num_shards = parsed.limits.num_shards,
     };
@@ -1981,6 +2033,58 @@ test "webhook section overlays the server config and parses the bind address" {
     try testing.expectEqual(@as(u32, 5), loaded.config.webhook_rate_burst);
     try testing.expectEqualStrings("https://irc.example.com", loaded.config.webhook_public_base);
     try testing.expect(!loaded.config.webhook_allow_private);
+}
+
+test "filehost config section maps onto the boot projection" {
+    const allocator = testing.allocator;
+    var loaded = try loadFromText(allocator,
+        \\[node]
+        \\id = 1
+        \\[listen]
+        \\irc = 6680
+        \\[filehost]
+        \\enabled = true
+        \\listen = 9150
+        \\bind = "127.0.0.1"
+        \\dir = "/var/lib/onyx/art"
+        \\public_url_base = "https://art.example.net"
+        \\max_body = 65536
+        \\account_quota_bytes = 1048576
+        \\total_quota_bytes = 10485760
+        \\ticket_ttl_secs = 60
+        \\
+    , .{ .port = 6680 }, .{});
+    defer loaded.deinit(allocator);
+    const f = loaded.filehost;
+    try testing.expect(f.enabled);
+    try testing.expectEqual(@as(u16, 9150), f.port);
+    try testing.expectEqual(@as(u32, 0x7f00_0001), f.bind_addr);
+    try testing.expectEqualStrings("/var/lib/onyx/art", f.dir);
+    try testing.expectEqualStrings("https://art.example.net", f.public_url_base);
+    try testing.expectEqual(@as(u32, 65536), f.max_body);
+    try testing.expectEqual(@as(u64, 1048576), f.account_quota_bytes);
+    try testing.expectEqual(@as(u64, 10485760), f.total_quota_bytes);
+    try testing.expectEqual(@as(u32, 60), f.ticket_ttl_secs);
+}
+
+test "filehost config omitted stays off and incomplete enablement is refused" {
+    const allocator = testing.allocator;
+    var off = try loadFromText(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n", .{ .port = 6680 }, .{});
+    defer off.deinit(allocator);
+    try testing.expect(!off.filehost.enabled);
+    try testing.expectEqual(@as(u32, 512 * 1024), off.filehost.max_body);
+    try testing.expectEqual(@as(u32, 120), off.filehost.ticket_ttl_secs);
+
+    const refused = [_][]const u8{
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[filehost]\nenabled = true\nlisten = 9150\npublic_url_base = \"https://a\"\n",
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[filehost]\nenabled = true\nlisten = 9150\ndir = \"art\"\n",
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[filehost]\nenabled = true\ndir = \"art\"\npublic_url_base = \"https://a\"\n",
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[filehost]\nenabled = true\nlisten = 9150\ndir = \"art\"\npublic_url_base = \"ftp://a\"\n",
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[filehost]\nenabled = true\nlisten = 9150\ndir = \"art\"\npublic_url_base = \"https://a\"\nbind = \"nope\"\n",
+    };
+    for (refused) |text| try testing.expectError(error.FilehostConfigInvalid, loadFromTextQuiet(allocator, text, .{ .port = 6680 }, .{}));
+    // Out-of-range max_body is a parse error.
+    try testing.expectError(error.ParseError, loadFromTextQuiet(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[filehost]\nmax_body = 8388608\n", .{ .port = 6680 }, .{}));
 }
 
 test "webhook omitted keeps the feature off (byte-identical default)" {

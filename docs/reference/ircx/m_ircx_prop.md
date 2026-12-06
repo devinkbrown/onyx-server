@@ -81,12 +81,32 @@ PROP <#channel> DIFF <#other>       # compare public properties & MODEX modes
 ```irc
 IRCX
 PROP #zig                       ; list all channel properties
+PROP #zig *                     ; same, wildcard form (Microsoft Comic Chat)
+PROP #zig bk :FIELD.BGB         ; an op sets a custom property (Comic Chat backdrop)
 PROP #zig TOPIC,SUBJECT         ; get two keys
 PROP #zig TOPIC :Ziggy time     ; set TOPIC
 PROP #zig SUBJECT :             ; delete SUBJECT
 PROP #zig:alice ROLE :greeter   ; a member property
 PROP bob BIO :hi there          ; a user property (self only)
 ```
+
+Custom channel property names (any key matching `[A-Za-z0-9_.-]`, up to 64
+characters, that is not a built-in) may be set by channel operators, with values
+up to 512 bytes and at most 64 properties per channel. They are announced to
+IRCX members, replicated over the mesh, and carried through Helix upgrades.
+`PROP <entity> *` lists like `PROP <entity>`.
+
+### Durable properties of registered channels
+
+For a registered channel, every channel-entity property except secrets
+(FOUNDERKEY, OWNERKEY, HOSTKEY, MEMBERKEY, VOICEKEY), computed built-ins (OID,
+NAME, CREATION, MEMBERCOUNT), MEMBERLIMIT and read markers is also written to
+the Services store (`.props` rows `cprop\x00<channel>\x00<key>`) together with
+its mesh clock and original signature; deletes are kept as tombstones. At
+startup these rows are restored by last-writer-wins against any newer mesh
+fact, and when a registered channel is recreated by its first JOIN it keeps
+these properties (the IRCX counterpart of KEEPTOPIC). Unregistered channels
+are reset on recreation as before. Dropping the registration purges the rows.
 
 ## Policy and publication boundary
 

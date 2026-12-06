@@ -432,7 +432,7 @@ Source: struct at `src/daemon/config_format.zig`, parsing at `src/daemon/config_
 | `whowas_max_entries` | integer | `20` | `1..100` | Maximum WHOWAS results for one query, additionally capped by the hard server result ceiling. It limits returned rows rather than sizing the historical nickname store. |
 | `max_clones_per_ip` | integer | `0` | `0..65535` | Exact-IP clone cap; `0` disables. Refusals publish `SECURITY` Event-Spine entries visible through `EVENT ADD SECURITY` / `EVENT REPLAY` (`src/daemon/server.zig`). |
 | `max_clones_per_net` | integer | `0` | `0..65535` | Network-prefix clone cap; `0` disables. Refusals publish `SECURITY` Event-Spine entries visible through `EVENT ADD SECURITY` / `EVENT REPLAY` (`src/daemon/server.zig`). |
-| `nick_delay` | duration string | omitted (`0` ms, disabled) | positive `ms/s/m/h` duration when supplied | Hold a released nick against reuse for this window after its owner exits (anti nick-camping). The owning account may reclaim during the window; opers and `nick_delay_exempt` classes bypass. Omit the key to retain the disabled default; `"0"` and `"0s"` are rejected by the general duration parser (`src/daemon/config_format.zig`, `src/daemon/nick_delay.zig`). |
+| `nick_delay` | duration string | omitted (`0` ms, disabled) | positive `ms/s/m/h` duration when supplied | Hold a released nick against reuse for this window after its owner exits (anti nick-camping). The owning account, or a reconnect from the releasing connection's own non-loopback, non-proxy IP address, may reclaim during the window; opers and `nick_delay_exempt` classes bypass. Omit the key to retain the disabled default; `"0"` and `"0s"` are rejected by the general duration parser (`src/daemon/config_format.zig`, `src/daemon/nick_delay.zig`). |
 | `throttle_connects` | integer | `0` (disabled) | `0..1000000` | Connection-rate throttle: max NEW connections one source IP may open within `throttle_window`; excess is refused at accept and publishes a `SECURITY` Event-Spine entry. Loopback and `trusted_proxies` are exempt (a shared reverse proxy is never throttled as one IP), making it WebSocket-safe. `0` disables (`src/daemon/clone_detect.zig`, `src/daemon/server.zig` `refuseSilentClient`). |
 | `throttle_window` | duration string | `"10s"` | positive `ms/s/m/h` duration | Sliding window for `throttle_connects`. |
 | `raid_joins` | integer | `0` (disabled) | `0..65535` | Network raid guard: a default join-throttle applied to channels with no explicit `+j` mode. At most `raid_joins` joins per `raid_window` before new joins are denied (`ERR_THROTTLE`) and a one-shot `.flood` Event-Spine raid alert fires. An explicit `+j` always overrides this default; opers and invited users bypass. `0` disables (`src/daemon/world.zig` `throttleAdmit`, `src/daemon/server.zig` `raidAlert`). |
@@ -863,6 +863,31 @@ The listener accepts sanitized JSON payloads with `content`, `embeds`, Discord-s
 | `rate_burst` | integer | `10` | `1..1000000` | Per-binding token-bucket burst capacity. |
 | `public_url_base` | string or null | unset | URL origin | Public reverse-proxy base used in `WEBHOOK CREATE` replies. When unset, replies derive `http://<bind>:<port>`. |
 | `allow_private_targets` | bool | `false` | boolean | Allow outbound webhook destinations on loopback/link-local networks. Default false preserves target filtering. This flag does not change the inbound HTTP bind address or replace TLS termination. |
+
+## `[filehost]`
+
+Source: struct `Filehost` in `src/daemon/config_format.zig`, boot projection `FilehostBootConfig` / `filehostConfigError` in `src/daemon/config_boot.zig`, HTTP listener in `src/daemon/filehost_http.zig`, tickets and storage in `src/daemon/filehost_store.zig`.
+
+Authenticated hosting for Microsoft Comic Chat custom art — character `.avb` and backdrop `.bgb` files — so a room can share art by URL. Off by default. A logged-in account obtains a short-lived, single-use upload ticket from the IRC server for one kind, then uploads over HTTP:
+
+- `POST /upload?kind=avb|bgb` with `Authorization: Bearer <ticket>` and a raw body (`Content-Type` is ignored; `Content-Length` is required). Success is `201 Created` with body `<public_url_base>/f/<32hex>.<ext>`. Errors: `401` bad/expired/replayed/wrong-kind ticket (checked before any body byte is read; the ticket is always consumed), `411` missing length or chunked, `413` over `max_body`, `422` content too small (under 16 bytes) or sniffing as HTML/SVG/XML/script/PDF/ZIP/PE/ELF/Mach-O/WASM, `403` account quota, `507` global cap.
+- `GET`/`HEAD /f/<32hex>.(avb|bgb)` is public and always served as `application/octet-stream` with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, and a one-year `immutable` cache. Everything else is `404`/`405`.
+
+Stored names are 128-bit random ids; no account or request text ever reaches a path. Each blob is written as `<name>.part` (0600, exclusive), fsynced, renamed, and the directory fsynced. The owning account is recorded in a sidecar `<id>.owner`; per-account and total usage are rebuilt from the directory at startup, and torn `.part` files and orphan sidecars are removed. Upload tickets live only in memory (only SHA-256 is kept) and are not carried across Helix — clients mint again.
+
+The listener is one-connection-at-a-time like `[webhook]`; keep the loopback bind and put a TLS reverse proxy that buffers request bodies in front (nginx `proxy_request_buffering on`, the default), and let it cache `/f/` responses. The real `.avb`/`.bgb` file signatures are not enforced. Uploads with the wrong kind are not rejected by content, only by the extension the ticket names.
+
+| Key | Type | Default | Valid range | What it controls |
+|---|---|---:|---|---|
+| `enabled` | bool | `false` | `true` or `false` | Master switch. When enabled, `listen`, `dir` and `public_url_base` are required and the config is refused otherwise. |
+| `listen` | port integer | `0` | `1..65535` when enabled | Plain HTTP port for the reverse proxy upstream. |
+| `bind` | string or null | unset (`127.0.0.1`) | IPv4 literal | Bind address. A non-IPv4 value is refused when enabled. |
+| `dir` | string | unset | path | Blob directory. Created `0700`; an existing directory with any other mode is refused, never chmodded. |
+| `public_url_base` | string | unset | `http(s)://` origin, at most 256 bytes | Prefix of returned URLs (trailing `/` trimmed). |
+| `max_body` | integer | `524288` | `16..4194304` | Maximum upload body bytes. |
+| `account_quota_bytes` | integer | `8388608` | `1..2^40`, ≤ `total_quota_bytes` | Stored bytes allowed per account. |
+| `total_quota_bytes` | integer | `1073741824` | `1..2^50` | Stored bytes allowed across all accounts. |
+| `ticket_ttl_secs` | integer | `120` | `10..3600` | Upload ticket lifetime. |
 
 ## `[tls]`
 

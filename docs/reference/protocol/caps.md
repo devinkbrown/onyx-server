@@ -54,7 +54,7 @@ support evidence.
 | `extended-monitor` | none | Extended MONITOR state notifications. | `src/daemon/dispatch.zig` |
 | `account-notify` | none | ACCOUNT lines on common-user login/logout. | `src/daemon/dispatch.zig` |
 | `draft/account-registration` | `custom-account-name` (CAP LS 302) | REGISTER/VERIFY account registration discovery; the 302 value signals that custom (non-nick) account names are accepted. | `src/daemon/dispatch.zig` (`account_registration`, `value_302`) |
-| `draft/metadata-2` | none | METADATA GET/SET/LIST/CLEAR and 761/762/766 numerics. | `src/daemon/dispatch.zig` |
+| `draft/metadata-2` | `max-subs=16,max-keys=64,max-value-bytes=512` | METADATA GET/SET/LIST/CLEAR/SUB/UNSUB/SUBS, 761/762/766 and 770-772 numerics; subscribed keys sync on JOIN and on change. | `src/daemon/dispatch.zig` |
 | `standard-replies` | none | FAIL/WARN support. | `src/daemon/dispatch.zig` |
 | `cap-notify` | none | Static cap set support; CAP NEW/DEL do not fire for the static set. | `src/daemon/dispatch.zig` |
 | `labeled-response` | none | Echoes `@label` on responses and frames multiline replies with labeled-response BATCH. | `src/daemon/dispatch.zig` |

@@ -361,6 +361,7 @@ pub const whisper = @import("whisper.zig");
 pub const who_props = @import("who_props.zig");
 pub const whois_extra = @import("whois_extra.zig");
 pub const whois_profile = @import("whois_profile.zig");
+pub const user_metadata_event = @import("user_metadata_event.zig");
 pub const whowas_reply = @import("whowas_reply.zig");
 pub const whox = @import("whox.zig");
 pub const who = @import("who.zig");
@@ -738,6 +739,7 @@ test {
     _ = who_props;
     _ = whois_extra;
     _ = whois_profile;
+    _ = user_metadata_event;
     _ = whowas_reply;
     _ = whox;
     _ = who;

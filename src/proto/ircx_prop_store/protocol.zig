@@ -25,6 +25,9 @@ pub fn parseParamsBounded(comptime params: model.Params, params_slice: []const [
     try model.validateEntity(entity, params.max_entity_id);
 
     if (params_slice.len == 1) return .{ .list = entity };
+    // IRCX clients (Microsoft Comic Chat among them) ask for every property
+    // with the `*` wildcard; it lists exactly like the bare form.
+    if (params_slice.len == 2 and std.mem.eql(u8, params_slice[1], "*")) return .{ .list = entity };
 
     if (std.ascii.eqlIgnoreCase(params_slice[1], "CLEAR")) {
         if (params_slice.len != 2) return error.TooManyParams;
@@ -96,4 +99,10 @@ pub fn buildPropEndReply(server: []const u8, nick: []const u8, entity: model.Ent
     try model.validateReplyAtom(nick);
     try model.validateEntity(entity, model.default_max_entity_id);
     return std.fmt.bufPrint(out, ":{s} 819 {s} {s} :End of properties", .{ server, nick, entity.id }) catch error.OutputTooSmall;
+}
+
+test "PROP wildcard key lists the entity like the bare form" {
+    const req = try parseParamsBounded(.{}, &.{ "#comic", "*" }, false);
+    try std.testing.expectEqualStrings("#comic", req.list.id);
+    try std.testing.expectError(error.InvalidKey, parseParamsBounded(.{}, &.{ "#comic", "*", "x" }, false));
 }

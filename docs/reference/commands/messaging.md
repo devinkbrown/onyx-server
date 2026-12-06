@@ -46,7 +46,7 @@ The messaging module registers `PRIVMSG`, `NOTICE`, `TAGMSG`, `REDACT`, `EDIT`, 
 ## TAGMSG
 
 - Syntax: `TAGMSG <target>`
-- Description: Sends an IRCv3 tag-only message to a nick or channel. The handler requires a usable tag capability, strips forged server tags and disallowed/duplicate client tags, mints a `msgid`, records eligible typing/reaction TAGMSG history, and uses normal channel speech checks.
+- Description: Sends an IRCv3 tag-only message to a nick or channel. The handler requires a usable tag capability, strips forged server tags and disallowed/duplicate client tags, mints a `msgid`, records reaction/unreaction TAGMSG history (typing notifications are relayed live only), and uses normal channel speech checks.
 - Privileges: Registered client with `message-tags` or a specific draft tag capability such as `draft/typing`, `draft/react`, or `draft/reply`.
 - Parameters: `target` is required; no text body is accepted.
 - Replies: Raw `TAGMSG` to recipients whose negotiated caps allow at least one relayed tag.
@@ -79,7 +79,7 @@ The messaging module registers `PRIVMSG`, `NOTICE`, `TAGMSG`, `REDACT`, `EDIT`, 
 ## CHATHISTORY
 
 - Syntax: `CHATHISTORY <subcommand> <target> ...`
-- Description: Parses the IRCv3 CHATHISTORY request, checks visibility, reads the live Lotus history ring, applies optional `+onyx/topic=<label>` filtering, and renders history lines using standard batch framing when appropriate. Retained messages carry message ids and server-time tags; edits update the stored body and redactions tombstone future replay.
+- Description: Parses the IRCv3 CHATHISTORY request, checks visibility, reads the live Lotus history ring (up to 1024 messages per target; one request returns at most 256, advertised as `CHATHISTORY=256`, and older rows are reached by paging with `BEFORE`), applies optional `+onyx/topic=<label>` filtering, and renders history lines using standard batch framing when appropriate. Retained messages carry message ids and server-time tags; edits update the stored body and redactions tombstone future replay.
 - Privileges: Registered client that negotiated `draft/chathistory`.
 - Parameters: Parsed by the chathistory subsystem from the raw line.
 - Replies: History lines, usually in a `chathistory` `BATCH` when the client has `batch`.
@@ -133,13 +133,14 @@ The messaging module registers `PRIVMSG`, `NOTICE`, `TAGMSG`, `REDACT`, `EDIT`, 
 
 ## METADATA
 
-- Syntax: `METADATA <target> <GET|LIST|SET|CLEAR> [key] [visibility] [value]`
+- Syntax: `METADATA <target> <GET|LIST|SET|CLEAR> [key] [visibility] [value]`, `METADATA * <SUB|UNSUB> <key>...`, `METADATA * SUBS`
 - Description: Implements IRCv3 metadata-2 operations over the live metadata store. `*` aliases the requesting client for storage while replies echo the literal target.
+- Subscriptions: `SUB`/`UNSUB` manage up to 16 keys per connection (`max-subs=16` in the cap value; keys use the store grammar `[a-z0-9_./-]`). A subscribed client receives `:<server> METADATA <target> <key> <visibility> [:<value>]` (value omitted on removal) for: the channel and every member when it joins a channel; a user who joins one of its channels; and any change to a channel it is in or to a user it shares a channel with. Read visibility still applies. Subscriptions are per connection and are carried through Helix upgrades. A user's public (`*`) keys are replicated across the mesh (S2S `USER_METADATA`, capability probe `onyx-xcap-user-metadata-1`), so JOIN sync, change notifications, `GET` and `LIST` also cover members homed on other nodes. Only users in at least one channel are replicated, non-public keys never leave their node, and a peer running an older release simply sees no remote metadata. A nick's keys follow it through NICK and are dropped when its last attachment leaves (account keys return at login), so a later holder of the nick never inherits them.
 - Privileges: Registered client that negotiated `draft/metadata-2`; mutations require write permission on the target.
 - Parameters: Target, subcommand, and optional key/visibility/value as parsed by the handler.
-- Replies: `RPL_KEYVALUE 761`, `RPL_METADATAEND 762` when listing/querying.
-- Errors: `ERR_UNKNOWNCOMMAND 421` without the cap, `ERR_KEYNOTSET 766`, `ERR_KEYINVALID 767`, `ERR_KEYNOPERMISSION 769`, `ERR_NEEDMOREPARAMS 461`.
-- Example: `METADATA * LIST`
+- Replies: `RPL_KEYVALUE 761`, `RPL_METADATAEND 762` when listing/querying; `RPL_METADATASUBOK 770`, `RPL_METADATAUNSUBOK 771`, `RPL_METADATASUBS 772` for subscriptions.
+- Errors: `ERR_UNKNOWNCOMMAND 421` without the cap, `ERR_KEYNOTSET 766`, `ERR_KEYINVALID 767`, `ERR_KEYNOPERMISSION 769`, `ERR_NEEDMOREPARAMS 461`, `FAIL METADATA KEY_INVALID <key>`, `FAIL METADATA TOO_MANY_SUBS <key>`.
+- Example: `METADATA * LIST`, `METADATA * SUB comicchat/character`
 - Sources: `src/daemon/modules/messaging.zig`, `src/daemon/server.zig`
 
 ## MONITOR

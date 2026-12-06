@@ -1905,7 +1905,9 @@ test "UPGRADE registered client seals one exact empty MONITOR and SILENCE sideca
         .monitor_list => {
             monitors += 1;
             var targets: [max_carried_monitor_targets][]const u8 = undefined;
-            const decoded = try monitor_capsule.MonitorCapsule.decode(piece.bytes, &targets);
+            var subs: [monitor_capsule.max_subs][]const u8 = undefined;
+            const decoded = try monitor_capsule.MonitorCapsule.decodeVersioned(piece.bytes, monitor_capsule.version, &targets, &subs);
+            try std.testing.expectEqual(@as(usize, 0), decoded.subs.len);
             try std.testing.expectEqual(@as(u64, @intCast(sockets[0])), decoded.client_id);
             try std.testing.expectEqual(@as(usize, 0), decoded.targets.len);
         },
@@ -1921,6 +1923,55 @@ test "UPGRADE registered client seals one exact empty MONITOR and SILENCE sideca
     try std.testing.expectEqual(@as(usize, 1), clients);
     try std.testing.expectEqual(@as(usize, 1), monitors);
     try std.testing.expectEqual(@as(usize, 1), silences);
+}
+
+test "UPGRADE carries a client's METADATA subscriptions in its MONITOR sidecar" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    defer server_mod.current_reactor = null;
+    var server = Server.init(alloc, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    server_mod.current_reactor = &server.reactors[0];
+    var sockets: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &sockets)) != .SUCCESS)
+        return error.SkipZigTest;
+    defer for (sockets) |fd| closeFd(fd);
+    const id = try server.reactors[0].clients.alloc(ConnState.init(sockets[0]));
+    const conn = server.reactors[0].clients.get(id).?;
+    conn.overflow_allocator = alloc;
+    conn.token = try tokenFromId(id);
+    try conn.session.setNick("subscriber");
+    conn.session.registration.registered = true;
+    try std.testing.expect(conn.metadata_subs.add("comicchat/character") == .added);
+    try std.testing.expect(conn.metadata_subs.add("avatar") == .added);
+
+    var pieces: std.ArrayList(helix_live.StatePiece) = .empty;
+    defer pieces.deinit(alloc);
+    var blobs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (blobs.items) |blob| alloc.free(blob);
+        blobs.deinit(alloc);
+    }
+    var fds: [1]linux.fd_t = undefined;
+    var fd_count: usize = 0;
+    var counts = Server.SealCounts{};
+    server.sealShardClients(&server.reactors[0], &pieces, &blobs, &fds, &fd_count, &counts);
+    try std.testing.expectEqual(@as(usize, 1), counts.clients);
+
+    var monitors: usize = 0;
+    for (pieces.items) |piece| if (piece.kind == .monitor_list) {
+        monitors += 1;
+        var targets: [max_carried_monitor_targets][]const u8 = undefined;
+        var subs: [monitor_capsule.max_subs][]const u8 = undefined;
+        const decoded = try monitor_capsule.MonitorCapsule.decodeVersioned(piece.bytes, monitor_capsule.version, &targets, &subs);
+        try std.testing.expectEqual(@as(usize, 2), decoded.subs.len);
+        try std.testing.expectEqualStrings("comicchat/character", decoded.subs[0]);
+        try std.testing.expectEqualStrings("avatar", decoded.subs[1]);
+    };
+    try std.testing.expectEqual(@as(usize, 1), monitors);
 }
 
 test "UPGRADE established secured mesh snapshot failure marks complete seal fatal" {
@@ -4931,7 +4982,7 @@ test "TOTP enforcement: IDENTIFY + SASL gated for a 2FA account; tokens revoked 
         // SASL via IRCX AUTH: every knowledge-factor package is refused (PLAIN AND
         // SCRAM — the SCRAM case is the bypass a prior review caught). A fresh,
         // logged-out connection stays logged out.
-        for ([_]ircx_auth.Package{ .plain, .scram_sha_256, .scram_sha_512_plus }, 0..) |pkg, i| {
+        for ([_]ircx_auth.Package{ .plain, .scram_sha_256, .scram_sha_256_plus, .scram_sha_512_plus }, 0..) |pkg, i| {
             var nick_buf: [8]u8 = undefined;
             const nick = std.fmt.bufPrint(&nick_buf, "g{d}", .{i}) catch unreachable;
             const cid = try addTestLocalClient(server, nick, null);
@@ -4946,6 +4997,7 @@ test "TOTP enforcement: IDENTIFY + SASL gated for a 2FA account; tokens revoked 
         try std.testing.expect(!Server.ircxAuthIsKnowledgeFactor(.oauthbearer));
         try std.testing.expect(Server.ircxAuthIsKnowledgeFactor(.plain));
         try std.testing.expect(Server.ircxAuthIsKnowledgeFactor(.scram_sha_256));
+        try std.testing.expect(Server.ircxAuthIsKnowledgeFactor(.scram_sha_256_plus));
     } else return error.SkipZigTest;
 }
 
@@ -7194,14 +7246,14 @@ test "relayed TAGMSG reaches capable members only and preserves its live msgid i
             .source_nick = "Remote",
             .source_prefix = "Remote!r@peer.test",
             .account = "",
-            .tags = "+typing=active",
+            .tags = "+draft/react=ok",
             .text = "",
             .origin_node = 4242,
             .hlc = 77,
         });
 
         const tagged_wire = tagged.send_buf[0..tagged.send_len];
-        try expectContains(tagged_wire, "+typing=active");
+        try expectContains(tagged_wire, "+draft/react=ok");
         try expectContains(tagged_wire, ":Remote!r@peer.test TAGMSG #taghist-relay\r\n");
         // An incapable client must not receive a semantically-empty bare TAGMSG.
         try std.testing.expect(std.mem.indexOf(u8, plain.send_buf[0..plain.send_len], "TAGMSG") == null);
@@ -7213,7 +7265,7 @@ test "relayed TAGMSG reaches capable members only and preserves its live msgid i
         try std.testing.expectEqualStrings("TAGMSG", recorded[0].command);
         try std.testing.expectEqualStrings("", recorded[0].text);
         try std.testing.expectEqualStrings(live_msgid, recorded[0].msgid);
-        try std.testing.expectEqualStrings("+typing=active", recorded[0].client_tags orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqualStrings("+draft/react=ok", recorded[0].client_tags orelse return error.TestUnexpectedResult);
     } else return error.SkipZigTest;
 }
 
@@ -7260,13 +7312,13 @@ test "local stable-HLC PRIVMSG NOTICE TAGMSG and webhook keep live identity in h
 
         member.send_len = 0;
         member.send_offset = 0;
+        // Typing notifications are delivered live but never occupy history.
         var tagmsg_line = try irc_line.parseLine("@+typing=active TAGMSG #stable-history");
         try server.handleTagmsg(sender_id, sender, &tagmsg_line);
+        try std.testing.expect(std.mem.indexOf(u8, member.send_buf[0..member.send_len], "TAGMSG #stable-history") != null);
         recorded = server.history.latest("#stable-history", hbuf.len, &hbuf) catch &.{};
-        try std.testing.expectEqual(@as(usize, 3), recorded.len);
-        try std.testing.expectEqualStrings("TAGMSG", recorded[0].command);
-        try std.testing.expectEqual(mesh_clock_mod.MeshClock.physicalOf(server.mesh_clock.last_stamp), recorded[0].timestamp);
-        try std.testing.expectEqualStrings(extractMsgid(member.send_buf[0..member.send_len]) orelse return error.TestUnexpectedResult, recorded[0].msgid);
+        try std.testing.expectEqual(@as(usize, 2), recorded.len);
+        try std.testing.expectEqualStrings("NOTICE", recorded[0].command);
 
         member.send_len = 0;
         member.send_offset = 0;
@@ -7278,7 +7330,7 @@ test "local stable-HLC PRIVMSG NOTICE TAGMSG and webhook keep live identity in h
         post.body_len = @intCast(webhook_text.len);
         server.injectWebhookPost(&post);
         recorded = server.history.latest("#stable-history", hbuf.len, &hbuf) catch &.{};
-        try std.testing.expectEqual(@as(usize, 4), recorded.len);
+        try std.testing.expectEqual(@as(usize, 3), recorded.len);
         try std.testing.expectEqualStrings("PRIVMSG", recorded[0].command);
         try std.testing.expectEqual(mesh_clock_mod.MeshClock.physicalOf(server.mesh_clock.last_stamp), recorded[0].timestamp);
         try std.testing.expectEqualStrings(extractMsgid(member.send_buf[0..member.send_len]) orelse return error.TestUnexpectedResult, recorded[0].msgid);
@@ -14188,4 +14240,117 @@ test "threaded server: ordinary PRIVMSG and NOTICE fit the recipient line with U
     try writeAllFd(fd_b, "CHATHISTORY LATEST #x * 1\r\n");
     try recvUntil(&b, channel_out, 200);
     try expectContains(b.written(), id_copy[0..live_id.len]);
+}
+
+test "USER_METADATA: a remote user's public keys reach a subscribed member over a secured link" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const user_metadata_event = @import("../../proto/user_metadata_event.zig");
+    defer server_mod.current_reactor = null;
+    const allocator = std.testing.allocator;
+    var pair = try SessionReplayTestPair.initWithSeeds(allocator, 0x71, 0x72);
+    defer pair.deinit();
+    pair.a.clearOutbound();
+    pair.b.clearOutbound();
+    try std.testing.expect(pair.a.established() and pair.b.established());
+    // The capability the publisher gates on is negotiated by the pair.
+    try std.testing.expect(pair.a.supportsUserMetadata() and pair.b.supportsUserMetadata());
+
+    const receiver = try createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .node_id = pair.idb.shortId(),
+        .node_identity = &pair.idb,
+        .crypto_io = std.testing.io,
+    });
+    defer {
+        receiver.deinit();
+        allocator.destroy(receiver);
+    }
+    server_mod.current_reactor = &receiver.reactors[0];
+    const observer_id = try addTestLocalClient(receiver, "Observer", null);
+    const observer = receiver.connFor(observer_id).?;
+    observer.session.registration.registered = true;
+    observer.session.addCap(.metadata_2);
+    try std.testing.expect(observer.metadata_subs.add("comicchat/character") == .added);
+    receiver.noteMetadataSubscriptionChange(false, observer);
+    _ = try receiver.world.join("#comic", worldIdFromClient(observer_id));
+
+    const peer_id = try receiver.rx().clients.alloc(ConnState.init(-1));
+    const peer = receiver.connFor(peer_id).?;
+    peer.token = try tokenFromId(peer_id);
+    peer.s2s_semantic_admission = peer.token;
+    peer.overflow_allocator = allocator;
+    peer.test_sendq_capture = true;
+    peer.s2s_secured = &pair.b;
+    peer.s2s_burst_done = true;
+    defer peer.s2s_secured = null;
+
+    const Send = struct {
+        fn record(p: *SessionReplayTestPair, srv: *Server, conn: *ConnState, alloc: std.mem.Allocator, rec: user_metadata_event.Record) !void {
+            var buf: [user_metadata_event.max_encoded_len]u8 = undefined;
+            try p.a.sendUserMetadata(try user_metadata_event.encode(rec, &buf));
+            const wire = try alloc.dupe(u8, p.a.outbound());
+            defer alloc.free(wire);
+            p.a.clearOutbound();
+            srv.driveS2sSecured(conn, &p.b, wire);
+        }
+    };
+    const origin = pair.ida.shortId();
+
+    // Not yet in the roster: the record is ignored, not cached.
+    try Send.record(&pair, receiver, peer, allocator, .{ .origin_node = origin, .revision = 5, .nick = "Remy", .key = "comicchat/character", .value = "EARLY.AVB" });
+    try std.testing.expect(receiver.remoteUserMetadataValue("Remy", "comicchat/character") == null);
+
+    try pair.a.sendMembership("#comic", "Remy", 0, 100, true, .{ .username = "remy", .realname = "Remy", .host = "remote.test" }, "");
+    {
+        const wire = try allocator.dupe(u8, pair.a.outbound());
+        defer allocator.free(wire);
+        pair.a.clearOutbound();
+        receiver.driveS2sSecured(peer, &pair.b, wire);
+    }
+    try std.testing.expect(!peer.closing);
+
+    observer.send_len = 0;
+    observer.send_offset = 0;
+    try Send.record(&pair, receiver, peer, allocator, .{ .origin_node = origin, .revision = 10, .nick = "Remy", .key = "comicchat/character", .value = "ANNA.AVB" });
+    try std.testing.expect(!peer.closing);
+    try std.testing.expectEqualStrings("ANNA.AVB", receiver.remoteUserMetadataValue("Remy", "comicchat/character").?);
+    const out = observer.send_buf[0..observer.send_len];
+    try std.testing.expect(std.mem.indexOf(u8, out, "METADATA Remy comicchat/character * :ANNA.AVB") != null);
+
+    // An older revision loses; a clear removes the key and is shown once.
+    try Send.record(&pair, receiver, peer, allocator, .{ .origin_node = origin, .revision = 9, .nick = "Remy", .key = "comicchat/character", .value = "OLD.AVB" });
+    try std.testing.expectEqualStrings("ANNA.AVB", receiver.remoteUserMetadataValue("Remy", "comicchat/character").?);
+    observer.send_len = 0;
+    observer.send_offset = 0;
+    try Send.record(&pair, receiver, peer, allocator, .{ .present = false, .origin_node = origin, .revision = 11, .nick = "Remy", .key = "comicchat/character" });
+    try std.testing.expect(receiver.remoteUserMetadataValue("Remy", "comicchat/character") == null);
+    try std.testing.expect(std.mem.indexOf(u8, observer.send_buf[0..observer.send_len], "METADATA Remy comicchat/character *\r\n") != null);
+
+    // A rename on the origin node retires both nicks' rows: a later holder
+    // of either nick never inherits Remy's keys.
+    try Send.record(&pair, receiver, peer, allocator, .{ .origin_node = origin, .revision = 12, .nick = "Remy", .key = "avatar", .value = "R.PNG" });
+    try std.testing.expectEqualStrings("R.PNG", receiver.remoteUserMetadataValue("Remy", "avatar").?);
+    @import("remote_metadata_sync.zig").forgetRename(receiver, origin, "Remy", "Remy2");
+    try std.testing.expect(receiver.remoteUserMetadataValue("Remy", "avatar") == null);
+    try std.testing.expectEqual(@as(usize, 0), receiver.remote_user_metadata.userCount());
+}
+
+test "METADATA of a nick left by a shared-account rename is not inherited" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    defer server_mod.current_reactor = null;
+    var server = Server.init(alloc, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    server_mod.current_reactor = &server.reactors[0];
+    _ = try server.metadata.setWithVisibility("Guest1", "secretnote", "mine", .secret);
+    _ = try server.metadata.setWithVisibility("Kain", "avatar", "k.png", .public);
+    // Guest1 became Kain, which another attachment of the account already
+    // holds: Kain keeps its own keys and Guest1's are gone.
+    server.moveNickMetadata("Guest1", "Kain", true);
+    try std.testing.expectError(error.KEY_NOT_SET, server.metadata.get("Guest1", "secretnote"));
+    try std.testing.expectEqualStrings("k.png", (try server.metadata.get("Kain", "avatar")).value);
 }

@@ -1438,7 +1438,7 @@ pub const SessionAuthFactor = enum(u8) {
 fn sessionAuthFactorFromSasl(mechanism: ?sasl.Mechanism) SessionAuthFactor {
     return switch (mechanism orelse return .none) {
         .plain => .password,
-        .scram_sha_256, .scram_sha_512, .scram_sha_512_plus => .scram,
+        .scram_sha_256, .scram_sha_256_plus, .scram_sha_512, .scram_sha_512_plus => .scram,
         .external => .external,
         .session_token => .token,
         .oauthbearer => .oauth,
@@ -1451,6 +1451,7 @@ fn saslMechanismAllowsOperElevation(mechanism: ?sasl.Mechanism) bool {
         .plain,
         .external,
         .scram_sha_256,
+        .scram_sha_256_plus,
         .scram_sha_512,
         .scram_sha_512_plus,
         .session_token,

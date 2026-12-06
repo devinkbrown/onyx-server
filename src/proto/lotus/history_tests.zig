@@ -288,3 +288,44 @@ test "ownership remains leak free across fills evictions edits and deinit" {
     try std.testing.expect(got.len > 0);
     try support.expectMsg(got[0], "m22", 22, "edited-body");
 }
+
+test "rings grow on demand past their first allocation and keep order through wrap" {
+    const Store = history.Lotus(.{ .max_targets = 2, .max_per_target = 40, .max_text = 32 });
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    var id_buf: [16]u8 = undefined;
+    // 100 appends: grows 16 → 32 → 40, then evicts oldest as a full ring.
+    for (0..100) |i| {
+        const id = try std.fmt.bufPrint(&id_buf, "m{d}", .{i});
+        const result = try store.append("#grow", .{ .msgid = id, .sender = "alice", .text = "x", .timestamp = i });
+        try std.testing.expectEqual(@min(i + 1, 40), result.target_len);
+        try std.testing.expectEqual(i >= 40, result.evicted);
+    }
+    var out: [40]types.Message = undefined;
+    const got = try store.latest("#grow", 40, &out);
+    try std.testing.expectEqual(@as(usize, 40), got.len);
+    for (got, 0..) |msg, k| try std.testing.expectEqual(@as(u64, 99 - k), msg.timestamp);
+}
+
+test "ring growth is atomic across allocation failures" {
+    const Store = history.Lotus(.{ .max_targets = 1, .max_per_target = 64, .max_text = 32 });
+    const Sweep = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var store = Store.init(allocator);
+            defer store.deinit();
+            var id_buf: [16]u8 = undefined;
+            // Fill exactly the first allocation so the next append must grow.
+            for (0..16) |i| {
+                _ = try store.append("#g", .{ .msgid = try std.fmt.bufPrint(&id_buf, "m{d}", .{i}), .sender = "a", .text = "x", .timestamp = i });
+            }
+            const before = store.root();
+            _ = store.append("#g", .{ .msgid = "grow", .sender = "a", .text = "y", .timestamp = 16 }) catch |err| {
+                try std.testing.expectEqualSlices(u8, &before, &store.root());
+                try std.testing.expectEqual(@as(usize, 16), store.totalStoredCount());
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 17), store.totalStoredCount());
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Sweep.run, .{});
+}

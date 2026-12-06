@@ -30,6 +30,7 @@ pub const Package = enum {
     plain,
     external,
     scram_sha_256,
+    scram_sha_256_plus,
     scram_sha_512,
     scram_sha_512_plus,
     session_token,
@@ -43,6 +44,7 @@ pub const Package = enum {
         if (std.ascii.eqlIgnoreCase(raw, "PLAIN")) return .plain;
         if (std.ascii.eqlIgnoreCase(raw, "EXTERNAL")) return .external;
         if (std.ascii.eqlIgnoreCase(raw, "SCRAM-SHA-256")) return .scram_sha_256;
+        if (std.ascii.eqlIgnoreCase(raw, "SCRAM-SHA-256-PLUS")) return .scram_sha_256_plus;
         if (std.ascii.eqlIgnoreCase(raw, "SCRAM-SHA-512")) return .scram_sha_512;
         if (std.ascii.eqlIgnoreCase(raw, "SCRAM-SHA-512-PLUS")) return .scram_sha_512_plus;
         if (std.ascii.eqlIgnoreCase(raw, "SESSION-TOKEN")) return .session_token;
@@ -59,6 +61,7 @@ pub const Package = enum {
             .plain => "PLAIN",
             .external => "EXTERNAL",
             .scram_sha_256 => "SCRAM-SHA-256",
+            .scram_sha_256_plus => "SCRAM-SHA-256-PLUS",
             .scram_sha_512 => "SCRAM-SHA-512",
             .scram_sha_512_plus => "SCRAM-SHA-512-PLUS",
             .session_token => "SESSION-TOKEN",
@@ -78,6 +81,7 @@ pub fn saslMechanism(package: Package) ?[]const u8 {
         .plain => "PLAIN",
         .external => "EXTERNAL",
         .scram_sha_256 => "SCRAM-SHA-256",
+        .scram_sha_256_plus => "SCRAM-SHA-256-PLUS",
         .scram_sha_512 => "SCRAM-SHA-512",
         .scram_sha_512_plus => "SCRAM-SHA-512-PLUS",
         .session_token => "SESSION-TOKEN",
@@ -377,4 +381,13 @@ test "build authentication failure numeric exact bytes" {
         ":irc.example 910 kain PLAIN :Authentication failed\r\n",
         reply,
     );
+}
+
+test "every SASL-backed IRCX package round-trips its mechanism name" {
+    for (std.enums.values(Package)) |package| {
+        if (saslMechanism(package)) |mechanism| {
+            try std.testing.expectEqual(package, Package.parse(mechanism).?);
+        }
+    }
+    try std.testing.expectEqual(Package.scram_sha_256_plus, Package.parse("SCRAM-SHA-256-PLUS").?);
 }

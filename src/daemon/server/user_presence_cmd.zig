@@ -355,6 +355,7 @@ pub fn handleNickChange(self: anytype, id: client_model.ClientId, conn: *ConnSta
         const logical_conn = self.connFor(logical_id) orelse continue;
         logical_conn.session.setNick(newnick) catch unreachable; // validated above, <= NICKLEN/storage
     }
+    self.moveNickMetadata(old, newnick, shared_same_account);
     // Publish the exact-token snapshot before any negotiated-v2
     // compatibility NICKCHANGE. If publication cannot complete, the dirty
     // token retries later and receiver-side Store projection surfaces the
@@ -388,6 +389,8 @@ pub fn handleNickChange(self: anytype, id: client_model.ClientId, conn: *ConnSta
     if (!std.ascii.eqlIgnoreCase(old, newnick) and !self.nickIsLiveLocal(old))
         self.publishWhoisGone(conn, old);
     self.publishWhoisProfile(conn, true);
+    // After the mesh NICK: peers re-key this user's public METADATA.
+    self.publishUserMetadataAll(conn);
     // Re-stamp the mesh-claim HLC: changing nick is a fresh claim assertion, so
     // a same-account ghost on another node loses to this newer claim.
     const nick_hlc = self.nextMeshHlc();

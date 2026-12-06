@@ -150,8 +150,10 @@ pub const cap_specs = [_]CapSpec{
     // NOT advertise before-connect, because pre-registration REGISTER is not
     // supported (it replies FAIL REGISTER COMPLETE_CONNECTION_REQUIRED).
     .{ .id = .account_registration, .name = "draft/account-registration", .value_302 = "custom-account-name" },
-    // metadata-2: METADATA GET/SET/LIST/CLEAR + RPL_KEYVALUE(761)/762/766 are live.
-    .{ .id = .metadata_2, .name = "draft/metadata-2" },
+    // metadata-2: METADATA GET/SET/LIST/CLEAR/SUB/UNSUB/SUBS + 761/762/766/770-772
+    // are live; subscribed keys are synced on JOIN and on change. Limits mirror
+    // metadata_subs.max_subs and metadata_store's default key/value ceilings.
+    .{ .id = .metadata_2, .name = "draft/metadata-2", .value_302 = "max-subs=16,max-keys=64,max-value-bytes=512" },
     // standard-replies: FAIL/WARN are emitted across the command surface.
     .{ .id = .standard_replies, .name = "standard-replies" },
     // cap-notify: the cap set is static, so CAP NEW/DEL never fire, but advertising

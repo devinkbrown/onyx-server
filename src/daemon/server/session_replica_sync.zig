@@ -815,8 +815,10 @@ pub fn projectSessionReplicaChannels(
         }
     }
 
+    var new_nick_shared = false;
     _ = self.world.replaceExactSessionNickOwner(entry.nick, registry_wid, logical_world_ids.items) catch |err| switch (err) {
         error.NickInUse => {
+            new_nick_shared = true;
             const foreign_owner = self.world.findNick(entry.nick) orelse return false;
             if (!self.nickHeldBySameAccount(entry.nick, entry.account, registry_wid)) return false;
             _ = self.world.relinquishExactSessionNickOwners(
@@ -831,6 +833,7 @@ pub fn projectSessionReplicaChannels(
         const logical_conn = self.connFor(logical_id) orelse continue;
         logical_conn.session.setNick(entry.nick) catch unreachable;
     }
+    if (old_nick.len != 0) self.moveNickMetadata(old_nick, entry.nick, new_nick_shared);
     if (event_id != null and !case_only_nick)
         old_remains_online = old_remains_online or self.world.findNick(old_nick) != null;
     if (event_id != null and mode == .live) {

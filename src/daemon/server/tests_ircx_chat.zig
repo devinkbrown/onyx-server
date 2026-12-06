@@ -13645,3 +13645,237 @@ test "community reporting command accepts TLS-only private reports and separates
     try server.processLiveLine(sender_id, sender, "REPORT SUBMIT " ++ id ++ " Person harassment :different");
     try expectContains(sender.send_buf[0..sender.send_len], "FAIL REPORT REQUEST_CONFLICT");
 }
+
+test "threaded server: one CHATHISTORY request returns more than 64 messages, up to the ring" {
+    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    const stored: usize = 200;
+    for (0..stored) |i| {
+        var id_buf: [16]u8 = undefined;
+        var text_buf: [32]u8 = undefined;
+        _ = try server.history.append("#deep", .{
+            .msgid = try std.fmt.bufPrint(&id_buf, "deep-{d}", .{i}),
+            .sender = "peer!u@h",
+            .text = try std.fmt.bufPrint(&text_buf, "row {d}", .{i}),
+            .timestamp = 1700000000000 + i,
+        });
+    }
+
+    const port = try server.boundPort();
+    var run = std.atomic.Value(bool).init(true);
+    var thread = try std.Thread.spawn(.{}, Server.runThreaded, .{ &server, &run });
+    defer {
+        run.store(false, .release);
+        if (connectLoopback(port)) |wake| closeFd(wake) else |_| {}
+        thread.join();
+    }
+    const fd = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd);
+    var client = LiveClient{ .fd = fd };
+    try writeAllFd(fd, "CAP REQ :draft/chathistory batch\r\nNICK A\r\nUSER alice 0 * :Alice\r\nCAP END\r\nJOIN #deep\r\n");
+    try recvUntil(&client, " 366 A #deep ", 200);
+
+    // The ISUPPORT ceiling is the whole ring, and a request above it is capped
+    // there rather than at the old 64-row buffer.
+    try writeAllFd(fd, "CHATHISTORY LATEST #deep * 1000\r\n");
+    const big = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(big);
+    var len: usize = 0;
+    var waited: usize = 0;
+    while (std.mem.indexOf(u8, big[0..len], "BATCH -1") == null) {
+        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+        const ready = try posix.poll(&fds, 20);
+        if (ready == 0) {
+            waited += 1;
+            if (waited > 200) return error.TestUnexpectedResult;
+            continue;
+        }
+        if (len == big.len) return error.TestUnexpectedResult;
+        const n = try readFd(fd, big[len..]);
+        if (n == 0) return error.TestUnexpectedResult;
+        len += n;
+    }
+    const wire = big[0..len];
+    try std.testing.expectEqual(stored, std.mem.count(u8, wire, " PRIVMSG #deep :row "));
+    try std.testing.expect(std.mem.indexOf(u8, wire, ":row 0\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, ":row 199\r\n") != null);
+}
+
+test "IRCX PROP: an op-set custom channel property (Comic Chat bk) is listed by PROP * and readable by members" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    const op_id = try addTestLocalClient(&server, "Host", null);
+    const op = server.connFor(op_id).?;
+    const member_id = try addTestLocalClient(&server, "Guest", null);
+    const member = server.connFor(member_id).?;
+    op.ircx = true;
+    member.ircx = true;
+    _ = try server.world.join("#comic", worldIdFromClient(op_id));
+    _ = try server.world.setMemberMode("#comic", worldIdFromClient(op_id), .op, true);
+    _ = try server.world.join("#comic", worldIdFromClient(member_id));
+
+    var set = try irc_line.parseLine("PROP #comic bk :FIELD.BGB");
+    try server.handleProp(op_id, op, &set);
+    try std.testing.expectEqualStrings("FIELD.BGB", (try server.props.getPropRaw(.{ .kind = .channel, .id = "#comic" }, "bk")).value);
+
+    // A member without op status cannot replace the room backdrop.
+    member.send_len = 0;
+    var deny = try irc_line.parseLine("PROP #comic bk :OTHER.BGB");
+    try server.handleProp(member_id, member, &deny);
+    try std.testing.expect(std.mem.indexOf(u8, member.send_buf[0..member.send_len], " 913 ") != null);
+    try std.testing.expectEqualStrings("FIELD.BGB", (try server.props.getPropRaw(.{ .kind = .channel, .id = "#comic" }, "bk")).value);
+
+    // `PROP #chan *` lists every property, as Comic Chat requests on join.
+    member.send_len = 0;
+    var list_all = try irc_line.parseLine("PROP #comic *");
+    try server.handleProp(member_id, member, &list_all);
+    const listed = member.send_buf[0..member.send_len];
+    try std.testing.expect(std.mem.indexOf(u8, listed, " 818 Guest #comic bk :FIELD.BGB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, " 819 Guest #comic ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, " 461 ") == null);
+
+    member.send_len = 0;
+    var get = try irc_line.parseLine("PROP #comic bk");
+    try server.handleProp(member_id, member, &get);
+    try std.testing.expect(std.mem.indexOf(u8, member.send_buf[0..member.send_len], " 818 Guest #comic bk :FIELD.BGB") != null);
+}
+
+test "threaded server: METADATA SUB syncs members' subscribed keys on join and on change" {
+    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    const port = try server.boundPort();
+    var run = std.atomic.Value(bool).init(true);
+    var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ &server, &run });
+    defer {
+        run.store(false, .release);
+        if (connectLoopback(port)) |wfd| closeFd(wfd) else |_| {}
+        thr.join();
+    }
+    const fd_a = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd_a);
+    const fd_b = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd_b);
+    const fd_c = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd_c);
+    var a = LiveClient{ .fd = fd_a };
+    var b = LiveClient{ .fd = fd_b };
+    var c = LiveClient{ .fd = fd_c };
+
+    // A is already in the room with a character; it subscribes too.
+    try writeAllFd(fd_a, "CAP REQ :draft/metadata-2\r\nNICK A\r\nUSER alice 0 * :Alice\r\nCAP END\r\n");
+    try recvUntil(&a, " 001 A ", 200);
+    try writeAllFd(fd_a, "METADATA * SET comicchat/character :ANNA.AVB\r\nMETADATA * SUB comicchat/character\r\nJOIN #comic\r\n");
+    try recvUntil(&a, " 770 A :comicchat/character", 200);
+    try recvUntil(&a, " 366 A #comic ", 200);
+
+    // B subscribes before joining: SUB answers 770, rejects bad keys, SUBS lists.
+    try writeAllFd(fd_b, "CAP REQ :draft/metadata-2\r\nNICK B\r\nUSER bob 0 * :Bob\r\nCAP END\r\n");
+    try recvUntil(&b, " 001 B ", 200);
+    b.reset();
+    try writeAllFd(fd_b, "METADATA * SUB comicchat/character Bad:Key\r\n");
+    try recvUntil(&b, " 770 B :comicchat/character", 200);
+    try recvUntil(&b, "KEY_INVALID", 200);
+    b.reset();
+    try writeAllFd(fd_b, "METADATA * SUBS\r\n");
+    try recvUntil(&b, " 772 B :comicchat/character", 200);
+    try recvUntil(&b, " 762 B ", 200);
+
+    // Joining delivers the existing member's character without A sending it.
+    b.reset();
+    a.reset();
+    try writeAllFd(fd_b, "METADATA * SET comicchat/character :BOB.AVB\r\nJOIN #comic\r\n");
+    try recvUntil(&b, " 366 B #comic ", 200);
+    try recvUntil(&b, " METADATA A comicchat/character * :ANNA.AVB\r\n", 200);
+    // ...and the subscribed member learns the joiner's character.
+    try recvUntil(&a, " METADATA B comicchat/character * :BOB.AVB\r\n", 200);
+
+    // A change reaches subscribed co-members; removal omits the value.
+    a.reset();
+    try writeAllFd(fd_b, "METADATA * SET comicchat/character :ROBOT.AVB\r\n");
+    try recvUntil(&a, " METADATA B comicchat/character * :ROBOT.AVB\r\n", 200);
+    a.reset();
+    try writeAllFd(fd_b, "METADATA * SET comicchat/character\r\n");
+    try recvUntil(&a, " METADATA B comicchat/character *\r\n", 200);
+
+    // Only connections holding subscriptions are counted (A and B).
+    try std.testing.expectEqual(@as(u32, 2), server.metadata_subscriber_conns.load(.monotonic));
+
+    // An unsubscribed client sees no METADATA push on join.
+    try writeAllFd(fd_c, "CAP REQ :draft/metadata-2\r\nNICK C\r\nUSER carol 0 * :Carol\r\nCAP END\r\nJOIN #comic\r\n");
+    try recvUntil(&c, " 366 C #comic ", 200);
+    try writeAllFd(fd_c, "PING :c-done\r\n");
+    try recvUntil(&c, ":c-done", 200);
+    try std.testing.expect(std.mem.indexOf(u8, c.written(), " METADATA A ") == null);
+
+    // A self-target typed in another casing lands on the canonical nick, so
+    // fan-out and GET by the canonical nick see it.
+    a.reset();
+    try writeAllFd(fd_b, "METADATA b SET comicchat/character :CASE.AVB\r\n");
+    try recvUntil(&a, " METADATA B comicchat/character * :CASE.AVB\r\n", 200);
+    c.reset();
+    try writeAllFd(fd_c, "METADATA B GET comicchat/character\r\n");
+    try recvUntil(&c, " 761 C B comicchat/character * :CASE.AVB", 200);
+
+    // UNSUB stops change delivery.
+    try writeAllFd(fd_a, "METADATA * UNSUB comicchat/character\r\n");
+    try recvUntil(&a, " 771 A :comicchat/character", 200);
+    try std.testing.expectEqual(@as(u32, 1), server.metadata_subscriber_conns.load(.monotonic));
+    a.reset();
+    try writeAllFd(fd_b, "METADATA * SET comicchat/character :LAST.AVB\r\n");
+    try writeAllFd(fd_a, "PING :a-done\r\n");
+    try recvUntil(&a, ":a-done", 200);
+    try std.testing.expect(std.mem.indexOf(u8, a.written(), " METADATA B ") == null);
+}
+
+test "threaded server: METADATA follows a nick change and is not inherited by the nick's next holder" {
+    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    const port = try server.boundPort();
+    var run = std.atomic.Value(bool).init(true);
+    var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ &server, &run });
+    defer {
+        run.store(false, .release);
+        if (connectLoopback(port)) |wfd| closeFd(wfd) else |_| {}
+        thr.join();
+    }
+    const fd_a = connectLoopback(port) catch return error.SkipZigTest;
+    var a = LiveClient{ .fd = fd_a };
+    try writeAllFd(fd_a, "CAP REQ :draft/metadata-2\r\nNICK Inky\r\nUSER inky 0 * :Inky\r\nCAP END\r\n");
+    try recvUntil(&a, " 001 Inky ", 200);
+    try writeAllFd(fd_a, "METADATA * SET comicchat/character :INKY.AVB\r\nNICK Inkwell\r\n");
+    try recvUntil(&a, " NICK :Inkwell", 200);
+    a.reset();
+    try writeAllFd(fd_a, "METADATA Inkwell GET comicchat/character\r\nMETADATA Inky GET comicchat/character\r\n");
+    try recvUntil(&a, " 761 Inkwell Inkwell comicchat/character * :INKY.AVB", 200);
+    try recvUntil(&a, " 766 Inkwell Inky comicchat/character ", 200);
+    try writeAllFd(fd_a, "QUIT :bye\r\n");
+    closeFd(fd_a);
+
+    // The next holder of the nick starts clean.
+    var attempts: usize = 0;
+    while (attempts < 50) : (attempts += 1) {
+        const fd_b = connectLoopback(port) catch return error.SkipZigTest;
+        defer closeFd(fd_b);
+        var b = LiveClient{ .fd = fd_b };
+        try writeAllFd(fd_b, "CAP REQ :draft/metadata-2\r\nNICK Inkwell\r\nUSER other 0 * :Other\r\nCAP END\r\n");
+        recvUntil(&b, " 001 Inkwell ", 100) catch continue; // the old session may not have left yet
+        b.reset();
+        try writeAllFd(fd_b, "METADATA * GET comicchat/character\r\n");
+        try recvUntil(&b, " 766 Inkwell * comicchat/character ", 200);
+        return;
+    }
+    return error.TestUnexpectedResult;
+}

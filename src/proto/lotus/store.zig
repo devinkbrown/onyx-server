@@ -31,6 +31,13 @@ pub fn Lotus(comptime params: types.Params) type {
     return struct {
         const Self = @This();
 
+        /// Ring capacity per target (the most messages a target retains).
+        pub const max_per_target: usize = params.max_per_target;
+
+        /// First ring allocation for a new target. Rings double on demand up
+        /// to `max_per_target`, so idle or quiet targets do not pin a full ring.
+        const initial_capacity: usize = @min(16, params.max_per_target);
+
         const TargetLog = struct {
             entries: []retained.StoredMessage,
             start: usize,
@@ -38,10 +45,25 @@ pub fn Lotus(comptime params: types.Params) type {
 
             fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!TargetLog {
                 return .{
-                    .entries = try allocator.alloc(retained.StoredMessage, params.max_per_target),
+                    .entries = try allocator.alloc(retained.StoredMessage, initial_capacity),
                     .start = 0,
                     .len = 0,
                 };
+            }
+
+            /// Make room for one more entry without changing any logical
+            /// content: a full-but-not-maximal ring is reallocated (doubling,
+            /// capped at `max_per_target`) and linearized. The only fallible
+            /// step of an append into an existing target besides the message
+            /// copy itself; it runs before any visible mutation.
+            fn ensureAppendCapacity(self: *TargetLog, allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
+                if (self.len < self.entries.len or self.entries.len == params.max_per_target) return;
+                const new_capacity = @min(params.max_per_target, self.entries.len * 2);
+                const grown = try allocator.alloc(retained.StoredMessage, new_capacity);
+                for (0..self.len) |index| grown[index] = self.entries[self.slot(index)];
+                allocator.free(self.entries);
+                self.entries = grown;
+                self.start = 0;
             }
 
             fn deinit(self: *TargetLog, allocator: std.mem.Allocator) void {
@@ -55,11 +77,13 @@ pub fn Lotus(comptime params: types.Params) type {
 
             fn appendTake(self: *TargetLog, allocator: std.mem.Allocator, msg: retained.StoredMessage) bool {
                 if (self.len == params.max_per_target) {
+                    std.debug.assert(self.entries.len == params.max_per_target);
                     self.entries[self.start].deinit(allocator);
                     self.entries[self.start] = msg;
-                    self.start = (self.start + 1) % params.max_per_target;
+                    self.start = (self.start + 1) % self.entries.len;
                     return true;
                 }
+                std.debug.assert(self.len < self.entries.len);
 
                 const write_index = self.slot(self.len);
                 self.entries[write_index] = msg;
@@ -68,7 +92,7 @@ pub fn Lotus(comptime params: types.Params) type {
             }
 
             fn slot(self: *const TargetLog, logical_index: usize) usize {
-                return (self.start + logical_index) % params.max_per_target;
+                return (self.start + logical_index) % self.entries.len;
             }
 
             fn entry(self: *const TargetLog, logical_index: usize) *const retained.StoredMessage {
@@ -165,7 +189,38 @@ pub fn Lotus(comptime params: types.Params) type {
         /// an identity authority; never call its replacing `index` operation
         /// for either non-insert outcome. Exact-once memory is intentionally
         /// bounded by the Lotus rings: an evicted msgid is new if seen again.
+        /// A fully allocated, not yet visible append. `commitPrepared` makes it
+        /// live without any further allocation; `discardPrepared` frees it.
+        /// The store must not be mutated between prepare and commit.
+        pub const PreparedAppend = struct {
+            stored: retained.StoredMessage,
+            target: []const u8,
+            new_target: ?struct { owned: []u8, log: TargetLog } = null,
+            new_entry_len: usize,
+        };
+
+        pub const PreparedExact = union(enum) {
+            insert: PreparedAppend,
+            exact_duplicate,
+            equivocation,
+        };
+
         pub fn ingestExactOnce(self: *Self, target: []const u8, msg: types.ExactInputMessage) types.Error!types.ExactOnceResult {
+            return switch (try self.prepareExactOnce(target, msg)) {
+                .insert => |prepared| blk: {
+                    var plan = prepared;
+                    break :blk .{ .inserted = self.commitPrepared(&plan) };
+                },
+                .exact_duplicate => .exact_duplicate,
+                .equivocation => .equivocation,
+            };
+        }
+
+        /// Exact-once admission split into a fallible prepare (validation,
+        /// duplicate/equivocation check, every allocation) and an infallible
+        /// `commitPrepared`, so a caller can reserve other state between the
+        /// two and publish everything in one allocation-free cut.
+        pub fn prepareExactOnce(self: *Self, target: []const u8, msg: types.ExactInputMessage) types.Error!PreparedExact {
             try validateTargetForParams(target);
             const input = types.exactInput(msg);
             try validateMessage(input);
@@ -189,7 +244,60 @@ pub fn Lotus(comptime params: types.Params) type {
             }
             if (found_exact) return .exact_duplicate;
 
-            return .{ .inserted = try self.appendState(target, input, msg.tombstone) };
+            return .{ .insert = try self.prepareAppend(target, input, msg.tombstone) };
+        }
+
+        pub fn commitPrepared(self: *Self, prepared: *PreparedAppend) types.AppendResult {
+            const target = prepared.target;
+            const new_entry_len = prepared.new_entry_len;
+            if (prepared.new_target) |new_target| {
+                // No allocation may follow global eviction: a failed insert must
+                // never turn a valid append into history loss.
+                var evicted = false;
+                while (!self.appendFitsCheckpoint(target, new_entry_len)) {
+                    self.evictGlobalOldest(target);
+                    evicted = true;
+                }
+                self.targets.putAssumeCapacity(new_target.owned, new_target.log);
+                const inserted = self.targets.getPtr(new_target.owned).?;
+                _ = inserted.appendTake(self.allocator, prepared.stored);
+                self.checkpoint_body_len += checkpoint.checkpoint_target_prefix_len + target.len + new_entry_len;
+                prepared.* = undefined;
+                return .{ .evicted = evicted, .target_len = inserted.len };
+            }
+
+            var evicted = false;
+            {
+                const log = self.targets.getPtr(target).?;
+                if (log.len == params.max_per_target) {
+                    self.checkpoint_body_len -= checkpoint.checkpointStoredEntryBodyLen(log.entry(0));
+                    log.removeAt(self.allocator, 0);
+                    evicted = true;
+                }
+            }
+            while (!self.appendFitsCheckpoint(target, new_entry_len)) {
+                // Aggregate pressure is store-wide: retain the newest
+                // history fairly across targets by evicting the same
+                // deterministic global oldest candidate used for a newly
+                // inserted target. Per-target ring eviction above remains
+                // bounded by the configured ring.
+                self.evictGlobalOldest(target);
+                evicted = true;
+            }
+            const log = self.targets.getPtr(target).?;
+            _ = log.appendTake(self.allocator, prepared.stored);
+            self.checkpoint_body_len += new_entry_len;
+            prepared.* = undefined;
+            return .{ .evicted = evicted, .target_len = log.len };
+        }
+
+        pub fn discardPrepared(self: *Self, prepared: *PreparedAppend) void {
+            prepared.stored.deinit(self.allocator);
+            if (prepared.new_target) |*new_target| {
+                self.allocator.free(new_target.owned);
+                new_target.log.deinit(self.allocator);
+            }
+            prepared.* = undefined;
         }
 
         /// Legacy append deliberately preserves its original behavior,
@@ -201,60 +309,40 @@ pub fn Lotus(comptime params: types.Params) type {
         }
 
         fn appendState(self: *Self, target: []const u8, msg: types.InputMessage, tombstone: bool) types.Error!types.AppendResult {
+            var prepared = try self.prepareAppend(target, msg, tombstone);
+            return self.commitPrepared(&prepared);
+        }
+
+        fn prepareAppend(self: *Self, target: []const u8, msg: types.InputMessage, tombstone: bool) types.Error!PreparedAppend {
             if (self.targets.get(target) == null and self.targets.count() >= params.max_targets)
                 return error.TargetLimitExceeded;
             const new_entry_len = try checkpoint.checkpointEntryBodyLen(msg);
             const minimum_body_len = try checkpoint.checkpointBodyLenAdd(checkpoint.checkpoint_target_prefix_len + target.len, new_entry_len);
             if (!checkpoint.checkpointBodyFits(minimum_body_len, params.max_checkpoint_bytes))
                 return error.CheckpointCapacityExceeded;
-            var stored = try retained.StoredMessage.init(self.allocator, msg);
-            errdefer stored.deinit(self.allocator);
-            stored.tombstone = tombstone;
 
-            if (self.targets.get(target) != null) {
-                var evicted = false;
-                {
-                    const log = self.targets.getPtr(target).?;
-                    if (log.len == params.max_per_target) {
-                        self.checkpoint_body_len -= checkpoint.checkpointStoredEntryBodyLen(log.entry(0));
-                        log.removeAt(self.allocator, 0);
-                        evicted = true;
-                    }
-                }
-                while (!self.appendFitsCheckpoint(target, new_entry_len)) {
-                    // Aggregate pressure is store-wide: retain the newest
-                    // history fairly across targets by evicting the same
-                    // deterministic global oldest candidate used for a newly
-                    // inserted target. Per-target ring eviction above remains
-                    // bounded by the configured 256-entry ring.
-                    self.evictGlobalOldest(target);
-                    evicted = true;
-                }
-                const log = self.targets.getPtr(target).?;
-                _ = log.appendTake(self.allocator, stored);
-                self.checkpoint_body_len += new_entry_len;
-                return .{ .evicted = evicted, .target_len = log.len };
+            if (self.targets.getPtr(target)) |log| {
+                // Growth preserves content, so it is safe before the copy below
+                // can fail; a full ring evicts in place instead of growing.
+                if (log.len < params.max_per_target) try log.ensureAppendCapacity(self.allocator);
+                var stored = try retained.StoredMessage.init(self.allocator, msg);
+                stored.tombstone = tombstone;
+                return .{ .stored = stored, .target = target, .new_entry_len = new_entry_len };
             }
 
             const owned_target = try self.allocator.dupe(u8, target);
             errdefer self.allocator.free(owned_target);
-
             var log = try TargetLog.init(self.allocator);
             errdefer log.deinit(self.allocator);
-
-            // No allocation may follow global eviction: a failed insert must
-            // never turn a valid append into history loss.
             try self.targets.ensureTotalCapacity(self.targets.count() + 1);
-            var evicted = false;
-            while (!self.appendFitsCheckpoint(target, new_entry_len)) {
-                self.evictGlobalOldest(target);
-                evicted = true;
-            }
-            self.targets.putAssumeCapacity(owned_target, log);
-            const inserted = self.targets.getPtr(owned_target).?;
-            _ = inserted.appendTake(self.allocator, stored);
-            self.checkpoint_body_len += checkpoint.checkpoint_target_prefix_len + target.len + new_entry_len;
-            return .{ .evicted = evicted, .target_len = inserted.len };
+            var stored = try retained.StoredMessage.init(self.allocator, msg);
+            stored.tombstone = tombstone;
+            return .{
+                .stored = stored,
+                .target = target,
+                .new_target = .{ .owned = owned_target, .log = log },
+                .new_entry_len = new_entry_len,
+            };
         }
 
         pub fn latest(self: *const Self, target: []const u8, n: usize, out: []types.Message) types.Error![]const types.Message {
@@ -534,8 +622,11 @@ pub fn Lotus(comptime params: types.Params) type {
             if (bytes[4] != checkpoint.checkpoint_version) return error.UnsupportedVersion;
             if (bytes[5] != 0 or checkpoint.readU16(bytes[6..8]) != 0) return error.InvalidField;
             const encoded_max_text: usize = checkpoint.readU32(bytes[16..20]);
+            // A predecessor with a smaller per-target ring (e.g. 256 before the
+            // ring grew) restores losslessly into a larger one, like max_text.
+            const encoded_max_per_target: usize = checkpoint.readU32(bytes[12..16]);
             if (checkpoint.readU32(bytes[8..12]) != params.max_targets or
-                checkpoint.readU32(bytes[12..16]) != params.max_per_target or
+                encoded_max_per_target == 0 or encoded_max_per_target > params.max_per_target or
                 encoded_max_text == 0 or encoded_max_text > params.max_text or
                 checkpoint.readU32(bytes[20..24]) != params.max_target or
                 checkpoint.readU32(bytes[24..28]) != params.max_msgid or
@@ -567,7 +658,7 @@ pub fn Lotus(comptime params: types.Params) type {
                 const target_len: usize = try reader.takeU32();
                 const entry_count: usize = try reader.takeU32();
                 if (target_len == 0 or target_len > params.max_target or
-                    entry_count == 0 or entry_count > params.max_per_target)
+                    entry_count == 0 or entry_count > encoded_max_per_target)
                     return error.CapacityExceeded;
                 const target = try reader.readBytes(target_len);
                 if (previous_target) |previous| {

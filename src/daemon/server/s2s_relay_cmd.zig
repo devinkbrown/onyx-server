@@ -177,21 +177,16 @@ pub fn admitRelayV2Detailed(
         if (event_log_plan.?.outcome() != .inserted) return .rejected;
     }
 
-    var lotus_candidate: ?HistoryStore = null;
-    defer if (lotus_candidate) |*candidate_store| candidate_store.deinit();
+    // Lotus admission is prepared (validated, exact-once checked, fully
+    // allocated) here and made live in the allocation-free publish cut below,
+    // without cloning the whole history store per relayed message. Nothing
+    // mutates `self.history` between this prepare and that commit.
+    var lotus_plan: ?HistoryStore.PreparedAppend = null;
+    defer if (lotus_plan) |*plan| self.history.discardPrepared(plan);
     if (history) |row| {
-        const lotus_checkpoint = self.history.encodeCheckpoint(self.allocator) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .rejected,
-        };
-        defer self.allocator.free(lotus_checkpoint);
-        lotus_candidate = HistoryStore.decodeCheckpoint(self.allocator, lotus_checkpoint) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .rejected,
-        };
         var msgid_buf: [msgid_mod.id_len]u8 = undefined;
         const stable_msgid = msgid_mod.fromStableId(relay_id, &msgid_buf);
-        const result = lotus_candidate.?.ingestExactOnce(row.target, .{
+        const prepared = self.history.prepareExactOnce(row.target, .{
             .msgid = stable_msgid,
             .sender = row.sender,
             .text = row.text,
@@ -202,8 +197,8 @@ pub fn admitRelayV2Detailed(
             error.OutOfMemory => return error.OutOfMemory,
             else => return .rejected,
         };
-        switch (result) {
-            .inserted => {},
+        switch (prepared) {
+            .insert => |plan| lotus_plan = plan,
             .exact_duplicate, .equivocation => return .rejected,
         }
     }
@@ -230,8 +225,10 @@ pub fn admitRelayV2Detailed(
     // Lotus and RVG2, before an inbound caller can emit ACK.
     if (delivery) |prepared_delivery| prepared_delivery.commit();
 
-    if (lotus_candidate) |*candidate_store|
-        std.mem.swap(HistoryStore, &self.history, candidate_store);
+    if (lotus_plan) |*plan| {
+        _ = self.history.commitPrepared(plan);
+        lotus_plan = null;
+    }
 
     std.mem.swap(
         relay_v2_replay_guard.Guard,

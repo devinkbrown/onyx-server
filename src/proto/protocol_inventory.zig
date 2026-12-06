@@ -126,9 +126,10 @@ pub const isupport_tokens = [_][]const u8{
     "KEYLEN=64",
     "MONITOR=128",
     "SILENCE=32",
-    // The live CHATHISTORY handler caps each reply at its 64-message buffer;
-    // TARGETS uses the same 64-result query cap.
-    "CHATHISTORY=64",
+    // The live CHATHISTORY handler caps each reply at server.zig
+    // chathistory_reply_max (asserted in misc_user_cmd.zig); the ring itself
+    // holds more, reachable by BEFORE paging. TARGETS keeps its own 64 cap.
+    "CHATHISTORY=256",
     // ELIST parser accepts creation/topic age, include/exclude masks, and
     // user-count comparisons (C/M/N/T/U).
     "ELIST=CMNTU",

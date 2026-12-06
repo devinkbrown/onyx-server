@@ -1599,6 +1599,32 @@ pub const SecuredLink = struct {
         return link.takeWhoisProfiles();
     }
 
+    pub fn supportsUserMetadata(self: *const SecuredLink) bool {
+        const link = self.inner orelse return false;
+        return link.supportsUserMetadata();
+    }
+
+    pub fn takeUserMetadataReady(self: *SecuredLink) bool {
+        const link = self.inner orelse return false;
+        return link.takeUserMetadataReady();
+    }
+
+    pub fn takeUserMetadataLost(self: *SecuredLink) bool {
+        const link = self.inner orelse return false;
+        return link.takeUserMetadataLost();
+    }
+
+    pub fn sendUserMetadata(self: *SecuredLink, wire: []const u8) anyerror!void {
+        const link = self.inner orelse return error.NotEstablished;
+        try link.sendUserMetadata(wire);
+        try self.drainInner();
+    }
+
+    pub fn takeUserMetadata(self: *SecuredLink) anyerror![][]u8 {
+        const link = self.inner orelse return &.{};
+        return link.takeUserMetadata();
+    }
+
     /// Emit a signed Web Push hint for an offline memo/DM over the encrypted
     /// S2S leg. The inner peer requires frame signing, so old/non-signing peers
     /// silently get no hint.

@@ -5890,7 +5890,7 @@ test "threaded server: one reusable session stays live and participatory across 
     b.reset();
     c.reset();
     sender.reset();
-    try writeAllFd(fd_a, "@+typing=active TAGMSG #mesh-session\r\n");
+    try writeAllFd(fd_a, "@+draft/react=ok TAGMSG #mesh-session\r\n");
     try recvUntil(sender, "TAGMSG #mesh-session", 400);
     try recvUntil(b, "TAGMSG #mesh-session", 400);
     try recvUntil(c, "TAGMSG #mesh-session", 400);
@@ -10162,12 +10162,13 @@ fn appendEmptyUpgradeClientSidecarsForTest(
     blobs: *std.ArrayList([]u8),
     fd: linux.fd_t,
 ) !void {
-    const monitor_buf = try allocator.alloc(u8, 4 + 1 + 8 + 2);
-    errdefer allocator.free(monitor_buf);
-    const monitor_wire = try (monitor_capsule.MonitorCapsule{
+    const monitor_row = monitor_capsule.MonitorCapsule{
         .client_id = @intCast(fd),
         .targets = &.{},
-    }).encode(monitor_buf);
+    };
+    const monitor_buf = try allocator.alloc(u8, monitor_row.encodedLen());
+    errdefer allocator.free(monitor_buf);
+    const monitor_wire = try monitor_row.encode(monitor_buf);
     try blobs.append(allocator, monitor_buf);
     try pieces.append(allocator, .{ .kind = .monitor_list, .bytes = monitor_wire });
 

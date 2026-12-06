@@ -24,7 +24,7 @@ test "005 CHATHISTORY and auditorium mode come from the live CHANMODES table" {
     const lines = try irc_isupport.buildLines(allocator, tokens, .{ .server = "onyx", .target = "alice" });
     defer allocator.free(lines);
     try std.testing.expect(std.mem.indexOf(u8, lines, " 005 alice ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, lines, " CHATHISTORY=64 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines, " CHATHISTORY=256 ") != null);
 
     var found = false;
     for (rendered) |raw| {

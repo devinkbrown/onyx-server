@@ -105,6 +105,7 @@ const idFromToken = server_mod.idFromToken;
 const io_backend = server_mod.io_backend;
 const ircLineContaining = server_mod.ircLineContaining;
 const irc_line = server_mod.irc_line;
+const ircx_prop_store = server_mod.ircx_prop_store;
 const kernel_linux = server_mod.kernel_linux;
 const ktls = server_mod.ktls;
 const list = server_mod.list;
@@ -7934,12 +7935,12 @@ test "threaded server: CHATHISTORY replays TAGMSG without BATCH when batch cap i
     try recvUntil(&b, " 366 B #taghist ", 200);
 
     a.reset();
-    try writeAllFd(fd_b, "@+typing=active TAGMSG #taghist\r\n");
-    try recvUntil(&a, "+typing=active :B!bob@localhost TAGMSG #taghist\r\n", 200);
+    try writeAllFd(fd_b, "@+draft/react=ok TAGMSG #taghist\r\n");
+    try recvUntil(&a, "+draft/react=ok :B!bob@localhost TAGMSG #taghist\r\n", 200);
 
     a.reset();
     try writeAllFd(fd_a, "CHATHISTORY LATEST #taghist * 10\r\n");
-    try recvUntil(&a, "+typing=active :B!bob@localhost TAGMSG #taghist\r\n", 200);
+    try recvUntil(&a, "+draft/react=ok :B!bob@localhost TAGMSG #taghist\r\n", 200);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "BATCH +") == null);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "BATCH -") == null);
 }
@@ -7969,7 +7970,7 @@ test "threaded server: TAGMSG strips invalid onyx topic tag before live delivery
 
     try writeAllFd(fd_a, "CAP REQ :message-tags\r\nNICK A\r\nUSER alice 0 * :Alice\r\nCAP END\r\n");
     try recvUntil(&a, " 001 A ", 200);
-    try writeAllFd(fd_b, "CAP REQ :onyx/topics draft/typing draft/chathistory\r\nNICK B\r\nUSER bob 0 * :Bob\r\nCAP END\r\n");
+    try writeAllFd(fd_b, "CAP REQ :onyx/topics message-tags draft/chathistory\r\nNICK B\r\nUSER bob 0 * :Bob\r\nCAP END\r\n");
     try recvUntil(&b, " 001 B ", 200);
 
     try writeAllFd(fd_a, "JOIN #topicmsg\r\n");
@@ -7978,13 +7979,13 @@ test "threaded server: TAGMSG strips invalid onyx topic tag before live delivery
     try recvUntil(&b, " 366 B #topicmsg ", 200);
 
     b.reset();
-    try writeAllFd(fd_a, "@+onyx/topic=bad,label;+typing=active TAGMSG #topicmsg\r\n");
-    try recvUntil(&b, "+typing=active :A!alice@localhost TAGMSG #topicmsg\r\n", 200);
+    try writeAllFd(fd_a, "@+onyx/topic=bad,label;+draft/react=ok TAGMSG #topicmsg\r\n");
+    try recvUntil(&b, "+draft/react=ok :A!alice@localhost TAGMSG #topicmsg\r\n", 200);
     try std.testing.expect(std.mem.indexOf(u8, b.written(), "+onyx/topic") == null);
 
     b.reset();
     try writeAllFd(fd_b, "CHATHISTORY LATEST #topicmsg * 10\r\n");
-    try recvUntil(&b, "+typing=active :A!alice@localhost TAGMSG #topicmsg\r\n", 200);
+    try recvUntil(&b, "+draft/react=ok :A!alice@localhost TAGMSG #topicmsg\r\n", 200);
     try std.testing.expect(std.mem.indexOf(u8, b.written(), "+onyx/topic") == null);
 }
 
@@ -13316,4 +13317,176 @@ test "TLS3: real TX install failure after full accepted KU refuses replay and di
         try std.testing.expectEqual(@as(usize, 0), fixture.pair.client.tls13.post_handshake_recv.items.len);
         try std.testing.expect(!std.mem.eql(u8, &old_secret, &fixture.pair.client.tls13.server_app_secret));
     };
+}
+
+test "nick delay: a reconnect from the releasing address reclaims the held nick" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    defer server_mod.current_reactor = null;
+    const a = std.testing.allocator;
+    const server = try createTestServer(a, .{ .host = "127.0.0.1", .port = 0, .max_clients = 8, .nick_delay_ms = 60_000 });
+    defer {
+        server.deinit();
+        a.destroy(server);
+    }
+    server_mod.current_reactor = &server.reactors[0];
+
+    const addrs = [_][4]u8{ .{ 203, 0, 113, 9 }, .{ 203, 0, 113, 9 }, .{ 198, 51, 100, 7 }, .{ 127, 0, 0, 1 } };
+    var pairs: [addrs.len][2]linux.fd_t = undefined;
+    var conns: [addrs.len]*ConnState = undefined;
+    for (&pairs, &conns, addrs) |*pair, *conn_out, addr| {
+        if (linux.errno(linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, pair)) != .SUCCESS) return error.SkipZigTest;
+        const id = try server.rx().clients.alloc(ConnState.init(pair[0]));
+        const conn = server.connFor(id).?;
+        conn.token = try tokenFromId(id);
+        conn.overflow_allocator = a;
+        server.applyAcceptedAddress(conn, .{ .ipv4 = addr });
+        conn_out.* = conn;
+    }
+    defer for (pairs) |pair| closeFd(pair[1]);
+
+    // Loopback/proxy sources are shared and never recorded.
+    try std.testing.expect(server.nickDelayReleaserAddress(conns[3]) == null);
+
+    const releaser = server.nickDelayReleaserAddress(conns[0]) orelse return error.TestUnexpectedResult;
+    try server.nick_delay.holdFrom("Inkwell", server.nowMs() + 60_000, null, releaser);
+    // A different address is still refused, and the hold survives.
+    try std.testing.expect(server.nickDelayBlocks(conns[2], "Inkwell"));
+    try std.testing.expect(server.nickDelayBlocks(conns[3], "inkwell"));
+    // The same address reclaims it, releasing the hold.
+    try std.testing.expect(!server.nickDelayBlocks(conns[1], "INKWELL"));
+    try std.testing.expect(server.nick_delay.check("inkwell", server.nowMs()) == null);
+
+    // A hold without a recorded address (RECOVER, restored checkpoint) keeps
+    // the account-only rule.
+    try server.nick_delay.hold("Inkwell", server.nowMs() + 60_000, null);
+    try std.testing.expect(server.nickDelayBlocks(conns[1], "Inkwell"));
+}
+
+test "nick delay: an exiting client's same-address reconnect keeps its nick through registration" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    defer server_mod.current_reactor = null;
+    const a = std.testing.allocator;
+    const server = try createTestServer(a, .{ .host = "127.0.0.1", .port = 0, .max_clients = 8, .nick_delay_ms = 60_000 });
+    defer {
+        server.deinit();
+        a.destroy(server);
+    }
+    server_mod.current_reactor = &server.reactors[0];
+
+    // [0] the leaving client, [1] a stranger elsewhere, [2] the same host back.
+    const addrs = [_][4]u8{ .{ 203, 0, 113, 9 }, .{ 198, 51, 100, 7 }, .{ 203, 0, 113, 9 } };
+    var pairs: [addrs.len][2]linux.fd_t = undefined;
+    var ids: [addrs.len]client_model.ClientId = undefined;
+    for (&pairs, &ids, addrs) |*pair, *id, addr| {
+        if (linux.errno(linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, pair)) != .SUCCESS) return error.SkipZigTest;
+        id.* = try server.rx().clients.alloc(ConnState.init(pair[0]));
+        const conn = server.connFor(id.*).?;
+        conn.token = try tokenFromId(id.*);
+        conn.overflow_allocator = a;
+        server.applyAcceptedAddress(conn, .{ .ipv4 = addr });
+        try conn.session.setNick("Inkwell");
+    }
+    defer for (pairs) |pair| closeFd(pair[1]);
+
+    // The first connection owns the nick, then drops (the close path holds the
+    // nick before the World forgets it).
+    const leaving = server.connFor(ids[0]).?;
+    try server.world.registerNick("Inkwell", worldIdFromClient(ids[0]));
+    server.holdNickOnExit(ids[0], leaving);
+    server.world.removeClient(worldIdFromClient(ids[0]));
+    try std.testing.expect(server.nick_delay.check("Inkwell", server.nowMs()) != null);
+
+    // A different address is still moved to a fallback nick.
+    const stranger = server.connFor(ids[1]).?;
+    server.world.lockWrite();
+    try server.registerConnNick(ids[1], stranger);
+    server.world.unlockWrite();
+    try std.testing.expect(std.mem.startsWith(u8, stranger.session.displayName(), "Inkwell-"));
+
+    // The same address reconnecting within the window keeps its nick.
+    const returning = server.connFor(ids[2]).?;
+    server.world.lockWrite();
+    try server.registerConnNick(ids[2], returning);
+    server.world.unlockWrite();
+    try std.testing.expect(!returning.closing);
+    try std.testing.expectEqualStrings("Inkwell", returning.session.displayName());
+    try std.testing.expect(server.world.findNick("Inkwell").?.eql(worldIdFromClient(ids[2])));
+    try std.testing.expect(server.nick_delay.check("Inkwell", server.nowMs()) == null);
+}
+
+test "registered channel IRCX properties survive a cold restart and channel recreation" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-cprop-durable.wal");
+    defer store.deinit();
+    var services = services_mod.Services.init(&store, null);
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount("admin", "correcthorse", &scratch);
+    _ = try services.registerChannel("#comic", "admin", &scratch);
+
+    const Count = struct {
+        fn rows(svc: *services_mod.Services) usize {
+            var n: usize = 0;
+            _ = svc.chanPropForEach(&n, struct {
+                fn cb(c: *usize, _: services_mod.Services.ChanPropRow) void {
+                    c.* += 1;
+                }
+            }.cb);
+            return n;
+        }
+    };
+
+    {
+        var first = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
+            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+            else => return err,
+        };
+        defer first.deinit();
+        const id = try addTestLocalClient(&first, "Host", null);
+        const conn = first.connFor(id).?;
+        conn.ircx = true;
+        for ([_][]const u8{ "#comic", "#loose" }) |chan| {
+            _ = try first.world.join(chan, worldIdFromClient(id));
+            _ = try first.world.setMemberMode(chan, worldIdFromClient(id), .op, true);
+        }
+        for ([_][]const u8{
+            "PROP #comic bk :FIELD.BGB",
+            "PROP #comic ONJOIN :Welcome",
+            "PROP #comic OWNERKEY :secret",
+            "PROP #loose bk :LOOSE.BGB",
+        }) |line| {
+            var parsed = try irc_line.parseLine(line);
+            try first.handleProp(id, conn, &parsed);
+        }
+        // Only the registered channel's non-secret keys are durable.
+        try std.testing.expectEqual(@as(usize, 2), Count.rows(&services));
+        // A delete is persisted as a tombstone row, not a missing row.
+        var del = try irc_line.parseLine("PROP #comic ONJOIN :");
+        try first.handleProp(id, conn, &del);
+        try std.testing.expectEqual(@as(usize, 2), Count.rows(&services));
+    }
+
+    var second = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer second.deinit();
+    const comic = ircx_prop_store.Entity{ .kind = .channel, .id = "#comic" };
+    try std.testing.expectEqualStrings("FIELD.BGB", (try second.props.getPropRaw(comic, "bk")).value);
+    try std.testing.expectError(error.PropMissing, second.props.getPropRaw(comic, "ONJOIN"));
+    try std.testing.expectError(error.PropMissing, second.props.getPropRaw(comic, "OWNERKEY"));
+    try std.testing.expectError(error.PropMissing, second.props.getPropRaw(.{ .kind = .channel, .id = "#loose" }, "bk"));
+
+    // The first JOIN recreates the channel: a registered channel keeps its
+    // durable keys, an unregistered one is reset as before.
+    _ = try second.props.setProp(.{ .kind = .channel, .id = "#loose" }, "bk", "X.BGB", .{ .id = "t", .access = .server });
+    second.resetChannelPropsOnCreate("#comic");
+    second.resetChannelPropsOnCreate("#loose");
+    try std.testing.expectEqualStrings("FIELD.BGB", (try second.props.getPropRaw(comic, "bk")).value);
+    try std.testing.expectError(error.PropMissing, second.props.getPropRaw(.{ .kind = .channel, .id = "#loose" }, "bk"));
+
+    // Dropping the registration purges its durable properties.
+    _ = try services.dropChannel("#comic", "admin");
+    try std.testing.expectEqual(@as(usize, 0), Count.rows(&services));
 }

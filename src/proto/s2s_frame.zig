@@ -214,6 +214,11 @@ pub const FrameType = enum(u8) {
     /// M03 digest of the burst records of one family, queued right after
     /// them on the ordered link; the receiver records it as held.
     DIGEST_COMMIT = 0x34,
+    /// One remote user's public IRCv3 metadata-2 key change
+    /// (`user_metadata_event`). Negotiated by a PING extension because the
+    /// handshake capability byte is full; a peer that did not answer never
+    /// receives it, and an older decoder skips the unknown tag.
+    USER_METADATA = 0x35,
 
     pub fn tag(self: FrameType) u8 {
         return @backingInt(self);
@@ -273,6 +278,7 @@ pub const FrameType = enum(u8) {
             @backingInt(FrameType.DIGEST_OFFER) => .DIGEST_OFFER,
             @backingInt(FrameType.DIGEST_NEED) => .DIGEST_NEED,
             @backingInt(FrameType.DIGEST_COMMIT) => .DIGEST_COMMIT,
+            @backingInt(FrameType.USER_METADATA) => .USER_METADATA,
             else => null,
         };
     }
@@ -499,6 +505,7 @@ pub const frame_catalog = [_]FrameSpec{
     .{ .frame_type = .DIGEST_OFFER, .token = "DIGEST_OFFER", .family = .control, .auth = .secured_signed, .capability_mask = cap_event_spine_v2, .max_payload_len = max_digest_offer_payload_len, .summary = "Single-hop M03 per-family burst digest offered before the periodic anti-entropy burst; gated by a PING extension." },
     .{ .frame_type = .DIGEST_NEED, .token = "DIGEST_NEED", .family = .control, .auth = .secured_signed, .capability_mask = cap_event_spine_v2, .max_payload_len = max_digest_need_payload_len, .summary = "Single-hop M03 answer naming the burst families (and differing buckets) the receiver needs." },
     .{ .frame_type = .DIGEST_COMMIT, .token = "DIGEST_COMMIT", .family = .control, .auth = .secured_signed, .capability_mask = cap_event_spine_v2, .max_payload_len = max_digest_commit_payload_len, .summary = "Single-hop M03 digest of the burst records of one family, ordered after them." },
+    .{ .frame_type = .USER_METADATA, .token = "USER_METADATA", .family = .membership, .auth = .signable, .summary = "Remote user public metadata-2 key change (LWW by revision). Gated by a PING extension like WHOIS_PROFILE." },
 };
 
 pub fn frameSpec(frame_type: FrameType) FrameSpec {
@@ -1106,7 +1113,7 @@ test "M03 digest frames are single-hop secured control frames with bounded bodie
     try testing.expectEqual(FrameType.DIGEST_OFFER, FrameType.fromTag(0x32).?);
     try testing.expectEqual(FrameType.DIGEST_NEED, frameSpecByTag(0x33).?.frame_type);
     try testing.expectEqual(FrameType.DIGEST_COMMIT, frameSpecByToken("DIGEST_COMMIT").?.frame_type);
-    try testing.expect(FrameType.fromTag(0x35) == null);
+    try testing.expect(FrameType.fromTag(0x36) == null);
     inline for (.{ FrameType.DIGEST_OFFER, FrameType.DIGEST_NEED, FrameType.DIGEST_COMMIT }) |ft| {
         const spec = frameSpec(ft);
         // Not `.repair`: that family is the unsigned cap_repair_frames
@@ -1119,4 +1126,16 @@ test "M03 digest frames are single-hop secured control frames with bounded bodie
     var out: [16]u8 = undefined;
     var big: [max_digest_offer_payload_len + 1]u8 = @splat(0);
     try testing.expectError(error.PayloadTooLarge, encode(.DIGEST_OFFER, &big, &out));
+}
+
+test "USER_METADATA frame takes tag 0x35 and is signable like WHOIS_PROFILE" {
+    try testing.expectEqual(FrameType.USER_METADATA, FrameType.fromTag(0x35).?);
+    try testing.expectEqual(@as(u8, 0x35), FrameType.USER_METADATA.tag());
+    try testing.expectEqual(FrameType.USER_METADATA, frameSpecByToken("USER_METADATA").?.frame_type);
+    const spec = frameSpecByTag(0x35).?;
+    const whois = frameSpec(.WHOIS_PROFILE);
+    try testing.expectEqual(whois.family, spec.family);
+    try testing.expectEqual(whois.auth, spec.auth);
+    try testing.expectEqual(whois.capability_mask, spec.capability_mask);
+    try testing.expect(FrameType.fromTag(0x36) == null);
 }

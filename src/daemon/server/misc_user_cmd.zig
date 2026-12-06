@@ -27,6 +27,10 @@ const unfurl = @import("../unfurl.zig");
 const world_model = @import("../world.zig");
 
 const ConnState = server_mod.ConnState;
+
+/// Most messages one CHATHISTORY reply may carry (server.zig); advertised as
+/// the CHATHISTORY ISUPPORT token (see protocol_inventory.zig).
+pub const chathistory_reply_max: usize = server_mod.chathistory_reply_max;
 const default_reply_bytes = server_mod.default_reply_bytes;
 const emitReplyLine = server_mod.emitReplyLine;
 const irc_line = server_mod.irc_line;
@@ -76,7 +80,14 @@ pub fn handleChathistory(self: anytype, id: client_model.ClientId, conn: *ConnSt
             }
         }
     }
-    var buf: [64]lotus.Message = undefined;
+    // Three ring-sized views (reply, and AROUND's before/after halves) live on
+    // the heap: at the full ring size they are too large for the reactor stack.
+    const scratch = self.allocator.alloc(lotus.Message, chathistory_reply_max * 3) catch {
+        try self.failReply(conn, "CHATHISTORY", "TEMPORARILY_UNAVAILABLE", "History replay is temporarily unavailable; retry shortly");
+        return;
+    };
+    defer self.allocator.free(scratch);
+    const buf = scratch[0..chathistory_reply_max];
     var target: []const u8 = "";
     var found: []const lotus.Message = buf[0..0];
     // Optional named-conversation filter: a `+onyx/topic=<label>` message
@@ -136,8 +147,8 @@ pub fn handleChathistory(self: anytype, id: client_model.ClientId, conn: *ConnSt
             if (self.resolveSelector(store_target, r.center)) |center| {
                 const total = @min(@as(usize, r.limit), buf.len);
                 const half = total / 2;
-                var before_buf: [64]lotus.Message = undefined;
-                var after_buf: [64]lotus.Message = undefined;
+                const before_buf = scratch[chathistory_reply_max .. 2 * chathistory_reply_max];
+                const after_buf = scratch[2 * chathistory_reply_max ..];
                 const bn = @min(half, before_buf.len);
                 const before_part = self.history.beforePosition(store_target, center, bn, before_buf[0..bn]) catch before_buf[0..0];
                 const remaining = total - before_part.len;
@@ -887,4 +898,18 @@ pub fn handleWelcome(self: anytype, conn: *ConnState, parsed: *const irc_line.Li
         return;
     }
     try self.noticeTo(conn, "Usage: WELCOME <ADD :line | CLEAR | SHOW>");
+}
+
+test "CHATHISTORY ISUPPORT token advertises the whole history ring" {
+    const inventory = @import("../../proto/protocol_inventory.zig");
+    var expected_buf: [32]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buf, "CHATHISTORY={d}", .{chathistory_reply_max});
+    var found = false;
+    for (inventory.isupport_tokens) |token| {
+        if (std.mem.startsWith(u8, token, "CHATHISTORY=")) {
+            try std.testing.expectEqualStrings(expected, token);
+            found = true;
+        }
+    }
+    try std.testing.expect(found);
 }

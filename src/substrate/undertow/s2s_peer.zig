@@ -200,6 +200,14 @@ const max_keytrans_heads: usize = 1024;
 const whois_profile_extension_probe = "onyx-xcap-whois-profile-1?";
 const whois_profile_extension_reply = "onyx-xcap-whois-profile-1!";
 const max_whois_profiles: usize = 1024;
+/// Remote user public metadata-2 keys. Same gating as WHOIS profiles: tag
+/// 0x35 is sent only after the peer answers this probe, so a 0.12.0 peer
+/// (which never answers an unknown probe) never receives the frame.
+const user_metadata_extension_probe = "onyx-xcap-user-metadata-1?";
+const user_metadata_extension_reply = "onyx-xcap-user-metadata-1!";
+/// Verified USER_METADATA bodies waiting for the daemon. A full queue drops
+/// further frames and raises `user_metadata_lost`; the periodic burst heals.
+pub const max_user_metadata_queue: usize = 4096;
 const read_marker_extension_probe = "onyx-xcap-read-marker-1?";
 const read_marker_extension_reply = "onyx-xcap-read-marker-1!";
 /// CONFIG_COMPAT rides its own probe on a signed Event Spine v2 link, so an
@@ -348,6 +356,7 @@ const mesh_presence_v2 = @import("../../proto/mesh_presence_v2.zig");
 const mesh_presence_frontier = @import("../../proto/mesh_presence_frontier.zig");
 const guest_direct = @import("../../proto/guest_direct.zig");
 const whois_profile = @import("../../proto/whois_profile.zig");
+const user_metadata_event = @import("../../proto/user_metadata_event.zig");
 const observe_event = @import("../../proto/observe_event.zig");
 const kill_relay = @import("../../proto/kill_relay.zig");
 const memo_push_relay = @import("../../proto/memo_push_relay.zig");
@@ -760,6 +769,14 @@ pub const S2sPeer = struct {
     /// Set on the false-to-true edge so the daemon publishes the local roster
     /// once, including when the probe reply arrives after the membership burst.
     whois_profile_ready: bool = false,
+    /// Remote answered the user-metadata probe. Send USER_METADATA only after
+    /// this is true so an older peer never receives tag 0x35.
+    peer_supports_user_metadata: bool = false,
+    /// False-to-true edge of `peer_supports_user_metadata`, so the daemon
+    /// bursts local public metadata once per handshake.
+    user_metadata_ready: bool = false,
+    /// Set when a verified USER_METADATA frame was dropped at the queue cap.
+    user_metadata_lost: bool = false,
     /// Remote answered the config-compat probe on an eligible link.
     peer_supports_config_compat: bool = false,
     /// False-to-true edge of `peer_supports_config_compat`, once per handshake.
@@ -928,6 +945,9 @@ pub const S2sPeer = struct {
     /// Verified WHOIS_PROFILE bodies waiting for the daemon. Each slice is
     /// owned and freed by the daemon after it stores or rejects the record.
     whois_profiles: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Verified, decodable USER_METADATA bodies waiting for the daemon. Each
+    /// slice is owned and freed by the daemon after it stores or rejects it.
+    user_metadata: std.ArrayListUnmanaged([]u8) = .empty,
     /// Verified SEARCH_REPLY payloads. The daemon authorizes each hit.
     search_replies: std.ArrayListUnmanaged([]u8) = .empty,
     /// Verified KEYTRANS_HEAD payloads. The daemon checks the head signature
@@ -1247,6 +1267,8 @@ pub const S2sPeer = struct {
         self.search_queries.deinit(self.allocator);
         for (self.whois_profiles.items) |m| self.allocator.free(m);
         self.whois_profiles.deinit(self.allocator);
+        for (self.user_metadata.items) |m| self.allocator.free(m);
+        self.user_metadata.deinit(self.allocator);
         for (self.search_replies.items) |m| self.allocator.free(m);
         self.search_replies.deinit(self.allocator);
         for (self.keytrans_heads.items) |m| self.allocator.free(m);
@@ -1604,6 +1626,8 @@ pub const S2sPeer = struct {
                 }
                 if (std.mem.eql(u8, frame.payload, whois_profile_extension_probe))
                     try emitFrame(self.allocator, sink, .PONG, whois_profile_extension_reply);
+                if (std.mem.eql(u8, frame.payload, user_metadata_extension_probe))
+                    try emitFrame(self.allocator, sink, .PONG, user_metadata_extension_reply);
                 if (std.mem.eql(u8, frame.payload, config_compat_extension_probe) and
                     self.configCompatTransport())
                     try emitFrame(self.allocator, sink, .PONG, config_compat_extension_reply);
@@ -1655,6 +1679,10 @@ pub const S2sPeer = struct {
                 if (std.mem.eql(u8, frame.payload, whois_profile_extension_reply)) {
                     if (!self.peer_supports_whois_profile) self.whois_profile_ready = true;
                     self.peer_supports_whois_profile = true;
+                }
+                if (std.mem.eql(u8, frame.payload, user_metadata_extension_reply)) {
+                    if (!self.peer_supports_user_metadata) self.user_metadata_ready = true;
+                    self.peer_supports_user_metadata = true;
                 }
                 if (std.mem.eql(u8, frame.payload, config_compat_extension_reply) and
                     self.configCompatTransport())
@@ -1711,6 +1739,7 @@ pub const S2sPeer = struct {
             .GUEST_DIRECT => self.recvGuestDirect(frame.payload),
             .GUEST_FRONTIER => self.recvGuestFrontier(frame.payload),
             .WHOIS_PROFILE => self.recvWhoisProfile(frame.payload),
+            .USER_METADATA => self.recvUserMetadata(frame.payload),
             .CONFIG_COMPAT => self.recvConfigCompat(frame.payload),
             .DIGEST_OFFER, .DIGEST_NEED, .DIGEST_COMMIT => self.recvDigestFrame(frame.frame_type, frame.payload),
             .RESYNC => {
@@ -2570,6 +2599,57 @@ pub const S2sPeer = struct {
 
     pub fn supportsMemberOperInfo(self: *const S2sPeer) bool {
         return self.peer_supports_oper_info;
+    }
+
+    fn recvUserMetadata(self: *S2sPeer, frame_payload: []const u8) void {
+        const payload = self.verifiedPayload(.USER_METADATA, frame_payload) orelse return;
+        if (user_metadata_event.decode(payload) == null) return;
+        if (self.user_metadata.items.len >= max_user_metadata_queue) {
+            self.user_metadata_lost = true;
+            return;
+        }
+        self.user_metadata.ensureUnusedCapacity(self.allocator, 1) catch {
+            self.user_metadata_lost = true;
+            return;
+        };
+        const owned = self.allocator.dupe(u8, payload) catch {
+            self.user_metadata_lost = true;
+            return;
+        };
+        self.user_metadata.appendAssumeCapacity(owned);
+    }
+
+    /// Move every pending verified USER_METADATA body out in arrival order.
+    /// The caller owns each slice and the outer slice.
+    pub fn takeUserMetadata(self: *S2sPeer) ![][]u8 {
+        return self.user_metadata.toOwnedSlice(self.allocator);
+    }
+
+    /// Emit one signed USER_METADATA body. Refused until the peer has answered
+    /// the probe, so an older peer is never sent tag 0x35.
+    pub fn sendUserMetadata(self: *S2sPeer, sink: ByteSink, wire: []const u8) !void {
+        if (!self.supportsUserMetadata()) return error.UserMetadataUnavailable;
+        if (user_metadata_event.decode(wire) == null) return error.InvalidUserMetadata;
+        try self.emitSignable(sink, .USER_METADATA, wire);
+    }
+
+    pub fn supportsUserMetadata(self: *const S2sPeer) bool {
+        return self.established and self.peer_supports_user_metadata;
+    }
+
+    /// One-shot edge: the peer just became able to receive USER_METADATA.
+    pub fn takeUserMetadataReady(self: *S2sPeer) bool {
+        const ready = self.user_metadata_ready;
+        self.user_metadata_ready = false;
+        return ready;
+    }
+
+    /// One-shot: a verified USER_METADATA frame was dropped (queue cap or
+    /// allocation failure) since the last call.
+    pub fn takeUserMetadataLost(self: *S2sPeer) bool {
+        const lost = self.user_metadata_lost;
+        self.user_metadata_lost = false;
+        return lost;
     }
 
     /// One-shot edge: the peer just became able to receive WHOIS profiles.
@@ -5245,6 +5325,8 @@ pub const S2sPeer = struct {
         self.peer_supports_keytrans_head = false;
         self.peer_supports_whois_profile = false;
         self.whois_profile_ready = false;
+        self.peer_supports_user_metadata = false;
+        self.user_metadata_ready = false;
         self.peer_supports_config_compat = false;
         self.config_compat_ready = false;
         self.peer_supports_digest_sync = false;
@@ -5281,6 +5363,7 @@ pub const S2sPeer = struct {
         if (self.signing_key != null and self.peer_supports_signing)
             try emitFrame(self.allocator, sink, .PING, read_marker_extension_probe);
         try emitFrame(self.allocator, sink, .PING, whois_profile_extension_probe);
+        try emitFrame(self.allocator, sink, .PING, user_metadata_extension_probe);
         if (self.configCompatTransport())
             try emitFrame(self.allocator, sink, .PING, config_compat_extension_probe);
         if (self.configCompatTransport())
@@ -5351,6 +5434,7 @@ pub const S2sPeer = struct {
         if (self.session_replica_transport_enabled and self.config.session_group_inventory_enabled and self.signing_key != null)
             try emitFrame(self.allocator, sink, .PING, session_group_v4_probe);
         try emitFrame(self.allocator, sink, .PING, whois_profile_extension_probe);
+        try emitFrame(self.allocator, sink, .PING, user_metadata_extension_probe);
         self.handshake_sent = true;
     }
 
@@ -11290,7 +11374,7 @@ test "exploit: s2s frame dispatch survives hostile payloads for every frame type
         .MESSAGE_V2_ACK,      .MEDIA_WS_DATAGRAM,      .E2EE_GROUP,               .E2EE_GROUP_ACK,                   .MEMBERSHIP_SYNC,
         .SEARCH_QUERY,        .SEARCH_REPLY,           .KEYTRANS_HEAD,            .GUEST_PRESENCE,                   .GUEST_DIRECT,
         .WHOIS_PROFILE,       .GUEST_FRONTIER,         .ACCESS_EVENT_V1,          .CONFIG_COMPAT,                    .DIGEST_OFFER,
-        .DIGEST_NEED,         .DIGEST_COMMIT,
+        .DIGEST_NEED,         .DIGEST_COMMIT,          .USER_METADATA,
     };
 
     // Boundary payloads that target the integer-overflow / length-confusion bug
@@ -12312,4 +12396,194 @@ test "s2s_peer: membership_divergence_applied increments on joined/parted/status
     }, &buf);
     try peer.applyMembershipPayload(part_again, 14);
     try std.testing.expectEqual(@as(u64, 3), peer.membership_divergence_applied);
+}
+
+// ---------------------------------------------------------------------------
+// USER_METADATA (remote public metadata-2 keys) transport tests
+// ---------------------------------------------------------------------------
+
+fn userMetadataPair(
+    allocator: Allocator,
+    a_state: *ChannelCrdt,
+    b_state: *ChannelCrdt,
+    tc: *TestClock,
+    seed: u8,
+) !struct { a: S2sPeer, b: S2sPeer } {
+    const kp_a = try signingKeyFor(seed);
+    const kp_b = try signingKeyFor(seed + 1);
+    const a_short = signed_frame.originShortId(kp_a.public_key);
+    const b_short = signed_frame.originShortId(kp_b.public_key);
+    var a = try newSigningPeer(allocator, a_state, tc, kp_a, b_short, 1000, "a.test");
+    errdefer a.deinit();
+    const b = try newSigningPeer(allocator, b_state, tc, kp_b, a_short, 2000, "b.test");
+    return .{ .a = a, .b = b };
+}
+
+fn freeUserMetadataQueue(allocator: Allocator, taken: [][]u8) void {
+    for (taken) |m| allocator.free(m);
+    if (taken.len != 0) allocator.free(taken);
+}
+
+test "USER_METADATA probe handshake enables sending and a received frame is queued" {
+    const allocator = std.testing.allocator;
+    var tc = TestClock{ .now_ms = 10 };
+    var a_state = ChannelCrdt.init(allocator, 1);
+    defer a_state.deinit();
+    var b_state = ChannelCrdt.init(allocator, 2);
+    defer b_state.deinit();
+    var pair = try userMetadataPair(allocator, &a_state, &b_state, &tc, 0x91);
+    defer pair.a.deinit();
+    defer pair.b.deinit();
+    var a_to_b = BufferSink{};
+    defer a_to_b.deinit(allocator);
+    var b_to_a = BufferSink{};
+    defer b_to_a.deinit(allocator);
+
+    var wire_buf: [user_metadata_event.max_encoded_len]u8 = undefined;
+    const wire = try user_metadata_event.encode(.{
+        .origin_node = 1,
+        .revision = 42,
+        .nick = "klys",
+        .key = "avatar",
+        .value = "https://example.test/a.png",
+    }, &wire_buf);
+
+    // Before any handshake the frame is refused and nothing is written.
+    try std.testing.expectError(error.UserMetadataUnavailable, pair.a.sendUserMetadata(a_to_b.sink(), wire));
+    try std.testing.expectEqual(@as(usize, 0), a_to_b.bytes.items.len);
+
+    try pair.a.startHandshake(a_to_b.sink());
+    try pair.b.startHandshake(b_to_a.sink());
+    try pump(&pair.a, &pair.b, &a_to_b, &b_to_a, tc.now_ms, 0x9100);
+    try std.testing.expect(pair.a.supportsUserMetadata());
+    try std.testing.expect(pair.b.supportsUserMetadata());
+    try std.testing.expect(pair.a.takeUserMetadataReady());
+    try std.testing.expect(!pair.a.takeUserMetadataReady());
+    try std.testing.expect(pair.b.takeUserMetadataReady());
+
+    // Malformed bodies are refused locally.
+    try std.testing.expectError(error.InvalidUserMetadata, pair.a.sendUserMetadata(a_to_b.sink(), "junk"));
+
+    try pair.a.sendUserMetadata(a_to_b.sink(), wire);
+    try std.testing.expect(a_to_b.bytes.items.len != 0);
+    try std.testing.expectEqual(s2s_frame.FrameType.USER_METADATA.tag(), a_to_b.bytes.items[0]);
+    try pump(&pair.a, &pair.b, &a_to_b, &b_to_a, tc.now_ms, 0x9101);
+    const taken = try pair.b.takeUserMetadata();
+    defer freeUserMetadataQueue(allocator, taken);
+    try std.testing.expectEqual(@as(usize, 1), taken.len);
+    try std.testing.expectEqualSlices(u8, wire, taken[0]);
+    try std.testing.expect(!pair.b.takeUserMetadataLost());
+    try std.testing.expectEqual(@as(u64, 0), pair.b.rejected_signature_frames);
+
+    // A refreshed HANDSHAKE revokes the proof and re-probes.
+    a_to_b.clear();
+    b_to_a.clear();
+    try pair.b.emitHandshake(b_to_a.sink());
+    try pair.a.feed(b_to_a.bytes.items, a_to_b.sink(), tc.now_ms, 0x9102);
+    b_to_a.clear();
+    try std.testing.expect(!pair.a.supportsUserMetadata());
+    try std.testing.expect(std.mem.indexOf(u8, a_to_b.bytes.items, user_metadata_extension_probe) != null);
+
+    // A legacy PING echo of the probe is not the extension proof.
+    try emitFrame(allocator, b_to_a.sink(), .PONG, user_metadata_extension_probe);
+    try pair.a.feed(b_to_a.bytes.items, a_to_b.sink(), tc.now_ms, 0x9103);
+    b_to_a.clear();
+    try std.testing.expect(!pair.a.supportsUserMetadata());
+    try std.testing.expect(!pair.a.takeUserMetadataReady());
+}
+
+test "USER_METADATA is never sent to a peer that does not answer the probe" {
+    const allocator = std.testing.allocator;
+    var tc = TestClock{ .now_ms = 10 };
+    var a_state = ChannelCrdt.init(allocator, 1);
+    defer a_state.deinit();
+    var b_state = ChannelCrdt.init(allocator, 2);
+    defer b_state.deinit();
+    var pair = try userMetadataPair(allocator, &a_state, &b_state, &tc, 0x93);
+    defer pair.a.deinit();
+    defer pair.b.deinit();
+    var a_to_b = BufferSink{};
+    defer a_to_b.deinit(allocator);
+    var b_to_a = BufferSink{};
+    defer b_to_a.deinit(allocator);
+
+    try pair.a.startHandshake(a_to_b.sink());
+    try pair.b.startHandshake(b_to_a.sink());
+    try pump(&pair.a, &pair.b, &a_to_b, &b_to_a, tc.now_ms, 0x9300);
+    // Model an older peer: it re-handshakes and never answers the new probe.
+    a_to_b.clear();
+    b_to_a.clear();
+    try pair.b.emitHandshake(b_to_a.sink());
+    try pair.a.feed(b_to_a.bytes.items, a_to_b.sink(), tc.now_ms, 0x9301);
+    b_to_a.clear();
+    a_to_b.clear(); // the probe is dropped: no PONG ever comes back
+    try std.testing.expect(pair.a.established);
+    try std.testing.expect(!pair.a.supportsUserMetadata());
+
+    var wire_buf: [user_metadata_event.max_encoded_len]u8 = undefined;
+    const wire = try user_metadata_event.encode(.{ .origin_node = 1, .revision = 1, .nick = "n", .key = "k", .value = "v" }, &wire_buf);
+    try std.testing.expectError(error.UserMetadataUnavailable, pair.a.sendUserMetadata(a_to_b.sink(), wire));
+    try std.testing.expectEqual(@as(usize, 0), a_to_b.bytes.items.len);
+}
+
+test "USER_METADATA frame with an unknown tag is skipped and the link survives" {
+    // A 0.12.0 decoder does not know tag 0x35. Its Decoder skips unknown
+    // tags; model that with an unmapped tag carrying a USER_METADATA body,
+    // followed by a PING that must still be answered.
+    const allocator = std.testing.allocator;
+    var tc = TestClock{ .now_ms = 10 };
+    var a_state = ChannelCrdt.init(allocator, 1);
+    defer a_state.deinit();
+    var b_state = ChannelCrdt.init(allocator, 2);
+    defer b_state.deinit();
+    var pair = try userMetadataPair(allocator, &a_state, &b_state, &tc, 0x95);
+    defer pair.a.deinit();
+    defer pair.b.deinit();
+    var a_to_b = BufferSink{};
+    defer a_to_b.deinit(allocator);
+    var b_to_a = BufferSink{};
+    defer b_to_a.deinit(allocator);
+    try pair.a.startHandshake(a_to_b.sink());
+    try pair.b.startHandshake(b_to_a.sink());
+    try pump(&pair.a, &pair.b, &a_to_b, &b_to_a, tc.now_ms, 0x9500);
+    a_to_b.clear();
+    b_to_a.clear();
+
+    var wire_buf: [user_metadata_event.max_encoded_len]u8 = undefined;
+    const wire = try user_metadata_event.encode(.{ .origin_node = 1, .revision = 1, .nick = "n", .key = "k", .value = "v" }, &wire_buf);
+    var framed: std.ArrayList(u8) = .empty;
+    defer framed.deinit(allocator);
+    try framed.append(allocator, 0xF0);
+    var len_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_buf, @intCast(wire.len), .little);
+    try framed.appendSlice(allocator, &len_buf);
+    try framed.appendSlice(allocator, wire);
+    try pair.b.feed(framed.items, b_to_a.sink(), tc.now_ms, 0x9501);
+    try emitFrame(allocator, a_to_b.sink(), .PING, "alive?");
+    try pair.b.feed(a_to_b.bytes.items, b_to_a.sink(), tc.now_ms, 0x9502);
+    try std.testing.expect(pair.b.established);
+    try std.testing.expect(std.mem.indexOf(u8, b_to_a.bytes.items, "alive?") != null);
+    const taken = try pair.b.takeUserMetadata();
+    defer freeUserMetadataQueue(allocator, taken);
+    try std.testing.expectEqual(@as(usize, 0), taken.len);
+}
+
+test "USER_METADATA receive queue is bounded and reports loss" {
+    const allocator = std.testing.allocator;
+    var tc = TestClock{ .now_ms = 10 };
+    var state = ChannelCrdt.init(allocator, 1);
+    defer state.deinit();
+    var peer = try newPeer(allocator, &state, &tc, 1, 2, 1000, "q.test");
+    defer peer.deinit();
+    var wire_buf: [user_metadata_event.max_encoded_len]u8 = undefined;
+    const wire = try user_metadata_event.encode(.{ .origin_node = 2, .revision = 1, .nick = "n", .key = "k", .value = "v" }, &wire_buf);
+    // Unsigned link with the signed-frame requirement lifted: raw bodies verify.
+    peer.config.require_signed_frames = false;
+    for (0..max_user_metadata_queue + 3) |_| peer.recvUserMetadata(wire);
+    peer.recvUserMetadata("not a record");
+    try std.testing.expect(peer.takeUserMetadataLost());
+    try std.testing.expect(!peer.takeUserMetadataLost());
+    const taken = try peer.takeUserMetadata();
+    defer freeUserMetadataQueue(allocator, taken);
+    try std.testing.expectEqual(max_user_metadata_queue, taken.len);
 }

@@ -39,6 +39,7 @@ pub const Mechanism = enum {
     plain,
     external,
     scram_sha_256,
+    scram_sha_256_plus,
     scram_sha_512,
     scram_sha_512_plus,
     session_token,
@@ -49,6 +50,7 @@ pub const Mechanism = enum {
         if (std.ascii.eqlIgnoreCase(mechanism_name, "PLAIN")) return .plain;
         if (std.ascii.eqlIgnoreCase(mechanism_name, "EXTERNAL")) return .external;
         if (std.ascii.eqlIgnoreCase(mechanism_name, "SCRAM-SHA-256")) return .scram_sha_256;
+        if (std.ascii.eqlIgnoreCase(mechanism_name, "SCRAM-SHA-256-PLUS")) return .scram_sha_256_plus;
         if (std.ascii.eqlIgnoreCase(mechanism_name, "SCRAM-SHA-512")) return .scram_sha_512;
         if (std.ascii.eqlIgnoreCase(mechanism_name, "SCRAM-SHA-512-PLUS")) return .scram_sha_512_plus;
         if (std.ascii.eqlIgnoreCase(mechanism_name, "SESSION-TOKEN")) return .session_token;
@@ -62,6 +64,7 @@ pub const Mechanism = enum {
             .plain => "PLAIN",
             .external => "EXTERNAL",
             .scram_sha_256 => "SCRAM-SHA-256",
+            .scram_sha_256_plus => "SCRAM-SHA-256-PLUS",
             .scram_sha_512 => "SCRAM-SHA-512",
             .scram_sha_512_plus => "SCRAM-SHA-512-PLUS",
             .session_token => "SESSION-TOKEN",
@@ -191,7 +194,7 @@ pub const AccountKnownGate = struct {
 /// by token revocation on a 2FA change); ANONYMOUS is a guest (no account).
 pub fn mechanismIsKnowledgeFactor(mechanism: Mechanism) bool {
     return switch (mechanism) {
-        .plain, .scram_sha_256, .scram_sha_512, .scram_sha_512_plus => true,
+        .plain, .scram_sha_256, .scram_sha_256_plus, .scram_sha_512, .scram_sha_512_plus => true,
         .external, .oauthbearer, .session_token, .anonymous => false,
     };
 }
@@ -310,6 +313,7 @@ pub const Dispatcher = struct {
             .plain => .plain,
             .external => .external,
             .scram_sha_256 => .{ .scram = ScramState.init() },
+            .scram_sha_256_plus,
             .scram_sha_512,
             .scram_sha_512_plus,
             .session_token,
@@ -347,6 +351,7 @@ pub const Dispatcher = struct {
             .plain => self.callbacks.plain != null,
             .external => self.callbacks.external != null and self.tls_certfp != null,
             .scram_sha_256 => self.callbacks.scram != null and self.server_nonce.len != 0,
+            .scram_sha_256_plus,
             .scram_sha_512,
             .scram_sha_512_plus,
             .session_token,
@@ -733,6 +738,7 @@ test "mechanismIsKnowledgeFactor classifies every SASL mechanism" {
     // Knowledge factors (need a TOTP second factor when 2FA is active).
     try std.testing.expect(mechanismIsKnowledgeFactor(.plain));
     try std.testing.expect(mechanismIsKnowledgeFactor(.scram_sha_256));
+    try std.testing.expect(mechanismIsKnowledgeFactor(.scram_sha_256_plus));
     try std.testing.expect(mechanismIsKnowledgeFactor(.scram_sha_512));
     try std.testing.expect(mechanismIsKnowledgeFactor(.scram_sha_512_plus));
     // Other/possession/continuation factors (not gated by TOTP).

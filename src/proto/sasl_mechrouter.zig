@@ -837,3 +837,17 @@ test "exploit: SASL EXTERNAL is unavailable without a bound certfp (no spoof)" {
 test {
     std.testing.refAllDecls(@This());
 }
+
+test "every routed mechanism maps to a daemon policy mechanism" {
+    // The daemon applies the password-SASL, TOTP, oper-elevation, and audit
+    // policy from `sasl.Mechanism`. A routed mechanism that does not parse there
+    // authenticates with no recorded mechanism and silently skips that policy.
+    for (std.enums.values(Mechanism)) |routed| {
+        const policy = sasl.Mechanism.parse(routed.name()) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(routed.name(), policy.name());
+    }
+    var names = std.mem.tokenizeScalar(u8, SUPPORTED_MECHANISMS, ' ');
+    while (names.next()) |advertised| {
+        try std.testing.expect(sasl.Mechanism.parse(advertised) != null);
+    }
+}

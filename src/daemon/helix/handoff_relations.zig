@@ -575,9 +575,13 @@ fn validateCurrentBody(capsules: []const capsule.Capsule, state_fds: []const i32
             summary.websockets += 1;
         },
         .monitor_list => {
-            const bytes = canonicalPayload(item, .monitor_list) orelse return error.InvalidMonitor;
+            // Rolling family: the deployed predecessor emits v1/1/1 (no
+            // subscription tail) and this build emits v2/1/2. The wire body
+            // version must equal the negotiated header version.
+            const bytes = canonicalRollingPayload(item, .monitor_list) orelse return error.InvalidMonitor;
             var targets: [max_monitor_targets][]const u8 = undefined;
-            const monitor = monitor_capsule.MonitorCapsule.decode(bytes, &targets) catch return error.InvalidMonitor;
+            var subs: [monitor_capsule.max_subs][]const u8 = undefined;
+            const monitor = monitor_capsule.MonitorCapsule.decodeVersioned(bytes, item.header.version, &targets, &subs) catch return error.InvalidMonitor;
             const fd = std.math.cast(i32, monitor.client_id) orelse return error.OrphanMonitor;
             if (findClient(capsules, fd) == null) return error.OrphanMonitor;
             for (capsules[0..index]) |prior| {
@@ -2156,6 +2160,49 @@ test "current handoff relations reject optional sidecar owner and cardinality vi
     const orphan_silence_wire = try (silence_capsule.SilenceCapsule{ .client_id = 99, .masks = &.{"bad!*@*"} }).encode(&orphan_silence_buf);
     var orphan_silence_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = orphan_silence_wire }};
     try std.testing.expectError(error.OrphanSilence, validateWithEmptyPolicyStoresForTest(&.{ client_cap, capsule.make(.silence_list, &orphan_silence_field) }, &.{10}));
+
+    // `.monitor_list` is a rolling family: the current v2/1/2 header with a
+    // subscription-bearing v2 body and the deployed predecessor's exact v1/1/1
+    // header with a v1 body (no tail) are both accepted.
+    var rest = [_]capsule.Capsule{ client_cap, monitor_cap, silence_cap, event_replay_cap, relay_replay_cap, relay_outbox_cap, relay_event_log_cap, attachment_delivery_cap, e2ee_group_cap, clock_cap };
+    try std.testing.expectEqual(@as(u16, 2), monitor_cap.header.version);
+    try std.testing.expectEqual(@as(u16, 1), monitor_cap.header.min_supported);
+    try std.testing.expectEqual(@as(u16, 2), monitor_cap.header.max_supported);
+    var subs_monitor_buf: [64]u8 = undefined;
+    const subs_monitor = try (monitor_capsule.MonitorCapsule{ .client_id = 10, .targets = &.{"bob"}, .subs = &.{ "avatar", "display-name" } }).encode(&subs_monitor_buf);
+    var subs_monitor_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = subs_monitor }};
+    rest[1] = capsule.make(.monitor_list, &subs_monitor_field);
+    try std.testing.expectEqual(@as(usize, 1), (try validateWithEmptyPolicyStoresForTest(&rest, &.{10})).monitors);
+
+    // Byte-exact predecessor v1 body: HMON, version 1, fd 10, one target "bob".
+    const v1_monitor = "HMON\x01\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x01\x00\x03bob";
+    var v1_monitor_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = v1_monitor }};
+    var v1_cap = capsule.make(.monitor_list, &v1_monitor_field);
+    v1_cap.header.version = 1;
+    v1_cap.header.min_supported = 1;
+    v1_cap.header.max_supported = 1;
+    try std.testing.expectEqual(@as(u16, 1), try capsule.negotiate(capsule.descriptor(.monitor_list), v1_cap.header));
+    rest[1] = v1_cap;
+    try std.testing.expectEqual(@as(usize, 1), (try validateWithEmptyPolicyStoresForTest(&rest, &.{10})).monitors);
+
+    // Header/body version mismatches fail closed in both directions.
+    var v1_body_v2_header = capsule.make(.monitor_list, &v1_monitor_field);
+    rest[1] = v1_body_v2_header;
+    try std.testing.expectError(error.InvalidMonitor, validateWithEmptyPolicyStoresForTest(&rest, &.{10}));
+    v1_body_v2_header.header.version = 1; // v1/1/2 negotiates 2 != 1
+    rest[1] = v1_body_v2_header;
+    try std.testing.expectError(error.InvalidMonitor, validateWithEmptyPolicyStoresForTest(&rest, &.{10}));
+    var v2_body_v1_header = capsule.make(.monitor_list, &subs_monitor_field);
+    v2_body_v1_header.header.version = 1;
+    v2_body_v1_header.header.max_supported = 1;
+    rest[1] = v2_body_v1_header;
+    try std.testing.expectError(error.InvalidMonitor, validateWithEmptyPolicyStoresForTest(&rest, &.{10}));
+    // A future v3 header (overlap still negotiates 2) is rejected.
+    var v3_cap = capsule.make(.monitor_list, &subs_monitor_field);
+    v3_cap.header.version = 3;
+    v3_cap.header.max_supported = 3;
+    rest[1] = v3_cap;
+    try std.testing.expectError(error.InvalidMonitor, validateWithEmptyPolicyStoresForTest(&rest, &.{10}));
 }
 
 test "current handoff relations reject owner-fd S2S and redial violations" {

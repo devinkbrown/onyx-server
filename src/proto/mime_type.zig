@@ -152,6 +152,10 @@ const entries = [_]Entry{
     .{ .ext = "zip", .mime = "application/zip", .class = .other },
     .{ .ext = "gz", .mime = "application/gzip", .class = .other },
     .{ .ext = "tar", .mime = "application/x-tar", .class = .other },
+    // Microsoft Comic Chat character (.avb) and backdrop (.bgb) art. Served
+    // only as opaque downloads; never sniffed or rendered inline.
+    .{ .ext = "avb", .mime = "application/octet-stream", .class = .other },
+    .{ .ext = "bgb", .mime = "application/octet-stream", .class = .other },
 };
 
 fn extensionFromFilename(name: []const u8) ?[]const u8 {
@@ -214,6 +218,8 @@ test "fromFilename returns fixed MIME types for common upload extensions" {
         .{ .name = "paper.pdf", .expected = "application/pdf" },
         .{ .name = "notes.txt", .expected = "text/plain; charset=utf-8" },
         .{ .name = "bundle.zip", .expected = "application/zip" },
+        .{ .name = "anna.avb", .expected = "application/octet-stream" },
+        .{ .name = "FIELD.BGB", .expected = "application/octet-stream" },
     };
 
     // Act and assert.
@@ -225,6 +231,8 @@ test "fromFilename returns fixed MIME types for common upload extensions" {
 
         try std.testing.expectEqualStrings(case.expected, actual);
     }
+    try std.testing.expectEqual(MimeClass.other, classFromFilename("anna.avb"));
+    try std.testing.expectEqual(MimeClass.other, classFromFilename("field.bgb"));
 }
 
 test "fromFilename treats extensions case-insensitively" {

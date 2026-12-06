@@ -289,3 +289,43 @@ test "exact-once ingestion classifies repeated msgids restored from legacy appen
     try std.testing.expectEqualSlices(u8, conflict_wire, conflict_after);
     try std.testing.expectEqual(@as(usize, 2), restored_conflict.totalStoredCount());
 }
+
+test "prepared exact-once append is invisible until commit and discard leaves the store intact" {
+    const Store = history.Lotus(.{ .max_targets = 2, .max_per_target = 2, .max_text = 32 });
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+    _ = try store.ingestExactOnce("#a", .{ .msgid = "m1", .sender = "alice", .text = "one", .timestamp = 1 });
+    const before = store.root();
+
+    // Discard on an existing target and on a new target: nothing changes.
+    var existing = switch (try store.prepareExactOnce("#a", .{ .msgid = "m2", .sender = "alice", .text = "two", .timestamp = 2 })) {
+        .insert => |plan| plan,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualSlices(u8, &before, &store.root());
+    store.discardPrepared(&existing);
+    var fresh = switch (try store.prepareExactOnce("#b", .{ .msgid = "m3", .sender = "bob", .text = "three", .timestamp = 3 })) {
+        .insert => |plan| plan,
+        else => return error.TestUnexpectedResult,
+    };
+    store.discardPrepared(&fresh);
+    try std.testing.expectEqualSlices(u8, &before, &store.root());
+    try std.testing.expectEqual(@as(usize, 1), store.targetCount());
+
+    // Exact duplicate and equivocation are decided at prepare time.
+    try std.testing.expect(try store.prepareExactOnce("#a", .{ .msgid = "m1", .sender = "alice", .text = "one", .timestamp = 1 }) == .exact_duplicate);
+    try std.testing.expect(try store.prepareExactOnce("#a", .{ .msgid = "m1", .sender = "alice", .text = "forged", .timestamp = 1 }) == .equivocation);
+
+    // Commit publishes exactly what ingestExactOnce would have.
+    var plan = switch (try store.prepareExactOnce("#b", .{ .msgid = "m3", .sender = "bob", .text = "three", .timestamp = 3 })) {
+        .insert => |p| p,
+        else => return error.TestUnexpectedResult,
+    };
+    const result = store.commitPrepared(&plan);
+    try std.testing.expect(!result.evicted);
+    var reference = Store.init(std.testing.allocator);
+    defer reference.deinit();
+    _ = try reference.ingestExactOnce("#a", .{ .msgid = "m1", .sender = "alice", .text = "one", .timestamp = 1 });
+    _ = try reference.ingestExactOnce("#b", .{ .msgid = "m3", .sender = "bob", .text = "three", .timestamp = 3 });
+    try std.testing.expectEqualSlices(u8, &reference.root(), &store.root());
+}

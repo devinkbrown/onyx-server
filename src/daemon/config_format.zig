@@ -111,6 +111,7 @@ pub const Config = struct {
     filter: Filter = .{},
     storage: store_mod.Config = .{},
     webhook: Webhook = .{},
+    filehost: Filehost = .{},
     geoip: Geoip = .{},
     sasl: Sasl = .{},
     cloak: Cloak = .{},
@@ -721,6 +722,30 @@ pub const Config = struct {
         allow_private_targets: bool = false,
     };
 
+    /// Authenticated Comic Chat art host (`.avb` characters, `.bgb`
+    /// backdrops). OFF by default: when `enabled` is false nothing binds.
+    /// When enabled, `listen`, `dir`, and `public_url_base` are required.
+    pub const Filehost = struct {
+        enabled: bool = false,
+        /// Plaintext HTTP port behind the TLS reverse proxy. Must be nonzero
+        /// when enabled (the public URL needs a fixed upstream).
+        listen: u16 = 0,
+        /// Bind address. Null ⇒ loopback `127.0.0.1`.
+        bind: ?[]const u8 = null,
+        /// Blob directory (created 0700; a broader existing dir is refused).
+        dir: ?[]const u8 = null,
+        /// Public origin prefixed to returned URLs, e.g. `https://art.example.net`.
+        public_url_base: ?[]const u8 = null,
+        /// Max upload body bytes (larger ⇒ 413). Hard ceiling 4 MiB.
+        max_body: u32 = 512 * 1024,
+        /// Per-account stored-byte quota.
+        account_quota_bytes: u64 = 8 * 1024 * 1024,
+        /// Global stored-byte cap (exceeded ⇒ 507).
+        total_quota_bytes: u64 = 1024 * 1024 * 1024,
+        /// Upload ticket lifetime.
+        ticket_ttl_secs: u32 = 120,
+    };
+
     pub const Geoip = struct {
         /// Path to a MaxMind GeoIP database (.mmdb). Empty = GeoIP disabled.
         database: []const u8 = "",
@@ -1208,6 +1233,9 @@ pub const Config = struct {
         if (self.webhook.bind) |value| allocator.free(value);
         if (self.webhook.store_path) |value| allocator.free(value);
         if (self.webhook.public_url_base) |value| allocator.free(value);
+        if (self.filehost.bind) |value| allocator.free(value);
+        if (self.filehost.dir) |value| allocator.free(value);
+        if (self.filehost.public_url_base) |value| allocator.free(value);
         allocator.free(self.geoip.database);
         allocator.free(self.geoip.asn_database);
         if (self.cloak.secret) |value| freeSecret(allocator, value);
@@ -1755,6 +1783,17 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     cfg.webhook.rate_burst = @intCast(try uintField(doc, "webhook.rate_burst", cfg.webhook.rate_burst, 1, 1_000_000));
     try setOpt(allocator, resolver, doc.getString("webhook.public_url_base"), &cfg.webhook.public_url_base);
     if (doc.getBool("webhook.allow_private_targets")) |b| cfg.webhook.allow_private_targets = b;
+    // [filehost] — Comic Chat art host. OFF by default; required keys are
+    // enforced by config_boot.filehostConfigError when enabled.
+    if (doc.getBool("filehost.enabled")) |b| cfg.filehost.enabled = b;
+    cfg.filehost.listen = try portField(doc, "filehost.listen", cfg.filehost.listen);
+    try setOpt(allocator, resolver, doc.getString("filehost.bind"), &cfg.filehost.bind);
+    try setOpt(allocator, resolver, doc.getString("filehost.dir"), &cfg.filehost.dir);
+    try setOpt(allocator, resolver, doc.getString("filehost.public_url_base"), &cfg.filehost.public_url_base);
+    cfg.filehost.max_body = @intCast(try uintField(doc, "filehost.max_body", cfg.filehost.max_body, 16, 4 * 1024 * 1024));
+    cfg.filehost.account_quota_bytes = try uintField(doc, "filehost.account_quota_bytes", cfg.filehost.account_quota_bytes, 1, 1 << 40);
+    cfg.filehost.total_quota_bytes = try uintField(doc, "filehost.total_quota_bytes", cfg.filehost.total_quota_bytes, 1, 1 << 50);
+    cfg.filehost.ticket_ttl_secs = @intCast(try uintField(doc, "filehost.ticket_ttl_secs", cfg.filehost.ticket_ttl_secs, 10, 3600));
 
     try setStr(allocator, resolver, doc.getString("geoip.database"), &cfg.geoip.database);
     try setStr(allocator, resolver, doc.getString("geoip.asn_database"), &cfg.geoip.asn_database);
@@ -3648,6 +3687,28 @@ test "parseToml: listen proxy protocol and SASL enabled gate project" {
     try testing.expect(!omitted.sasl.allow_anonymous);
     try testing.expect(!omitted.sasl.oauth_auto_provision);
     try testing.expect(omitted.sasl.oauth_account_claim == null);
+}
+
+test "parseToml: filehost section defaults off and round-trips every key" {
+    const allocator = testing.allocator;
+    var omitted = try parseToml(allocator, "[node]\nid=1\n[listen]\nirc=6680\n", .{});
+    defer omitted.deinit(allocator);
+    try testing.expect(!omitted.filehost.enabled);
+    try testing.expect(omitted.filehost.dir == null);
+    try testing.expectEqual(@as(u32, 512 * 1024), omitted.filehost.max_body);
+
+    var cfg = try parseToml(allocator, "[node]\nid=1\n[listen]\nirc=6680\n[filehost]\nenabled=true\nlisten=9150\nbind=\"10.0.0.2\"\ndir=\"art\"\npublic_url_base=\"https://a.example\"\nmax_body=1024\naccount_quota_bytes=2048\ntotal_quota_bytes=4096\nticket_ttl_secs=30\n", .{});
+    defer cfg.deinit(allocator);
+    try testing.expect(cfg.filehost.enabled);
+    try testing.expectEqual(@as(u16, 9150), cfg.filehost.listen);
+    try testing.expectEqualStrings("10.0.0.2", cfg.filehost.bind.?);
+    try testing.expectEqualStrings("art", cfg.filehost.dir.?);
+    try testing.expectEqualStrings("https://a.example", cfg.filehost.public_url_base.?);
+    try testing.expectEqual(@as(u32, 1024), cfg.filehost.max_body);
+    try testing.expectEqual(@as(u64, 2048), cfg.filehost.account_quota_bytes);
+    try testing.expectEqual(@as(u64, 4096), cfg.filehost.total_quota_bytes);
+    try testing.expectEqual(@as(u32, 30), cfg.filehost.ticket_ttl_secs);
+    try testing.expectError(error.ParseError, parseToml(allocator, "[node]\nid=1\n[listen]\nirc=6680\n[filehost]\nticket_ttl_secs=1\n", .{}));
 }
 
 test "GAP-O11 outbound webhook private targets default off and parse on" {

@@ -540,3 +540,30 @@ test "forget drops the row and the checkpoint still round-trips" {
     const left = try restored.latest("#a", 4, &out);
     try std.testing.expectEqualStrings("m2", left[0].msgid);
 }
+
+test "checkpoint restores an older smaller ring into a larger Lotus and rejects a larger one" {
+    const Older = history.Lotus(.{ .max_targets = 2, .max_per_target = 4, .max_text = 32 });
+    const Current = history.Lotus(.{ .max_targets = 2, .max_per_target = 8, .max_text = 32 });
+    var older = Older.init(std.testing.allocator);
+    defer older.deinit();
+    var id_buf: [8]u8 = undefined;
+    for (0..6) |i| {
+        _ = try older.append("#ring", .{ .msgid = try std.fmt.bufPrint(&id_buf, "m{d}", .{i}), .sender = "a", .text = "x", .timestamp = i });
+    }
+    const bytes = try older.encodeCheckpoint(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+
+    var restored = try Current.decodeCheckpoint(std.testing.allocator, bytes);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 4), restored.totalStoredCount());
+    // The restored ring keeps growing to the new ceiling.
+    for (6..12) |i| {
+        _ = try restored.append("#ring", .{ .msgid = try std.fmt.bufPrint(&id_buf, "m{d}", .{i}), .sender = "a", .text = "x", .timestamp = i });
+    }
+    try std.testing.expectEqual(@as(usize, 8), restored.totalStoredCount());
+
+    // A successor with a smaller ring than its predecessor fails closed.
+    const larger_bytes = try restored.encodeCheckpoint(std.testing.allocator);
+    defer std.testing.allocator.free(larger_bytes);
+    try std.testing.expectError(error.ConfigMismatch, Older.decodeCheckpoint(std.testing.allocator, larger_bytes));
+}

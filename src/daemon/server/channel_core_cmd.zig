@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const server_mod = @import("../server.zig");
+const ircx_cmd = @import("ircx_cmd.zig");
 
 const accessEntryAllowsJoin = server_mod.LinuxServer.accessEntryAllowsJoin;
 const appendModeLetter = server_mod.appendModeLetter;
@@ -413,7 +414,7 @@ pub fn joinOneWith(
         // The World commit is the acceptance boundary. Purge orphaned
         // external metadata only after it succeeds so a failed JOIN cannot
         // destroy a prior incarnation's durable policy.
-        self.props.clearChannel(join_target);
+        self.resetChannelPropsOnCreate(join_target);
         self.access.now_seconds = self.accessNowSeconds();
         self.syncAccessLocalNode();
         const access_hlc_before = self.access.hlc;
@@ -585,6 +586,12 @@ pub fn joinOneWith(
         // right after the NAMES burst. The replay renderer adds BATCH only when
         // the client negotiated the `batch` cap.
         self.replayRewindOnJoin(conn, join_target) catch {};
+
+        // draft/metadata-2: subscribed keys flow both ways on join.
+        ircx_cmd.metadataJoinSync(self, id, conn, join_target);
+        // A user's first channel puts it in the mesh roster: replicate its
+        // public METADATA now (peers cache only roster members).
+        if (self.world.channelCountOf(worldIdFromClient(id)) == 1) self.publishUserMetadataAll(conn);
     }
 
     // IRCX ONJOIN: one PRIVMSG per line, sender is the channel, joiner only.

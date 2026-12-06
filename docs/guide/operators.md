@@ -108,6 +108,7 @@ Set `[limits].nick_delay` to a duration string (`"30s"`, `"1m"`, and so on) to e
 - A nick is held **only when its owner exits** (disconnect or `QUIT`). Voluntary `NICK` changes do not apply nick delay.
 - During the hold window:
   - The **owning account** (if the releaser was SASL-authenticated) may reclaim the nick immediately.
+  - A reconnect from the **releasing connection's own IP address** reclaims the nick (a client recovering from a dropped socket). Loopback and configured trusted-proxy addresses never qualify, and the address is process-local: a hold restored through a Helix upgrade or created by `RECOVER` keeps the account-only rule.
   - **Server operators** (any opered connection) bypass the hold entirely.
   - Connections flagged `nick_delay_exempt` in their class bypass the hold.
   - **Everyone else** is refused with numeric **437 ERR_UNAVAILRESOURCE**: `"Nick is held (nick delay); try again shortly"` (`src/daemon/server.zig`).

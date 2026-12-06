@@ -233,6 +233,9 @@ the via-WebSocket line. Tests cover `+R`,
 | 762 | `RPL_METADATAEND` | Terminates METADATA command. | `end of metadata` | `src/daemon/server.zig` |
 | 766 | `ERR_KEYNOTSET` | METADATA GET for absent key. | `key not set` | `src/daemon/server.zig` |
 | 767 | `ERR_KEYINVALID` | METADATA key validation failure. | `invalid key` or `invalid visibility` | `src/daemon/server.zig` |
+| 770 | `RPL_METADATASUBOK` | METADATA SUB accepted keys. | Subscribed keys. | `src/daemon/server/ircx_cmd.zig` |
+| 771 | `RPL_METADATAUNSUBOK` | METADATA UNSUB removed keys. | Unsubscribed keys. | `src/daemon/server/ircx_cmd.zig` |
+| 772 | `RPL_METADATASUBS` | METADATA SUBS listing. | Subscribed keys. | `src/daemon/server/ircx_cmd.zig` |
 | 769 | `ERR_KEYNOPERMISSION` | METADATA SET/CLEAR without permission. | `permission denied` | `src/daemon/server.zig` |
 | 800 | `RPL_IRCX` | `MODE ISIRCX` / IRCX discovery. | Trailing `*`; params include state, version, package list, and max message size. | `src/daemon/server.zig` |
 | 811 | `RPL_LISTXSTART` | Starts IRCX `LISTX`. | `Channel Members CreatedMs TopicMs :Topic` | `src/daemon/server.zig`, `src/proto/listx.zig` |

@@ -28,7 +28,7 @@ The live server emits `RPL_ISUPPORT` with `protocol_inventory.currentIsupport()`
 | `PREFIX` | `(YQqov)*!.@+` | Member status modes and their prefix characters. | Network-operator `Y`/`*` is derived from oper override privilege and ranks above founder; founder `Q`/`!` is Onyx Server-native and ranks above owner. | `src/proto/protocol_inventory.zig`, `src/daemon/chanmode.zig` |
 | `CHANMODES` | `beIZ,k,lfj,imntsCTNgSMWOAphuadErzxwVUFDcBK` | Four channel-mode classes: list, param-always, param-on-set, flag. | Static token from `chanmodes_token`. `W` (news-wire), `O` (oper-only), `A` (admin-only), `V` (NOCOMICDATA), `U` (OPMODERATE), `F` (FREETARGET), and `D` (DISFORWARD) are live flag modes; see `modes.md`. | `src/proto/protocol_inventory.zig` (`chanmodes_token`) |
 | `STATUSMSG` | `!.@+` | Allowed status-target prefixes for channel messages. | Server maps `!`, `.`, `@`, `+` to minimum delivery ranks. | `src/proto/protocol_inventory.zig`, `src/daemon/server.zig` |
-| `CHATHISTORY` | `64` | CHATHISTORY batch limit. | Static token. | `src/proto/protocol_inventory.zig` (`isupport_tokens`) |
+| `CHATHISTORY` | `256` | CHATHISTORY batch limit: one reply returns up to 256 messages; each target retains up to 1024, reachable by paging with BEFORE. | Static token. | `src/proto/protocol_inventory.zig` (`isupport_tokens`) |
 | `ELIST` | `CMNTU` | Extended LIST condition support. | Static token. | `src/proto/protocol_inventory.zig` (`isupport_tokens`) |
 | `SAFELIST` | present | LIST is flood-safe. | Static token. | `src/proto/protocol_inventory.zig` (`isupport_tokens`) |
 | `EXCEPTS` | `e` | Ban-exception list mode letter. | Static token. | `src/proto/protocol_inventory.zig` (`isupport_tokens`) |

@@ -217,6 +217,38 @@ pub fn MetadataStore(comptime params: Params) type {
             }
         }
 
+        /// Drop every key of `target` (a user leaving, or a channel dropped).
+        /// Returns whether the target held any keys.
+        pub fn removeTarget(self: *Self, target: []const u8) bool {
+            const removed = self.targets.fetchRemove(target) orelse return false;
+            self.allocator.free(removed.key);
+            var state = removed.value;
+            state.deinit(self.allocator);
+            self.target_count -= 1;
+            return true;
+        }
+
+        /// Move `old`'s keys to `new` (a nick change), replacing whatever
+        /// `new` held. Allocation-failure atomic: on error nothing changes.
+        pub fn renameTarget(self: *Self, old: []const u8, new: []const u8) MetadataStoreError!void {
+            try validateTarget(new);
+            if (std.mem.eql(u8, old, new)) return;
+            if (!self.targets.contains(old)) {
+                _ = self.removeTarget(new);
+                return;
+            }
+            const new_copy = self.allocator.dupe(u8, new) catch return error.LIMIT_REACHED;
+            errdefer self.allocator.free(new_copy);
+            self.targets.ensureUnusedCapacity(1) catch return error.LIMIT_REACHED;
+            // Infallible from here.
+            _ = self.removeTarget(new);
+            const moved = self.targets.fetchRemove(old).?;
+            self.allocator.free(moved.key);
+            var state = moved.value;
+            state.target = new_copy;
+            self.targets.putAssumeCapacityNoClobber(new_copy, state);
+        }
+
         pub fn list(self: *const Self, target: []const u8, out: []EntryView) MetadataStoreError![]EntryView {
             try validateTarget(target);
 
@@ -453,4 +485,39 @@ test "fill clear and deinit do not leak" {
     store.clear();
     try std.testing.expectEqual(@as(usize, 0), store.countTargets());
     _ = try store.set("#after-clear", "key", "value");
+}
+
+test "metadata targets move with a nick change and drop on removal" {
+    var store = DefaultStore.init(std.testing.allocator);
+    defer store.deinit();
+    _ = try store.set("Alice", "avatar", "a.avb");
+    _ = try store.set("Bob", "avatar", "stale.avb");
+    try store.renameTarget("Alice", "Bob");
+    try std.testing.expectError(error.KEY_NOT_SET, store.get("Alice", "avatar"));
+    try std.testing.expectEqualStrings("a.avb", (try store.get("Bob", "avatar")).value);
+    try std.testing.expectEqualStrings("Bob", (try store.get("Bob", "avatar")).target);
+    try std.testing.expectEqual(@as(usize, 1), store.countTargets());
+    try std.testing.expect(store.removeTarget("Bob"));
+    try std.testing.expect(!store.removeTarget("Bob"));
+    try std.testing.expectEqual(@as(usize, 0), store.countTargets());
+    // Renaming a target with no keys clears whatever the new nick held.
+    _ = try store.set("Carol", "avatar", "c.avb");
+    try store.renameTarget("Nobody", "Carol");
+    try std.testing.expectError(error.KEY_NOT_SET, store.get("Carol", "avatar"));
+}
+
+test "metadata rename is atomic across allocation failures" {
+    const Sweep = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var store = DefaultStore.init(allocator);
+            defer store.deinit();
+            _ = store.set("Alice", "avatar", "a.avb") catch return error.OutOfMemory;
+            store.renameTarget("Alice", "Alicia") catch {
+                try std.testing.expectEqualStrings("a.avb", (try store.get("Alice", "avatar")).value);
+                return error.OutOfMemory;
+            };
+            try std.testing.expectEqualStrings("a.avb", (try store.get("Alicia", "avatar")).value);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Sweep.run, .{});
 }

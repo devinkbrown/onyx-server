@@ -6,6 +6,8 @@ const std = @import("std");
 
 const sign = @import("../crypto/sign.zig");
 const store_mod = @import("store.zig");
+const store_contracts = @import("store/contracts.zig");
+const channel_prop_durable = @import("channel_prop_durable.zig");
 const toml = @import("../proto/toml.zig");
 const scram_store_mod = @import("scram_store.zig");
 const sasl = @import("../proto/sasl.zig");
@@ -3468,6 +3470,10 @@ pub const Services = struct {
         const record = try self.loadChannel(channel);
         try self.requireAccess(record, actor, .founder);
         try self.store.family(.chanregs).delete(record.name.asSlice());
+        // Durable channel properties belong to the registration. Best effort:
+        // a leftover row is inert, since restore and persistence both require
+        // the channel to be registered.
+        _ = self.chanPropPurgeChannelLocked(record.name.asSlice()) catch 0;
         if (self.state) |hook| try hook.dropChannel(record.name.asSlice());
         return .{ .dropped_channel = .{ .name = record.name } };
     }
@@ -4082,6 +4088,121 @@ pub const Services = struct {
             const blob = entry.value_ptr.*;
             const sep = std.mem.indexOfScalar(u8, blob, 0) orelse continue;
             cb(ctx, k[prefix.len..], blob[sep + 1 ..], blob[0..sep]);
+        }
+    }
+
+    // ── Durable IRCX channel PROP facts (survive a cold restart of every node) ──
+    // One `.props` row per (channel, key) under "cprop\x00<lc chan>\x00<lc key>",
+    // carrying the LWW clock (owner, hlc, present, origin node/pubkey/sig), the
+    // display spellings and the value. Tombstones are persisted so a delete is
+    // not resurrected on cold boot. Codec: `channel_prop_durable.zig`.
+    pub const ChanPropRow = channel_prop_durable.Row;
+
+    pub const ChanPropScan = struct {
+        /// Rows decoded and handed to the callback.
+        rows: usize = 0,
+        /// `cprop` rows skipped because key or value failed strict decode.
+        corrupt: usize = 0,
+    };
+
+    /// Durably upsert one channel PROP fact (present or tombstone). A
+    /// non-persistable entity/key (secret, read-only/computed, MEMBERLIMIT,
+    /// read markers, member entities) is a silent no-op so callers may invoke
+    /// this on every accepted clock. A malformed row (bad owner/sig shape,
+    /// tombstone carrying a value, exhausted hlc) is `error.InvalidValue`; a
+    /// row exceeding the opened store's `max_record_bytes` is `RecordTooLarge`.
+    pub fn chanPropPut(self: *Services, row: ChanPropRow) ServiceError!void {
+        if (!channel_prop_durable.persistableEntity(row.channel, row.key)) return;
+        var kb: [channel_prop_durable.max_row_key_len]u8 = undefined;
+        const key = channel_prop_durable.writeRowKey(&kb, row.channel, row.key) orelse return;
+        var vb: [channel_prop_durable.max_row_value_len]u8 = undefined;
+        const value = channel_prop_durable.encode(&vb, row) catch return error.InvalidValue;
+        const payload = store_contracts.payload_header_len + key.len + value.len;
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+        if (payload > self.store.admissionLimits().max_record_bytes) return error.RecordTooLarge;
+        try self.store.family(.props).put(key, value);
+    }
+
+    /// Hard-remove one channel PROP row (no tombstone). Non-persistable
+    /// entity/key is a no-op; deleting an absent row is a no-op.
+    pub fn chanPropDelete(self: *Services, channel: []const u8, key: []const u8) ServiceError!void {
+        var kb: [channel_prop_durable.max_row_key_len]u8 = undefined;
+        const row_key = channel_prop_durable.writeRowKey(&kb, channel, key) orelse return;
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+        if (self.store.get(.props, row_key) == null) return;
+        try self.store.family(.props).delete(row_key);
+    }
+
+    /// Invoke `cb(ctx, row)` for every durable channel PROP row (cold-boot
+    /// restore). Slices in `row` borrow store memory and are valid only for the
+    /// duration of the callback (copy what you keep). Runs under the shared
+    /// lock: `cb` must not call back into `Services`.
+    ///
+    /// Corrupt rows are skipped and counted, not fatal. Precedent:
+    /// `metadataForEach` / keeptopic restore skip undecodable rows, whereas
+    /// fail-closed loaders (DPROP1 credential props, webpush prune) guard
+    /// security authority. Channel props are public, non-authoritative LWW
+    /// facts that the mesh re-converges; one bad row must not brick boot. The
+    /// caller should log `corrupt > 0`.
+    pub fn chanPropForEach(self: *Services, ctx: anytype, comptime cb: fn (@TypeOf(ctx), ChanPropRow) void) ChanPropScan {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        var scan: ChanPropScan = .{};
+        var it = self.store.maps[@backingInt(store_mod.Family.props)].map.iterator();
+        while (it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            if (!std.mem.startsWith(u8, k, channel_prop_durable.prefix)) continue;
+            const row = channel_prop_durable.decodeStored(k, entry.value_ptr.*) catch {
+                scan.corrupt += 1;
+                continue;
+            };
+            scan.rows += 1;
+            cb(ctx, row);
+        }
+        return scan;
+    }
+
+    /// Remove every durable PROP row (present and tombstone) of one channel.
+    /// Returns the number of rows removed. Rows are deleted in atomic groups of
+    /// up to four; an error mid-way leaves the remaining rows (idempotent retry).
+    pub fn chanPropPurgeChannel(self: *Services, channel: []const u8) ServiceError!usize {
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+        return self.chanPropPurgeChannelLocked(channel);
+    }
+
+    /// `chanPropPurgeChannel` for a caller already holding the exclusive lock.
+    fn chanPropPurgeChannelLocked(self: *Services, channel: []const u8) ServiceError!usize {
+        var pb: [channel_prop_durable.max_channel_prefix_len]u8 = undefined;
+        const chan_prefix = channel_prop_durable.writeChannelPrefix(&pb, channel) orelse return 0;
+        var removed: usize = 0;
+        while (true) {
+            // Collect into stack copies first: the batch commit may replace tables,
+            // so no iterator or borrowed key survives across it.
+            var keys: [4][channel_prop_durable.max_row_key_len]u8 = undefined;
+            var lens: [4]usize = undefined;
+            var count: usize = 0;
+            var it = self.store.maps[@backingInt(store_mod.Family.props)].map.iterator();
+            while (it.next()) |entry| {
+                const k = entry.key_ptr.*;
+                if (!std.mem.startsWith(u8, k, chan_prefix)) continue;
+                // Rows longer than the codec bound cannot be produced by
+                // chanPropPut; leave them to fail decode (counted at boot).
+                if (k.len > channel_prop_durable.max_row_key_len) continue;
+                @memcpy(keys[count][0..k.len], k);
+                lens[count] = k.len;
+                count += 1;
+                if (count == keys.len) break;
+            }
+            if (count == 0) return removed;
+            var mutations: [4]store_mod.BatchMutation = undefined;
+            for (0..count) |i| mutations[i] = .{ .family = .props, .kind = .delete, .key = keys[i][0..lens[i]] };
+            var prepared = try self.store.prepareBatch(mutations[0..count]);
+            defer prepared.deinit();
+            try prepared.commit();
+            removed += count;
         }
     }
 
@@ -7527,6 +7648,190 @@ test "channel bad-words: add/match/remove persist across reopen" {
         try std.testing.expect(!services.chanBadwordMatches("#chan", "buy this spam now")); // removed
         try std.testing.expect(services.chanBadwordMatches("#chan", "a scam here")); // survived
     }
+}
+
+const ChanPropCollect = struct {
+    const Entry = struct { channel: []u8, key: []u8, value: []u8, owner: []u8, hlc: u64, present: bool, origin_node: u64, signed: bool };
+    list: std.ArrayListUnmanaged(Entry) = .empty,
+    failed: bool = false,
+
+    fn cb(self: *ChanPropCollect, row: Services.ChanPropRow) void {
+        const a = std.testing.allocator;
+        const channel = a.dupe(u8, row.channel) catch return self.fail();
+        const key = a.dupe(u8, row.key) catch return self.fail();
+        const value = a.dupe(u8, row.value) catch return self.fail();
+        const owner = a.dupe(u8, row.owner) catch return self.fail();
+        self.list.append(a, .{
+            .channel = channel,
+            .key = key,
+            .value = value,
+            .owner = owner,
+            .hlc = row.hlc,
+            .present = row.present,
+            .origin_node = row.origin_node,
+            .signed = row.origin_sig.len != 0,
+        }) catch return self.fail();
+    }
+    fn fail(self: *ChanPropCollect) void {
+        self.failed = true;
+    }
+    fn find(self: *const ChanPropCollect, channel: []const u8, key: []const u8) ?Entry {
+        for (self.list.items) |e| if (std.ascii.eqlIgnoreCase(e.channel, channel) and std.ascii.eqlIgnoreCase(e.key, key)) return e;
+        return null;
+    }
+    fn deinit(self: *ChanPropCollect) void {
+        const a = std.testing.allocator;
+        for (self.list.items) |e| {
+            a.free(e.channel);
+            a.free(e.key);
+            a.free(e.value);
+            a.free(e.owner);
+        }
+        self.list.deinit(a);
+    }
+};
+
+fn chanPropTestRow(channel: []const u8, key: []const u8, value: []const u8, hlc: u64, present: bool) Services.ChanPropRow {
+    const S = struct {
+        const pk: [32]u8 = @splat(0x41);
+        const sig: [64]u8 = @splat(0x52);
+    };
+    return .{
+        .channel = channel,
+        .key = key,
+        .owner = "nick!u@h",
+        .hlc = hlc,
+        .present = present,
+        .origin_node = 77,
+        .origin_pubkey = &S.pk,
+        .origin_sig = &S.sig,
+        .value = value,
+    };
+}
+
+test "chanProp: put/forEach/delete/purge round-trip, tombstones and non-persistable keys" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openTestStore(tmp, "services-chanprop.wal");
+    defer store.deinit();
+    var services = Services.init(&store, null);
+
+    try services.chanPropPut(chanPropTestRow("#Comic", "bk", "stage01", 10, true));
+    try services.chanPropPut(chanPropTestRow("#Comic", "TOPIC", "hello", 11, true));
+    try services.chanPropPut(chanPropTestRow("#Comic", "SUBJECT", "", 12, false)); // tombstone
+    try services.chanPropPut(chanPropTestRow("#other", "ONJOIN", "welcome", 13, true));
+    // LWW overwrite of the same (case-folded) identity replaces the row.
+    try services.chanPropPut(chanPropTestRow("#COMIC", "BK", "stage02", 14, true));
+    // Non-persistable entities are silent no-ops.
+    try services.chanPropPut(chanPropTestRow("#Comic", "OWNERKEY", "secret", 15, true));
+    try services.chanPropPut(chanPropTestRow("#Comic", "MEMBERLIMIT", "5", 16, true));
+    try services.chanPropPut(chanPropTestRow("#Comic", "MEMBERCOUNT", "5", 17, true));
+    try services.chanPropPut(chanPropTestRow("#Comic:nick", "TOPIC", "x", 18, true));
+    // Malformed rows are refused.
+    try std.testing.expectError(error.InvalidValue, services.chanPropPut(chanPropTestRow("#Comic", "TOPIC", "x", 19, false)));
+    // Unrelated `.props` namespaces are not visited.
+    try services.metadataPut("alice", "cprop", "v", "*");
+
+    {
+        var c: ChanPropCollect = .{};
+        defer c.deinit();
+        const scan = services.chanPropForEach(&c, ChanPropCollect.cb);
+        try std.testing.expect(!c.failed);
+        try std.testing.expectEqual(@as(usize, 4), scan.rows);
+        try std.testing.expectEqual(@as(usize, 0), scan.corrupt);
+        const bk = c.find("#comic", "bk").?;
+        try std.testing.expectEqualStrings("stage02", bk.value);
+        try std.testing.expectEqualStrings("#COMIC", bk.channel); // latest display spelling
+        try std.testing.expectEqual(@as(u64, 14), bk.hlc);
+        try std.testing.expect(bk.signed);
+        try std.testing.expectEqual(@as(u64, 77), bk.origin_node);
+        const subject = c.find("#comic", "subject").?;
+        try std.testing.expect(!subject.present);
+        try std.testing.expectEqual(@as(u64, 12), subject.hlc);
+        try std.testing.expect(c.find("#comic", "ownerkey") == null);
+    }
+
+    // Corrupt row: skipped and counted, never fatal.
+    try store.family(.props).put("cprop\x00#comic\x00pics", "\x01garbage");
+    try services.chanPropDelete("#COMIC", "TOPIC");
+    try services.chanPropDelete("#comic", "never-set");
+    {
+        var c: ChanPropCollect = .{};
+        defer c.deinit();
+        const scan = services.chanPropForEach(&c, ChanPropCollect.cb);
+        try std.testing.expectEqual(@as(usize, 3), scan.rows);
+        try std.testing.expectEqual(@as(usize, 1), scan.corrupt);
+        try std.testing.expect(c.find("#comic", "topic") == null);
+    }
+
+    // Purge one channel removes present, tombstone and corrupt rows; other
+    // channels and other namespaces survive.
+    for (0..6) |i| {
+        var kb: [16]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kb, "custom{d}", .{i});
+        try services.chanPropPut(chanPropTestRow("#comic", k, "v", 20 + i, true));
+    }
+    try std.testing.expectEqual(@as(usize, 9), try services.chanPropPurgeChannel("#Comic"));
+    try std.testing.expectEqual(@as(usize, 0), try services.chanPropPurgeChannel("#Comic"));
+    try std.testing.expectEqual(@as(usize, 0), try services.chanPropPurgeChannel("#c:m"));
+    {
+        var c: ChanPropCollect = .{};
+        defer c.deinit();
+        const scan = services.chanPropForEach(&c, ChanPropCollect.cb);
+        try std.testing.expectEqual(@as(usize, 1), scan.rows);
+        try std.testing.expectEqual(@as(usize, 0), scan.corrupt);
+        try std.testing.expectEqualStrings("welcome", c.find("#other", "onjoin").?.value);
+    }
+    try std.testing.expect(store.get(.props, "mda\x00alice\x00cprop") != null);
+}
+
+test "chanProp: rows and tombstones survive store close/reopen" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var store = try openTestStore(tmp, "services-chanprop-reopen.wal");
+        defer store.deinit();
+        var services = Services.init(&store, null);
+        try services.chanPropPut(chanPropTestRow("#Comic", "bk", "stage01", 10, true));
+        try services.chanPropPut(chanPropTestRow("#Comic", "TOPIC", "", 11, false));
+        var unsigned = chanPropTestRow("&Local", "ONPART", "bye", 12, true);
+        unsigned.origin_pubkey = "";
+        unsigned.origin_sig = "";
+        try services.chanPropPut(unsigned);
+    }
+    {
+        var store = try openTestStore(tmp, "services-chanprop-reopen.wal");
+        defer store.deinit();
+        var services = Services.init(&store, null);
+        var c: ChanPropCollect = .{};
+        defer c.deinit();
+        const scan = services.chanPropForEach(&c, ChanPropCollect.cb);
+        try std.testing.expectEqual(@as(usize, 3), scan.rows);
+        try std.testing.expectEqual(@as(usize, 0), scan.corrupt);
+        const bk = c.find("#comic", "bk").?;
+        try std.testing.expectEqualStrings("stage01", bk.value);
+        try std.testing.expectEqualStrings("nick!u@h", bk.owner);
+        try std.testing.expect(bk.signed and bk.present);
+        const topic = c.find("#comic", "topic").?;
+        try std.testing.expect(!topic.present);
+        try std.testing.expectEqualStrings("", topic.value);
+        const onpart = c.find("&local", "onpart").?;
+        try std.testing.expect(!onpart.signed);
+        try std.testing.expectEqualStrings("&Local", onpart.channel);
+    }
+}
+
+test "chanProp: put respects the opened store max_record_bytes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openTestStore(tmp, "services-chanprop-limit.wal");
+    defer store.deinit();
+    var services = Services.init(&store, null);
+    store.cfg.max_record_bytes = 64;
+    try std.testing.expectError(error.RecordTooLarge, services.chanPropPut(chanPropTestRow("#Comic", "bk", "stage01", 10, true)));
+    var c: ChanPropCollect = .{};
+    defer c.deinit();
+    try std.testing.expectEqual(@as(usize, 0), services.chanPropForEach(&c, ChanPropCollect.cb).rows);
 }
 
 test "keeptopic: enable/save/get persist across reopen; save is a no-op when off" {

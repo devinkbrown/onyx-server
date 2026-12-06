@@ -1895,7 +1895,7 @@ fn ircxAuthMechName(package: ircx_auth.Package) ?[]const u8 {
 fn ircxSessionAuthFactor(package: ircx_auth.Package) dispatch.SessionAuthFactor {
     return switch (package) {
         .plain => .password,
-        .scram_sha_256, .scram_sha_512, .scram_sha_512_plus => .scram,
+        .scram_sha_256, .scram_sha_256_plus, .scram_sha_512, .scram_sha_512_plus => .scram,
         .external => .external,
         .session_token => .token,
         .oauthbearer => .oauth,
@@ -1908,6 +1908,7 @@ fn ircxAuthAllowsOperElevation(package: ircx_auth.Package) bool {
         .plain,
         .external,
         .scram_sha_256,
+        .scram_sha_256_plus,
         .scram_sha_512,
         .scram_sha_512_plus,
         .session_token,
@@ -1964,7 +1965,7 @@ fn ircxAuthChallenge(conn: *ConnState, package: ircx_auth.Package, payload: []co
 /// and ANON(YMOUS) are not knowledge factors.
 pub fn ircxAuthIsKnowledgeFactor(package: ircx_auth.Package) bool {
     return switch (package) {
-        .plain, .scram_sha_256, .scram_sha_512, .scram_sha_512_plus, .gatekeeper, .gatekeeper_passport => true,
+        .plain, .scram_sha_256, .scram_sha_256_plus, .scram_sha_512, .scram_sha_512_plus, .gatekeeper, .gatekeeper_passport => true,
         .external, .oauthbearer, .session_token, .anon, .anonymous => false,
     };
 }
@@ -3302,8 +3303,234 @@ fn notifyMetadataWatchers(
     }
 }
 
+const metadata_subs_mod = server_mod.metadata_subs_mod;
+
+/// `:<server> METADATA <target> <key> <visibility> [:<value>]` (value omitted
+/// when the key was removed), delivered to `rid` when it is subscribed to `key`
+/// and may read it. Returns whether a line was delivered.
+fn deliverMetadataLine(
+    self: anytype,
+    rid: client_model.ClientId,
+    rconn: *ConnState,
+    target: []const u8,
+    key: []const u8,
+    value: ?[]const u8,
+    visibility: metadata_store.Visibility,
+) void {
+    if (!rconn.session.hasCap(.metadata_2)) return;
+    if (!rconn.metadata_subs.contains(key)) return;
+    if (!metadataCanRead(self, rid, rconn, target, visibility)) return;
+    var line_buf: [default_reply_bytes]u8 = undefined;
+    const msg = formatMessage(&line_buf, self.serverName(), "METADATA", &.{ target, key, visibility.token() }, value) catch return;
+    self.deliver(rid, msg) catch {};
+}
+
+const MetadataValue = struct { value: []const u8, visibility: metadata_store.Visibility };
+
+/// `target`'s `key`: the local store first, then (for a user homed on another
+/// mesh node) the replicated public value.
+fn lookupMetadata(self: anytype, target: []const u8, key: []const u8) ?MetadataValue {
+    if (self.metadata.get(target, key)) |ev| return .{ .value = ev.value, .visibility = ev.visibility } else |_| {}
+    if (world_model.isChannelName(target)) return null;
+    const value = self.remoteUserMetadataValue(target, key) orelse return null;
+    return .{ .value = value, .visibility = .public };
+}
+
+/// Send `rid` every key of `target` it is subscribed to and may read.
+fn sendSubscribedMetadataOf(self: anytype, rid: client_model.ClientId, rconn: *ConnState, target: []const u8) void {
+    const subs = &rconn.metadata_subs;
+    for (0..subs.len()) |i| {
+        const key = subs.get(i);
+        const mv = lookupMetadata(self, target, key) orelse continue;
+        deliverMetadataLine(self, rid, rconn, target, key, mv.value, mv.visibility);
+    }
+}
+
+/// Remote (other-node) members of `channel`, as the established mesh links
+/// report them. Calls `f(ctx, nick)` once per row.
+fn forEachRemoteMember(self: anytype, channel: []const u8, ctx: anytype, comptime f: fn (@TypeOf(ctx), []const u8) void) void {
+    for (self.reactors) |*reactor| {
+        for (reactor.clients.slots.items) |*slot| {
+            if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
+            const members = blk: {
+                if (slot.value.s2s_secured) |link| {
+                    if (link.established()) break :blk link.channelMembers(channel);
+                } else if (slot.value.s2s) |link| {
+                    if (link.established()) break :blk link.channelMembers(channel);
+                }
+                continue;
+            };
+            for (members) |member| {
+                if (self.nickIsLiveLocal(member.nick)) continue;
+                f(ctx, member.nick);
+            }
+        }
+    }
+}
+
+/// A user homed on another node joined `channel`: subscribed local members
+/// receive its replicated keys.
+pub fn remoteMemberMetadataJoinSync(self: anytype, channel: []const u8, nick: []const u8) void {
+    if (self.metadata_subscriber_conns.load(.monotonic) == 0) return;
+    var members = self.world.memberIterator(channel) orelse return;
+    while (members.next()) |member| {
+        const mid = clientIdFromWorld(member.*);
+        const mconn = self.connFor(mid) orelse continue;
+        if (!mconn.session.hasCap(.metadata_2) or mconn.metadata_subs.len() == 0) continue;
+        sendSubscribedMetadataOf(self, mid, mconn, nick);
+    }
+}
+
+/// A replicated change to a remote user's key: tell local subscribers that
+/// share a channel with that user.
+pub fn notifyRemoteMetadataChange(self: anytype, nick: []const u8, key: []const u8, value: ?[]const u8) void {
+    if (self.metadata_subscriber_conns.load(.monotonic) == 0) return;
+    var seen = std.AutoHashMap(u64, void).init(self.allocator);
+    defer seen.deinit();
+    var it = self.world.channels.iterator();
+    while (it.next()) |entry| {
+        const channel = entry.key_ptr.*;
+        if (!self.remoteNickInChannel(channel, nick)) continue;
+        var members = self.world.memberIterator(channel) orelse continue;
+        while (members.next()) |member| {
+            const mid = clientIdFromWorld(member.*);
+            const seen_key: u64 = @bitCast(mid);
+            if (seen.contains(seen_key)) continue;
+            seen.put(seen_key, {}) catch continue;
+            const mconn = self.connFor(mid) orelse continue;
+            deliverMetadataLine(self, mid, mconn, nick, key, value, .public);
+        }
+    }
+}
+
+/// draft/metadata-2 join sync. A subscribed joiner receives the channel's and
+/// every member's subscribed keys (so Comic Chat style clients need not have
+/// each member privately re-announce itself), and subscribed members receive
+/// the joiner's keys.
+pub fn metadataJoinSync(self: anytype, id: client_model.ClientId, conn: *ConnState, channel: []const u8) void {
+    // Nobody on this server subscribes to anything: no member walk at all.
+    if (self.metadata_subscriber_conns.load(.monotonic) == 0) return;
+    const joiner_syncs = conn.session.hasCap(.metadata_2) and conn.metadata_subs.len() != 0;
+    if (joiner_syncs) sendSubscribedMetadataOf(self, id, conn, channel);
+    const joiner_nick = conn.session.displayName();
+    var members = self.world.memberIterator(channel) orelse return;
+    while (members.next()) |member| {
+        const mid = clientIdFromWorld(member.*);
+        if (mid.eql(id)) continue;
+        if (joiner_syncs) {
+            if (self.world.nickOf(member.*)) |nick| sendSubscribedMetadataOf(self, id, conn, nick);
+        }
+        const mconn = self.connFor(mid) orelse continue;
+        if (!mconn.session.hasCap(.metadata_2) or mconn.metadata_subs.len() == 0) continue;
+        sendSubscribedMetadataOf(self, mid, mconn, joiner_nick);
+    }
+    // Members homed on other mesh nodes: their replicated public keys.
+    if (joiner_syncs) {
+        const Ctx = struct { srv: @TypeOf(self), id: client_model.ClientId, conn: *ConnState };
+        forEachRemoteMember(self, channel, Ctx{ .srv = self, .id = id, .conn = conn }, struct {
+            fn f(c: Ctx, nick: []const u8) void {
+                sendSubscribedMetadataOf(c.srv, c.id, c.conn, nick);
+            }
+        }.f);
+    }
+}
+
+/// Tell subscribed clients about a change to `store_target`'s `key`: members of
+/// the channel for a channel target, or everyone sharing a channel with the
+/// user for a user target. The actor already has its RPL_KEYVALUE echo.
+fn notifyMetadataSubscribers(
+    self: anytype,
+    actor_id: client_model.ClientId,
+    store_target: []const u8,
+    key: []const u8,
+    value: ?[]const u8,
+    visibility: metadata_store.Visibility,
+) void {
+    if (self.metadata_subscriber_conns.load(.monotonic) == 0) return;
+    if (world_model.isChannelName(store_target)) {
+        var members = self.world.memberIterator(store_target) orelse return;
+        while (members.next()) |member| {
+            const mid = clientIdFromWorld(member.*);
+            if (mid.eql(actor_id)) continue;
+            const mconn = self.connFor(mid) orelse continue;
+            deliverMetadataLine(self, mid, mconn, store_target, key, value, visibility);
+        }
+        return;
+    }
+    const subject_wid = self.world.findNick(store_target) orelse return;
+    var seen = std.AutoHashMap(u64, void).init(self.allocator);
+    defer seen.deinit();
+    var it = self.world.channels.iterator();
+    while (it.next()) |entry| {
+        if (!entry.value_ptr.members.contains(subject_wid)) continue;
+        var members = self.world.memberIterator(entry.key_ptr.*) orelse continue;
+        while (members.next()) |member| {
+            const mid = clientIdFromWorld(member.*);
+            if (mid.eql(actor_id)) continue;
+            const seen_key: u64 = @bitCast(mid);
+            if (seen.contains(seen_key)) continue;
+            seen.put(seen_key, {}) catch continue;
+            const mconn = self.connFor(mid) orelse continue;
+            deliverMetadataLine(self, mid, mconn, store_target, key, value, visibility);
+        }
+    }
+}
+
+/// METADATA * SUB|UNSUB <key>... and METADATA * SUBS (draft/metadata-2).
+fn handleMetadataSubs(self: anytype, conn: *ConnState, parsed: *const irc_line.LineView, sub: []const u8) !void {
+    if (std.ascii.eqlIgnoreCase(sub, "SUBS")) {
+        const subs = &conn.metadata_subs;
+        var i: usize = 0;
+        while (i < subs.len()) {
+            const end = @min(i + 8, subs.len());
+            var keys: [8][]const u8 = undefined;
+            for (i..end, 0..) |k, j| keys[j] = subs.get(k);
+            const n = end - i;
+            try queueNumeric(conn, .RPL_METADATASUBS, keys[0 .. n - 1], keys[n - 1]);
+            i = end;
+        }
+        try queueNumeric(conn, .RPL_METADATAEND, &.{}, "end of metadata");
+        return;
+    }
+    const subscribing = std.ascii.eqlIgnoreCase(sub, "SUB");
+    const had_subs = conn.metadata_subs.len() != 0;
+    defer self.noteMetadataSubscriptionChange(had_subs, conn);
+    if (parsed.param_count < 3) {
+        try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"METADATA"}, "Not enough parameters");
+        return;
+    }
+    var done: [16][]const u8 = undefined;
+    var n: usize = 0;
+    var i: usize = 2;
+    while (i < parsed.param_count) : (i += 1) {
+        const key = parsed.paramSlice()[i];
+        if (!metadata_subs_mod.validKey(key)) {
+            try self.messageFailReply(conn, "METADATA", "KEY_INVALID", key, "invalid key");
+            continue;
+        }
+        if (subscribing) {
+            switch (conn.metadata_subs.add(key)) {
+                .added, .already => {},
+                .full => {
+                    try self.messageFailReply(conn, "METADATA", "TOO_MANY_SUBS", key, "too many subscriptions");
+                    continue;
+                },
+                .invalid => unreachable,
+            }
+        } else {
+            _ = conn.metadata_subs.remove(key);
+        }
+        if (n < done.len) {
+            done[n] = key;
+            n += 1;
+        }
+    }
+    if (n != 0) try queueNumeric(conn, if (subscribing) .RPL_METADATASUBOK else .RPL_METADATAUNSUBOK, done[0 .. n - 1], done[n - 1]);
+}
+
 /// METADATA <target> <GET|LIST|SET|CLEAR> [key [:value]] — IRCv3 metadata-2.
 /// Per-target key/value store; RPL_KEYVALUE (761) + RPL_METADATAEND (762).
+/// SUB/UNSUB/SUBS manage this connection's key subscriptions.
 pub fn handleMetadata(self: anytype, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
     if (!conn.session.hasCap(.metadata_2)) {
         try queueNumeric(conn, .ERR_UNKNOWNCOMMAND, &.{"METADATA"}, "Unknown command");
@@ -3318,19 +3545,31 @@ pub fn handleMetadata(self: anytype, id: client_model.ClientId, conn: *ConnState
     // '*' is the IRCv3 metadata-2 alias for the requesting client. Key the
     // store by the resolved nick so each client has its own namespace, while
     // replies still echo the literal `target` the client sent.
-    const store_target = if (std.mem.eql(u8, target, "*")) conn.session.displayName() else target;
+    // A user target is keyed by the nick's canonical casing (the casing JOIN
+    // sync and change fan-out look up), whatever casing the client typed.
+    const store_target = if (std.mem.eql(u8, target, "*") or std.ascii.eqlIgnoreCase(target, conn.session.displayName()))
+        conn.session.displayName()
+    else if (!world_model.isChannelName(target))
+        (if (self.world.findNick(target)) |wid| self.world.nickOf(wid) orelse target else target)
+    else
+        target;
+
+    if (std.ascii.eqlIgnoreCase(sub, "SUB") or std.ascii.eqlIgnoreCase(sub, "UNSUB") or std.ascii.eqlIgnoreCase(sub, "SUBS")) {
+        try handleMetadataSubs(self, conn, parsed, sub);
+        return;
+    }
 
     if (std.ascii.eqlIgnoreCase(sub, "GET")) {
         var i: usize = 2;
         while (i < parsed.param_count) : (i += 1) {
             const key = parsed.paramSlice()[i];
-            if (self.metadata.get(store_target, key)) |ev| {
-                if (!metadataCanRead(self, id, conn, store_target, ev.visibility)) {
+            if (lookupMetadata(self, store_target, key)) |mv| {
+                if (!metadataCanRead(self, id, conn, store_target, mv.visibility)) {
                     try queueNumeric(conn, .ERR_KEYNOPERMISSION, &.{ target, key }, "permission denied");
                     continue;
                 }
-                try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, key, ev.ircv3VisibilityToken() }, ev.value);
-            } else |_| {
+                try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, key, mv.visibility.token() }, mv.value);
+            } else {
                 try queueNumeric(conn, .ERR_KEYNOTSET, &.{ target, key }, "key not set");
             }
         }
@@ -3340,6 +3579,12 @@ pub fn handleMetadata(self: anytype, id: client_model.ClientId, conn: *ConnState
         for (all) |ev| {
             if (!metadataCanRead(self, id, conn, store_target, ev.visibility)) continue;
             try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, ev.key, ev.ircv3VisibilityToken() }, ev.value);
+        }
+        if (all.len == 0 and !world_model.isChannelName(store_target) and !self.nickIsLiveLocal(store_target)) {
+            var remote = self.remote_user_metadata.iterNick(store_target);
+            while (remote.next()) |view| {
+                try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, view.key, metadata_store.Visibility.public.token() }, view.value);
+            }
         }
     } else if (std.ascii.eqlIgnoreCase(sub, "SET")) {
         if (parsed.param_count < 3) {
@@ -3365,20 +3610,27 @@ pub fn handleMetadata(self: anytype, id: client_model.ClientId, conn: *ConnState
                 value_index = 4;
             }
             const value = parsed.paramSlice()[value_index];
+            const was_public = if (self.metadata.get(store_target, key)) |prior| prior.visibility == .public else |_| false;
             const ev = self.metadata.setWithVisibility(store_target, key, value, visibility) catch {
                 try queueNumeric(conn, .ERR_KEYINVALID, &.{ target, key }, "invalid key");
                 return;
             };
             try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, key, ev.ircv3VisibilityToken() }, value);
             notifyMetadataWatchers(self, conn, store_target, key, value, ev.visibility);
+            notifyMetadataSubscribers(self, id, store_target, key, value, ev.visibility);
             self.persistMetadata(conn, store_target, key, value, ev.visibility);
+            if (std.mem.eql(u8, store_target, conn.session.displayName()))
+                self.publishUserMetadataKey(conn, key, value, ev.visibility, was_public);
         } else {
             const old = self.metadata.get(store_target, key) catch null;
             const visibility = if (old) |ev| ev.visibility else .public;
             self.metadata.delete(store_target, key) catch {};
             try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, key, visibility.token() }, "");
             notifyMetadataWatchers(self, conn, store_target, key, null, visibility);
+            if (old != null) notifyMetadataSubscribers(self, id, store_target, key, null, visibility);
             self.persistMetadataDelete(conn, store_target, key);
+            if (old != null and std.mem.eql(u8, store_target, conn.session.displayName()))
+                self.publishUserMetadataKey(conn, key, null, visibility, visibility == .public);
         }
     } else if (std.ascii.eqlIgnoreCase(sub, "CLEAR")) {
         if (!metadataCanWrite(self, id, conn, target)) {
@@ -3397,7 +3649,10 @@ pub fn handleMetadata(self: anytype, id: client_model.ClientId, conn: *ConnState
             self.metadata.delete(store_target, key) catch {};
             try queueNumeric(conn, .RPL_KEYVALUE, &.{ target, key, visibility }, "");
             notifyMetadataWatchers(self, conn, store_target, key, null, ev.visibility);
+            notifyMetadataSubscribers(self, id, store_target, key, null, ev.visibility);
             self.persistMetadataDelete(conn, store_target, key);
+            if (std.mem.eql(u8, store_target, conn.session.displayName()))
+                self.publishUserMetadataKey(conn, key, null, ev.visibility, ev.visibility == .public);
         }
     }
     try queueNumeric(conn, .RPL_METADATAEND, &.{}, "end of metadata");

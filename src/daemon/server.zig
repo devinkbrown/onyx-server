@@ -296,6 +296,10 @@ const clone_detect_mod = @import("clone_detect.zig");
 const workload_quota_mod = @import("workload_quota.zig");
 const mesh_clones_mod = @import("mesh_clones.zig");
 const nick_delay_mod = @import("nick_delay.zig");
+const channel_prop_durable = @import("channel_prop_durable.zig");
+pub const metadata_subs_mod = @import("metadata_subs.zig");
+pub const remote_user_metadata_mod = @import("remote_user_metadata.zig");
+const remote_metadata_sync = @import("server/remote_metadata_sync.zig");
 const ip_reputation_mod = @import("ip_reputation.zig");
 pub const chghost = @import("../proto/chghost.zig");
 const channel_rename = @import("../proto/channel_rename.zig");
@@ -573,9 +577,18 @@ pub const trace = @import("../proto/trace.zig");
 // limit change cannot silently re-introduce delivery-without-replay loss.
 pub const HistoryStore = lotus.Lotus(.{
     .max_targets = 512,
-    .max_per_target = 256,
+    // Rings grow on demand (16 → 1024); a Helix predecessor's smaller ring
+    // (256 before 0.12.x) restores losslessly into this ceiling.
+    .max_per_target = 1024,
     .max_text = e2ee_policy.max_room_envelope_wire_len,
 });
+/// Most messages one CHATHISTORY reply may carry (advertised as the
+/// CHATHISTORY ISUPPORT token). Older rows stay reachable with BEFORE paging.
+/// Bounded separately from the ring so a reply's render buffer stays small.
+pub const chathistory_reply_max: usize = 256;
+comptime {
+    std.debug.assert(chathistory_reply_max <= HistoryStore.max_per_target);
+}
 pub const relay_v2_deferred_capacity: usize = 256;
 pub const relay_v2_initial_retry_ms: u64 = 1000;
 pub const relay_v2_retry_frame_budget: usize = 32;
@@ -1758,6 +1771,9 @@ pub const Numeric = enum(u16) {
     RPL_ENDOFSILELIST = 272,
     RPL_KEYVALUE = 761,
     RPL_METADATAEND = 762,
+    RPL_METADATASUBOK = 770,
+    RPL_METADATAUNSUBOK = 771,
+    RPL_METADATASUBS = 772,
     ERR_KEYNOTSET = 766,
     ERR_KEYINVALID = 767,
     ERR_KEYNOPERMISSION = 769,
@@ -3432,6 +3448,9 @@ pub const ConnState = struct {
     /// IRCX +z GAG (sysop-set): the server silently discards this user's
     /// PRIVMSG/NOTICE. Not client-settable.
     gagged: bool = false,
+    /// draft/metadata-2 METADATA SUB key set. Carried through Helix in the
+    /// per-client `.monitor_list` capsule (v2).
+    metadata_subs: metadata_subs_mod.Subs = .{},
     /// Non-null for server-to-server peer connections: inbound bytes drive this
     /// Undertow link instead of the IRC line parser. Heap-owned (stable address
     /// required by the link's self-referential clock); freed in closeConn/deinit.
@@ -5424,6 +5443,10 @@ pub const LinuxServer = struct {
     helix_target_tls12_disabled: bool = false,
     /// Mixer for post-welcome registration nick fallbacks (renameRegistrationNick).
     registration_nick_fallback_seq: u16 = 0,
+    /// Connections holding at least one METADATA SUB key. Zero lets JOIN skip
+    /// the metadata-2 member walk entirely. A missed decrement only errs high
+    /// (an unneeded walk), never low.
+    metadata_subscriber_conns: std.atomic.Value(u32) = .init(0),
     /// Reactor-0 monotonic retry guard for automatic Windows descriptor-ID
     /// rollover. The successor starts fresh after Helix imports only live IDs.
     windows_descriptor_rollover_retry_after_ms: i64 = 0,
@@ -5909,6 +5932,10 @@ pub const LinuxServer = struct {
     challenge_answer_len: usize = 0,
     challenge_issued: u64 = 0,
     metadata: metadata_store.DefaultStore,
+    /// Public METADATA of users homed on other mesh nodes (USER_METADATA).
+    remote_user_metadata: remote_user_metadata_mod.Cache,
+    /// Last full roster sweep of `remote_user_metadata` (monotonic ms).
+    remote_user_metadata_swept_ms: i64 = 0,
     /// Background weather/news cache backing `!weather`/`!news` (lazy-started on
     /// first fantasy use; heap-owned so its address is stable for the thread).
     geo: *geo_services.Service,
@@ -7316,6 +7343,7 @@ pub const LinuxServer = struct {
             .spamtrap = spamtrap_mod.DefaultSpamtrap.init(allocator),
             .raid_shield = raid_state,
             .metadata = metadata_store.DefaultStore.init(allocator),
+            .remote_user_metadata = remote_user_metadata_mod.Cache.init(allocator),
             .geo = geo_ptr,
             .props = if (durable_property_candidate) |candidate|
                 candidate.props
@@ -7396,6 +7424,7 @@ pub const LinuxServer = struct {
         self.restoreDurableMemos();
         self.restoreDurableMarkers();
         self.restoreDurableGags();
+        self.restoreDurableChannelProps();
         self.restoreDurableAbuse();
         self.restoreDurableVhosts();
         self.restoreProofChain();
@@ -10004,6 +10033,7 @@ pub const LinuxServer = struct {
         self.spamtrap.deinit();
         self.raid_shield.deinit();
         self.metadata.deinit();
+        self.remote_user_metadata.deinit();
         self.props.deinit();
         {
             var it = self.channel_prop_clocks.iterator();
@@ -11502,6 +11532,7 @@ pub const LinuxServer = struct {
     /// The simpler `clearDroppedPeerRouteOrigin` does not use this lifecycle gate.
     pub fn pruneStaleMeshMembers(self: *LinuxServer, now_ms: i64) void {
         defer self.pruneExpiredRemoteVisibleIdentities(now_ms);
+        defer remote_metadata_sync.pruneDepartedThrottled(self, now_ms);
         const window: i64 = stale_member_ttl_ms;
         for (self.rx().clients.slots.items) |*slot| {
             if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
@@ -12359,8 +12390,20 @@ pub const LinuxServer = struct {
             // nick_enforcement. The owner account name equals the registered nick.
             // Self-clears once the user identifies. Default (no flags set) keeps
             // today's always-on enforcement.
-            if (c.nick_claimed_at_ms != 0) {
+            if (c.nick_claimed_at_ms != 0) nick_protect: {
                 const owner_nick = c.session.displayName();
+                // The claim stamp belongs to the nick that started it. If the
+                // connection has since moved to an unregistered nick (a forced
+                // or replicated rename that did not re-evaluate), there is
+                // nothing to protect: never enforce the unknown-account default.
+                if (self.account_services) |svc| {
+                    if (svc.accountInfo(owner_nick)) |_| {} else |err| {
+                        if (err == error.NotFound) {
+                            c.nick_claimed_at_ms = 0;
+                            break :nick_protect;
+                        }
+                    }
+                }
                 const authed_owner = if (c.session.account()) |a|
                     std.ascii.eqlIgnoreCase(a, owner_nick)
                 else
@@ -15370,6 +15413,8 @@ pub const LinuxServer = struct {
         if (!conn.ownsActiveMeshLink(link)) return;
         self.drainWhoisProfiles(conn, link);
         if (!conn.ownsActiveMeshLink(link)) return;
+        remote_metadata_sync.drain(self, conn, link);
+        if (!conn.ownsActiveMeshLink(link)) return;
         self.drainKeyTransHeads(conn, link);
         if (!conn.ownsActiveMeshLink(link)) return;
         self.drainMemoPushes(conn, link);
@@ -15617,6 +15662,8 @@ pub const LinuxServer = struct {
         self.drainMeshSearch(conn, link);
         if (!conn.ownsActiveMeshLink(link)) return;
         self.drainWhoisProfiles(conn, link);
+        if (!conn.ownsActiveMeshLink(link)) return;
+        remote_metadata_sync.drain(self, conn, link);
         if (!conn.ownsActiveMeshLink(link)) return;
         self.drainKeyTransHeads(conn, link);
         if (!conn.ownsActiveMeshLink(link)) return;
@@ -19907,9 +19954,15 @@ pub const LinuxServer = struct {
                 const nick = conn.session.displayName();
                 if (!std.mem.eql(u8, nick, "*") and !identity_remains and
                     !self.localRenderedNickOccupiedExcept(nick, &.{id}))
+                {
                     self.monitorOffline(nick) catch {};
+                    // The nick's METADATA leaves with its last attachment; an
+                    // account's keys come back from Services at next login.
+                    _ = self.metadata.removeTarget(nick);
+                }
                 self.monitor.removeClient(monitorIdFromClient(id));
             }
+            self.dropMetadataSubscriptions(conn);
             // Media: drop the departing nick from any call, notifying members.
             if (conn.session.registered()) self.leaveAllMediaRooms(id, conn);
             // OBSERVE: push a quit record, then drop this client's own subscription.
@@ -21701,7 +21754,76 @@ pub const LinuxServer = struct {
                 }
             }
         }
+        // A quick reconnect from the releasing connection's own address (a
+        // client recovering from a dropped socket) reclaims its nick instead of
+        // being renamed to a `<nick>-xxxx` fallback. Shared sources (loopback,
+        // trusted proxies) never qualify; see nickDelayReleaserAddress.
+        if (held.releaser) |releaser| {
+            if (self.nickDelayReleaserAddress(conn)) |mine| {
+                if (std.mem.eql(u8, &releaser, &mine)) {
+                    self.nick_delay.release(nick);
+                    return false;
+                }
+            }
+        }
         return true;
+    }
+
+    /// METADATA is keyed by nick: on a rename the keys follow the user, unless
+    /// another attachment still renders the old nick or the new nick is shared
+    /// with a same-account session that owns its own keys. A key the new nick
+    /// still held from a previous user is replaced, never inherited.
+    pub fn moveNickMetadata(self: *LinuxServer, old: []const u8, new: []const u8, new_shared: bool) void {
+        if (std.mem.eql(u8, old, new)) return;
+        const case_only = std.ascii.eqlIgnoreCase(old, new);
+        if (!case_only and self.nickIsLiveLocal(old)) return;
+        if (new_shared) {
+            // The new nick's keys belong to the account's existing holder; the
+            // old nick is now unheld and its keys must not outlive it.
+            if (!case_only) _ = self.metadata.removeTarget(old);
+            return;
+        }
+        self.metadata.renameTarget(old, new) catch {
+            // Allocation failure: never let the new holder inherit stale keys.
+            _ = self.metadata.removeTarget(new);
+        };
+    }
+
+    /// Clear `conn`'s METADATA subscriptions, keeping the subscriber count exact.
+    pub fn dropMetadataSubscriptions(self: *LinuxServer, conn: *ConnState) void {
+        if (conn.metadata_subs.len() == 0) return;
+        conn.metadata_subs = .{};
+        _ = self.metadata_subscriber_conns.fetchSub(1, .monotonic);
+    }
+
+    /// Record that `conn` gained or lost its first/last METADATA subscription.
+    pub fn noteMetadataSubscriptionChange(self: *LinuxServer, had_subs: bool, conn: *const ConnState) void {
+        const has_subs = conn.metadata_subs.len() != 0;
+        if (!had_subs and has_subs) _ = self.metadata_subscriber_conns.fetchAdd(1, .monotonic);
+        if (had_subs and !has_subs) _ = self.metadata_subscriber_conns.fetchSub(1, .monotonic);
+    }
+
+    /// The address a nick-delay hold records for `conn`, or null when the
+    /// connection's address is unknown or shared by unrelated users (loopback
+    /// or a configured trusted proxy that did not supply a client address).
+    pub fn nickDelayReleaserAddress(self: *const LinuxServer, conn: *const ConnState) ?nick_delay_mod.NickDelay.Address {
+        const addr = conn.peer_addr orelse return null;
+        if (addrIsLoopback(addr)) return null;
+        for (self.config.trusted_proxies) |trusted| {
+            if (trustedProxyMatches(addr, trusted)) return null;
+        }
+        var out: nick_delay_mod.NickDelay.Address = @splat(0);
+        switch (addr) {
+            .ipv4 => |b| {
+                out[0] = 4;
+                out[1..5].* = b;
+            },
+            .ipv6 => |b| {
+                out[0] = 6;
+                out[1..17].* = b;
+            },
+        }
+        return out;
     }
 
     /// Hold `conn`'s current world nick after it exits so it cannot be grabbed
@@ -21712,7 +21834,7 @@ pub const LinuxServer = struct {
         if (self.config.nick_delay_ms == 0) return;
         const nick = self.world.nickOf(worldIdFromClient(id)) orelse return;
         const expires = self.nowMs() + @as(i64, @intCast(self.config.nick_delay_ms));
-        self.nick_delay.hold(nick, expires, conn.session.account()) catch {};
+        self.nick_delay.holdFrom(nick, expires, conn.session.account(), self.nickDelayReleaserAddress(conn)) catch {};
     }
 
     /// Preserve a logical identity when one transport leaves but another local
@@ -22701,6 +22823,7 @@ pub const LinuxServer = struct {
                     link.sendMembership(presence_channel, pnick, 0, hlc, true, pident, "") catch return false;
                 }
                 if (!self.sendOneWhoisProfile(conn, mc)) return false;
+                if (!remote_metadata_sync.sendUserTo(self, conn, mc)) return false;
             }
         }
         if (conn.s2s_secured) |link| {
@@ -22936,7 +23059,127 @@ pub const LinuxServer = struct {
     /// On an LWW overwrite the previous owner + signature bytes are freed and the
     /// new ones duped in; the insert path dupes all owned bytes. Lifetime is
     /// balanced against `ChannelPropClock.deinit`.
+    /// Record a winning channel-property clock and, for a registered channel,
+    /// persist the fact (value read from the live store, which every caller
+    /// updates first) so it survives a cold restart of every node.
     pub fn recordChannelPropClock(
+        self: *LinuxServer,
+        channel: []const u8,
+        key: []const u8,
+        owner: []const u8,
+        hlc: u64,
+        present: bool,
+        origin_node: u64,
+        origin_pubkey: []const u8,
+        origin_sig: []const u8,
+    ) bool {
+        if (!self.recordChannelPropClockVolatile(channel, key, owner, hlc, present, origin_node, origin_pubkey, origin_sig)) return false;
+        self.persistChannelProp(channel, key, owner, hlc, present, origin_node, origin_pubkey, origin_sig);
+        return true;
+    }
+
+    fn persistChannelProp(
+        self: *LinuxServer,
+        channel: []const u8,
+        key: []const u8,
+        owner: []const u8,
+        hlc: u64,
+        present: bool,
+        origin_node: u64,
+        origin_pubkey: []const u8,
+        origin_sig: []const u8,
+    ) void {
+        const svc = self.account_services orelse return;
+        if (!channel_prop_durable.persistableEntity(channel, key)) return;
+        if (!svc.channelIsRegistered(channel)) return;
+        const value: []const u8 = if (present)
+            (self.props.getPropRaw(.{ .kind = .channel, .id = channel }, key) catch return).value
+        else
+            "";
+        svc.chanPropPut(.{
+            .channel = channel,
+            .key = key,
+            .owner = owner,
+            .hlc = hlc,
+            .present = present,
+            .origin_node = origin_node,
+            .origin_pubkey = origin_pubkey,
+            .origin_sig = origin_sig,
+            .value = value,
+        }) catch |err| std.log.warn("channel prop persist failed for {s} {s}: {s}", .{ channel, key, @errorName(err) });
+    }
+
+    /// Cold-boot (and idempotent warm) restore of registered channels'
+    /// durable properties. Last-writer-wins by HLC against any clock already
+    /// held, with the original author's signature kept, so a peer's newer fact
+    /// still wins and a restored tombstone keeps a delete from resurrecting.
+    pub fn restoreDurableChannelProps(self: *LinuxServer) void {
+        const svc = self.account_services orelse return;
+        const scan = svc.chanPropForEach(self, struct {
+            fn cb(srv: *LinuxServer, row: services_mod.Services.ChanPropRow) void {
+                srv.applyDurableChannelProp(row);
+            }
+        }.cb);
+        if (scan.corrupt != 0) std.log.warn("skipped {d} corrupt durable channel property rows", .{scan.corrupt});
+    }
+
+    fn applyDurableChannelProp(self: *LinuxServer, row: services_mod.Services.ChanPropRow) void {
+        const svc = self.account_services orelse return;
+        if (!svc.channelIsRegistered(row.channel)) return;
+        if (self.channelPropClock(row.channel, row.key)) |entry| {
+            if (row.hlc <= entry.hlc) return;
+        }
+        const entity = ircx_prop_store.Entity{ .kind = .channel, .id = row.channel };
+        const owner = if (row.owner.len != 0) row.owner else "durable";
+        if (row.present) {
+            self.props.preflightSetProp(entity, row.key, row.value, .{ .id = owner, .access = .server }) catch return;
+        }
+        if (!self.observeRemotePropertyHlc(row.hlc)) return;
+        if (row.present) {
+            _ = self.props.setProp(entity, row.key, row.value, .{ .id = owner, .access = .server }) catch return;
+        } else {
+            self.props.deleteProp(entity, row.key) catch {};
+        }
+        _ = self.recordChannelPropClockVolatile(row.channel, row.key, owner, row.hlc, row.present, row.origin_node, row.origin_pubkey, row.origin_sig);
+    }
+
+    /// Channel creation resets the prior incarnation's properties, except that
+    /// a registered channel keeps its durable (persistable) channel keys, the
+    /// IRCX counterpart of KEEPTOPIC. Member entities are always reset.
+    pub fn resetChannelPropsOnCreate(self: *LinuxServer, channel: []const u8) void {
+        const keep = if (self.account_services) |svc| svc.channelIsRegistered(channel) else false;
+        if (!keep) {
+            self.props.clearChannel(channel);
+            return;
+        }
+        const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
+        var views: [ircx_prop_store.default_max_props_per_entity]ircx_prop_store.EntryView = undefined;
+        const rows = self.props.listPropsRaw(entity, &views) catch {
+            self.props.clearChannel(channel);
+            return;
+        };
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const Kept = struct { key: []const u8, value: []const u8, owner: []const u8 };
+        var kept: std.ArrayList(Kept) = .empty;
+        for (rows) |ev| {
+            if (!channel_prop_durable.persistableEntity(channel, ev.key)) continue;
+            const a = arena.allocator();
+            const copy = Kept{
+                .key = a.dupe(u8, ev.key) catch continue,
+                .value = a.dupe(u8, ev.value) catch continue,
+                .owner = a.dupe(u8, ev.owner) catch continue,
+            };
+            kept.append(a, copy) catch continue;
+        }
+        self.props.clearChannel(channel);
+        for (kept.items) |k| {
+            const owner = if (k.owner.len != 0) k.owner else "durable";
+            _ = self.props.setProp(entity, k.key, k.value, .{ .id = owner, .access = .server }) catch {};
+        }
+    }
+
+    fn recordChannelPropClockVolatile(
         self: *LinuxServer,
         channel: []const u8,
         key: []const u8,
@@ -24706,6 +24949,7 @@ pub const LinuxServer = struct {
                 }
                 const line = std.fmt.bufPrint(&buf, ":{s}!{s}@{s} JOIN :{s}\r\n", .{ ch.nick, presented.username, presented.host, ch.channel }) catch return;
                 self.publishRemoteJoinWithFrontiers(ch.channel, line, presented);
+                ircx_cmd.remoteMemberMetadataJoinSync(self, ch.channel, ch.nick);
                 if (ch.status != 0) self.emitRemoteModeDiff(ch.channel, ch.nick, server_host, 0, ch.status, ch.setter);
                 // A remote oper carries no grantable channel status, so the diff
                 // above won't show its `*`. Announce the derived +Y when a live
@@ -25454,7 +25698,10 @@ pub const LinuxServer = struct {
         // Output and the prepared exact-physical legacy World image are live.
         // Only no-fail presentation retirement follows here.
         switch (transition.*) {
-            .nick => |delta| self.retireRemoteVisibleIfDeparted(delta.old_nick),
+            .nick => |delta| {
+                self.retireRemoteVisibleIfDeparted(delta.old_nick);
+                remote_metadata_sync.forgetRename(self, delta.origin_node, delta.old_nick, delta.new_nick);
+            },
             .membership => |*delta| {
                 if (delta.kind == .ghost_reclaim) self.reclaimGhostSession(delta);
                 if (delta.kind == .parted) {
@@ -27466,6 +27713,27 @@ pub const LinuxServer = struct {
 
     pub fn retireRemoteVisibleIfDeparted(self: *LinuxServer, nick: []const u8) void {
         remote_whois_sync.retireRemoteVisibleIfDeparted(self, nick);
+        remote_metadata_sync.forgetIfDeparted(self, nick);
+    }
+
+    /// Replicate a change to a local user's own METADATA key over the mesh.
+    pub fn publishUserMetadataKey(self: *LinuxServer, conn: *ConnState, key: []const u8, value: ?[]const u8, visibility: metadata_store.Visibility, was_public: bool) void {
+        remote_metadata_sync.publishKey(self, conn, key, value, visibility, was_public);
+    }
+
+    /// Replicate every public METADATA key a local user holds.
+    pub fn publishUserMetadataAll(self: *LinuxServer, conn: *ConnState) void {
+        remote_metadata_sync.publishAll(self, conn);
+    }
+
+    /// Cached public METADATA value of a user homed on another node.
+    pub fn remoteUserMetadataValue(self: *LinuxServer, nick: []const u8, key: []const u8) ?[]const u8 {
+        return remote_metadata_sync.remoteValue(self, nick, key);
+    }
+
+    /// Fan a remote user's METADATA change out to local subscribers.
+    pub fn notifyRemoteMetadataChange(self: *LinuxServer, nick: []const u8, key: []const u8, value: ?[]const u8) void {
+        ircx_cmd.notifyRemoteMetadataChange(self, nick, key, value);
     }
 
     pub fn pruneExpiredRemoteVisibleIdentities(self: *LinuxServer, now_ms: i64) void {
@@ -28478,10 +28746,12 @@ pub const LinuxServer = struct {
         self.chanstatsMessage(store_target, sender, command, text);
     }
 
+    /// Only durable TAGMSG state (reactions and their removal) enters channel
+    /// history. Typing notifications are ephemeral and repeat every few
+    /// seconds; they are relayed live but must never displace real messages
+    /// from the bounded history ring.
     pub fn tagmsgHistoryEligible(tags: []const u8) bool {
-        return findTagValue(tags, "+typing") != null or
-            findTagValue(tags, "+draft/typing") != null or
-            findTagValue(tags, "+draft/react") != null or
+        return findTagValue(tags, "+draft/react") != null or
             findTagValue(tags, "+draft/unreact") != null;
     }
 
@@ -28737,7 +29007,8 @@ pub const LinuxServer = struct {
     /// aggregate ceiling.  One admitted history row can contain a 4096-byte
     /// room envelope plus replay-visible client tags and prefixes, so several
     /// valid rows legitimately exceed that legacy scratch buffer.  Query row
-    /// counts are already bounded (64 for CHATHISTORY/rewind, 50 for SEARCH);
+    /// counts are already bounded (chathistory_reply_max for CHATHISTORY,
+    /// 64 for rewind, 50 for SEARCH);
     /// reserve two ordinary reply frames per row to cover the largest legal
     /// line, plus batch framing.  The caller owns and must free the allocation.
     pub fn renderHistoryReplayOwned(
@@ -28748,7 +29019,7 @@ pub const LinuxServer = struct {
         messages: []const lotus.Message,
         topic_filter: ?[]const u8,
     ) ![]u8 {
-        const max_replay_rows: usize = 64;
+        const max_replay_rows: usize = chathistory_reply_max;
         if (messages.len > max_replay_rows) return error.OutputTooSmall;
         const capacity = std.math.add(
             usize,
@@ -32773,16 +33044,18 @@ pub const LinuxServer = struct {
                     sidecars_complete = false;
                     break :carry_mon;
                 }
-                var wire_len: usize = 4 + 1 + 8 + 2; // magic + version + client_id + count
-                for (targets[0..got]) |t| wire_len += 2 + t.len;
-                const mbuf = self.allocator.alloc(u8, wire_len) catch {
+                // v2 also carries this connection's METADATA SUB keys.
+                var sub_slices: [monitor_capsule.max_subs][]const u8 = undefined;
+                const mon_row = monitor_capsule.MonitorCapsule{
+                    .client_id = @intCast(e.value.fd),
+                    .targets = targets[0..got],
+                    .subs = monitor_capsule.subsSlices(&e.value.metadata_subs, &sub_slices),
+                };
+                const mbuf = self.allocator.alloc(u8, mon_row.encodedLen()) catch {
                     sidecars_complete = false;
                     break :carry_mon;
                 };
-                const wire = (monitor_capsule.MonitorCapsule{
-                    .client_id = @intCast(e.value.fd),
-                    .targets = targets[0..got],
-                }).encode(mbuf) catch {
+                const wire = mon_row.encode(mbuf) catch {
                     self.allocator.free(mbuf);
                     sidecars_complete = false;
                     break :carry_mon;
@@ -37580,10 +37853,12 @@ pub const LinuxServer = struct {
         for (caps) |c| {
             if (c.header.kind != .monitor_list) continue;
             const descriptor = helix_capsule.descriptor(.monitor_list);
+            // Rolling window: a v1 capsule from a predecessor without METADATA
+            // subscriptions (1/1/1) and a current v2 capsule (2/1/2) are both
+            // exact for their own version; anything else is fatal.
+            const negotiated = helix_capsule.negotiate(descriptor, c.header) catch 0;
             if (c.header.schema_id != descriptor.schema_id or
-                c.header.version != descriptor.current_version or
-                c.header.min_supported != descriptor.min_supported or
-                c.header.max_supported != descriptor.max_supported or
+                negotiated == 0 or negotiated != c.header.version or
                 c.fields.len != 1 or c.fields[0].ordinal != 1)
             {
                 world_replacement.swapWorldInto(&self.world);
@@ -37591,7 +37866,8 @@ pub const LinuxServer = struct {
                 return error.InvalidInheritedHandoff;
             }
             var tgt_buf: [max_carried_monitor_targets][]const u8 = undefined;
-            const mc = monitor_capsule.MonitorCapsule.decode(c.fields[0].bytes, &tgt_buf) catch |e| {
+            var subs_buf: [monitor_capsule.max_subs][]const u8 = undefined;
+            const mc = monitor_capsule.MonitorCapsule.decodeVersioned(c.fields[0].bytes, c.header.version, &tgt_buf, &subs_buf) catch |e| {
                 world_replacement.swapWorldInto(&self.world);
                 srvLog("onyx-server: UPGRADE resume fatal — invalid current MONITOR capsule ({s})\n", .{@errorName(e)});
                 return error.InvalidInheritedHandoff;
@@ -37637,6 +37913,21 @@ pub const LinuxServer = struct {
                     srvLog("onyx-server: UPGRADE resume fatal — duplicate MONITOR target for fd {d}\n", .{fd});
                     return error.InvalidInheritedHandoff;
                 }
+            }
+            if (mc.subs.len != 0) {
+                const sub_conn = self.adoptedConnByFd(fd) orelse {
+                    world_replacement.swapWorldInto(&self.world);
+                    return error.InvalidInheritedHandoff;
+                };
+                const had_subs = sub_conn.metadata_subs.len() != 0;
+                for (mc.subs) |key| {
+                    if (sub_conn.metadata_subs.add(key) != .added) {
+                        world_replacement.swapWorldInto(&self.world);
+                        srvLog("onyx-server: UPGRADE resume fatal — invalid METADATA subscription for fd {d}\n", .{fd});
+                        return error.InvalidInheritedHandoff;
+                    }
+                }
+                self.noteMetadataSubscriptionChange(had_subs, sub_conn);
             }
             monitor_fds[monitor_lists_restored] = fd;
             monitor_lists_restored += 1;
@@ -41593,6 +41884,7 @@ pub const LinuxServer = struct {
                 _ = c.srv.metadata.setWithVisibility(c.nick, key, value, v) catch {};
             }
         }.cb);
+        self.publishUserMetadataAll(conn);
     }
 
     /// Restore an account's persisted SILENCE masks into the live per-nick store at
@@ -41877,8 +42169,13 @@ pub const LinuxServer = struct {
 
         self.recordWhowas(registry_conn);
         for (logical_ids.items) |logical_id| {
-            if (self.connFor(logical_id)) |logical_conn| logical_conn.session.setNick(newnick) catch unreachable;
+            if (self.connFor(logical_id)) |logical_conn| {
+                logical_conn.session.setNick(newnick) catch unreachable;
+                // The protection claim was for the old nick on every attachment.
+                logical_conn.nick_claimed_at_ms = 0;
+            }
         }
+        self.moveNickMetadata(old, newnick, false);
         const v2_authority_ready = self.commitPortableSessionMutation(id, conn);
         self.deliverLogicalNickEvent(nick_recipients.items, msg);
         var nick_body_buf: [64]u8 = undefined;
@@ -41899,6 +42196,8 @@ pub const LinuxServer = struct {
         if (!std.ascii.eqlIgnoreCase(old, newnick) and !self.nickIsLiveLocal(old))
             self.publishWhoisGone(conn, old);
         self.publishWhoisProfile(conn, true);
+        // After the mesh NICK: peers re-key this user's public METADATA.
+        self.publishUserMetadataAll(conn);
         const nick_hlc = self.nextMeshHlc();
         for (logical_ids.items) |logical_id| {
             if (self.connFor(logical_id)) |logical_conn| logical_conn.mesh_nick_hlc = nick_hlc;
@@ -41982,6 +42281,10 @@ pub const LinuxServer = struct {
         try appendToConn(conn, msg);
         world_plan.commit();
         conn.session.setNick(nick) catch unreachable;
+        // The guest nick's keys do not follow it into the account identity
+        // (its own keys are restored at login); an unheld old nick is cleared
+        // so its next holder never inherits them.
+        if (!case_only and !self.nickIsLiveLocal(old)) _ = self.metadata.removeTarget(old);
         if (self.config.nick_delay_ms != 0) self.nick_delay.release(nick);
         conn.mesh_nick_hlc = self.nextMeshHlc();
         if (monitor_plan) |*plan| {

@@ -237,7 +237,13 @@ pub const registry = [_]Descriptor{
     // swap). Without it every carried client silently lost its watch list on
     // USR2: the client believed it was still monitoring, but no MONONLINE/
     // MONOFFLINE ever arrived again until it re-issued MONITOR.
-    .{ .kind = .monitor_list, .schema_id = 0x484d_4f4e, .current_version = 1, .min_supported = 1, .max_supported = 1 },
+    // v2 appends the client's METADATA SUB key set (a bounded, validated tail)
+    // so metadata-2 subscriptions survive the swap too. Rolling window 1..2: a
+    // successor still adopts the deployed predecessor's v1/1/1 capsule (empty
+    // subscriptions). Adoption must require `negotiate(...) == header.version`
+    // and decode with the header version so a header can never mismatch the
+    // body layout; the per-version decoder rejects every other wire version.
+    .{ .kind = .monitor_list, .schema_id = 0x484d_4f4e, .current_version = 2, .min_supported = 1, .max_supported = 2 },
     // One carried per-client SILENCE list (a `silence_capsule` wire blob; its
     // client_id field carries the inherited socket FD — the Helix join key —
     // exactly like `.monitor_list`). Without it every carried client silently
@@ -855,4 +861,23 @@ test "physical connection relation and manifest are exact current schemas" {
     old.min_supported = 2;
     old.max_supported = 2;
     try std.testing.expectError(error.VersionUnsupported, negotiate(old, Header.init(.handoff_manifest)));
+}
+
+test "monitor_list negotiates the predecessor v1/1/1 and current v2/1/2 headers" {
+    const d = descriptor(.monitor_list);
+    try std.testing.expectEqual(@as(u16, 2), d.current_version);
+    try std.testing.expectEqual(@as(u16, 1), d.min_supported);
+    try std.testing.expectEqual(@as(u16, 2), d.max_supported);
+    var old = Header.init(.monitor_list);
+    old.version = 1;
+    old.min_supported = 1;
+    old.max_supported = 1;
+    try std.testing.expectEqual(@as(u16, 1), try negotiate(d, old));
+    const cur = Header.init(.monitor_list);
+    try std.testing.expectEqual(@as(u16, 2), try negotiate(d, cur));
+    var future = cur;
+    future.version = 3;
+    future.min_supported = 3;
+    future.max_supported = 3;
+    try std.testing.expectError(error.VersionUnsupported, negotiate(d, future));
 }

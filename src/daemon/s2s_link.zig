@@ -1118,6 +1118,26 @@ pub const S2sLink = struct {
         return self.peer.takeWhoisProfiles();
     }
 
+    pub fn supportsUserMetadata(self: *const S2sLink) bool {
+        return self.peer.supportsUserMetadata();
+    }
+
+    pub fn takeUserMetadataReady(self: *S2sLink) bool {
+        return self.peer.takeUserMetadataReady();
+    }
+
+    pub fn takeUserMetadataLost(self: *S2sLink) bool {
+        return self.peer.takeUserMetadataLost();
+    }
+
+    pub fn sendUserMetadata(self: *S2sLink, wire: []const u8) !void {
+        try self.peer.sendUserMetadata(self.sink(), wire);
+    }
+
+    pub fn takeUserMetadata(self: *S2sLink) ![][]u8 {
+        return self.peer.takeUserMetadata();
+    }
+
     /// Emit a signed, signing-required Web Push hint for an offline memo/DM.
     /// The peer driver no-ops for non-signing peers so this never rides legacy
     /// plaintext S2S.

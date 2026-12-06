@@ -197,7 +197,7 @@ pub fn recordSaslLogin(
 ) void {
     const mapped: services_mod.LoginMechanism = switch (mechanism) {
         .plain => .password,
-        .scram_sha_256, .scram_sha_512, .scram_sha_512_plus => .scram,
+        .scram_sha_256, .scram_sha_256_plus, .scram_sha_512, .scram_sha_512_plus => .scram,
         .external => .external,
         .oauthbearer => .oauth,
         .session_token => .token,
@@ -210,7 +210,7 @@ pub fn recordSaslLogin(
 pub fn loginMechanismFromIrcx(package: ircx_auth.Package) ?services_mod.LoginMechanism {
     return switch (package) {
         .plain, .gatekeeper, .gatekeeper_passport => .password,
-        .scram_sha_256, .scram_sha_512, .scram_sha_512_plus => .scram,
+        .scram_sha_256, .scram_sha_256_plus, .scram_sha_512, .scram_sha_512_plus => .scram,
         .external => .external,
         .oauthbearer => .oauth,
         .session_token => .token,
