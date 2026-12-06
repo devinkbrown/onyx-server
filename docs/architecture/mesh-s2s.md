@@ -97,10 +97,15 @@ portable-session snapshot limits.
 | `WHOIS_PROFILE` | `0x2E` | membership | `signable` | family-specific | Remote WHOIS session facts. Gated by a PING extension. rDNS is present only on a secured oper-info link. |
 | `GUEST_FRONTIER` | `0x2F` | relay | `secured_signed` | family-specific | Original signed complete guest-retirement frontier; gated by its own PING/PONG extension. |
 | `ACCESS_EVENT_V1` | `0x30` | oper | `secured_signed` | event-spine-v2 | Secured multi-hop IRCX channel ACCESS fact with immutable origin signature. |
+| `CONFIG_COMPAT` | `0x31` | control | `secured_signed` | event-spine-v2 | Single-hop config/cloak compatibility record bound to this Mooring session. Gated by a PING extension. |
+| `DIGEST_OFFER` | `0x32` | control | `secured_signed` | event-spine-v2 | Single-hop per-family burst digest offered before the periodic anti-entropy burst. Gated by a PING extension. |
+| `DIGEST_NEED` | `0x33` | control | `secured_signed` | event-spine-v2 | Single-hop answer naming the burst families (and differing buckets) the receiver needs. |
+| `DIGEST_COMMIT` | `0x34` | control | `secured_signed` | event-spine-v2 | Single-hop digest of one family's burst records, ordered after them. |
+| `USER_METADATA` | `0x35` | membership | `signable` | family-specific | One public metadata-2 key of a remote user (set or clear, last writer wins by revision). Gated by the `onyx-xcap-user-metadata-1?` PING extension. Accepted only for users in the mesh roster; relayed once to other capable peers. |
 
 Unknown tags are skipped only after enforcing their declared frame-size bound.
 That forward-compatibility behavior is not evidence that an older node can relay
-or apply a new family. `WHOIS_PROFILE` and `GUEST_FRONTIER` additionally use their
+or apply a new family. `WHOIS_PROFILE`, `GUEST_FRONTIER` and `USER_METADATA` additionally use their
 own PING/PONG extension negotiation; consult the live emitter before sending them.
 
 ## Ordinary guest presence

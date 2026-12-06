@@ -57,24 +57,19 @@ acceptance tests.
 
 ## Current release status
 
-The source manifest is **0.12.0**, deployed to both production nodes by Helix
-on **2026-12-01** (`0.12.0+9c5798b6f322`, SHA-256 `e3c5b108…`). It expands the
-modular `src/daemon/server/` extraction (bringing `src/daemon/server.zig` to
-**56,843** lines), adds the bounded `validation_cache` and 5-tier
-`rate_budget_governor`, and introduces IRCX v2 directory/inspector/advisor
-commands (`IRCX CAPS|LIMITS|STATS|DIRECTORY|ROOM|DATA-POLICY|TAGS|INSPECT|CLONES|AUDITORIUM|BLUEPRINT`,
-plus extended `MODEX`, `ACCESS`, `SACCESS`, `PROP`, `EVENT` subcommands and 6
-read-only built-in channel properties), `PRESET`, `PRIVACY` / `PRIVACY AUDIT`,
-`POLICY SIMULATE`, `MEDIA` SFU planners and quality advisors, `MESH REHEARSE`
-and `MESH AUTOPILOT|MATRIX|REPAIR-PLAN`, `CONFIG PREVIEW|AUDIT`,
-`DIAG BUNDLE|LATENCY|MEMORY|SECURITY|HELIX`, `SESSION HEALTH|INSPECT`,
-`HELP SEARCH`, and 7 additional Prometheus counters in `server_stats.zig`
-(`[28]Row`).
+The source manifest is **0.13.0**, deployed to both production nodes by Helix
+on **2026-12-06** (`0.13.0+3e6fe793a583`, SHA-256 `21ecfddad5c3…`). It
+replicates public user METADATA across the mesh (`USER_METADATA`, `0x35`),
+carries METADATA subscriptions through Helix, keeps IRCX properties of
+registered channels across cold restarts, and raises retained history to 1,024
+messages per target (`CHATHISTORY=256` per reply). It also fixes
+SCRAM-SHA-256-PLUS, keeps typing notices out of history, and stops a nick's
+METADATA from passing to the next holder of the nick.
 
 Exact running revisions and hashes, service paths, acceptance scope and
 rollback facts live in [production status](docs/ops/onyx-server-paths.md) and the
-[0.12.0 release record](docs/audit/release-0.12.0-2026-12-01.md) (superseding
-the [0.11.8 release record](docs/audit/release-0.11.8-2026-11-25.md)).
+[0.13.0 release record](docs/audit/release-0.13.0-2026-12-06.md) (superseding
+the [0.12.0 release record](docs/audit/release-0.12.0-2026-12-01.md)).
 
 Production nodes use Helix live reloads. Since 0.10.3 the durable mesh
 presence store is carried across Helix (see NEWS 0.10.3). A node with

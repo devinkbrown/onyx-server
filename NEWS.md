@@ -11,6 +11,33 @@ A source-only line is dated when the manifest changes and says so.
 
 ---
 
+## 0.13.0 — Mesh character metadata, durable room properties, and longer history (2026-12-06)
+
+- **Mesh character metadata:** public metadata-2 keys now cross the mesh in the
+  `USER_METADATA` frame (`0x35`, negotiated by the `onyx-xcap-user-metadata-1?`
+  PING extension). Members on another node receive JOIN sync and change
+  notices, and `METADATA GET`/`LIST` answer for remote users. Only public keys
+  of users in at least one channel are shared; a 0.12.0 peer simply sees none.
+- **METADATA subscriptions survive Helix** in the `.monitor_list` capsule
+  version 2. The 0.12.0 version-1 capsule is still adopted.
+- **Durable channel properties:** IRCX properties of registered channels
+  (for example `bk`) survive a cold restart and channel recreation. Secret keys
+  such as `OWNERKEY` are never stored; dropping the registration deletes them.
+- **Longer history:** each target keeps up to 1,024 messages; one `CHATHISTORY`
+  reply still returns at most 256 (`CHATHISTORY=256`), with older rows reached
+  by paging.
+- **Fixes:** SCRAM-SHA-256-PLUS channel binding; typing notices are no longer
+  stored in history; the stale nick-protection timer; a nick's METADATA is
+  cleared on QUIT and every rename path so the next holder never inherits it;
+  JOIN skips the member walk when no client holds a METADATA subscription.
+- **Not active yet:** the `[filehost]` modules for `.avb`/`.bgb` art are built
+  and tested but not started by the daemon.
+- **Compatibility:** a Helix downgrade to 0.12.0 is refused; roll back with a
+  cold restart.
+- Full suite `12,641` executed (`12,328` pass, `313` skip, `0` fail). Deployed
+  `0.13.0+3e6fe793a583` (SHA-256 `21ecfddad5c3…`) to both nodes by Helix; see the
+  [release record](docs/audit/release-0.13.0-2026-12-06.md).
+
 ## 0.12.0 — Modular server extraction, IRCX v2 advisors, SFU/mesh planners, and diagnostics (2026-12-01)
 
 - **Modular extraction and hot-path governance:**

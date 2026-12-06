@@ -4,7 +4,7 @@
 
 This is the canonical current-topology document. It was refreshed from the
 running processes, `/proc/<pid>/exe`, executable hashes, and loopback metrics
-on **2026-12-04**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
+on **2026-12-06**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
 ircx.us supervises it with systemd. Re-run the commands below after any
 deployment; release notes preserve the exact historical inputs and are not
 substitutes for this table.
@@ -21,7 +21,30 @@ substitutes for this table.
 | **WebTransport** | UDP `:4433` | UDP `:4433` |
 | **Operational log** | `/home/kain/onyx-server-run/onyx-server.log` (`0600`) | journal for `onyx-server.service` |
 
-## Verified fleet baseline (2026-12-04, canonical password attachment)
+## Verified fleet baseline (2026-12-06, 0.13.0)
+
+Both nodes run `0.13.0+3e6fe793a583` from commit `3e6fe793a583`. The
+ReleaseSafe build with Zig `0.17.0` is 23,133,672 bytes; its SHA-256 matches
+the running executable on each node:
+`21ecfddad5c378d193c462c84dbbb0a9503d2af700b4e6a573f3f05d76aa3873`.
+
+The full Debug suite passed 12,328 cases with 313 configured skips (12,641
+executed). A Helix rehearsal from the live 0.12.0 binary to this build passed
+every carried-state check before either node was touched.
+
+ircx.us reloaded first and kept PID `327306`; eshmaki.me reloaded second and
+kept PID `26437`. Each carried two TLS clients and its mesh link
+(`helix-resume`), with no cold presence epoch advance; eshmaki.me also carried
+its ACME schedule. Both live configs were unchanged and passed the candidate
+`--check-config`. Both nodes report one secured mesh link, one peer up and zero
+partitions.
+
+Both hosts retain `onyx-server.0.12.0-ee697062` (SHA-256
+`a43968d4efe5…`) as the previous image. A Helix downgrade to it is refused;
+roll back with a cold restart through the node's service manager. Details are
+in the [0.13.0 release record](../audit/release-0.13.0-2026-12-06.md).
+
+## Previous fleet baseline (2026-12-04, canonical password attachment)
 
 Both nodes run `0.12.0+ee6970622719`. Two clean ReleaseSafe builds with Zig
 `0.17.0` produced the same 23,049,832-byte executable. The installed and running
@@ -55,7 +78,7 @@ Both hosts retain `onyx-server.before-account-attach.23b0b698d942` as the
 previous image. Follow the [Helix rollback and custody runbook](../RUNBOOK.md#rollback)
 before using it.
 
-## Previous fleet baseline (2026-12-04, session recovery and community reporting)
+## Earlier fleet baseline (2026-12-04, session recovery and community reporting)
 
 Both nodes run `0.12.0+23b0b698d942` from commit
 `23b0b698d942`. Two clean ReleaseSafe builds with Zig `0.17.0` produced

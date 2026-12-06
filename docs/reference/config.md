@@ -868,6 +868,8 @@ The listener accepts sanitized JSON payloads with `content`, `embeds`, Discord-s
 
 Source: struct `Filehost` in `src/daemon/config_format.zig`, boot projection `FilehostBootConfig` / `filehostConfigError` in `src/daemon/config_boot.zig`, HTTP listener in `src/daemon/filehost_http.zig`, tickets and storage in `src/daemon/filehost_store.zig`.
 
+> **Status (0.13.0):** the store and HTTP modules ship and are tested, but the daemon does not start the listener or issue upload tickets yet. Setting `enabled = true` is validated and has no runtime effect.
+
 Authenticated hosting for Microsoft Comic Chat custom art — character `.avb` and backdrop `.bgb` files — so a room can share art by URL. Off by default. A logged-in account obtains a short-lived, single-use upload ticket from the IRC server for one kind, then uploads over HTTP:
 
 - `POST /upload?kind=avb|bgb` with `Authorization: Bearer <ticket>` and a raw body (`Content-Type` is ignored; `Content-Length` is required). Success is `201 Created` with body `<public_url_base>/f/<32hex>.<ext>`. Errors: `401` bad/expired/replayed/wrong-kind ticket (checked before any body byte is read; the ticket is always consumed), `411` missing length or chunked, `413` over `max_body`, `422` content too small (under 16 bytes) or sniffing as HTML/SVG/XML/script/PDF/ZIP/PE/ELF/Mach-O/WASM, `403` account quota, `507` global cap.
