@@ -308,11 +308,15 @@ pub const Queue = struct {
         }
 
         const name = Name.init(&id, pending_suffix);
-        var atomic = try self.directory.createFileAtomic(self.io, name.slice(), .{ .permissions = .fromMode(0o600) });
+        var atomic = try self.directory.createFileAtomic(self.io, name.slice(), .{ .permissions = private_file_permissions });
         defer atomic.deinit(self.io);
         // A service umask may remove owner permissions. Be explicit about
         // the exact private mode we require when reopening the final inode.
-        try atomic.file.setPermissions(self.io, .fromMode(0o600));
+        // Windows has no POSIX modes; the queue directory's ACL already
+        // restricts access to the owner.
+        if (comptime builtin.os.tag != .windows) {
+            try atomic.file.setPermissions(self.io, private_file_permissions);
+        }
         try atomic.file.writeStreamingAll(self.io, bytes);
         try atomic.file.sync(self.io);
         try atomic.link(self.io);
@@ -364,6 +368,11 @@ pub const Queue = struct {
         return true;
     }
 };
+
+const private_file_permissions: std.Io.File.Permissions = if (builtin.os.tag == .windows)
+    .default_file
+else
+    .fromMode(0o600);
 
 test "community reporting queue verifies file custody, persistence, retries and resolution" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
