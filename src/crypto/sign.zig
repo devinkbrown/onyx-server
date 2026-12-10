@@ -222,7 +222,8 @@ pub const KeyPair = struct {
             return error.KeyMismatch;
         }
 
-        const seed = sk_bytes[0..seed_len].*;
+        var seed = sk_bytes[0..seed_len].*;
+        defer secureZero(&seed);
         const public_key = sk_bytes[seed_len..].*;
 
         var expanded: [Sha512.digest_length]u8 = undefined;
@@ -260,7 +261,8 @@ pub const KeyPair = struct {
         challenge_hash.update(msg);
         challenge_hash.final(&challenge64);
 
-        const challenge = Curve.scalar.reduce64(challenge64);
+        var challenge = Curve.scalar.reduce64(challenge64);
+        defer secureZero(&challenge);
         const s = Curve.scalar.mulAdd(challenge, scalar, nonce);
 
         var out: Signature = undefined;

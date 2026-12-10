@@ -537,19 +537,23 @@ pub const Terminator = struct {
     }
 
     /// Find-or-allocate a session slot for `addr`. On a full table, evicts the
-    /// stalest slot (bounds half-open handshakes).
-    fn acquire(self: *Terminator, addr: TransportAddress, now_ms: i64) *Session {
+    /// stalest half-open slot (bounds half-open handshakes without evicting established sessions).
+    fn acquire(self: *Terminator, addr: TransportAddress, now_ms: i64) ?*Session {
         if (self.find(addr)) |s| return s;
         var free: ?*Session = null;
-        var stalest: *Session = &self.sessions[0];
+        var stalest_half: ?*Session = null;
         for (self.sessions) |*s| {
             if (!s.active) {
                 free = s;
                 break;
             }
-            if (s.last_activity_ms < stalest.last_activity_ms) stalest = s;
+            if (s.state != .established) {
+                if (stalest_half == null or s.last_activity_ms < stalest_half.?.last_activity_ms) {
+                    stalest_half = s;
+                }
+            }
         }
-        const slot = free orelse stalest;
+        const slot = free orelse stalest_half orelse return null;
         // Evicting a live slot for a different peer: drop that peer's stale
         // fingerprint binding so a reused address never inherits it.
         if (slot.active and !slot.addr.eql(addr)) self.verify_bindings.clear(slot.addr);
@@ -562,7 +566,9 @@ pub const Terminator = struct {
 
     // -- cookie ------------------------------------------------------------
 
-    fn computeCookie(self: *const Terminator, addr: TransportAddress, client_random: [32]u8) [cookie_len]u8 {
+    const cookie_bucket_ms: i64 = 30_000;
+
+    fn computeCookie(self: *const Terminator, addr: TransportAddress, client_random: [32]u8, bucket: i64) [cookie_len]u8 {
         var mac: [HmacSha256.mac_length]u8 = undefined;
         var h = HmacSha256.init(&self.cookie_secret);
         // Length-delimit the IP bytes (ip_len ∈ {4,16}) so the address and port
@@ -572,6 +578,9 @@ pub const Terminator = struct {
         var port_be: [2]u8 = undefined;
         std.mem.writeInt(u16, &port_be, addr.port, .big);
         h.update(&port_be);
+        var bucket_be: [8]u8 = undefined;
+        std.mem.writeInt(i64, &bucket_be, bucket, .big);
+        h.update(&bucket_be);
         h.update(&client_random);
         h.final(&mac);
         return mac[0..cookie_len].*;
@@ -605,9 +614,12 @@ pub const Terminator = struct {
                     }
                 },
                 .change_cipher_spec => {
+                    if (dec.hdr.epoch != 0 or dec.fragment.len != 1 or dec.fragment[0] != 1) continue;
                     if (self.find(addr)) |s| {
-                        s.got_ccs = true;
-                        s.last_activity_ms = now_ms;
+                        if (s.state == .expect_client_finish and s.got_cke and (!s.mutual_auth or s.got_client_cv)) {
+                            s.got_ccs = true;
+                            s.last_activity_ms = now_ms;
+                        }
                     }
                 },
                 else => {}, // alerts / app-data: ignore in this layer
@@ -648,6 +660,11 @@ pub const Terminator = struct {
         // Single-fragment messages only (our peers send these small messages
         // unfragmented); reassembly of fragmented flights is a follow-up.
         if (dh.hdr.fragment_offset != 0 or dh.hdr.fragment_length != dh.hdr.length) return null;
+        if (dh.hdr.msg_type == .finished) {
+            if (hdr.epoch != 1) return null;
+        } else {
+            if (hdr.epoch != 0) return null;
+        }
         const body_len: usize = dh.hdr.length;
         if (hs_bytes.len < dhs.handshake_header_len + body_len) return null;
         const body = hs_bytes[dhs.handshake_header_len..][0..body_len];
@@ -677,9 +694,12 @@ pub const Terminator = struct {
         // a facade upstream (a later increment); here it is simply not ours.
         if (!ch.offers_dtls12) return null;
 
-        const expected = self.computeCookie(addr, ch.random);
+        const bucket = @divFloor(now_ms, cookie_bucket_ms);
+        const expected = self.computeCookie(addr, ch.random, bucket);
+        const expected_prev = self.computeCookie(addr, ch.random, bucket - 1);
         const cookie_ok = ch.cookie.len == cookie_len and
-            std.crypto.timing_safe.eql([cookie_len]u8, expected, ch.cookie[0..cookie_len].*);
+            (std.crypto.timing_safe.eql([cookie_len]u8, expected, ch.cookie[0..cookie_len].*) or
+                std.crypto.timing_safe.eql([cookie_len]u8, expected_prev, ch.cookie[0..cookie_len].*));
         if (!cookie_ok) {
             // Flight 2: HelloVerifyRequest with the fresh cookie. Stateless —
             // echo the client's record sequence (RFC 6347 §4.2.1) by using 0
@@ -692,7 +712,9 @@ pub const Terminator = struct {
 
         // Retransmitted second ClientHello for an in-flight session: resend the
         // cached flight 4 without re-deriving (keeps the transcript stable).
+        // Never reset an already-established session from an unauthenticated CH.
         if (self.find(addr)) |existing| {
+            if (existing.state == .established) return null;
             if (existing.flight4_len != 0 and std.mem.eql(u8, &existing.client_random, &ch.random)) {
                 existing.last_activity_ms = now_ms;
                 if (out.len < existing.flight4_len) return null;
@@ -701,7 +723,7 @@ pub const Terminator = struct {
             }
         }
 
-        const s = self.acquire(addr, now_ms);
+        const s = self.acquire(addr, now_ms) orelse return null;
         s.reset();
         s.active = true;
         s.addr = addr;
@@ -722,6 +744,7 @@ pub const Terminator = struct {
 
         // Ephemeral server ECDHE key pair.
         var ecdhe_seed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &ecdhe_seed);
         rng.bytes(&ecdhe_seed);
         s.ecdhe = kx.generateKeyPair(ecdhe_seed);
 
@@ -741,9 +764,11 @@ pub const Terminator = struct {
     ) ?usize {
         const s = self.find(addr) orelse return null;
         if (s.state != .expect_client_finish) return null;
+        if (s.got_cke or (s.mutual_auth and !s.got_client_cert)) return null;
         const client_point = msg.parseClientKeyExchange(body) catch return null;
 
-        const pre_master = kx.computeSharedSecret(s.ecdhe.secret, client_point) catch return null;
+        var pre_master = kx.computeSharedSecret(s.ecdhe.secret, client_point) catch return null;
+        defer std.crypto.secureZero(u8, &pre_master);
         s.master_secret = kx.masterSecret(&pre_master, s.client_random, s.server_random);
         s.key_block = msg.deriveKeyBlock(&s.master_secret, s.client_random, s.server_random);
         s.have_keys = true;
@@ -771,7 +796,7 @@ pub const Terminator = struct {
         // Processed-once: a retransmitted Certificate must not double-feed the
         // transcript (which would break the handshake — fail-closed but a legit
         // reconnect could fail).
-        if (s.got_client_cert) return null;
+        if (s.got_client_cert or s.got_cke) return null;
         s.last_activity_ms = now_ms;
         s.got_client_cert = true;
         feedTranscript(&s.transcript, .certificate, message_seq, body);
@@ -806,7 +831,7 @@ pub const Terminator = struct {
     ) ?usize {
         const s = self.find(addr) orelse return null;
         if (s.state != .expect_client_finish or !s.mutual_auth) return null;
-        if (s.got_client_cv) return null; // processed-once (retransmit-safe)
+        if (!s.got_client_cert or !s.got_cke or s.got_client_cv) return null; // strict order + processed-once
         s.got_client_cv = true;
         s.last_activity_ms = now_ms;
 
@@ -923,7 +948,10 @@ pub const Terminator = struct {
         {
             var signed_buf: [160]u8 = undefined;
             const signed = msg.serverKeyExchangeSignedData(&signed_buf, s.client_random, s.server_random, s.ecdhe.public) catch return null;
-            const sig = ecdsa_p256.sign(signed, self.cert_key) catch return null;
+            var hedge_noise: [ecdsa_p256.noise_length]u8 = undefined;
+            self.csprng.random().bytes(&hedge_noise);
+            defer std.crypto.secureZero(u8, &hedge_noise);
+            const sig = ecdsa_p256.signHedged(signed, self.cert_key, hedge_noise) catch return null;
             var sig_der_buf: [ecdsa_p256.Signature.der_encoded_length_max]u8 = undefined;
             const sig_der = ecdsa_p256.signatureToDer(sig, &sig_der_buf) catch return null;
             const ske = msg.buildServerKeyExchange(&body_buf, s.ecdhe.public, sig_der) catch return null;
@@ -964,7 +992,8 @@ pub const Terminator = struct {
         total += (record.writePlaintext(.change_cipher_spec, 0, s.epoch0_write_seq, &.{0x01}, out) catch return null).len;
         s.epoch0_write_seq += 1;
 
-        // Finished (epoch 1, GCM-protected, msg_seq 5, server write keys, seq 0).
+        // Finished (epoch 1, GCM-protected, msg_seq 5/6, server write keys, seq 0).
+        const finished_seq: u16 = if (s.mutual_auth) server_hello_seq + 5 else server_hello_seq + 4;
         const n = frameEncryptedHandshake(
             out[total..],
             s.key_block.server_write_key,
@@ -972,7 +1001,7 @@ pub const Terminator = struct {
             1,
             0,
             .finished,
-            server_hello_seq + 4,
+            finished_seq,
             server_vd,
         ) catch return null;
         total += n;
@@ -2153,4 +2182,39 @@ test "physical media genuine mutual SRTP every NEW cache allocation refusal pres
         const material = setup.term.exportedKeys(address) orelse return error.TestUnexpectedResult;
         try plane.MediaPlane.testOnlyPhysicalCacheOomIndex(&setup.term, &peer, expected_fp, client.sent_flight5[0..client.sent_flight5_len], material, fault_index);
     }
+}
+
+test "dtls12 security: epoch-0 Finished is rejected and acquire prefers evicting half-open slots" {
+    var setup = try makeTerminator(0xe9);
+    defer testing.allocator.free(setup.sessions);
+    defer setup.term.deinit();
+
+    // Mark slot 0 as older established, remaining slots as newer half-open.
+    const a0 = try TransportAddress.fromBytes(&.{ 127, 0, 0, 10 }, 4000);
+    for (setup.term.sessions, 0..) |*s, idx| {
+        s.reset();
+        s.active = true;
+        s.addr = try TransportAddress.fromBytes(&.{ 127, 0, 0, 10 }, @intCast(4000 + idx));
+        s.state = if (idx == 0) .established else .expect_client_finish;
+        s.last_activity_ms = if (idx == 0) 10 else @as(i64, @intCast(100 + idx));
+    }
+    const intruder = try TransportAddress.fromBytes(&.{ 127, 0, 0, 99 }, 5000);
+    const chosen = setup.term.acquire(intruder, 999) orelse return error.TestUnexpectedResult;
+    try testing.expect(chosen != &setup.term.sessions[0]);
+    try testing.expect(setup.term.find(a0).?.state == .established);
+
+    // Non-0x01 CCS and epoch-0 Finished do not mutate/establish a half-open session.
+    const hs_fin = [_]u8{ 20, 0, 0, 12, 0, 1, 0, 0, 0, 0, 0, 12 } ++ @as([12]u8, @splat(0));
+    var bad_ccs: [record.record_header_len + 2]u8 = undefined;
+    _ = try record.writePlaintext(.change_cipher_spec, 0, 1, &.{ 1, 2 }, &bad_ccs);
+    var epoch0_fin: [record.record_header_len + hs_fin.len]u8 = undefined;
+    _ = try record.writePlaintext(.handshake, 0, 2, &hs_fin, &epoch0_fin);
+    var out_buf: [512]u8 = undefined;
+    chosen.have_keys = true;
+    try testing.expect(setup.term.handleDatagram(intruder, &bad_ccs, 1000, &out_buf) == null);
+    try testing.expect(!chosen.got_ccs);
+    chosen.got_ccs = true;
+    chosen.got_cke = true;
+    try testing.expect(setup.term.handleDatagram(intruder, &epoch0_fin, 1001, &out_buf) == null);
+    try testing.expectEqual(State.expect_client_finish, chosen.state);
 }

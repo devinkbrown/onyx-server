@@ -43,6 +43,47 @@ pub const MerkleMountainRange = struct {
         return self.leaves.items.len;
     }
 
+    pub fn consistencyProof(self: *const MerkleMountainRange, old_size: usize) !ConsistencyProof {
+        const new_size = self.leaves.items.len;
+        if (old_size > new_size) return error.InvalidSize;
+        var old_peaks = std.ArrayList(Hash).empty;
+        errdefer old_peaks.deinit(self.allocator);
+        var right_hashes = std.ArrayList(Hash).empty;
+        errdefer right_hashes.deinit(self.allocator);
+
+        if (old_size == 0) {
+            var start: usize = 0;
+            while (start < new_size) {
+                const psize = largestPowerOfTwo(new_size - start);
+                try right_hashes.append(self.allocator, peakHashFromLeaves(self.leaves.items, start, psize));
+                start += psize;
+            }
+            return .{
+                .old_peaks = try old_peaks.toOwnedSlice(self.allocator),
+                .right_hashes = try right_hashes.toOwnedSlice(self.allocator),
+            };
+        }
+
+        var old_start: usize = 0;
+        while (old_start < old_size) {
+            const psize = largestPowerOfTwo(old_size - old_start);
+            try old_peaks.append(self.allocator, peakHashFromLeaves(self.leaves.items, old_start, psize));
+            old_start += psize;
+        }
+
+        var new_start: usize = 0;
+        while (new_start < new_size) {
+            const psize = largestPowerOfTwo(new_size - new_start);
+            try appendConsistencyRhs(self.allocator, self.leaves.items, new_start, new_start + psize, old_size, &right_hashes);
+            new_start += psize;
+        }
+
+        return .{
+            .old_peaks = try old_peaks.toOwnedSlice(self.allocator),
+            .right_hashes = try right_hashes.toOwnedSlice(self.allocator),
+        };
+    }
+
     pub fn append(self: *MerkleMountainRange, leaf: []const u8) !usize {
         const position = self.leaves.items.len;
         try self.leaves.append(self.allocator, leafHash(leaf));
@@ -97,6 +138,123 @@ pub const MerkleMountainRange = struct {
 };
 
 pub const MMR = MerkleMountainRange;
+
+pub const ConsistencyProof = struct {
+    old_peaks: []Hash,
+    right_hashes: []Hash,
+
+    pub fn deinit(self: *ConsistencyProof, allocator: std.mem.Allocator) void {
+        allocator.free(self.old_peaks);
+        allocator.free(self.right_hashes);
+        self.* = undefined;
+    }
+};
+
+pub fn verifyConsistency(
+    old_size: usize,
+    old_root: Hash,
+    new_size: usize,
+    new_root: Hash,
+    cproof: ConsistencyProof,
+) bool {
+    if (old_size > new_size) return false;
+    if (old_size == 0) {
+        if (!std.mem.eql(u8, &old_root, &emptyRoot())) return false;
+        if (cproof.old_peaks.len != 0) return false;
+        if (new_size == 0) {
+            return cproof.right_hashes.len == 0 and std.mem.eql(u8, &new_root, &emptyRoot());
+        }
+        if (cproof.right_hashes.len != countPeaks(new_size)) return false;
+        const computed_new = bagPeaksSlice(cproof.right_hashes);
+        return std.mem.eql(u8, &computed_new, &new_root);
+    }
+
+    if (cproof.old_peaks.len != countPeaks(old_size)) return false;
+    const computed_old = bagPeaksSlice(cproof.old_peaks);
+    if (!std.mem.eql(u8, &computed_old, &old_root)) return false;
+
+    if (old_size == new_size) {
+        return cproof.right_hashes.len == 0 and std.mem.eql(u8, &old_root, &new_root);
+    }
+
+    var new_peaks_buf: [64]Hash = undefined;
+    var new_peaks_len: usize = 0;
+    var old_idx: usize = 0;
+    var rhs_idx: usize = 0;
+    var new_start: usize = 0;
+    while (new_start < new_size) {
+        const psize = largestPowerOfTwo(new_size - new_start);
+        const peak = evalConsistencyRange(
+            new_start,
+            new_start + psize,
+            old_size,
+            cproof.old_peaks,
+            &old_idx,
+            cproof.right_hashes,
+            &rhs_idx,
+        ) orelse return false;
+        if (new_peaks_len >= new_peaks_buf.len) return false;
+        new_peaks_buf[new_peaks_len] = peak;
+        new_peaks_len += 1;
+        new_start += psize;
+    }
+    if (old_idx != cproof.old_peaks.len or rhs_idx != cproof.right_hashes.len) return false;
+    const computed_new = bagPeaksSlice(new_peaks_buf[0..new_peaks_len]);
+    return std.mem.eql(u8, &computed_new, &new_root);
+}
+
+fn appendConsistencyRhs(
+    allocator: std.mem.Allocator,
+    leaves: []const Hash,
+    lo: usize,
+    hi: usize,
+    old_size: usize,
+    rhs: *std.ArrayList(Hash),
+) !void {
+    if (hi <= old_size) return;
+    if (lo >= old_size) {
+        try rhs.append(allocator, peakHashFromLeaves(leaves, lo, hi - lo));
+        return;
+    }
+    const mid = lo + (hi - lo) / 2;
+    try appendConsistencyRhs(allocator, leaves, lo, mid, old_size, rhs);
+    try appendConsistencyRhs(allocator, leaves, mid, hi, old_size, rhs);
+}
+
+fn evalConsistencyRange(
+    lo: usize,
+    hi: usize,
+    old_size: usize,
+    old_peaks: []const Hash,
+    old_idx: *usize,
+    right_hashes: []const Hash,
+    rhs_idx: *usize,
+) ?Hash {
+    if (hi <= old_size) {
+        if (old_idx.* >= old_peaks.len) return null;
+        const h = old_peaks[old_idx.*];
+        old_idx.* += 1;
+        return h;
+    }
+    if (lo >= old_size) {
+        if (rhs_idx.* >= right_hashes.len) return null;
+        const h = right_hashes[rhs_idx.*];
+        rhs_idx.* += 1;
+        return h;
+    }
+    const mid = lo + (hi - lo) / 2;
+    const left = evalConsistencyRange(lo, mid, old_size, old_peaks, old_idx, right_hashes, rhs_idx) orelse return null;
+    const right = evalConsistencyRange(mid, hi, old_size, old_peaks, old_idx, right_hashes, rhs_idx) orelse return null;
+    return parentHash(left, right);
+}
+
+fn bagPeaksSlice(peaks: []const Hash) Hash {
+    var acc = peaks[0];
+    for (peaks[1..]) |peak| {
+        acc = bagHash(acc, peak);
+    }
+    return acc;
+}
 
 pub fn verify(
     expected_root: Hash,
@@ -460,4 +618,55 @@ test "verify rejects wrong index and size" {
     try std.testing.expect(!verify(mmr_root, "leaf-9", inclusion, 9, mmr.len() + 1));
     try std.testing.expect(!verify(mmr_root, "leaf-9", inclusion, mmr.len(), mmr.len()));
     try std.testing.expect(!verify(mmr_root, "leaf-9", inclusion, 0, 0));
+}
+
+test "MMR consistency proofs verify every prefix pair and reject tampering" {
+    const allocator = std.testing.allocator;
+    var mmr = MerkleMountainRange.init(allocator);
+    defer mmr.deinit();
+
+    var roots: [21]Hash = undefined;
+    roots[0] = mmr.root();
+    var i: usize = 0;
+    while (i < 20) : (i += 1) {
+        var buf: [32]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&buf, "leaf-{d}", .{i});
+        _ = try mmr.append(msg);
+        roots[i + 1] = mmr.root();
+    }
+
+    var snap = MerkleMountainRange.init(allocator);
+    defer snap.deinit();
+    var new_size: usize = 0;
+    while (new_size <= 20) : (new_size += 1) {
+        if (new_size > 0) {
+            var buf: [32]u8 = undefined;
+            const msg = try std.fmt.bufPrint(&buf, "leaf-{d}", .{new_size - 1});
+            _ = try snap.append(msg);
+        }
+        var old_size: usize = 0;
+        while (old_size <= new_size) : (old_size += 1) {
+            var cproof = try snap.consistencyProof(old_size);
+            defer cproof.deinit(allocator);
+            try std.testing.expect(verifyConsistency(old_size, roots[old_size], new_size, roots[new_size], cproof));
+
+            if (old_size > 0) {
+                var bad_old = roots[old_size];
+                bad_old[0] ^= 0xff;
+                try std.testing.expect(!verifyConsistency(old_size, bad_old, new_size, roots[new_size], cproof));
+            }
+            if (cproof.old_peaks.len > 0) {
+                cproof.old_peaks[0][0] ^= 0x01;
+                try std.testing.expect(!verifyConsistency(old_size, roots[old_size], new_size, roots[new_size], cproof));
+                cproof.old_peaks[0][0] ^= 0x01;
+            }
+            if (cproof.right_hashes.len > 0) {
+                cproof.right_hashes[0][0] ^= 0x01;
+                try std.testing.expect(!verifyConsistency(old_size, roots[old_size], new_size, roots[new_size], cproof));
+                cproof.right_hashes[0][0] ^= 0x01;
+            }
+        }
+    }
+
+    try std.testing.expectError(error.InvalidSize, snap.consistencyProof(21));
 }

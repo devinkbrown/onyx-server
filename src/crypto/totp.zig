@@ -61,6 +61,7 @@ pub fn verify(secret: []const u8, code: []const u8, now: i64, window: u8) Error!
 
         const candidate = try totp(secret, candidate_time, default_step_seconds, default_t0, digits, .sha1);
         var buf: [max_digits]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
         const generated = try formatCode(&buf, candidate, digits);
         if (constantTimeEql(code, generated)) return true;
     }
@@ -106,6 +107,7 @@ pub fn decodeBase32(allocator: std.mem.Allocator, encoded: []const u8) Error![]u
 
 fn hotpDigest(comptime Hmac: type, secret: []const u8, msg: *const [8]u8, digits: u8) u32 {
     var mac: [Hmac.mac_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &mac);
     Hmac.create(&mac, msg, secret);
 
     const offset: usize = mac[mac.len - 1] & 0x0f;

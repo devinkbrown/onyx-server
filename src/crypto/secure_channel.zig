@@ -28,6 +28,7 @@ const X25519 = std.crypto.dh.X25519;
 pub const Header = ratchet.Header;
 pub const SealedMessage = ratchet.SealedMessage;
 pub const PublicKey = [X25519.public_length]u8;
+pub const default_pad_block_size = ratchet.default_pad_block_size;
 
 /// Historic default for the double-ratchet's max cached skipped message keys.
 pub const default_max_skip_default: usize = 256;
@@ -43,15 +44,12 @@ fn ratchetMaxSkip() u32 {
     return std.math.cast(u32, default_max_skip) orelse std.math.maxInt(u32);
 }
 
-/// Derive the ratchet's first "next" DH key pair deterministically from the
-/// shared root + a role label, so each side has a pre-staged pair for its first
-/// DH-ratchet step without an extra wire round-trip.
-fn deriveNextPair(shared: [32]u8, label: []const u8) !X25519.KeyPair {
+/// Generate a fresh ephemeral "next" DH key pair from OS entropy so ratchet
+/// upgrades have independent forward secrecy from the HPKE bootstrap secret.
+fn generateNextPair() !X25519.KeyPair {
     var seed: [X25519.seed_length]u8 = undefined;
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update(&shared);
-    h.update(label);
-    h.final(&seed);
+    try random.fillOsEntropy(&seed);
+    defer std.crypto.secureZero(u8, &seed);
     return zig_compat.x25519GenerateDeterministic(seed);
 }
 
@@ -73,10 +71,13 @@ pub const Channel = struct {
         try random.fillOsEntropy(&eph_seed);
         defer std.crypto.secureZero(u8, eph_seed[0..]);
 
-        const encapsulation = try hpke.encapDeterministic(responder_pub, eph_seed);
-        const root = ratchet.RootKey.init(encapsulation.shared_secret);
+        var encapsulation = try hpke.encapDeterministic(responder_pub, eph_seed);
+        defer encapsulation.wipe();
+        var root = ratchet.RootKey.init(encapsulation.shared_secret);
+        defer std.crypto.secureZero(u8, &root.bytes);
         var r = try ratchet.Ratchet.initAlice(allocator, root, own_pair, responder_pub, ratchetMaxSkip());
-        r.setNextDhKeyPair(try deriveNextPair(encapsulation.shared_secret, "mz-next-initiator"));
+        errdefer r.deinit();
+        r.setNextDhKeyPair(try generateNextPair());
         return .{ .channel = .{ .rx = r }, .enc = encapsulation.enc };
     }
 
@@ -88,10 +89,13 @@ pub const Channel = struct {
         own_pair: X25519.KeyPair,
         enc: hpke.Enc,
     ) !Channel {
-        const shared = try hpke.decap(enc, own_pair.secret_key);
-        const root = ratchet.RootKey.init(shared);
+        var shared = try hpke.decap(enc, own_pair.secret_key);
+        defer std.crypto.secureZero(u8, &shared);
+        var root = ratchet.RootKey.init(shared);
+        defer std.crypto.secureZero(u8, &root.bytes);
         var b = ratchet.Ratchet.initBob(allocator, root, own_pair, ratchetMaxSkip());
-        b.setNextDhKeyPair(try deriveNextPair(shared, "mz-next-responder"));
+        errdefer b.deinit();
+        b.setNextDhKeyPair(try generateNextPair());
         return .{ .rx = b };
     }
 
@@ -106,7 +110,27 @@ pub const Channel = struct {
 
     /// Decrypt one frame; the returned plaintext is allocator-owned.
     pub fn open(self: *Channel, header: Header, ciphertext: []const u8, associated_data: []const u8) ![]u8 {
-        return self.rx.decrypt(header, ciphertext, associated_data);
+        const pt = try self.rx.decrypt(header, ciphertext, associated_data);
+        errdefer self.rx.allocator.free(pt);
+        if (self.rx.next_dh_pair == null) {
+            self.rx.setNextDhKeyPair(try generateNextPair());
+        }
+        return pt;
+    }
+
+    /// Block-pad plaintext to `block_size` (mitigating length leakage) and encrypt.
+    pub fn sealPadded(self: *Channel, plaintext: []const u8, associated_data: []const u8, block_size: usize) !SealedMessage {
+        return self.rx.encryptPadded(plaintext, associated_data, block_size);
+    }
+
+    /// Decrypt and unpad one block-padded frame, replenishing the next DH pair if consumed.
+    pub fn openPadded(self: *Channel, header: Header, ciphertext: []const u8, associated_data: []const u8) ![]u8 {
+        const pt = try self.rx.decryptPadded(header, ciphertext, associated_data);
+        errdefer self.rx.allocator.free(pt);
+        if (self.rx.next_dh_pair == null) {
+            self.rx.setNextDhKeyPair(try generateNextPair());
+        }
+        return pt;
     }
 };
 
@@ -175,6 +199,19 @@ test "1:1 channel: HPKE bootstrap + ratchet round-trip both directions" {
     const p2 = try alice.open(m2.header, m2.ciphertext, "ad");
     defer allocator.free(p2);
     try testing.expectEqualStrings("hi alice", p2);
+
+    // Alice -> Bob (turn 3) and Bob -> Alice (turn 4) replenish next_dh_pair cleanly.
+    var m3 = try alice.seal("turn 3", "ad");
+    defer m3.deinit(allocator);
+    const p3 = try bob.open(m3.header, m3.ciphertext, "ad");
+    defer allocator.free(p3);
+    try testing.expectEqualStrings("turn 3", p3);
+
+    var m4 = try bob.seal("turn 4", "ad");
+    defer m4.deinit(allocator);
+    const p4 = try alice.open(m4.header, m4.ciphertext, "ad");
+    defer allocator.free(p4);
+    try testing.expectEqualStrings("turn 4", p4);
 }
 
 test "1:1 channel: tampered ciphertext is rejected" {
@@ -251,4 +288,35 @@ test "default_max_skip feeds the ratchet cap and clamps to u32" {
     try testing.expectEqual(@as(u32, 64), ratchetMaxSkip());
     default_max_skip = std.math.maxInt(usize);
     try testing.expectEqual(@as(u32, std.math.maxInt(u32)), ratchetMaxSkip());
+}
+
+test "1:1 channel padded sealPadded/openPadded hides length across turns" {
+    const allocator = testing.allocator;
+    const alice_pair = try pairFromSeed(0x91);
+    const bob_pair = try pairFromSeed(0x92);
+    const setup = try Channel.initiate(allocator, alice_pair, bob_pair.public_key);
+    var alice = setup.channel;
+    defer alice.deinit();
+    var bob = try Channel.respond(allocator, bob_pair, setup.enc);
+    defer bob.deinit();
+
+    var m1 = try alice.sealPadded("hi", "ad", default_pad_block_size);
+    defer m1.deinit(allocator);
+    var m2 = try alice.sealPadded("longer message still inside one 256B block", "ad", default_pad_block_size);
+    defer m2.deinit(allocator);
+    try testing.expectEqual(m1.ciphertext.len, m2.ciphertext.len);
+
+    const p1 = try bob.openPadded(m1.header, m1.ciphertext, "ad");
+    defer allocator.free(p1);
+    try testing.expectEqualStrings("hi", p1);
+
+    const p2 = try bob.openPadded(m2.header, m2.ciphertext, "ad");
+    defer allocator.free(p2);
+    try testing.expectEqualStrings("longer message still inside one 256B block", p2);
+
+    var m3 = try bob.sealPadded("reply", "ad", default_pad_block_size);
+    defer m3.deinit(allocator);
+    const p3 = try alice.openPadded(m3.header, m3.ciphertext, "ad");
+    defer allocator.free(p3);
+    try testing.expectEqualStrings("reply", p3);
 }

@@ -171,6 +171,8 @@ pub const Router = struct {
     decode_buf: [MAX_RAW_MESSAGE]u8 = undefined,
     account_buf: [MAX_ACCOUNT]u8 = undefined,
     account_len: usize = 0,
+    attempted_account_buf: [MAX_ACCOUNT]u8 = undefined,
+    attempted_account_len: usize = 0,
     /// Fingerprint of the verifier fetched at SCRAM client-first, carried to
     /// the success outcome at client-final. Cleared on every exchange reset.
     pending_scram_fingerprint: ?sasl.ScramCredentialFingerprint = null,
@@ -213,6 +215,7 @@ pub const Router = struct {
         }
         self.pending_len = 0;
         self.account_len = 0;
+        self.attempted_account_len = 0;
         self.state = switch (mechanism) {
             .plain => .plain,
             .external => .external,
@@ -274,9 +277,23 @@ pub const Router = struct {
         };
     }
 
+    pub fn attemptedAccount(self: *const Router) []const u8 {
+        return self.attempted_account_buf[0..self.attempted_account_len];
+    }
+
+    fn recordAttemptedAccount(self: *Router, account: []const u8) void {
+        if (account.len == 0 or account.len > self.attempted_account_buf.len) {
+            self.attempted_account_len = 0;
+            return;
+        }
+        @memcpy(self.attempted_account_buf[0..account.len], account);
+        self.attempted_account_len = account.len;
+    }
+
     fn stepPlain(self: *Router, raw: []const u8) Outcome {
         const checker = self.callbacks.plain orelse return self.failReset(.unavailable);
         const creds = sasl.parsePlain(raw) catch return self.failReset(.invalid_message);
+        self.recordAttemptedAccount(creds.authcid);
         const account = checker.verify(creds) orelse return self.failReset(.invalid_credentials);
         const copied = self.copyAccount(account) orelse return self.failReset(.invalid_message);
         self.state = .idle;
@@ -334,6 +351,7 @@ pub const Router = struct {
             .client_first => {
                 var username_buf: [scram256.MAX_USERNAME]u8 = undefined;
                 const parsed = scram256.parseClientFirst(raw, &username_buf) catch return self.failReset(.invalid_message);
+                self.recordAttemptedAccount(parsed.username);
                 const lookup = self.callbacks.scram256 orelse return self.failReset(.unavailable);
                 const credential = lookup.lookup(parsed.username) orelse return self.failReset(.invalid_credentials);
                 self.pending_scram_fingerprint = sasl.fingerprintScramCredential(.sha256, credential.salt, credential.iterations, &credential.stored_key, &credential.server_key) orelse return self.failReset(.invalid_credentials);
@@ -363,6 +381,7 @@ pub const Router = struct {
             .client_first => {
                 var username_buf: [scram512.MAX_USERNAME]u8 = undefined;
                 const parsed = scram512.parseClientFirst(raw, &username_buf) catch return self.failReset(.invalid_message);
+                self.recordAttemptedAccount(parsed.username);
                 const lookup = self.callbacks.scram512 orelse return self.failReset(.unavailable);
                 const credential = lookup.lookup(parsed.username) orelse return self.failReset(.invalid_credentials);
                 self.pending_scram_fingerprint = sasl.fingerprintScramCredential(.sha512, credential.salt, credential.iterations, &credential.stored_key, &credential.server_key) orelse return self.failReset(.invalid_credentials);
@@ -850,4 +869,13 @@ test "every routed mechanism maps to a daemon policy mechanism" {
     while (names.next()) |advertised| {
         try std.testing.expect(sasl.Mechanism.parse(advertised) != null);
     }
+}
+
+test "sasl_mechrouter security: records attemptedAccount on PLAIN and SCRAM failures" {
+    var token: u8 = 0;
+    var out: [MAX_B64_MESSAGE]u8 = undefined;
+    var router = exploitPlainRouter(&token);
+    _ = router.start("PLAIN");
+    try std.testing.expectEqual(Failure.invalid_credentials, router.receive(&b64("\x00alice\x00wrong"), &out).fail);
+    try std.testing.expectEqualStrings("alice", router.attemptedAccount());
 }

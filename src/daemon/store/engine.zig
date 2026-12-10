@@ -499,11 +499,18 @@ pub const OroStore = struct {
         self.reclaimRetirements();
         if (self.wal_file) |file| file.close(self.io);
         if (self.staged_write_file) |file| file.close(self.io);
+        if (self.cfg.encryption_key != null) {
+            for (&self.maps) |*map| {
+                var it = map.map.iterator();
+                while (it.next()) |entry| std.crypto.secureZero(u8, entry.value_ptr.*);
+            }
+        }
         for (&self.maps) |*map| map.deinit();
         self.changefeed.deinit();
         self.allocator.free(self.wal_path);
         self.allocator.free(self.snapshot_path);
         if (self.owned_private_directory) self.dir.close(self.io);
+        if (self.cfg.encryption_key) |*k| std.crypto.secureZero(u8, k);
         self.* = undefined;
     }
 
@@ -576,7 +583,16 @@ pub const OroStore = struct {
         if (self.next_prepared_generation == std.math.maxInt(u64)) return StoreError.SequenceExhausted;
         const sequence = try self.reserveSequence();
 
-        const payload_len = try checkedPayloadLen(kind, key, value orelse "", self.cfg.max_record_bytes);
+        const enc_val: ?[]u8 = if (kind == .put and self.cfg.encryption_key != null)
+            try encryptValueAlloc(self.allocator, self.io, self.cfg.encryption_key.?, store_family, key, value.?)
+        else
+            null;
+        defer if (enc_val) |ev| {
+            std.crypto.secureZero(u8, ev);
+            self.allocator.free(ev);
+        };
+        const wal_value: []const u8 = enc_val orelse (value orelse "");
+        const payload_len = try checkedPayloadLen(kind, key, wal_value, self.cfg.max_record_bytes);
         const record_len = std.math.add(usize, record_header_len, payload_len) catch return StoreError.RecordTooLarge;
         const map = &self.maps[familyIndex(store_family)];
         // An absent delete still appends a mutation and advances the feed, but
@@ -610,7 +626,7 @@ pub const OroStore = struct {
         self.active_prepared.?.record = record;
         writeU32(record[0..4], @intCast(payload_len));
         const payload = record[record_header_len..];
-        encodeMutation(payload, .{ .family = store_family, .kind = kind, .key = key, .value = value });
+        encodeMutation(payload, .{ .family = store_family, .kind = kind, .key = key, .value = if (kind == .put) wal_value else null });
         writeU32(record[4..][0..4], checksum(payload));
 
         const owned_key = try self.allocator.dupe(u8, key);
@@ -642,7 +658,7 @@ pub const OroStore = struct {
         if (self.prepared_poisoned) return StoreError.StorePoisoned;
         if (self.active_prepared != null or self.active_batch != null) return StoreError.PreparedMutationActive;
         if (self.next_prepared_generation == std.math.maxInt(u64)) return StoreError.SequenceExhausted;
-        const payload_len = try batchPayloadLen(mutations, self.cfg.max_record_bytes);
+        const payload_len = try walBatchPayloadLen(mutations, self.cfg.max_record_bytes, self.cfg.encryption_key != null);
         const next_seq_after = std.math.add(u64, self.next_seq, @intCast(mutations.len)) catch return StoreError.SequenceExhausted;
         const record_len = std.math.add(usize, batch_guard_len + record_header_len, payload_len) catch return StoreError.RecordTooLarge;
         for (mutations) |mutation| try self.maps[familyIndex(mutation.family)].map.checkRevision();
@@ -670,10 +686,24 @@ pub const OroStore = struct {
         payload[2] = @intCast(mutations.len);
         var offset: usize = 3;
         for (mutations, 0..) |mutation, i| {
-            const part_len = try checkedPayloadLen(mutation.kind, mutation.key, mutation.value orelse "", self.cfg.max_record_bytes);
+            const enc_val: ?[]u8 = if (mutation.kind == .put and self.cfg.encryption_key != null)
+                try encryptValueAlloc(self.allocator, self.io, self.cfg.encryption_key.?, mutation.family, mutation.key, mutation.value.?)
+            else
+                null;
+            defer if (enc_val) |ev| {
+                std.crypto.secureZero(u8, ev);
+                self.allocator.free(ev);
+            };
+            const wal_value: []const u8 = enc_val orelse (mutation.value orelse "");
+            const part_len = try checkedPayloadLen(mutation.kind, mutation.key, wal_value, self.cfg.max_record_bytes);
             writeU32(payload[offset..][0..4], @intCast(part_len));
             offset += 4;
-            encodeMutation(payload[offset..][0..part_len], mutation);
+            encodeMutation(payload[offset..][0..part_len], .{
+                .family = mutation.family,
+                .kind = mutation.kind,
+                .key = mutation.key,
+                .value = if (mutation.kind == .put) wal_value else null,
+            });
             offset += part_len;
             self.active_batch.?.entries[i] = .{ .family = mutation.family, .kind = mutation.kind };
             self.active_batch.?.count += 1;
@@ -783,7 +813,10 @@ pub const OroStore = struct {
             for (&active.table_plans) |*plan| if (plan.*) |*value| value.abort();
             for (active.entries[0..active.count]) |*entry| {
                 if (entry.key) |key| self.allocator.free(key);
-                if (entry.value) |value| self.allocator.free(value);
+                if (entry.value) |value| {
+                    if (self.cfg.encryption_key != null) std.crypto.secureZero(u8, value);
+                    self.allocator.free(value);
+                }
                 if (entry.change) |*change| change.deinit(self.allocator);
             }
             if (active.record) |record| self.allocator.free(record);
@@ -1008,12 +1041,12 @@ pub const OroStore = struct {
         for (families) |store_family| {
             var it = self.maps[familyIndex(store_family)].map.iterator();
             while (it.next()) |entry| {
-                offset = try writeRecordAt(
+                offset = try writeEncryptedSnapshotRecordAt(
                     self.io,
                     snapshot.file,
                     offset,
                     self.allocator,
-                    .put,
+                    self.cfg.encryption_key,
                     store_family,
                     entry.key_ptr.*,
                     entry.value_ptr.*,
@@ -1351,7 +1384,10 @@ pub const OroStore = struct {
         if (self.active_prepared) |*active| {
             if (active.table_plan) |*plan| plan.abort();
             if (active.key) |key| self.allocator.free(key);
-            if (active.value) |value| self.allocator.free(value);
+            if (active.value) |value| {
+                if (self.cfg.encryption_key != null) std.crypto.secureZero(u8, value);
+                self.allocator.free(value);
+            }
             if (active.record) |record| self.allocator.free(record);
             if (active.change) |*change| change.deinit(self.allocator);
             self.active_prepared = null;
@@ -1382,7 +1418,10 @@ pub const OroStore = struct {
             const slot = self.retirements[self.retirement_count].?;
             self.retirements[self.retirement_count] = null;
             switch (slot) {
-                .bytes => |bytes| self.allocator.free(bytes),
+                .bytes => |bytes| {
+                    if (self.cfg.encryption_key != null) std.crypto.secureZero(u8, bytes);
+                    self.allocator.free(bytes);
+                },
                 .table_slots => |slots| self.allocator.free(slots),
                 .mutation => |mutation| {
                     var owned = mutation;
@@ -1570,6 +1609,18 @@ pub const OroStore = struct {
     }
 
     fn applyPut(self: *OroStore, store_family: Family, key: []const u8, value: []const u8) !void {
+        if (self.cfg.encryption_key) |enc_key| {
+            const plain = try decryptValueAlloc(self.allocator, enc_key, store_family, key, value);
+            defer {
+                std.crypto.secureZero(u8, plain);
+                self.allocator.free(plain);
+            }
+            try self.maps[familyIndex(store_family)].put(key, plain);
+            return;
+        }
+        if (value.len >= aead_magic.len and std.mem.eql(u8, value[0..aead_magic.len], aead_magic)) {
+            return StoreError.DecryptionFailed;
+        }
         try self.maps[familyIndex(store_family)].put(key, value);
     }
 
@@ -1617,12 +1668,130 @@ pub const OroStore = struct {
     }
 };
 
+const aead_magic = "\x00OAE2";
+const StorageAead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const aead_nonce_len = StorageAead.nonce_length;
+const aead_tag_len = StorageAead.tag_length;
+const aead_overhead: usize = aead_magic.len + aead_nonce_len + aead_tag_len;
+
+fn deriveStorageAad(store_family: Family, key: []const u8) [std.crypto.hash.Blake3.digest_length]u8 {
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update("ONYX-STORE-OAE2-AAD\x00");
+    const fam = [_]u8{@backingInt(store_family)};
+    h.update(&fam);
+    h.update(key);
+    var out: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn encryptValueAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    enc_key: [32]u8,
+    store_family: Family,
+    key: []const u8,
+    plaintext: []const u8,
+) ![]u8 {
+    const total_len = std.math.add(usize, plaintext.len, aead_overhead) catch return StoreError.RecordTooLarge;
+    const out = try allocator.alloc(u8, total_len);
+    errdefer allocator.free(out);
+    @memcpy(out[0..aead_magic.len], aead_magic);
+    var nonce: [aead_nonce_len]u8 = undefined;
+    io.random(&nonce);
+    @memcpy(out[aead_magic.len..][0..aead_nonce_len], &nonce);
+    const aad = deriveStorageAad(store_family, key);
+    const ct = out[aead_magic.len + aead_nonce_len ..][0..plaintext.len];
+    var tag: [aead_tag_len]u8 = undefined;
+    StorageAead.encrypt(ct, &tag, plaintext, &aad, nonce, enc_key);
+    @memcpy(out[aead_magic.len + aead_nonce_len + plaintext.len ..][0..aead_tag_len], &tag);
+    return out;
+}
+
+fn decryptValueAlloc(
+    allocator: std.mem.Allocator,
+    enc_key: [32]u8,
+    store_family: Family,
+    key: []const u8,
+    stored: []const u8,
+) ![]u8 {
+    if (stored.len < aead_overhead) return StoreError.DecryptionFailed;
+    if (!std.mem.eql(u8, stored[0..aead_magic.len], aead_magic)) return StoreError.DecryptionFailed;
+    const ct_len = stored.len - aead_overhead;
+    const nonce = stored[aead_magic.len..][0..aead_nonce_len].*;
+    const ct = stored[aead_magic.len + aead_nonce_len ..][0..ct_len];
+    const tag = stored[aead_magic.len + aead_nonce_len + ct_len ..][0..aead_tag_len].*;
+    const aad = deriveStorageAad(store_family, key);
+    const out = try allocator.alloc(u8, ct_len);
+    errdefer {
+        std.crypto.secureZero(u8, out);
+        allocator.free(out);
+    }
+    StorageAead.decrypt(out, ct, tag, &aad, nonce, enc_key) catch {
+        return StoreError.DecryptionFailed;
+    };
+    return out;
+}
+
+fn writeEncryptedSnapshotRecordAt(
+    io: std.Io,
+    file: std.Io.File,
+    offset: u64,
+    allocator: std.mem.Allocator,
+    encryption_key: ?[32]u8,
+    store_family: Family,
+    key: []const u8,
+    value: []const u8,
+    max_record_bytes: usize,
+) !u64 {
+    const enc_val: ?[]u8 = if (encryption_key) |enc_key|
+        try encryptValueAlloc(allocator, io, enc_key, store_family, key, value)
+    else
+        null;
+    defer if (enc_val) |ev| {
+        std.crypto.secureZero(u8, ev);
+        allocator.free(ev);
+    };
+    return writeRecordAt(io, file, offset, allocator, .put, store_family, key, enc_val orelse value, max_record_bytes);
+}
+
+fn walBatchPayloadLen(mutations: []const BatchMutation, limit: usize, encrypted: bool) !usize {
+    if (!encrypted) return batchPayloadLen(mutations, limit);
+    if (mutations.len == 0 or mutations.len > @import("contracts.zig").max_batch_mutations) return StoreError.RecordTooLarge;
+    var total: usize = 3;
+    for (mutations) |mutation| {
+        const val_len = if (mutation.value) |v| v.len else 0;
+        const wal_len = if (mutation.kind == .put)
+            std.math.add(usize, val_len, aead_overhead) catch return StoreError.RecordTooLarge
+        else
+            0;
+        if (mutation.key.len > limit or wal_len > limit) return StoreError.RecordTooLarge;
+        const part_payload = std.math.add(usize, payload_header_len + mutation.key.len, wal_len) catch return StoreError.RecordTooLarge;
+        if (part_payload > limit) return StoreError.RecordTooLarge;
+        total = std.math.add(usize, total, 4 + part_payload) catch return StoreError.RecordTooLarge;
+    }
+    if (total > limit) return StoreError.RecordTooLarge;
+    return total;
+}
+
+fn encryptedRecordSize(key: []const u8, value_len: usize, max_record_bytes: usize, encrypted: bool) !usize {
+    const stored_len = if (encrypted)
+        std.math.add(usize, value_len, aead_overhead) catch return StoreError.RecordTooLarge
+    else
+        value_len;
+    if (key.len > max_record_bytes or stored_len > max_record_bytes) return StoreError.RecordTooLarge;
+    const payload = std.math.add(usize, payload_header_len + key.len, stored_len) catch return StoreError.RecordTooLarge;
+    if (payload > max_record_bytes) return StoreError.RecordTooLarge;
+    return std.math.add(usize, record_header_len, payload) catch return StoreError.RecordTooLarge;
+}
+
 pub fn encodeColdSnapshot(store: *const OroStore, coverage: *const SnapshotCoverage) ![]u8 {
+    const encrypted = store.cfg.encryption_key != null;
     var size: usize = record_header_len + meta_next_seq_payload_len + record_header_len + snapshot_coverage_payload_len;
     if (store.batch_format_required) size = std.math.add(usize, size, batch_guard_len) catch return StoreError.RecordTooLarge;
     for (families) |family| {
         var it = store.maps[familyIndex(family)].map.iterator();
-        while (it.next()) |entry| size = std.math.add(usize, size, try recordSize(.put, entry.key_ptr.*, entry.value_ptr.*, store.cfg.max_record_bytes)) catch return StoreError.RecordTooLarge;
+        while (it.next()) |entry| size = std.math.add(usize, size, try encryptedRecordSize(entry.key_ptr.*, entry.value_ptr.*.len, store.cfg.max_record_bytes, encrypted)) catch return StoreError.RecordTooLarge;
     }
     const out = try store.allocator.alloc(u8, size);
     errdefer store.allocator.free(out);
@@ -1640,10 +1809,19 @@ pub fn encodeColdSnapshot(store: *const OroStore, coverage: *const SnapshotCover
     for (families) |family| {
         var it = store.maps[familyIndex(family)].map.iterator();
         while (it.next()) |entry| {
-            const length = try recordSize(.put, entry.key_ptr.*, entry.value_ptr.*, store.cfg.max_record_bytes);
+            const enc_val: ?[]u8 = if (store.cfg.encryption_key) |enc_key|
+                try encryptValueAlloc(store.allocator, store.io, enc_key, family, entry.key_ptr.*, entry.value_ptr.*)
+            else
+                null;
+            defer if (enc_val) |ev| {
+                std.crypto.secureZero(u8, ev);
+                store.allocator.free(ev);
+            };
+            const wal_val = enc_val orelse entry.value_ptr.*;
+            const length = try recordSize(.put, entry.key_ptr.*, wal_val, store.cfg.max_record_bytes);
             const record = out[pos..][0..length];
             writeU32(record[0..4], @intCast(length - record_header_len));
-            encodeMutation(record[record_header_len..], .{ .family = family, .kind = .put, .key = entry.key_ptr.*, .value = entry.value_ptr.* });
+            encodeMutation(record[record_header_len..], .{ .family = family, .kind = .put, .key = entry.key_ptr.*, .value = wal_val });
             writeU32(record[4..8], checksum(record[record_header_len..]));
             pos += length;
         }
@@ -1684,3 +1862,90 @@ pub const Internal = struct {
     pub const secureColdAtomicWindows = OroStore.secureColdAtomicWindows;
     pub const validateBatchTables = OroStore.validateBatchTables;
 };
+
+test "OroStore security: encryption at rest protects WAL and snapshot, binds AAD, and fails closed" {
+    const key: [32]u8 = @splat(0x7d);
+    const wrong_key: [32]u8 = @splat(0x7e);
+    const secret_msg = "SUPER_SECRET_HISTORY_OR_TOKEN_PLAINTEXT_987654";
+    const batch_msg = "BATCH_SECRET_VALUE_4321";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var store = try OroStore.openWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "enc.wal", .{
+            .max_wal_bytes = 256,
+            .encryption_key = key,
+        });
+        defer store.deinit();
+
+        try store.put(.history, "h:1", secret_msg);
+        var batch = try store.prepareBatch(&.{
+            .{ .family = .memos, .kind = .put, .key = "m:1", .value = batch_msg },
+        });
+        defer batch.deinit();
+        try batch.commit();
+
+        // Fill WAL enough to force cold snapshot compaction + WAL truncation.
+        try store.put(.props, "p:pad", "padding-payload-to-trigger-compaction-0123456789abcdef0123456789abcdef0123456789abcdef");
+
+        try std.testing.expectEqualStrings(secret_msg, store.get(.history, "h:1").?);
+        try std.testing.expectEqualStrings(batch_msg, store.get(.memos, "m:1").?);
+    }
+
+    // Verify raw WAL & snapshot on disk do NOT contain plaintext.
+    const raw_wal = try tmp.dir.readFileAlloc(std.testing.io, "enc.wal", std.testing.allocator, .limited(1 << 20));
+    defer std.testing.allocator.free(raw_wal);
+    try std.testing.expect(std.mem.indexOf(u8, raw_wal, secret_msg) == null);
+    try std.testing.expect(std.mem.indexOf(u8, raw_wal, batch_msg) == null);
+
+    // Reopen with right key succeeds.
+    {
+        var reopened = try OroStore.openWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "enc.wal", .{
+            .max_wal_bytes = 256,
+            .encryption_key = key,
+        });
+        defer reopened.deinit();
+        try std.testing.expectEqualStrings(secret_msg, reopened.get(.history, "h:1").?);
+        try std.testing.expectEqualStrings(batch_msg, reopened.get(.memos, "m:1").?);
+    }
+
+    // Wrong key fails closed with DecryptionFailed.
+    try std.testing.expectError(StoreError.DecryptionFailed, OroStore.openWithConfig(
+        std.testing.allocator,
+        std.testing.io,
+        tmp.dir,
+        "enc.wal",
+        .{ .max_wal_bytes = 256, .encryption_key = wrong_key },
+    ));
+
+    // Missing key fails closed with DecryptionFailed.
+    try std.testing.expectError(StoreError.DecryptionFailed, OroStore.openWithConfig(
+        std.testing.allocator,
+        std.testing.io,
+        tmp.dir,
+        "enc.wal",
+        .{ .max_wal_bytes = 256, .encryption_key = null },
+    ));
+
+    // Tampered ciphertext and cross-key/family AAD swap fail closed.
+    const enc_val = try encryptValueAlloc(std.testing.allocator, std.testing.io, key, .history, "k1", "payload");
+    defer std.testing.allocator.free(enc_val);
+    try std.testing.expectEqual(@as(usize, 5 + 24 + 16 + "payload".len), enc_val.len);
+    try std.testing.expectError(StoreError.DecryptionFailed, decryptValueAlloc(std.testing.allocator, key, .history, "k2", enc_val));
+    try std.testing.expectError(StoreError.DecryptionFailed, decryptValueAlloc(std.testing.allocator, key, .memos, "k1", enc_val));
+    enc_val[enc_val.len - 1] ^= 0x01;
+    try std.testing.expectError(StoreError.DecryptionFailed, decryptValueAlloc(std.testing.allocator, key, .history, "k1", enc_val));
+
+    // Non-POSIX snapshot writer helper also encrypts records when encryption_key is set.
+    var f = try tmp.dir.createFile(std.testing.io, "nonposix.wal.snap", .{ .read = true, .truncate = true });
+    defer f.close(std.testing.io);
+    const end_off = try writeEncryptedSnapshotRecordAt(std.testing.io, f, 0, std.testing.allocator, key, .props, "np:k", secret_msg, 64 * 1024);
+    try std.testing.expect(end_off > secret_msg.len);
+    const np_bytes = try tmp.dir.readFileAlloc(std.testing.io, "nonposix.wal.snap", std.testing.allocator, .limited(1 << 16));
+    defer std.testing.allocator.free(np_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, np_bytes, secret_msg) == null);
+    var np_store = try OroStore.openWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "nonposix.wal", .{ .encryption_key = key });
+    defer np_store.deinit();
+    try std.testing.expectEqualStrings(secret_msg, np_store.get(.props, "np:k").?);
+}

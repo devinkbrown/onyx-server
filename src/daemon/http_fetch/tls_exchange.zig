@@ -11,6 +11,7 @@ const tls_client = @import("../../crypto/tls_client.zig");
 const tls_client_failure = @import("../tls_client_failure.zig");
 const tls12_client = @import("../../crypto/tls12_client.zig");
 const http1 = @import("../../proto/http1_client.zig");
+const platform = @import("../../substrate/platform.zig");
 const Error = @import("contracts.zig").Error;
 const Options = @import("contracts.zig").Options;
 const Socket = @import("native_io.zig").Socket;
@@ -18,6 +19,8 @@ const writeAll = @import("native_io.zig").writeAll;
 const readSome = @import("native_io.zig").readSome;
 
 pub const max_tls_record = 16 * 1024 + 512;
+const max_ciphertext_overhead: usize = 256 * 1024;
+const max_empty_control_records: usize = 64;
 
 /// RFC 8701 GREASE stays on for this outbound TLS 1.3 client so peers that
 /// mishandle unknown values are found early; GREASE ECH stays off because the
@@ -44,9 +47,14 @@ pub fn getTls12(
         .now_unix_seconds = wallClockSeconds(),
         .crl = opts.crl,
         .require_crl = opts.require_crl,
+        .fallback_from_tls13 = true,
     });
     defer tc.deinit();
     if (opts.insecure_skip_verify) tc.disableServerCertVerification();
+
+    const deadline_ms: i64 = platform.monotonicMillis() +| @max(@as(i64, opts.recv_timeout_ms) * 4, 4000);
+    const max_ciphertext_bytes: usize = std.math.add(usize, opts.max_response_bytes, max_ciphertext_overhead) catch std.math.maxInt(usize);
+    var total_wire_bytes: usize = 0;
 
     {
         const hello = try tc.start();
@@ -55,7 +63,10 @@ pub fn getTls12(
     }
     var read_buf: [max_tls_record]u8 = undefined;
     while (!tc.handshakeDone()) {
+        if (platform.monotonicMillis() > deadline_ms) return error.RecvTimeout;
         const n = try readSome(fd, &read_buf);
+        total_wire_bytes = std.math.add(usize, total_wire_bytes, n) catch return error.ResponseTooLarge;
+        if (total_wire_bytes > max_ciphertext_bytes) return error.ResponseTooLarge;
         switch (tc.feed(read_buf[0..n]) catch |err| {
             sendFatal(fd, &tc, err);
             return err;
@@ -80,8 +91,10 @@ pub fn getTls12(
     defer plaintext.deinit(allocator);
 
     var clean_close = false;
+    var empty_streak: usize = 0;
     read_loop: while (true) {
         while (frameRecordLen(pending.items)) |rec_len| {
+            if (platform.monotonicMillis() > deadline_ms) return error.RecvTimeout;
             const rec = pending.items[0..rec_len];
             const pt = tc.decrypt(rec) catch |err| switch (err) {
                 // RFC 5246 §7.2.1: close_notify is the clean end of the stream.
@@ -96,17 +109,26 @@ pub fn getTls12(
                 },
             };
             defer allocator.free(pt);
+            if (pt.len == 0) {
+                empty_streak += 1;
+                if (empty_streak > max_empty_control_records) return error.BadRecord;
+            } else {
+                empty_streak = 0;
+            }
             if (plaintext.items.len + pt.len > opts.max_response_bytes) return error.ResponseTooLarge;
             try plaintext.appendSlice(allocator, pt);
             consumePrefix(&pending, rec_len);
             if (responseFraming(request_bytes, plaintext.items) == .complete) break :read_loop;
         }
         if (responseFraming(request_bytes, plaintext.items) == .complete) break;
+        if (platform.monotonicMillis() > deadline_ms) return error.RecvTimeout;
         const n = readSome(fd, &read_buf) catch |err| switch (err) {
             error.ConnectionClosed => break,
             else => return err,
         };
         if (n == 0) break;
+        total_wire_bytes = std.math.add(usize, total_wire_bytes, n) catch return error.ResponseTooLarge;
+        if (total_wire_bytes > max_ciphertext_bytes) return error.ResponseTooLarge;
         try pending.appendSlice(allocator, read_buf[0..n]);
     }
     try acceptResponse(request_bytes, plaintext.items, clean_close);
@@ -140,6 +162,10 @@ pub fn getTls(
     defer tc.deinit();
     if (opts.insecure_skip_verify) tc.disableServerCertVerification();
 
+    const deadline_ms: i64 = platform.monotonicMillis() +| @max(@as(i64, opts.recv_timeout_ms) * 4, 4000);
+    const max_ciphertext_bytes: usize = std.math.add(usize, opts.max_response_bytes, max_ciphertext_overhead) catch std.math.maxInt(usize);
+    var total_wire_bytes: usize = 0;
+
     {
         const hello = try tc.start();
         defer allocator.free(hello);
@@ -147,7 +173,10 @@ pub fn getTls(
     }
     var read_buf: [max_tls_record]u8 = undefined;
     while (!tc.handshakeDone()) {
+        if (platform.monotonicMillis() > deadline_ms) return error.RecvTimeout;
         const n = try readSome(fd, &read_buf);
+        total_wire_bytes = std.math.add(usize, total_wire_bytes, n) catch return error.ResponseTooLarge;
+        if (total_wire_bytes > max_ciphertext_bytes) return error.ResponseTooLarge;
         switch (tc.feed(read_buf[0..n]) catch |err| {
             sendFatal(fd, &tc, err);
             return err;
@@ -173,8 +202,10 @@ pub fn getTls(
     defer plaintext.deinit(allocator);
 
     var clean_close = false;
+    var control_or_empty_streak: usize = 0;
     read_loop: while (true) {
         while (frameRecordLen(pending.items)) |rec_len| {
+            if (platform.monotonicMillis() > deadline_ms) return error.RecvTimeout;
             const rec = pending.items[0..rec_len];
             const read = tc.decryptApp(rec) catch |err| switch (err) {
                 // RFC 8446 §6.1: close_notify is the clean end of the stream.
@@ -191,10 +222,19 @@ pub fn getTls(
             switch (read) {
                 .application_data => |pt| {
                     defer allocator.free(pt);
+                    if (pt.len == 0) {
+                        control_or_empty_streak += 1;
+                        if (control_or_empty_streak > max_empty_control_records) return error.BadRecord;
+                    } else {
+                        control_or_empty_streak = 0;
+                    }
                     if (plaintext.items.len + pt.len > opts.max_response_bytes) return error.ResponseTooLarge;
                     try plaintext.appendSlice(allocator, pt);
                 },
-                .control => {},
+                .control => {
+                    control_or_empty_streak += 1;
+                    if (control_or_empty_streak > max_empty_control_records) return error.BadRecord;
+                },
             }
             // A server KeyUpdate (surfaced as .control) may queue a reply we must
             // write back before continuing to read under the rotated keys.
@@ -206,11 +246,14 @@ pub fn getTls(
             if (responseFraming(request_bytes, plaintext.items) == .complete) break :read_loop;
         }
         if (responseFraming(request_bytes, plaintext.items) == .complete) break;
+        if (platform.monotonicMillis() > deadline_ms) return error.RecvTimeout;
         const n = readSome(fd, &read_buf) catch |err| switch (err) {
             error.ConnectionClosed => break,
             else => return err,
         };
         if (n == 0) break;
+        total_wire_bytes = std.math.add(usize, total_wire_bytes, n) catch return error.ResponseTooLarge;
+        if (total_wire_bytes > max_ciphertext_bytes) return error.ResponseTooLarge;
         try pending.appendSlice(allocator, read_buf[0..n]);
     }
     try acceptResponse(request_bytes, plaintext.items, clean_close);

@@ -1580,10 +1580,11 @@ pub fn build(b: *std.Build) void {
     // shared `mod`, which inherits -Doptimize and is Debug when unset): the CT
     // claim is about the codegen that ships, and ReleaseFast has surfaced bugs
     // Debug never did (e.g. the rsa_verify inline-asm earlyclobber regression).
+    const ct_optimize = if (optimize == .debug) optimize_release_fast else optimize;
     const ct_onyx_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
-        .optimize = optimize_release_fast,
+        .optimize = ct_optimize,
         .link_libc = needs_libc,
     });
     ct_onyx_mod.addImport("build_info", build_info_mod);
@@ -1592,7 +1593,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/constant_time_check.zig"),
             .target = target,
-            .optimize = optimize_release_fast,
+            .optimize = ct_optimize,
             .link_libc = needs_libc,
             .imports = &.{.{ .name = "onyx_server", .module = ct_onyx_mod }},
         }),

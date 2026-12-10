@@ -11,10 +11,10 @@ const tls_resumption = @import("../../crypto/tls_resumption.zig");
 
 const ReplayGuard = tls_resumption.ReplayGuard;
 pub const checkpoint_magic = [_]u8{ 'H', 'X', 'R', 'G' };
-const domain = "onyx-windows-tls-replay-guard-v1";
+const domain = "onyx-windows-tls-replay-guard-v2";
 const payload_header_len: usize = 4;
 pub const max_checkpoint_bytes: usize = frame.header_len + payload_header_len +
-    ReplayGuard.capacity * (1 + tls_resumption.max_binder_len) + frame.checksum_len;
+    ReplayGuard.capacity * (1 + 4 + tls_resumption.max_binder_len) + frame.checksum_len;
 pub const Error = error{InvalidSnapshot} || std.mem.Allocator.Error;
 
 /// Allocated candidate ring. `install` leaves the guard's address stable for
@@ -59,13 +59,14 @@ pub fn validateCheckpoint(bytes: []const u8) error{InvalidSnapshot}!void {
         const start = pos;
         const len = payload[pos];
         pos += 1;
-        if ((len != 16 and len != 32 and len != 48) or payload.len - pos < len)
+        if ((len != 16 and len != 32 and len != 48) or payload.len - pos < 4 + len)
             return error.InvalidSnapshot;
+        pos += 4; // skip expires_at u32
         // A live ReplayGuard rejects repeats; an authenticated but impossible
         // duplicate ring must not become candidate state.
         for (starts[0..i]) |previous| {
             if (payload[previous] == len and
-                std.mem.eql(u8, payload[previous + 1 ..][0..len], payload[pos..][0..len]))
+                std.mem.eql(u8, payload[previous + 5 ..][0..len], payload[pos..][0..len]))
                 return error.InvalidSnapshot;
         }
         starts[i] = start;
@@ -84,7 +85,7 @@ pub fn encodeSnapshot(allocator: std.mem.Allocator, guard: *ReplayGuard) Error![
     for (0..snapshot.count) |i| {
         const len = snapshot.lens[i];
         if (len != 16 and len != 32 and len != 48) return error.InvalidSnapshot;
-        payload_len += 1 + len;
+        payload_len += 1 + 4 + len;
     }
     const bytes = try frame.create(allocator, checkpoint_magic, payload_len);
     errdefer {
@@ -99,6 +100,8 @@ pub fn encodeSnapshot(allocator: std.mem.Allocator, guard: *ReplayGuard) Error![
         const len = snapshot.lens[i];
         payload[pos] = len;
         pos += 1;
+        std.mem.writeInt(u32, payload[pos..][0..4], snapshot.expires_at[i], .little);
+        pos += 4;
         @memcpy(payload[pos..][0..len], snapshot.entries[i][0..len]);
         pos += len;
     }
@@ -119,6 +122,8 @@ pub fn decodeOwned(allocator: std.mem.Allocator, bytes: []const u8) Error!Owned 
         const len = payload[pos];
         pos += 1;
         snapshot.lens[i] = len;
+        snapshot.expires_at[i] = std.mem.readInt(u32, payload[pos..][0..4], .little);
+        pos += 4;
         @memcpy(snapshot.entries[i][0..len], payload[pos..][0..len]);
         pos += len;
     }
@@ -146,26 +151,36 @@ test "HXRG round-trip preserves mixed lengths and next eviction" {
     try std.testing.expect(!candidate.checkAndRecord(&binder32));
     try std.testing.expect(!candidate.checkAndRecord(&binder48));
 
-    // Fill past wrap with distinct 16-byte tags and preserve oldest eviction.
-    var wrapped = ReplayGuard{};
-    for (0..ReplayGuard.capacity + 7) |n| {
+    // Fill to capacity with distinct 16-byte tags and preserve non-evicting saturation across HXRG.
+    var full = ReplayGuard{};
+    for (0..ReplayGuard.capacity) |n| {
         var entry = @as([16]u8, @splat(0));
         std.mem.writeInt(u32, entry[0..4], @intCast(n), .little);
-        try std.testing.expect(wrapped.checkAndRecord(&entry));
+        try std.testing.expect(full.checkAndRecord(&entry));
     }
-    const wrapped_bytes = try encodeSnapshot(alloc, &wrapped);
-    defer alloc.free(wrapped_bytes);
-    var staged = try decodeOwned(alloc, wrapped_bytes);
+    const full_bytes = try encodeSnapshot(alloc, &full);
+    defer alloc.free(full_bytes);
+    var staged = try decodeOwned(alloc, full_bytes);
     defer staged.deinit();
     staged.install(&candidate);
-    var evicted = @as([16]u8, @splat(0));
-    std.mem.writeInt(u32, evicted[0..4], 7, .little);
-    try std.testing.expect(!candidate.checkAndRecord(&evicted));
-    // Inserting one distinct value evicts source's oldest live entry (7).
+    var first = @as([16]u8, @splat(0));
+    std.mem.writeInt(u32, first[0..4], 0, .little);
+    try std.testing.expect(!candidate.checkAndRecord(&first));
+    // Full non-evicting guard fails closed on an extra distinct entry instead of evicting entry 0.
     var next = @as([16]u8, @splat(0));
-    std.mem.writeInt(u32, next[0..4], ReplayGuard.capacity + 7, .little);
-    try std.testing.expect(candidate.checkAndRecord(&next));
-    try std.testing.expect(candidate.checkAndRecord(&evicted));
+    std.mem.writeInt(u32, next[0..4], ReplayGuard.capacity, .little);
+    try std.testing.expect(!candidate.checkAndRecord(&next));
+    try std.testing.expect(!candidate.checkAndRecord(&first));
+
+    // TTL-tracked slots expire cleanly after TTL passes without evicting unexpired entries.
+    var timed = ReplayGuard{};
+    for (0..ReplayGuard.capacity) |n| {
+        var entry = @as([16]u8, @splat(0));
+        std.mem.writeInt(u32, entry[0..4], @intCast(n), .little);
+        try std.testing.expect(timed.checkAndRecordAt(&entry, 1000, 60));
+    }
+    try std.testing.expect(!timed.checkAndRecordAt(&next, 1010, 60));
+    try std.testing.expect(timed.checkAndRecordAt(&next, 1061, 60));
 }
 
 test "HXRG rejects truncated, wrong length, trailing, count, and checksum" {
@@ -202,10 +217,28 @@ test "HXRG rejects truncated, wrong length, trailing, count, and checksum" {
     defer alloc.free(two_bytes);
     var duplicate = try alloc.dupe(u8, two_bytes);
     defer alloc.free(duplicate);
-    const second = frame.header_len + payload_header_len + 1 + tag.len;
-    @memcpy(duplicate[second + 1 ..][0..tag.len], &tag);
+    const second = frame.header_len + payload_header_len + 1 + 4 + tag.len;
+    @memcpy(duplicate[second + 5 ..][0..tag.len], &tag);
     frame.finish(duplicate, domain);
     try std.testing.expectError(error.InvalidSnapshot, validateCheckpoint(duplicate));
+
+    // Preserving timed expires_at across HXRG avoids pinning slots immortal across upgrades.
+    var timed_src = ReplayGuard{};
+    for (0..ReplayGuard.capacity) |n| {
+        var entry = @as([16]u8, @splat(0));
+        std.mem.writeInt(u32, entry[0..4], @intCast(n), .little);
+        try std.testing.expect(timed_src.checkAndRecordAt(&entry, 1000, 60));
+    }
+    const timed_bytes = try encodeSnapshot(alloc, &timed_src);
+    defer alloc.free(timed_bytes);
+    var timed_owned = try decodeOwned(alloc, timed_bytes);
+    defer timed_owned.deinit();
+    var timed_candidate = ReplayGuard{};
+    timed_owned.install(&timed_candidate);
+    var extra = @as([16]u8, @splat(0));
+    std.mem.writeInt(u32, extra[0..4], ReplayGuard.capacity, .little);
+    try std.testing.expect(!timed_candidate.checkAndRecordAt(&extra, 1010, 60));
+    try std.testing.expect(timed_candidate.checkAndRecordAt(&extra, 1061, 60));
 }
 
 test "HXRG allocation failure leaves live guard unchanged" {

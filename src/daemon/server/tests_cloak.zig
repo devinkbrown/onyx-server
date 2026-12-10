@@ -485,6 +485,45 @@ test "SESSION TOKEN session credential churn counts one fresh publication and re
     try std.testing.expectEqual(@as(u64, 1), stats.reused);
 }
 
+test "SESSION RESUME enforces configured local_token_ttl_seconds and rejects expired local token" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    var server = Server.init(std.testing.allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = std.testing.io,
+        .session_local_token_ttl_seconds = 60,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable, error.AddressInUse => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+
+    const account = "ttl-account";
+    const claimant_id = try addTestLocalClient(&server, "TtlClaimant", account);
+    const claimant = server.connFor(claimant_id) orelse return error.TestUnexpectedResult;
+
+    // Attach an expired detached row (signon well over 60s before server.nowMs()) and verify rejection.
+    const expired_tok: [16]u8 = @splat(0x71);
+    const old_signon = server.nowMs() - 120_000;
+    _ = try server.sessions.attach(account, 0x9991, expired_tok, old_signon);
+    try std.testing.expect(server.sessions.markDetached(account, 0x9991));
+    const expired_hex = std.fmt.bytesToHex(expired_tok, .lower);
+    var cmd_buf: [128]u8 = undefined;
+    const expired_line = try irc_line.parseLine(try std.fmt.bufPrint(&cmd_buf, "SESSION RESUME {s}", .{&expired_hex}));
+    try server.handleSessionResume(claimant_id, claimant, account, &expired_line);
+    try expectContains(claimant.send_buf[0..claimant.send_len], "FAIL SESSION TOKEN_EXPIRED");
+
+    // Attach a non-expired detached row and verify resume succeeds.
+    claimant.send_len = 0;
+    const fresh_tok: [16]u8 = @splat(0x72);
+    _ = try server.sessions.attach(account, 0x9992, fresh_tok, server.nowMs() - 10_000);
+    try std.testing.expect(server.sessions.markDetached(account, 0x9992));
+    const fresh_hex = std.fmt.bytesToHex(fresh_tok, .lower);
+    const fresh_line = try irc_line.parseLine(try std.fmt.bufPrint(&cmd_buf, "SESSION RESUME {s}", .{&fresh_hex}));
+    try server.handleSessionResume(claimant_id, claimant, account, &fresh_line);
+    try expectContains(claimant.send_buf[0..claimant.send_len], "legacy session attached as a new attachment");
+}
+
 test "threaded server: SESSIONTOKEN refuses non-TLS transport" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

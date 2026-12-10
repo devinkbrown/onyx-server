@@ -50,7 +50,7 @@ FULLSHA="$(git rev-parse HEAD)"
 VERSION="$(grep -oE '\.version = "[^"]+"' build.zig.zon | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
 [[ "$FULLSHA" =~ ^[0-9a-f]{40,64}$ && "$VERSION" =~ ^[0-9A-Za-z.+_-]+$ ]] || { echo "verify: invalid source metadata" >&2; exit 2; }
 ARTIFACT="onyx-server-${VERSION}-${TARGET}"
-ZIG_BIN="$(command -v zig)"
+ZIG_BIN="${ZIG_BIN:-$(command -v zig)}"
 ZIGVER="$("$ZIG_BIN" version)"
 ZIG_SHA256="$(sha256sum "$ZIG_BIN" | cut -d' ' -f1)"
 export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
@@ -115,39 +115,91 @@ if [ -f "$SUMS_DIR/$ARTIFACT" ]; then
 fi
 
 # --- Manifest integrity: SBOM + provenance still match SHA256SUMS -------------
-# Per-file, not all-or-nothing: `--ignore-missing` tolerates a partial download
-# (a missing artifact is skipped) but FAILS on any file that is present and does
-# not match — so a tampered SBOM/provenance is always caught.
-INTEG="$( cd "$SUMS_DIR" && sha256sum -c --ignore-missing "$SUMS_FILE" 2>&1 )" && rc=0 || rc=$?
-if printf '%s\n' "$INTEG" | grep -q ': FAILED$'; then
-  echo "❌ verify: manifest integrity FAILED — a published artifact does not match SHA256SUMS (tampering)." >&2
-  printf '%s\n' "$INTEG" | grep ': FAILED$' >&2
-  exit 1
-elif [ "$rc" -eq 0 ]; then
-  echo "✅ verify: manifest integrity OK — every present artifact matches SHA256SUMS."
-else
-  echo "verify: (note) some artifacts not present alongside the manifest — verified those that are."
-fi
+# Validate every SHA256SUMS entry present alongside the manifest in Python so
+# verification never depends on localized coreutils output strings.
+python3 - "$SUMS" "$SUMS_DIR" <<'PYMANI'
+import hashlib, os, re, sys
+sums_path, sums_dir = sys.argv[1], sys.argv[2]
+verified = 0
+missing = 0
+with open(sums_path, encoding='utf-8') as f:
+    for line in f:
+        match = re.fullmatch(r'([0-9a-f]{64}) [ *]([^/\\\n]+)\n?', line)
+        if not match:
+            print('❌ verify: malformed SHA256SUMS entry', file=sys.stderr)
+            sys.exit(1)
+        expected_hex, filename = match.group(1), match.group(2)
+        target = os.path.join(sums_dir, filename)
+        if not os.path.isfile(target):
+            missing += 1
+            continue
+        h = hashlib.sha256()
+        with open(target, 'rb') as tf:
+            while True:
+                chunk = tf.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        actual_hex = h.hexdigest()
+        if actual_hex != expected_hex:
+            print(f'❌ verify: {filename}: FAILED (expected {expected_hex}, got {actual_hex})', file=sys.stderr)
+            sys.exit(1)
+        verified += 1
+if verified == 0:
+    print('❌ verify: no manifest artifacts present to verify', file=sys.stderr)
+    sys.exit(1)
+if missing == 0:
+    print(f'✅ verify: manifest integrity OK — all {verified} artifacts match SHA256SUMS.')
+else:
+    print(f'verify: (note) {missing} optional artifacts absent — verified all {verified} present artifacts.')
+PYMANI
 
-# --- Optional signature check -------------------------------------------------
+# --- Signature check ----------------------------------------------------------
 # Key-file: set COSIGN_PUBKEY. Keyless (Fulcio/Rekor): set COSIGN_IDENTITY +
-# COSIGN_OIDC_ISSUER (verified against the bundle release.sh emitted). Missing
-# verification material degrades to a prominent note, not a false pass.
+# COSIGN_OIDC_ISSUER (verified against the bundle release.sh emitted). Fail
+# closed against signature stripping whenever verifier identity vars are set or
+# ONYX_REQUIRE_SIGNATURE=1, and whenever signature material is present without
+# valid verification.
 SIG="$SUMS_DIR/SHA256SUMS.sig"
 BUNDLE="$SUMS_DIR/SHA256SUMS.cosign.bundle"
-if [ -f "$SIG" ] && command -v cosign >/dev/null 2>&1; then
-  echo "verify: checking cosign signature…"
+VERIFIER_CONFIGURED=0
+if [ -n "${COSIGN_PUBKEY:-}" ] || [ -n "${COSIGN_IDENTITY:-}" ] || [ -n "${COSIGN_OIDC_ISSUER:-}" ]; then
+  VERIFIER_CONFIGURED=1
+fi
+if [ "$VERIFIER_CONFIGURED" -eq 1 ]; then
+  if ! command -v cosign >/dev/null 2>&1; then
+    echo "❌ verify: verifier configured but cosign is not installed." >&2
+    exit 1
+  fi
   if [ -n "${COSIGN_PUBKEY:-}" ]; then
-    cosign verify-blob --key "$COSIGN_PUBKEY" --signature "$SIG" "$SUMS" \
+    [ -f "$SIG" ] || { echo "❌ verify: COSIGN_PUBKEY is set but $SIG is missing (possible signature stripping)." >&2; exit 1; }
+    cosign verify-blob --key "$COSIGN_PUBKEY" --signature "$SIG" -- "$SUMS" \
       && echo "✅ verify: signature valid" || { echo "❌ verify: BAD signature" >&2; exit 1; }
-  elif [ -n "${COSIGN_IDENTITY:-}" ] && [ -n "${COSIGN_OIDC_ISSUER:-}" ] && [ -f "$BUNDLE" ]; then
+  elif [ -n "${COSIGN_IDENTITY:-}" ] && [ -n "${COSIGN_OIDC_ISSUER:-}" ]; then
+    [ -f "$BUNDLE" ] || { echo "❌ verify: COSIGN_IDENTITY is set but $BUNDLE is missing (possible signature stripping)." >&2; exit 1; }
     cosign verify-blob --bundle "$BUNDLE" \
       --certificate-identity "$COSIGN_IDENTITY" \
-      --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" "$SUMS" \
+      --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" -- "$SUMS" \
       && echo "✅ verify: keyless signature valid" || { echo "❌ verify: BAD signature" >&2; exit 1; }
   else
-    echo "⚠️  verify: signature present but NOT verified — set COSIGN_PUBKEY (key) or COSIGN_IDENTITY + COSIGN_OIDC_ISSUER (keyless) to check the signer." >&2
+    echo "❌ verify: both COSIGN_IDENTITY and COSIGN_OIDC_ISSUER must be set together." >&2
+    exit 1
   fi
-elif [ -f "$SIG" ]; then
-  echo "⚠️  verify: signature present but cosign not installed — cannot check the signer." >&2
+elif [ -f "$SIG" ] || [ -f "$BUNDLE" ]; then
+  if ! command -v cosign >/dev/null 2>&1; then
+    if [ "${ONYX_ALLOW_UNSIGNED:-0}" = "1" ]; then
+      echo "⚠️  verify: signature present but cosign not installed (allowed via ONYX_ALLOW_UNSIGNED=1)." >&2
+    else
+      echo "❌ verify: signature present but cosign not installed — refusing unverified release." >&2
+      exit 1
+    fi
+  elif [ "${ONYX_ALLOW_UNSIGNED:-0}" = "1" ]; then
+    echo "⚠️  verify: signature present but NOT verified (allowed via ONYX_ALLOW_UNSIGNED=1)." >&2
+  else
+    echo "❌ verify: signature present but verifier identity is unset — set COSIGN_PUBKEY or COSIGN_IDENTITY + COSIGN_OIDC_ISSUER." >&2
+    exit 1
+  fi
+elif [ "${ONYX_REQUIRE_SIGNATURE:-0}" = "1" ]; then
+  echo "❌ verify: ONYX_REQUIRE_SIGNATURE=1 but neither SHA256SUMS.sig nor SHA256SUMS.cosign.bundle is present." >&2
+  exit 1
 fi

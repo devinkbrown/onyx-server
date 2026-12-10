@@ -161,6 +161,7 @@ pub const TlsConn = struct {
     /// dispatch. The selected engine still consumes the original wire records.
     version_detection: tls_handshake_reassembly.Reassembly = .{},
     version_detection_scanned: usize = 0,
+    pre_auth_records_seen: usize = 0,
     /// Already exposed ciphertext scratch, rebuilt per successful owner turn.
     send_buf: std.ArrayList(u8) = .empty,
     /// Owned engine flights whose bytes have not appeared in an Outcome. Slot
@@ -1072,9 +1073,20 @@ pub const TlsConn = struct {
         self.ocsp_owned13 = null;
     }
 
+    const max_pre_auth_recv_buf_bytes: usize = 96 * 1024;
+    const max_pre_auth_records: usize = 64;
+
     fn onInboundCandidate(self: *TlsConn, socket_bytes: []const u8, allow_requested: bool) Error!Outcome {
         self.send_buf.clearRetainingCapacity();
         self.plain_buf.clearRetainingCapacity();
+        if (!self.handshakeDone()) {
+            const cap = if (std.meta.activeTag(self.engine) == .undecided)
+                max_pre_auth_recv_buf_bytes
+            else
+                tls_server.max_client_flight_cert_len + 64 * 1024;
+            const total = std.math.add(usize, self.recv_buf.items.len, socket_bytes.len) catch return error.BadRecord;
+            if (total > cap) return error.BadRecord;
+        }
         try self.recv_buf.appendSlice(self.allocator, socket_bytes);
 
         // A TLS 1.3-only adapter builds its engine before any input; it has
@@ -1590,10 +1602,18 @@ pub const TlsConn = struct {
     }
 
     pub fn applicationWireCharge(self: *const TlsConn, inputs: []const []const u8) Error!usize {
-        const state: ResumeState.EngineState = switch (self.engine) {
+        var state: ResumeState.EngineState = switch (self.engine) {
             .tls13 => |*engine| .{ .tls13 = (try engine.captureWithPending()).state },
             .tls12 => |*engine| .{ .tls12 = try engine.exportResume() },
             .undecided => return error.BadState,
+        };
+        defer switch (state) {
+            .tls13 => |*rs| {
+                std.crypto.secureZero(u8, &rs.client_app_secret);
+                std.crypto.secureZero(u8, &rs.server_app_secret);
+                std.crypto.secureZero(u8, &rs.exporter_master_secret);
+            },
+            .tls12 => |*rs| rs.keys.wipe(),
         };
         var charge: u64 = 0;
         for (inputs) |input| charge = std.math.add(u64, charge, try chunkWireCharge(state, input.len)) catch return error.PlaintextTooLong;
@@ -1715,11 +1735,13 @@ pub const TlsConn = struct {
         const buf = self.recv_buf.items;
         while (true) {
             const wire = try completeRecordLen(buf[pos..]) orelse return .need_more;
+            self.pre_auth_records_seen += 1;
+            if (self.pre_auth_records_seen > max_pre_auth_records) return error.BadRecord;
             const rec = buf[pos .. pos + wire];
             if (rec[0] != @backingInt(tls_record.ContentType.handshake)) return error.BadRecord;
             const frag = rec[tls_record.record_header_len..];
             if (frag.len > tls_record.max_plaintext_len) return error.RecordOverflow;
-            try self.version_detection.append(self.allocator, frag);
+            try self.version_detection.appendCapped(self.allocator, frag, tls_handshake_reassembly.max_client_hello_len);
             pos += wire;
             self.version_detection_scanned = pos;
             const message_len = self.version_detection.completeLen() orelse continue;
@@ -3520,7 +3542,11 @@ test "borrowed OCSP staple stays live through incomplete handshake and clears on
     var cert_buf: [1024]u8 = undefined;
     const der = try makeLeaf(&cert_buf, kp);
     const leaf = try @import("../crypto/x509.zig").parse(der);
-    const staple = try @import("../crypto/ocsp.zig").testSignedOcspResponse(alloc, kp, leaf.serial_der, .good, null);
+    const staple = try @import("../crypto/ocsp.zig").testSignedOcspResponseForCertId(alloc, kp, .{
+        .issuer_name_der = leaf.subject_der,
+        .issuer_key_bytes = leaf.subject_public_key,
+        .serial_der = leaf.serial_der,
+    }, .good, null);
     defer alloc.free(staple);
 
     for (0..2) |variant| {
@@ -3718,21 +3744,26 @@ test "version-dispatch: dual TlsConn accepts a padded 20KiB fragmented TLS 1.2 C
     client.transcript.clearRetainingCapacity();
     try client.transcript.appendSlice(alloc, padded_hello);
 
-    // Split every handshake byte into a separate legal record. This exercises
-    // the adapter's bounded cursor path with enough records to catch repeated
-    // front-compaction while retaining the end-to-end handshake/app-data proof.
+    // Split across 512-byte TLS records to stay within pre-auth anti-amplification
+    // record limits while still exercising multi-record cursor compaction.
     var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(alloc);
-    try wire.ensureTotalCapacity(alloc, padded_hello.len * (tls_record.record_header_len + 1));
-    for (padded_hello) |byte| {
+    const fragment_cap: usize = 512;
+    const record_count = (padded_hello.len + fragment_cap - 1) / fragment_cap;
+    try wire.ensureTotalCapacity(alloc, padded_hello.len + record_count * tls_record.record_header_len);
+    var offset: usize = 0;
+    while (offset < padded_hello.len) {
+        const frag_len = @min(fragment_cap, padded_hello.len - offset);
+        const frag_wire: u16 = @intCast(frag_len);
         wire.appendSliceAssumeCapacity(&.{
             @backingInt(tls_record.ContentType.handshake),
             0x03,
             0x03,
-            0x00,
-            0x01,
-            byte,
+            @intCast(frag_wire >> 8),
+            @truncate(frag_wire),
         });
+        wire.appendSliceAssumeCapacity(padded_hello[offset .. offset + frag_len]);
+        offset += frag_len;
     }
 
     const server_flight = try conn.onInbound(wire.items);
@@ -3826,7 +3857,7 @@ test "version-dispatch: dual TlsConn rejects malformed ClientHello at shared han
     var conn = TlsConn.initDual(alloc, .{ .cert_chain = &.{} }, .{ .cert_chain = &.{cert}, .ecdsa_p256_signing_key = ec_key });
     defer conn.deinit();
 
-    const total_len = tls_handshake_reassembly.max_message_len;
+    const total_len = tls_handshake_reassembly.max_client_hello_len;
     const handshake = try alloc.alloc(u8, total_len);
     defer alloc.free(handshake);
     handshake[0] = 1;
@@ -3837,7 +3868,7 @@ test "version-dispatch: dual TlsConn rejects malformed ClientHello at shared han
 
     var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(alloc);
-    const fragment_cap = 16;
+    const fragment_cap = 2048;
     const record_count = (handshake.len + fragment_cap - 1) / fragment_cap;
     const wire_len = handshake.len + record_count * tls_record.record_header_len;
     try wire.ensureTotalCapacity(alloc, wire_len);
@@ -3857,6 +3888,26 @@ test "version-dispatch: dual TlsConn rejects malformed ClientHello at shared han
     }
     try std.testing.expectEqual(record_count, wire.items.len / (tls_record.record_header_len + fragment_cap));
     try std.testing.expectError(error.ProtocolVersion, conn.onInbound(wire.items));
+
+    // > max_client_hello_len fails closed with BadHandshake before full buffering.
+    var over_conn = TlsConn.initDual(alloc, .{ .cert_chain = &.{} }, .{ .cert_chain = &.{cert}, .ecdsa_p256_signing_key = ec_key });
+    defer over_conn.deinit();
+    const oversized_ch = [_]u8{ 1, 0x01, 0x00, 0x00 };
+    const oversized_rec = try tls12.writePlainRecord(alloc, .handshake, &oversized_ch);
+    defer alloc.free(oversized_rec);
+    try std.testing.expectError(error.BadHandshake, over_conn.onInbound(oversized_rec));
+
+    // > 64 pre-auth 1-byte records are rejected with BadRecord.
+    var flood_conn = TlsConn.initDual(alloc, .{ .cert_chain = &.{} }, .{ .cert_chain = &.{cert}, .ecdsa_p256_signing_key = ec_key });
+    defer flood_conn.deinit();
+    const hdr = [_]u8{ 0x01, 0x00, 0x02, 0x00 };
+    var idx: usize = 0;
+    while (idx < TlsConn.max_pre_auth_records) : (idx += 1) {
+        const one = [_]u8{ @backingInt(tls_record.ContentType.handshake), 0x03, 0x03, 0x00, 0x01, if (idx < 4) hdr[idx] else 0 };
+        _ = try flood_conn.onInbound(&one);
+    }
+    const over_one = [_]u8{ @backingInt(tls_record.ContentType.handshake), 0x03, 0x03, 0x00, 0x01, 0x00 };
+    try std.testing.expectError(error.BadRecord, flood_conn.onInbound(&over_one));
 }
 
 fn padTls12ClientHello(allocator: Allocator, handshake: []const u8, padding_len: usize) Error![]u8 {

@@ -2239,8 +2239,24 @@ test "secured establishment immediately publishes authenticated trust route" {
     defer initiator_identity.deinit();
     var responder_identity = try node_identity.fromSeed(@as([32]u8, @splat(0x62)), "session-replay-test");
     defer responder_identity.deinit();
-    const initiator_prekey = try initiator_identity.signedPrekey(1, 10, 1000, LinuxServer.s2s_bands, LinuxServer.s2s_features);
-    const responder_prekey = try responder_identity.signedPrekey(2, 10, 1000, LinuxServer.s2s_bands, LinuxServer.s2s_features);
+    var server = Server.init(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .node_id = responder_identity.shortId(),
+        .server_name = "replay-b.test",
+        .node_identity = &responder_identity,
+        .crypto_io = std.testing.io,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    server_mod.current_reactor = &server.reactors[0];
+
+    const base_now: u64 = @intCast(@max(20, server.nowMs()));
+    const pre_now = base_now -| 10;
+    const initiator_prekey = try initiator_identity.signedPrekey(1, pre_now, 60_000, LinuxServer.s2s_bands, LinuxServer.s2s_features);
+    const responder_prekey = try responder_identity.signedPrekey(2, pre_now, 60_000, LinuxServer.s2s_bands, LinuxServer.s2s_features);
     var initiator = try secured_s2s_link.SecuredLink.init(.{
         .allocator = allocator,
         .role = .initiator,
@@ -2251,7 +2267,7 @@ test "secured establishment immediately publishes authenticated trust route" {
             .supported_bands = LinuxServer.s2s_bands,
             .supported_features = LinuxServer.s2s_features,
             .mesh_pass = "session-replay-secret",
-            .now_ms = 20,
+            .now_ms = base_now,
         },
         .rng = std.testing.io,
         .server_name = "replay-a.test",
@@ -2267,25 +2283,12 @@ test "secured establishment immediately publishes authenticated trust route" {
             .supported_bands = LinuxServer.s2s_bands,
             .supported_features = LinuxServer.s2s_features,
             .mesh_pass = "session-replay-secret",
-            .now_ms = 20,
+            .now_ms = base_now,
         },
         .rng = std.testing.io,
         .server_name = "replay-b.test",
     });
     defer responder.deinit();
-    var server = Server.init(allocator, .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .node_id = responder_identity.shortId(),
-        .server_name = "replay-b.test",
-        .node_identity = &responder_identity,
-        .crypto_io = std.testing.io,
-    }) catch |err| switch (err) {
-        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
-        else => return err,
-    };
-    defer server.deinit();
-    server_mod.current_reactor = &server.reactors[0];
 
     const id = try server.rx().clients.alloc(ConnState.init(-1));
     const conn = server.rx().clients.get(id).?;
@@ -2316,7 +2319,7 @@ test "secured establishment immediately publishes authenticated trust route" {
             resetTestSendQ(conn);
             if (to_peer.len != 0) {
                 progressed = true;
-                try initiator.feed(to_peer, @intCast(rounds + 21));
+                try initiator.feed(to_peer, base_now + @as(u64, @intCast(rounds + 1)));
             }
         }
         {
@@ -2467,8 +2470,8 @@ test "secured live establishment replaces an expired deterministic collision win
     defer remote_identity.deinit();
     var local_identity = try node_identity.fromSeed(@as([32]u8, @splat(0x69)), "session-replay-test");
     defer local_identity.deinit();
-    const remote_prekey = try remote_identity.signedPrekey(1, 10, 1000, LinuxServer.s2s_bands, LinuxServer.s2s_features);
-    const local_prekey = try local_identity.signedPrekey(2, 10, 1000, LinuxServer.s2s_bands, LinuxServer.s2s_features);
+    const remote_prekey = try remote_identity.signedPrekey(1, 10, 60_000, LinuxServer.s2s_bands, LinuxServer.s2s_features);
+    const local_prekey = try local_identity.signedPrekey(2, 10, 60_000, LinuxServer.s2s_bands, LinuxServer.s2s_features);
     var old_remote = try secured_s2s_link.SecuredLink.init(.{
         .allocator = allocator,
         .role = .initiator,
@@ -2522,7 +2525,7 @@ test "secured live establishment replaces an expired deterministic collision win
             .supported_bands = LinuxServer.s2s_bands,
             .supported_features = LinuxServer.s2s_features,
             .mesh_pass = "session-replay-secret",
-            .now_ms = 20,
+            .now_ms = 20_000,
         },
         .rng = std.testing.io,
         .server_name = "replay-b.test",
@@ -2538,7 +2541,7 @@ test "secured live establishment replaces an expired deterministic collision win
             .supported_bands = LinuxServer.s2s_bands,
             .supported_features = LinuxServer.s2s_features,
             .mesh_pass = "session-replay-secret",
-            .now_ms = 20,
+            .now_ms = 20_000,
         },
         .rng = std.testing.io,
         .server_name = "aaa.test",
@@ -2620,7 +2623,7 @@ test "secured live establishment replaces an expired deterministic collision win
             resetTestSendQ(replacement_conn);
             if (to_remote.len != 0) {
                 progressed = true;
-                try remote.feed(to_remote, @intCast(rounds + 21));
+                try remote.feed(to_remote, 20_000 + @as(u64, @intCast(rounds + 1)));
             }
         }
         {

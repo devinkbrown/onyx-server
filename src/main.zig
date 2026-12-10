@@ -2866,7 +2866,10 @@ pub fn main(init: std.process.Init) !void {
     // Apply [mesh].require_secured before the node-identity setup below, so the
     // policy holds even when secured S2S is NOT configured (the case it most
     // matters for — it then drops all S2S instead of falling back to plaintext).
-    if (held) |h| srv_cfg.require_secured = h.parsed.mesh.require_secured;
+    if (held) |h| {
+        srv_cfg.require_secured = h.parsed.mesh.require_secured;
+        srv_cfg.require_pq_auth = h.parsed.mesh.require_pq_auth;
+    }
     const dprop_requested = if (held) |h|
         srv_cfg.sasl_enabled and h.parsed.sasl.account_db != null
     else
@@ -3222,6 +3225,8 @@ pub fn main(init: std.process.Init) !void {
             if (oauth_key_config) |key| {
                 oauth_verifier = .{
                     .key = key,
+                    .kid = if (oauth_key) |k| k.kid else null,
+                    .extra_keys = if (oauth_key) |k| k.extra_keys else &.{},
                     .issuer = h.parsed.sasl.oauth_issuer,
                     .audience = h.parsed.sasl.oauth_audience,
                     .account_claim = h.parsed.sasl.oauth_account_claim orelse "sub",
@@ -3473,6 +3478,7 @@ pub fn main(init: std.process.Init) !void {
                     .failure_io = init.io,
                     .failure_dir = std.Io.Dir.cwd(),
                     .private_failure_windows = builtin.os.tag == .windows,
+                    .encryption_key = h.parsed.storage.encryption_key,
                 }) catch |err| blk: {
                     std.debug.print("onyx-server: [mail] enabled but sender init failed ({s}); verification emails recorded unverified\n", .{@errorName(err)});
                     if (comptime builtin.os.tag == .windows) return err;

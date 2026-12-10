@@ -57,6 +57,8 @@ pub const CertificateRevocationList = struct {
     next_update: ?Time,
     tbs_signature_algorithm_oid: []const u8,
     signature_algorithm_oid: []const u8,
+    tbs_signature_algorithm_raw: []const u8 = &.{},
+    signature_algorithm_raw: []const u8 = &.{},
     signature_value: []const u8,
     revoked_certificates_der: []const u8,
 
@@ -82,7 +84,7 @@ pub const RevokedSerialIterator = struct {
         _ = try parseTime(try entry.readTlv());
         if (entry.hasRemaining()) {
             const extensions_tlv = try entry.readExpected(x509.Tag.sequence);
-            try validateExtensions(entry, extensions_tlv);
+            try validateExtensions(entry, extensions_tlv, false);
         }
         try entry.expectEmpty();
         return serial_tlv.value;
@@ -116,6 +118,7 @@ pub fn parse(der: []const u8) Error!CertificateRevocationList {
     try parseTbs(&parsed, crl, tbs_tlv);
 
     const signature_algorithm_tlv = try crl.readExpected(x509.Tag.sequence);
+    parsed.signature_algorithm_raw = signature_algorithm_tlv.raw;
     parsed.signature_algorithm_oid = try parseAlgorithmOid(crl, signature_algorithm_tlv);
 
     const signature_tlv = try crl.readExpected(x509.Tag.bit_string);
@@ -199,6 +202,11 @@ pub fn verifyCrlSignature(crl_der: []const u8, issuer_spki_der: []const u8) Veri
 pub fn verifyParsedCrlSignature(parsed: CertificateRevocationList, issuer_spki_der: []const u8) VerifyError!void {
     if (!std.mem.eql(u8, parsed.tbs_signature_algorithm_oid, parsed.signature_algorithm_oid))
         return error.AlgorithmMismatch;
+    if (parsed.tbs_signature_algorithm_raw.len != 0 and parsed.signature_algorithm_raw.len != 0 and
+        !std.mem.eql(u8, parsed.tbs_signature_algorithm_raw, parsed.signature_algorithm_raw))
+    {
+        return error.AlgorithmMismatch;
+    }
     if (parsed.tbs_der.len == 0 or parsed.signature_value.len == 0) return error.MissingField;
     return x509_verify.verifyCertSignature(
         parsed.tbs_der,
@@ -228,6 +236,7 @@ fn parseTbs(parsed: *CertificateRevocationList, parent: x509.DerReader, tbs_tlv:
     }
 
     const signature_tlv = try tbs.readExpected(x509.Tag.sequence);
+    parsed.tbs_signature_algorithm_raw = signature_tlv.raw;
     parsed.tbs_signature_algorithm_oid = try parseAlgorithmOid(tbs, signature_tlv);
 
     const issuer_tlv = try tbs.readExpected(x509.Tag.sequence);
@@ -273,10 +282,12 @@ fn validateCrlExtensions(parent: x509.DerReader, explicit_tlv: x509.Tlv) Error!v
     var explicit = try parent.child(explicit_tlv);
     const extensions_tlv = try explicit.readExpected(x509.Tag.sequence);
     try explicit.expectEmpty();
-    try validateExtensions(explicit, extensions_tlv);
+    try validateExtensions(explicit, extensions_tlv, true);
 }
 
-fn validateExtensions(parent: x509.DerReader, extensions_tlv: x509.Tlv) Error!void {
+const oid_issuing_distribution_point = [_]u8{ 0x55, 0x1D, 0x1C };
+
+fn validateExtensions(parent: x509.DerReader, extensions_tlv: x509.Tlv, allow_idp: bool) Error!void {
     var extensions = try parent.child(extensions_tlv);
     while (extensions.hasRemaining()) {
         const extension_tlv = try extensions.readExpected(x509.Tag.sequence);
@@ -285,12 +296,42 @@ fn validateExtensions(parent: x509.DerReader, extensions_tlv: x509.Tlv) Error!vo
         const oid_tlv = try extension.readExpected(x509.Tag.oid);
         try validateOid(oid_tlv.value);
 
+        var critical = false;
         if (extension.hasRemaining() and try extension.peekTag() == x509.Tag.boolean) {
-            _ = try parseBoolean(try extension.readTlv());
+            critical = try parseBoolean(try extension.readTlv());
         }
 
-        _ = try extension.readExpected(x509.Tag.octet_string);
+        const ext_val_tlv = try extension.readExpected(x509.Tag.octet_string);
         try extension.expectEmpty();
+        if (critical) {
+            if (allow_idp and std.mem.eql(u8, oid_tlv.value, &oid_issuing_distribution_point)) {
+                try validateIssuingDistributionPoint(ext_val_tlv.value);
+            } else {
+                return error.UnsupportedCriticalExtension;
+            }
+        }
+    }
+}
+
+fn validateIssuingDistributionPoint(ext_value: []const u8) Error!void {
+    var reader = x509.DerReader.init(ext_value);
+    const seq_tlv = try reader.readExpected(x509.Tag.sequence);
+    try reader.expectEmpty();
+    var seq = try reader.child(seq_tlv);
+    while (seq.hasRemaining()) {
+        const field = try seq.readTlv();
+        switch (field.tag) {
+            // [0] distributionPoint EXPLICIT DistributionPointName — permitted.
+            0xA0 => {},
+            // [1] onlyContainsUserCerts, [2] onlyContainsCACerts, [4] indirectCRL, [5] onlyContainsAttributeCerts:
+            // fail closed if any restricting or indirect flag is set TRUE.
+            0x81, 0x82, 0x84, 0x85 => {
+                if (field.value.len != 1 or field.value[0] != 0x00) return error.UnsupportedCriticalExtension;
+            },
+            // [3] onlySomeReasons — scope-restricted CRL unsupported.
+            0x83 => return error.UnsupportedCriticalExtension,
+            else => return error.UnsupportedCriticalExtension,
+        }
     }
 }
 
@@ -307,9 +348,7 @@ fn parseAlgorithmOid(parent: x509.DerReader, seq_tlv: x509.Tlv) Error![]const u8
 
 fn bitStringBytes(tlv: x509.Tlv) Error![]const u8 {
     if (tlv.tag != x509.Tag.bit_string or tlv.value.len == 0) return error.InvalidBitString;
-    const unused_bits = tlv.value[0];
-    if (unused_bits > 7) return error.InvalidBitString;
-    if (tlv.value.len == 1 and unused_bits != 0) return error.InvalidBitString;
+    if (tlv.value[0] != 0) return error.InvalidBitString;
     return tlv.value[1..];
 }
 
@@ -820,3 +859,90 @@ const oid_ed25519 = [_]u8{ 0x2B, 0x65, 0x70 };
 const oid_ecdsa_sha256 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
 const oid_ec_public_key = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 };
 const oid_prime256v1 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 };
+const oid_idp = [_]u8{ 0x55, 0x1D, 0x1C }; // 2.5.29.28 issuingDistributionPoint
+
+fn testCrlWithCriticalIdp(allocator: std.mem.Allocator, idp_fields: []const u8) ![]u8 {
+    var tbs_body: std.ArrayList(u8) = .empty;
+    defer tbs_body.deinit(allocator);
+    try appendDerTlv(allocator, &tbs_body, x509.Tag.integer, &[_]u8{1}); // v2
+    try appendAlgId(allocator, &tbs_body, &oid_ed25519, false);
+    try appendDerSeq(allocator, &tbs_body, "");
+    try appendDerTlv(allocator, &tbs_body, x509.Tag.utc_time, "260101000000Z");
+
+    var idp_seq: std.ArrayList(u8) = .empty;
+    defer idp_seq.deinit(allocator);
+    try appendDerSeq(allocator, &idp_seq, idp_fields);
+
+    var ext_body: std.ArrayList(u8) = .empty;
+    defer ext_body.deinit(allocator);
+    try appendDerTlv(allocator, &ext_body, x509.Tag.oid, &oid_idp);
+    try appendDerTlv(allocator, &ext_body, x509.Tag.boolean, &[_]u8{0xff});
+    try appendDerTlv(allocator, &ext_body, x509.Tag.octet_string, idp_seq.items);
+
+    var exts_inner: std.ArrayList(u8) = .empty;
+    defer exts_inner.deinit(allocator);
+    try appendDerSeq(allocator, &exts_inner, ext_body.items);
+
+    var exts_seq: std.ArrayList(u8) = .empty;
+    defer exts_seq.deinit(allocator);
+    try appendDerSeq(allocator, &exts_seq, exts_inner.items);
+    try appendDerTlv(allocator, &tbs_body, 0xA0, exts_seq.items);
+
+    var tbs: std.ArrayList(u8) = .empty;
+    defer tbs.deinit(allocator);
+    try appendDerSeq(allocator, &tbs, tbs_body.items);
+
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x41)) catch unreachable;
+    const sig = try kp.sign(tbs.items, null);
+    const sig_bytes = sig.toBytes();
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try body.appendSlice(allocator, tbs.items);
+    try appendAlgId(allocator, &body, &oid_ed25519, false);
+    try appendDerBitString(allocator, &body, &sig_bytes);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendDerSeq(allocator, &out, body.items);
+    return out.toOwnedSlice(allocator);
+}
+
+test "crl accepts unrestricted critical IDP and rejects indirect or scoped IDP" {
+    const allocator = std.testing.allocator;
+
+    // Empty / default-all IssuingDistributionPoint (indirectCRL=false, no scope restriction).
+    const ok_der = try testCrlWithCriticalIdp(allocator, "");
+    defer allocator.free(ok_der);
+    _ = try parse(ok_der);
+
+    // Explicit default booleans (indirectCRL=FALSE [4] => 0x84 0x01 0x00).
+    const default_indirect_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x84, 0x01, 0x00 });
+    defer allocator.free(default_indirect_der);
+    _ = try parse(default_indirect_der);
+
+    // indirectCRL = TRUE ([4] IMPLICIT BOOLEAN TRUE => 0x84 0x01 0xFF) must reject.
+    const indirect_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x84, 0x01, 0xFF });
+    defer allocator.free(indirect_der);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(indirect_der));
+
+    // onlyContainsUserCerts = TRUE ([1] IMPLICIT BOOLEAN TRUE => 0x81 0x01 0xFF) must reject.
+    const user_only_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x81, 0x01, 0xFF });
+    defer allocator.free(user_only_der);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(user_only_der));
+
+    // onlyContainsCACerts = TRUE ([2] IMPLICIT BOOLEAN TRUE => 0x82 0x01 0xFF) must reject.
+    const ca_only_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x82, 0x01, 0xFF });
+    defer allocator.free(ca_only_der);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(ca_only_der));
+
+    // onlySomeReasons ([3]) must reject.
+    const reasons_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x83, 0x02, 0x07, 0x80 });
+    defer allocator.free(reasons_der);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(reasons_der));
+
+    // onlyContainsAttributeCerts = TRUE ([5] IMPLICIT BOOLEAN TRUE => 0x85 0x01 0xFF) must reject.
+    const attr_only_der = try testCrlWithCriticalIdp(allocator, &[_]u8{ 0x85, 0x01, 0xFF });
+    defer allocator.free(attr_only_der);
+    try std.testing.expectError(error.UnsupportedCriticalExtension, parse(attr_only_der));
+}

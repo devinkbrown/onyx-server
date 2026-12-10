@@ -281,21 +281,25 @@ pub const PublicKey = struct {
 /// one anyway, rather than relying entirely on chain-building policy upstream
 /// to have already refused it.
 pub const min_modulus_bits: usize = 2048;
+/// Cap RSA public exponent bit width to prevent unbounded modExp CPU DoS
+/// from untrusted certificates (matches BoringSSL/Go/rustls limits).
+pub const max_public_exponent_bits: usize = 33;
 
 /// Reject a public key with no security value as an RSA signer: `e` even (RSA
 /// requires gcd(e, λ(n)) = 1, and λ(n) is always even for a modulus with two
 /// odd prime factors, so any even `e` is invalid by construction — this also
 /// catches `e == 0`) or `e == 1` (the identity map; "signing" a document with
-/// it proves nothing, since `s^1 mod n = s` for any `s`), and a modulus
-/// narrower than `min_modulus_bits`. A real trusted CA never mints either;
-/// this closes off a maliciously/accidentally weak key before it ever reaches
-/// a signature comparison.
+/// it proves nothing, since `s^1 mod n = s` for any `s`), an oversized `e`
+/// (`> max_public_exponent_bits`), and a modulus narrower than
+/// `min_modulus_bits`. A real trusted CA never mints either; this closes off a
+/// maliciously/accidentally weak or DoS key before it ever reaches modExp.
 fn publicKeyIsAcceptable(pub_key: PublicKey) bool {
     const n = Big.fromBytesBE(pub_key.n) catch return false;
     if (n.bitLen() < min_modulus_bits) return false;
     const e = Big.fromBytesBE(pub_key.e) catch return false;
     if (e.bit(0) == 0) return false; // even (including zero)
     if (e.len == 1 and e.limbs[0] == 1) return false; // e == 1
+    if (e.bitLen() > max_public_exponent_bits) return false;
     return true;
 }
 
@@ -419,7 +423,11 @@ pub fn verifyPss(pub_key: PublicKey, alg: HashAlg, mhash: []const u8, signature:
 
     var em_full: [max_bytes]u8 = undefined;
     modExp(signature, pub_key.e, pub_key.n, em_full[0..k]) catch return false;
-    // EM is the rightmost em_len bytes (leading bytes are zero when em_len < k).
+    // RFC 8017 §8.1.2 I2OSP(m, emLen): when em_len < k (e.g. mod_bits == 1 mod 8),
+    // any leading bytes before em_full[k - em_len ..] must be zero.
+    for (em_full[0 .. k - em_len]) |b| {
+        if (b != 0) return false;
+    }
     const em = em_full[k - em_len ..][0..em_len];
 
     if (em[em_len - 1] != 0xbc) return false;
@@ -484,28 +492,11 @@ fn hexToBytes(comptime hex: []const u8) [hex.len / 2]u8 {
     return out;
 }
 
-// Self-contained verification key: n = M2281 = 2^2281 - 1 (a well-known
-// Mersenne PRIME, comfortably above `min_modulus_bits` so it still exercises
-// `verifyPkcs1v15`/`verifyPss` post-hardening), so x^(n-1) ≡ 1 (mod n) for any
-// x coprime to n (Fermat). With e = d = n-2 ≡ -1 (mod n-1) we get e·d ≡ 1
-// (mod n-1), hence s = EM^d, EM = s^e round-trips with NO key generation, NO
-// modular inverse, and NO external tooling — only our own modExp. n is 2281
-// bits = 286 bytes: 0x01 followed by 285 × 0xFF (chosen, like the M521 key
-// this replaced, so mod_bits ≡ 1 (mod 8): em_bits = mod_bits-1 is then an
-// exact multiple of 8 and PSS's top-bit masking is a no-op here — the
-// OpenSSL 2048-bit vector below exercises that masking path instead).
-const m2281_n = blk: {
-    var n: [286]u8 = @splat(0xFF);
-    n[0] = 0x01;
-    break :blk n;
-};
-// n - 2: low byte 0xFF -> 0xFD, all else identical to n.
-const m2281_ed = blk: {
-    var e: [286]u8 = @splat(0xFF);
-    e[0] = 0x01;
-    e[285] = 0xFD;
-    break :blk e;
-};
+// Real OpenSSL-generated 2048-bit RSA test key (e = 65537) for self-contained
+// verification KATs (matches rsa_sign.zig's testPrivateKey).
+const test_rsa_n = [_]u8{ 0xa0, 0xbd, 0x13, 0x04, 0xa8, 0x7f, 0x0a, 0x69, 0xb8, 0xef, 0x18, 0xea, 0xa1, 0xda, 0x15, 0x52, 0x2c, 0x22, 0x1b, 0x1e, 0x9b, 0x1e, 0xfa, 0xee, 0x23, 0xbe, 0xa1, 0xfa, 0xa7, 0xea, 0xae, 0xfe, 0x1e, 0x09, 0xeb, 0xa3, 0x90, 0xec, 0x93, 0x34, 0xae, 0xa9, 0x45, 0x75, 0x30, 0xd4, 0x0c, 0x6a, 0x6b, 0x89, 0xc0, 0x39, 0x86, 0x5e, 0x98, 0xdd, 0x9d, 0x74, 0x91, 0xea, 0x57, 0x28, 0x8d, 0xeb, 0xf3, 0x70, 0xf7, 0x96, 0xfe, 0x05, 0x90, 0x4a, 0x58, 0x90, 0x27, 0x27, 0x2f, 0xc9, 0xbd, 0x80, 0x3f, 0xcf, 0x9d, 0x22, 0x8c, 0x55, 0x52, 0xda, 0x7f, 0xf4, 0xf2, 0xa2, 0x5c, 0x16, 0x06, 0xb3, 0xa4, 0x79, 0x4f, 0x4f, 0xfa, 0x5b, 0xd9, 0x4a, 0xb2, 0x15, 0x00, 0x26, 0xdb, 0xcd, 0x31, 0xc4, 0xf4, 0xa5, 0x75, 0x5d, 0x44, 0x9a, 0x7a, 0xaf, 0x41, 0x86, 0x1f, 0xf0, 0x69, 0xfa, 0x45, 0x55, 0x63, 0xcb, 0x22, 0xde, 0x14, 0x11, 0x4a, 0xff, 0x80, 0x85, 0xfc, 0x3d, 0x3c, 0x07, 0xbc, 0x92, 0x9d, 0x76, 0x1f, 0x64, 0x49, 0xc1, 0xa1, 0x39, 0x75, 0x73, 0x8c, 0x98, 0x76, 0x31, 0x95, 0x99, 0xf8, 0x8b, 0xd3, 0x67, 0x62, 0x30, 0x80, 0x2d, 0x76, 0xb7, 0x29, 0x2a, 0xd0, 0x75, 0x9d, 0xad, 0x8f, 0xc7, 0x0e, 0xe1, 0x8f, 0xde, 0xd6, 0x9e, 0x32, 0x21, 0x6a, 0x7f, 0x52, 0x83, 0x3f, 0x11, 0x38, 0xca, 0xa7, 0xf9, 0x03, 0x07, 0xc2, 0x36, 0x50, 0x0c, 0x3a, 0xa1, 0xa6, 0xcd, 0x08, 0x20, 0x97, 0xfc, 0x3e, 0x28, 0x60, 0x9b, 0x8d, 0x33, 0x51, 0x4f, 0x16, 0xd6, 0x68, 0x7b, 0xed, 0x50, 0x4a, 0xee, 0x82, 0x77, 0x5a, 0x41, 0xe4, 0xb1, 0x25, 0xeb, 0xa9, 0xca, 0x54, 0x4d, 0xc3, 0x75, 0xc2, 0x9c, 0x19, 0xd2, 0x0f, 0x10, 0x90, 0x03, 0x01, 0xee, 0xa8, 0xe6, 0x8b, 0xe3, 0xb3, 0xd7 };
+const test_rsa_e = [_]u8{ 0x01, 0x00, 0x01 };
+const test_rsa_d = [_]u8{ 0x12, 0x03, 0x6e, 0x6c, 0xb0, 0xb7, 0x60, 0x02, 0xde, 0x1b, 0x49, 0x77, 0x0e, 0x01, 0x63, 0x2f, 0x4c, 0xcb, 0xdb, 0xaf, 0x2f, 0xe2, 0x26, 0x6b, 0xe6, 0xac, 0x97, 0xf9, 0x7f, 0xb4, 0xf0, 0xbc, 0x80, 0xc0, 0x4a, 0xdc, 0x8f, 0x42, 0xbb, 0xf2, 0x84, 0xfa, 0x6a, 0x52, 0xca, 0x50, 0x91, 0x3d, 0xa1, 0xe4, 0x93, 0x9a, 0xbe, 0xc0, 0xbe, 0x2f, 0xe3, 0xd3, 0xeb, 0x00, 0x50, 0x99, 0x36, 0x62, 0x71, 0x6b, 0x41, 0x0b, 0xf6, 0x56, 0xc8, 0x47, 0x54, 0xaa, 0x7f, 0x00, 0xc8, 0xbd, 0xba, 0x93, 0x73, 0x53, 0x40, 0x80, 0x5d, 0x2a, 0xb8, 0xb8, 0xcc, 0xeb, 0x35, 0xff, 0xd5, 0x03, 0x10, 0xe8, 0x33, 0xef, 0xf6, 0x5f, 0xf7, 0xa6, 0x30, 0x71, 0x4b, 0x08, 0xc8, 0x76, 0x12, 0x5e, 0xea, 0x0b, 0x71, 0x01, 0x53, 0xe8, 0x4a, 0x66, 0x67, 0x86, 0x59, 0x78, 0xfe, 0xfe, 0x51, 0xda, 0x1e, 0xc7, 0xd7, 0xcf, 0xc1, 0xaf, 0xb9, 0x6c, 0x42, 0x23, 0xb1, 0x87, 0xb4, 0x9c, 0xb6, 0x30, 0x5b, 0xe1, 0xa2, 0xec, 0xcb, 0xb8, 0xd0, 0x7e, 0xd0, 0x16, 0xbc, 0x25, 0x79, 0x08, 0xbe, 0xc7, 0xda, 0xf3, 0x22, 0x65, 0x8b, 0xda, 0x2d, 0xc4, 0xab, 0xd3, 0x67, 0x1f, 0xfa, 0x69, 0x19, 0xda, 0x8b, 0x86, 0xec, 0xbe, 0xfa, 0x26, 0x58, 0xc3, 0xc0, 0x1b, 0xac, 0xee, 0x5c, 0x9c, 0xff, 0x02, 0xf1, 0xcb, 0xac, 0x3f, 0x05, 0xfe, 0xb2, 0xd6, 0x8c, 0x61, 0xef, 0x9a, 0x54, 0x27, 0xf7, 0x3e, 0xdb, 0x19, 0x49, 0xf7, 0x76, 0x35, 0x0b, 0xd6, 0x34, 0x75, 0xc3, 0xcb, 0x78, 0xc5, 0x60, 0x5b, 0x09, 0x4d, 0x50, 0x43, 0x75, 0x6e, 0x89, 0x4b, 0xf5, 0x38, 0xe8, 0x11, 0x90, 0x32, 0x12, 0xb6, 0x99, 0x0a, 0x75, 0x15, 0x3e, 0x26, 0x1a, 0x36, 0x63, 0x06, 0x57, 0xf8, 0xb9, 0x1d, 0xfd, 0xad, 0xf4, 0x5d };
 const test_digest = hexToBytes("24ddade2122077b86a4ea8ed269ec44c16e3c7105d30c28c3a7060bc718f89a5");
 
 test "mulAddWord asm path agrees with portable u128 fallback" {
@@ -545,12 +536,10 @@ test "modExp matches the textbook RSA example (65^17 mod 3233 = 2790, back to 65
 }
 
 test "verifyPkcs1v15 round-trips a self-signed EM and rejects tampering" {
-    // Arrange: encode EM = 00 01 FF.. 00 || DigestInfo || digest, then "sign"
-    // it ourselves: s = EM^d mod n (d = m2281_ed). Pure self-contained KAT.
-    const k = m2281_n.len; // 286
+    const k = test_rsa_n.len; // 256
     const prefix = digestInfoPrefix(.sha256);
     const t_len = prefix.len + test_digest.len;
-    var em: [286]u8 = undefined;
+    var em: [256]u8 = undefined;
     em[0] = 0x00;
     em[1] = 0x01;
     const ps_len = k - t_len - 3;
@@ -558,10 +547,10 @@ test "verifyPkcs1v15 round-trips a self-signed EM and rejects tampering" {
     em[2 + ps_len] = 0x00;
     @memcpy(em[3 + ps_len ..][0..prefix.len], prefix);
     @memcpy(em[3 + ps_len + prefix.len ..][0..test_digest.len], &test_digest);
-    var sig: [286]u8 = undefined;
-    try modExp(&em, &m2281_ed, &m2281_n, &sig);
+    var sig: [256]u8 = undefined;
+    try modExp(&em, &test_rsa_d, &test_rsa_n, &sig);
 
-    const pk = PublicKey{ .n = &m2281_n, .e = &m2281_ed };
+    const pk = PublicKey{ .n = &test_rsa_n, .e = &test_rsa_e };
     // Act + Assert: our signature verifies.
     try testing.expect(verifyPkcs1v15(pk, .sha256, &test_digest, &sig));
     // A flipped signature bit fails.
@@ -575,11 +564,9 @@ test "verifyPkcs1v15 round-trips a self-signed EM and rejects tampering" {
 }
 
 test "verifyPss round-trips a self-encoded EM and rejects tampering" {
-    // Arrange: EMSA-PSS-ENCODE (RFC 8017 §9.1.1) with a fixed salt, emLen=285
-    // (emBits = 2281-1 = 2280), then self-sign s = EM^d mod n.
     const h_len: usize = 32;
     const salt_len: usize = 16;
-    const em_len: usize = 285; // ceil((2281-1)/8)
+    const em_len: usize = 256; // ceil((2048-1)/8)
     const salt = @as([salt_len]u8, @splat(0xA7));
 
     // M' = 0x00*8 || mHash || salt; H = SHA-256(M').
@@ -591,23 +578,23 @@ test "verifyPss round-trips a self-encoded EM and rejects tampering" {
     hashOf(.sha256, &mprime, h[0..h_len]);
 
     // DB = PS(0x00) || 0x01 || salt; then maskedDB = DB XOR MGF1(H, dbLen).
-    const db_len = em_len - h_len - 1; // 252
-    const ps_len = db_len - salt_len - 1; // 235
-    var db: [252]u8 = undefined;
+    const db_len = em_len - h_len - 1; // 223
+    const ps_len = db_len - salt_len - 1; // 206
+    var db: [223]u8 = undefined;
     @memset(db[0..ps_len], 0);
     db[ps_len] = 0x01;
     @memcpy(db[ps_len + 1 ..][0..salt_len], &salt);
-    mgf1(.sha256, h[0..h_len], db[0..db_len]); // db := maskedDB (top_bits=0 here)
+    mgf1(.sha256, h[0..h_len], db[0..db_len]); // db := maskedDB
+    db[0] &= 0x7f; // top_bits = 1 for 2048-bit modulus (emBits = 2047)
 
-    // EM = maskedDB || H || 0xbc  (em_len = 285); left-pad to k=286 for modExp.
-    var em: [285]u8 = undefined;
+    var em: [256]u8 = undefined;
     @memcpy(em[0..db_len], db[0..db_len]);
     @memcpy(em[db_len..][0..h_len], h[0..h_len]);
     em[em_len - 1] = 0xbc;
-    var sig: [286]u8 = undefined;
-    try modExp(&em, &m2281_ed, &m2281_n, &sig);
+    var sig: [256]u8 = undefined;
+    try modExp(&em, &test_rsa_d, &test_rsa_n, &sig);
 
-    const pk = PublicKey{ .n = &m2281_n, .e = &m2281_ed };
+    const pk = PublicKey{ .n = &test_rsa_n, .e = &test_rsa_e };
     // Act + Assert
     try testing.expect(verifyPss(pk, .sha256, &test_digest, &sig, salt_len));
     var bad_sig = sig;
@@ -654,6 +641,13 @@ test "publicKeyIsAcceptable rejects a weak exponent or a sub-floor modulus" {
     // A sub-floor modulus (2040 bits — one byte shorter) fails even at e=65537.
     var n_short: [255]u8 = @splat(0xFF);
     try testing.expect(!publicKeyIsAcceptable(.{ .n = &n_short, .e = &e65537 }));
+
+    // An oversized public exponent (> max_public_exponent_bits) fails closed to
+    // prevent unbounded square-and-multiply CPU DoS on untrusted certificates.
+    const e_huge = [_]u8{ 0x03, 0x00, 0x00, 0x00, 0x01 }; // 34 bits
+    try testing.expect(!publicKeyIsAcceptable(.{ .n = &n2048, .e = &e_huge }));
+    const e_max = [_]u8{ 0x01, 0xff, 0xff, 0xff, 0xff }; // 33 bits (boundary)
+    try testing.expect(publicKeyIsAcceptable(.{ .n = &n2048, .e = &e_max }));
 }
 
 test "verifyPkcs1v15 and verifyPss fail closed on a sub-floor modulus regardless of the signature" {
@@ -671,9 +665,9 @@ test "verifyPkcs1v15 and verifyPss reject a non-canonical signature representati
     // Same byte length as the modulus (k), but its numeric value equals n
     // exactly — not a canonical member of Z_n — so it must be rejected before
     // ever reaching modExp, regardless of what it would reduce to.
-    const pk = PublicKey{ .n = &m2281_n, .e = &m2281_ed };
-    try testing.expect(!verifyPkcs1v15(pk, .sha256, &test_digest, &m2281_n));
-    try testing.expect(!verifyPss(pk, .sha256, &test_digest, &m2281_n, 32));
+    const pk = PublicKey{ .n = &test_rsa_n, .e = &test_rsa_e };
+    try testing.expect(!verifyPkcs1v15(pk, .sha256, &test_digest, &test_rsa_n));
+    try testing.expect(!verifyPss(pk, .sha256, &test_digest, &test_rsa_n, 32));
 }
 
 test "fromBytesBE / toBytesBE round-trip" {

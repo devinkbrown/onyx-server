@@ -1991,15 +1991,23 @@ pub fn completeIrcxAuth(
     var account_buf: [account_register.MAX_ACCOUNT_BYTES]u8 = undefined;
     const account = std.ascii.lowerString(account_buf[0..result.account.len], result.account);
 
+    if (!result.guest and ircxAuthIsKnowledgeFactor(package)) {
+        if (self.loginLockedFor(conn, account) != null) {
+            conn.session.sasl_router = null;
+            conn.session.sasl_pending = null;
+            try ircxAuthFailed(self, conn, package.token());
+            return;
+        }
+    }
+
     // TOTP second factor over IRCX AUTH: a knowledge-factor package (PLAIN,
-    // SCRAM-*, GateKeeper) for a 2FA-active account is refused — IRCX AUTH
-    // carries no second factor, so the user must complete 2FA via IDENTIFY.
-    // EXTERNAL/OAUTHBEARER/SESSION-TOKEN/ANON(YMOUS) are other/continuation
-    // factors and pass.
+    // SCRAM-*, GateKeeper) for a 2FA-active account is refused without leaking
+    // whether the primary proof matched — IRCX AUTH carries no second factor,
+    // so the user must complete 2FA via IDENTIFY.
     if (!result.guest and ircxAuthIsKnowledgeFactor(package) and self.totpRequired(account)) {
         conn.session.sasl_router = null;
         conn.session.sasl_pending = null;
-        self.noticeTo(conn, "Two-factor authentication required: log in with IDENTIFY <account> <password> <code>") catch {};
+        self.loginRecordFailure(conn, account);
         try ircxAuthFailed(self, conn, package.token());
         return;
     }
@@ -2013,6 +2021,7 @@ pub fn completeIrcxAuth(
             if (svc.accountAuthBlocked(account)) {
                 conn.session.sasl_router = null;
                 conn.session.sasl_pending = null;
+                if (ircxAuthIsKnowledgeFactor(package)) self.loginRecordFailure(conn, account);
                 try ircxAuthFailed(self, conn, package.token());
                 return;
             }
@@ -2034,6 +2043,7 @@ pub fn completeIrcxAuth(
     }
 
     var final_buf: [sasl_mechrouter.MAX_B64_MESSAGE]u8 = undefined;
+    defer std.crypto.secureZero(u8, &final_buf);
     const final_copy: ?[]const u8 = if (result.final_data) |final| blk: {
         if (final.len > final_buf.len) break :blk null;
         @memcpy(final_buf[0..final.len], final);
@@ -2069,6 +2079,7 @@ pub fn completeIrcxAuth(
         self.publishWhoisProfile(conn, true);
         if (loginMechanismFromIrcx(package)) |mech|
             self.recordAccountLogin(conn, account, mech, conn.session.tls_certfp orelse "");
+        if (ircxAuthIsKnowledgeFactor(package)) self.loginRecordSuccess(conn, account);
         conn.session.sasl_oper_elevation_allowed = oper_elevation_allowed;
         conn.session.auth_factor = ircxSessionAuthFactor(package);
         self.restoreAccountMetadata(conn, account);
@@ -2108,11 +2119,33 @@ fn handleIrcxAuthOutcome(
     outcome: sasl_mechrouter.Outcome,
 ) !void {
     switch (outcome) {
-        .continue_ => |challenge| try ircxAuthChallenge(conn, package, challenge),
+        .continue_ => |challenge| {
+            if (ircxAuthIsKnowledgeFactor(package)) {
+                const raw_acct = if (conn.session.sasl_router) |*r| r.attemptedAccount() else "";
+                if (raw_acct.len > 0 and raw_acct.len <= 128) {
+                    var acct_buf: [128]u8 = undefined;
+                    const acct = std.ascii.lowerString(acct_buf[0..raw_acct.len], raw_acct);
+                    if (self.loginLockedFor(conn, acct) != null) {
+                        conn.session.sasl_router = null;
+                        conn.session.sasl_pending = null;
+                        try ircxAuthFailed(self, conn, package.token());
+                        return;
+                    }
+                }
+            }
+            try ircxAuthChallenge(conn, package, challenge);
+        },
         .success => |result| try completeIrcxAuth(self, id, conn, package, result),
         .fail => {
+            var acct_buf: [128]u8 = undefined;
+            const raw_acct = if (conn.session.sasl_router) |*r| r.attemptedAccount() else "";
+            const acct: []const u8 = if (raw_acct.len > 0 and raw_acct.len <= 128)
+                std.ascii.lowerString(acct_buf[0..raw_acct.len], raw_acct)
+            else
+                "";
             conn.session.sasl_router = null;
             conn.session.sasl_pending = null;
+            if (ircxAuthIsKnowledgeFactor(package)) self.loginRecordFailure(conn, acct);
             try ircxAuthFailed(self, conn, package.token());
         },
     }
@@ -2159,6 +2192,12 @@ pub fn handleIrcxAuth(self: anytype, id: client_model.ClientId, conn: *ConnState
         try ircxAuthFailed(self, conn, req.package.token());
         return;
     }
+    if (ircxAuthIsKnowledgeFactor(req.package) and self.loginLockedFor(conn, "") != null) {
+        conn.session.sasl_router = null;
+        conn.session.sasl_pending = null;
+        try ircxAuthFailed(self, conn, req.package.token());
+        return;
+    }
     if (req.sequence == .abort) {
         conn.session.sasl_router = null;
         conn.session.sasl_pending = null;
@@ -2190,6 +2229,7 @@ pub fn handleIrcxAuth(self: anytype, id: client_model.ClientId, conn: *ConnState
                 conn.session.client.registration.sasl = .authenticating;
                 if (req.data) |payload| {
                     var out_buf: [sasl_mechrouter.MAX_B64_MESSAGE]u8 = undefined;
+                    defer std.crypto.secureZero(u8, &out_buf);
                     try handleIrcxAuthOutcome(self, id, conn, req.package, conn.session.sasl_router.?.receive(payload, &out_buf));
                 } else {
                     try ircxAuthChallenge(conn, req.package, challenge);
@@ -2207,6 +2247,7 @@ pub fn handleIrcxAuth(self: anytype, id: client_model.ClientId, conn: *ConnState
         return;
     };
     var out_buf: [sasl_mechrouter.MAX_B64_MESSAGE]u8 = undefined;
+    defer std.crypto.secureZero(u8, &out_buf);
     try handleIrcxAuthOutcome(self, id, conn, req.package, conn.session.sasl_router.?.receive(payload, &out_buf));
 }
 

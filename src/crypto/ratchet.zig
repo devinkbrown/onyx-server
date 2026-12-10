@@ -12,17 +12,61 @@ const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 pub const Key = [32]u8;
 pub const PublicKey = [32]u8;
 pub const header_len = 40;
+pub const max_skip_ceiling: u32 = 2048;
+pub const default_pad_block_size: usize = 256;
 
 pub const RatchetError = error{
     AuthenticationFailed,
     CiphertextTooShort,
+    CounterExhausted,
     DuplicateOrStaleMessage,
+    InvalidPadding,
     LowOrderPoint,
     MissingDhKeyPair,
     MissingReceiveChain,
     MissingSendChain,
     SkipLimitExceeded,
 };
+
+/// ISO/IEC 7816-4 block padding (`0x80` followed by zero bytes) to mitigate
+/// E2EE message-length metadata leakage. `block_size` must be a power of two
+/// in `[16, 65536]`.
+pub fn padPlaintext(allocator: std.mem.Allocator, plaintext: []const u8, block_size: usize) ![]u8 {
+    if (block_size < 16 or block_size > 65536 or !std.math.isPowerOfTwo(block_size)) {
+        return error.InvalidPadding;
+    }
+    const min_len = std.math.add(usize, plaintext.len, 1) catch return error.InvalidPadding;
+    const rem = min_len & (block_size - 1);
+    const pad_extra = if (rem == 0) 0 else block_size - rem;
+    const padded_len = std.math.add(usize, min_len, pad_extra) catch return error.InvalidPadding;
+    const out = try allocator.alloc(u8, padded_len);
+    @memcpy(out[0..plaintext.len], plaintext);
+    out[plaintext.len] = 0x80;
+    @memset(out[plaintext.len + 1 ..], 0);
+    return out;
+}
+
+/// Constant-time ISO/IEC 7816-4 unpadding scanning all bytes without early exit
+/// on the marker byte.
+pub fn unpadPlaintext(allocator: std.mem.Allocator, padded: []const u8) ![]u8 {
+    if (padded.len == 0) return error.InvalidPadding;
+    var found: u8 = 0;
+    var valid_marker: u8 = 0;
+    var marker_idx: usize = 0;
+    var i: usize = padded.len;
+    while (i > 0) {
+        i -= 1;
+        const b = padded[i];
+        const is_nz: u8 = @intFromBool(b != 0);
+        const first_nz: u8 = (1 - found) & is_nz;
+        const mask: usize = 0 -% @as(usize, first_nz);
+        marker_idx = (marker_idx & ~mask) | (i & mask);
+        valid_marker |= first_nz & @as(u8, @intFromBool(b == 0x80));
+        found |= is_nz;
+    }
+    if (found == 0 or valid_marker == 0) return error.InvalidPadding;
+    return try allocator.dupe(u8, padded[0..marker_idx]);
+}
 
 pub const RootKey = struct {
     bytes: Key,
@@ -33,6 +77,7 @@ pub const RootKey = struct {
 
     fn derive(self: RootKey, dh_output: Key) RootStep {
         var out: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &out);
         hkdf(&out, &self.bytes, &dh_output, "onyx ratchet root v1");
         return .{
             .root = .{ .bytes = out[0..32].* },
@@ -50,6 +95,7 @@ pub const ChainKey = struct {
 
     pub fn advance(self: *ChainKey) Key {
         var out: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &out);
         hkdf(&out, "onyx ratchet chain salt v1", &self.bytes, "message");
         self.bytes = out[32..64].*;
         return out[0..32].*;
@@ -100,7 +146,8 @@ pub const Ratchet = struct {
         remote_pub: PublicKey,
         max_skip: u32,
     ) !Ratchet {
-        const dh_output = try dh(own_pair.secret_key, remote_pub);
+        var dh_output = try dh(own_pair.secret_key, remote_pub);
+        defer std.crypto.secureZero(u8, &dh_output);
         const step = root_key.derive(dh_output);
         return .{
             .allocator = allocator,
@@ -113,7 +160,7 @@ pub const Ratchet = struct {
             .nr = 0,
             .pn = 0,
             .skipped = .empty,
-            .max_skip = max_skip,
+            .max_skip = @min(max_skip, max_skip_ceiling),
             .next_dh_pair = null,
         };
     }
@@ -135,13 +182,21 @@ pub const Ratchet = struct {
             .nr = 0,
             .pn = 0,
             .skipped = .empty,
-            .max_skip = max_skip,
+            .max_skip = @min(max_skip, max_skip_ceiling),
             .next_dh_pair = null,
         };
     }
 
     pub fn deinit(self: *Ratchet) void {
+        for (self.skipped.items) |*entry| {
+            std.crypto.secureZero(u8, &entry.key);
+        }
         self.skipped.deinit(self.allocator);
+        std.crypto.secureZero(u8, &self.root_key.bytes);
+        std.crypto.secureZero(u8, &self.dh_pair.secret_key);
+        if (self.send_chain) |*c| std.crypto.secureZero(u8, &c.bytes);
+        if (self.recv_chain) |*c| std.crypto.secureZero(u8, &c.bytes);
+        if (self.next_dh_pair) |*p| std.crypto.secureZero(u8, &p.secret_key);
         self.* = undefined;
     }
 
@@ -150,6 +205,7 @@ pub const Ratchet = struct {
     }
 
     pub fn encrypt(self: *Ratchet, plaintext: []const u8, associated_data: []const u8) !SealedMessage {
+        if (self.ns == std.math.maxInt(u32)) return error.CounterExhausted;
         const chain = self.send_chain orelse return error.MissingSendChain;
         const header = Header{
             .dh_pub = self.dh_pair.public_key,
@@ -163,8 +219,10 @@ pub const Ratchet = struct {
         errdefer self.allocator.free(ciphertext);
 
         var live_chain = chain;
-        const message_key = live_chain.advance();
-        const material = messageMaterial(message_key);
+        var message_key = live_chain.advance();
+        defer std.crypto.secureZero(u8, &message_key);
+        var material = messageMaterial(message_key);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&material));
         var tag: [Aead.tag_length]u8 = undefined;
         Aead.encrypt(ciphertext[0..plaintext.len], &tag, plaintext, aad, material.nonce, material.key);
         @memcpy(ciphertext[plaintext.len..], &tag);
@@ -172,6 +230,36 @@ pub const Ratchet = struct {
         self.send_chain = live_chain;
         self.ns += 1;
         return .{ .header = header, .ciphertext = ciphertext };
+    }
+
+    /// Encrypt `plaintext` after ISO/IEC 7816-4 padding to `block_size`.
+    pub fn encryptPadded(
+        self: *Ratchet,
+        plaintext: []const u8,
+        associated_data: []const u8,
+        block_size: usize,
+    ) !SealedMessage {
+        const padded = try padPlaintext(self.allocator, plaintext, block_size);
+        defer {
+            std.crypto.secureZero(u8, padded);
+            self.allocator.free(padded);
+        }
+        return self.encrypt(padded, associated_data);
+    }
+
+    /// Decrypt and unpad an ISO/IEC 7816-4 block-padded message.
+    pub fn decryptPadded(
+        self: *Ratchet,
+        header: Header,
+        ciphertext: []const u8,
+        associated_data: []const u8,
+    ) ![]u8 {
+        const padded = try self.decrypt(header, ciphertext, associated_data);
+        defer {
+            std.crypto.secureZero(u8, padded);
+            self.allocator.free(padded);
+        }
+        return unpadPlaintext(self.allocator, padded);
     }
 
     pub fn decrypt(
@@ -184,22 +272,72 @@ pub const Ratchet = struct {
             return plaintext;
         }
 
-        if (self.remote_pub == null or !std.mem.eql(u8, &self.remote_pub.?, &header.dh_pub)) {
-            try self.dhRatchet(header.dh_pub, header.pn);
+        // Stage the entire DH ratchet step, skipped-key generation, and receive
+        // chain advance into temporaries so an unauthenticated packet never
+        // corrupts live ratchet state.
+        var staged = Ratchet{
+            .allocator = self.allocator,
+            .root_key = self.root_key,
+            .dh_pair = self.dh_pair,
+            .remote_pub = self.remote_pub,
+            .send_chain = self.send_chain,
+            .recv_chain = self.recv_chain,
+            .ns = self.ns,
+            .nr = self.nr,
+            .pn = self.pn,
+            .skipped = .empty,
+            .max_skip = @min(self.max_skip, max_skip_ceiling),
+            .next_dh_pair = self.next_dh_pair,
+        };
+        var committed = false;
+        defer {
+            if (!committed) {
+                for (staged.skipped.items) |*entry| std.crypto.secureZero(u8, &entry.key);
+                staged.skipped.deinit(staged.allocator);
+            }
+            staged.wipeKeyMaterial();
         }
 
-        try self.skipMessageKeys(header.n);
-        if (header.n < self.nr) return error.DuplicateOrStaleMessage;
+        try staged.skipped.appendSlice(self.allocator, self.skipped.items);
 
-        // Derive the message key from a COPY of the chain and verify before
-        // committing: a forged/corrupt in-order packet must not advance (and thus
-        // desync) the receive chain so the genuine packet stays decryptable.
-        var advanced = self.recv_chain orelse return error.MissingReceiveChain;
-        const message_key = advanced.advance();
+        if (staged.remote_pub == null or !std.mem.eql(u8, &staged.remote_pub.?, &header.dh_pub)) {
+            try staged.dhRatchet(header.dh_pub, header.pn);
+        }
+
+        try staged.skipMessageKeys(header.n);
+        if (header.n < staged.nr) return error.DuplicateOrStaleMessage;
+        if (staged.nr == std.math.maxInt(u32)) return error.CounterExhausted;
+
+        var advanced = staged.recv_chain orelse return error.MissingReceiveChain;
+        defer std.crypto.secureZero(u8, &advanced.bytes);
+        var message_key = advanced.advance();
+        defer std.crypto.secureZero(u8, &message_key);
         const plaintext = try open(self.allocator, message_key, header, ciphertext, associated_data);
+
+        // Authentication succeeded: erase superseded epoch key material and skipped copies, then commit.
+        for (self.skipped.items) |*entry| std.crypto.secureZero(u8, &entry.key);
+        self.skipped.deinit(self.allocator);
+        self.wipeKeyMaterial();
+        self.root_key = staged.root_key;
+        self.dh_pair = staged.dh_pair;
+        self.remote_pub = staged.remote_pub;
+        self.send_chain = staged.send_chain;
         self.recv_chain = advanced;
-        self.nr += 1;
+        self.ns = staged.ns;
+        self.nr = staged.nr + 1;
+        self.pn = staged.pn;
+        self.skipped = staged.skipped;
+        self.next_dh_pair = staged.next_dh_pair;
+        committed = true;
         return plaintext;
+    }
+
+    fn wipeKeyMaterial(self: *Ratchet) void {
+        std.crypto.secureZero(u8, &self.root_key.bytes);
+        std.crypto.secureZero(u8, &self.dh_pair.secret_key);
+        if (self.send_chain) |*c| std.crypto.secureZero(u8, &c.bytes);
+        if (self.recv_chain) |*c| std.crypto.secureZero(u8, &c.bytes);
+        if (self.next_dh_pair) |*p| std.crypto.secureZero(u8, &p.secret_key);
     }
 
     fn dhRatchet(self: *Ratchet, remote_pub: PublicKey, previous_send_count: u32) !void {
@@ -210,7 +348,8 @@ pub const Ratchet = struct {
         self.nr = 0;
         self.remote_pub = remote_pub;
 
-        const recv_dh = try dh(self.dh_pair.secret_key, remote_pub);
+        var recv_dh = try dh(self.dh_pair.secret_key, remote_pub);
+        defer std.crypto.secureZero(u8, &recv_dh);
         const recv_step = self.root_key.derive(recv_dh);
         self.root_key = recv_step.root;
         self.recv_chain = recv_step.chain;
@@ -219,7 +358,8 @@ pub const Ratchet = struct {
         self.next_dh_pair = null;
         self.dh_pair = next_pair;
 
-        const send_dh = try dh(self.dh_pair.secret_key, remote_pub);
+        var send_dh = try dh(self.dh_pair.secret_key, remote_pub);
+        defer std.crypto.secureZero(u8, &send_dh);
         const send_step = self.root_key.derive(send_dh);
         self.root_key = send_step.root;
         self.send_chain = send_step.chain;
@@ -227,17 +367,19 @@ pub const Ratchet = struct {
 
     fn skipMessageKeys(self: *Ratchet, until: u32) !void {
         if (until < self.nr) return;
-        if (until - self.nr > self.max_skip) return error.SkipLimitExceeded;
+        const cap = @min(self.max_skip, max_skip_ceiling);
+        if (until - self.nr > cap) return error.SkipLimitExceeded;
         if (until == self.nr) return;
 
         var chain = self.recv_chain orelse return error.MissingReceiveChain;
         const remote_pub = self.remote_pub orelse return error.MissingReceiveChain;
         while (self.nr < until) : (self.nr += 1) {
+            if (self.nr == std.math.maxInt(u32)) return error.CounterExhausted;
             const key = chain.advance();
-            // Bound retained skipped keys independently of the per-gap limit by
-            // evicting the oldest, rather than rejecting an otherwise-valid gap
-            // once the store filled from earlier ratchet steps.
-            if (self.skipped.items.len >= self.max_skip) _ = self.skipped.orderedRemove(0);
+            if (self.skipped.items.len >= cap) {
+                var evicted = self.skipped.orderedRemove(0);
+                std.crypto.secureZero(u8, &evicted.key);
+            }
             try self.skipped.append(self.allocator, .{
                 .dh_pub = remote_pub,
                 .n = self.nr,
@@ -258,7 +400,8 @@ pub const Ratchet = struct {
             const skipped = self.skipped.items[i];
             if (skipped.n == header.n and std.mem.eql(u8, &skipped.dh_pub, &header.dh_pub)) {
                 const plaintext = try open(self.allocator, skipped.key, header, ciphertext, associated_data);
-                _ = self.skipped.swapRemove(i);
+                var used = self.skipped.swapRemove(i);
+                std.crypto.secureZero(u8, &used.key);
                 return plaintext;
             }
         }
@@ -283,7 +426,8 @@ const MessageMaterial = struct {
 };
 
 fn hkdf(out: []u8, salt: []const u8, ikm: []const u8, info: []const u8) void {
-    const prk = HkdfSha256.extract(salt, ikm);
+    var prk = HkdfSha256.extract(salt, ikm);
+    defer std.crypto.secureZero(u8, &prk);
     HkdfSha256.expand(out, info, prk);
 }
 
@@ -301,6 +445,7 @@ fn allZero(bytes: []const u8) bool {
 
 fn messageMaterial(message_key: Key) MessageMaterial {
     var out: [Aead.key_length + Aead.nonce_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &out);
     hkdf(&out, "onyx ratchet message salt v1", &message_key, "aead");
     return .{
         .key = out[0..Aead.key_length].*,
@@ -332,7 +477,8 @@ fn open(
     const plaintext = try allocator.alloc(u8, body_len);
     errdefer allocator.free(plaintext);
 
-    const material = messageMaterial(message_key);
+    var material = messageMaterial(message_key);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&material));
     Aead.decrypt(plaintext, ciphertext[0..body_len], tag, aad, material.nonce, material.key) catch {
         return error.AuthenticationFailed;
     };
@@ -488,4 +634,80 @@ test "deterministic with fixed X25519 key pairs" {
 
     try std.testing.expectEqual(a.header, b.header);
     try std.testing.expectEqualSlices(u8, a.ciphertext, b.ciphertext);
+}
+
+test "ratchet security: forged message with new DH public key leaves state unmutated" {
+    var pair = try pairForTests(4);
+    defer pair.alice.deinit();
+    defer pair.bob.deinit();
+
+    const legit = try pair.alice.encrypt("hello", "ad");
+    defer legit.deinit(std.testing.allocator);
+
+    const bogus_pair = try zig_compat.x25519GenerateDeterministic(@splat(0x7f));
+    var forged_header = legit.header;
+    forged_header.dh_pub = bogus_pair.public_key;
+
+    try std.testing.expectError(
+        error.AuthenticationFailed,
+        pair.bob.decrypt(forged_header, legit.ciphertext, "ad"),
+    );
+
+    // Genuine message still decrypts cleanly because forged packet did not commit DH ratchet state.
+    const pt = try pair.bob.decrypt(legit.header, legit.ciphertext, "ad");
+    defer std.testing.allocator.free(pt);
+    try std.testing.expectEqualStrings("hello", pt);
+}
+
+test "ratchet ISO 7816-4 padded encrypt/decrypt hides plaintext lengths and rejects invalid padding" {
+    const allocator = std.testing.allocator;
+    var pair = try pairForTests(4);
+    defer pair.alice.deinit();
+    defer pair.bob.deinit();
+
+    // 1-byte and 200-byte plaintexts produce identical ciphertext lengths under 256-byte blocks.
+    const short_msg = try pair.alice.encryptPadded("a", "ad", default_pad_block_size);
+    defer short_msg.deinit(allocator);
+    const medium_msg = try pair.alice.encryptPadded(&@as([200]u8, @splat('x')), "ad", default_pad_block_size);
+    defer medium_msg.deinit(allocator);
+    try std.testing.expectEqual(short_msg.ciphertext.len, medium_msg.ciphertext.len);
+    try std.testing.expectEqual(@as(usize, default_pad_block_size + Aead.tag_length), short_msg.ciphertext.len);
+
+    const out_short = try pair.bob.decryptPadded(short_msg.header, short_msg.ciphertext, "ad");
+    defer allocator.free(out_short);
+    try std.testing.expectEqualStrings("a", out_short);
+
+    const out_med = try pair.bob.decryptPadded(medium_msg.header, medium_msg.ciphertext, "ad");
+    defer allocator.free(out_med);
+    try std.testing.expectEqualSlices(u8, &@as([200]u8, @splat('x')), out_med);
+
+    // Boundary lengths around 256-byte block: 0, 1, 254, 255 -> 256; 256, 257 -> 512.
+    inline for (.{
+        .{ 0, 256 },
+        .{ 1, 256 },
+        .{ 254, 256 },
+        .{ 255, 256 },
+        .{ 256, 512 },
+        .{ 257, 512 },
+    }) |spec| {
+        const input = try allocator.alloc(u8, spec[0]);
+        defer allocator.free(input);
+        @memset(input, 0x41);
+        const padded = try padPlaintext(allocator, input, default_pad_block_size);
+        defer allocator.free(padded);
+        try std.testing.expectEqual(@as(usize, spec[1]), padded.len);
+        const unpadded = try unpadPlaintext(allocator, padded);
+        defer allocator.free(unpadded);
+        try std.testing.expectEqualSlices(u8, input, unpadded);
+    }
+
+    // Invalid block sizes and malformed padding fail cleanly.
+    try std.testing.expectError(error.InvalidPadding, padPlaintext(allocator, "a", 8));
+    try std.testing.expectError(error.InvalidPadding, padPlaintext(allocator, "a", 300));
+    try std.testing.expectError(error.InvalidPadding, unpadPlaintext(allocator, ""));
+    try std.testing.expectError(error.InvalidPadding, unpadPlaintext(allocator, &@as([16]u8, @splat(0))));
+    var bad_tail: [16]u8 = @splat(0);
+    bad_tail[0] = 0x80;
+    bad_tail[15] = 0x01;
+    try std.testing.expectError(error.InvalidPadding, unpadPlaintext(allocator, &bad_tail));
 }

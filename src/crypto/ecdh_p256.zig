@@ -100,15 +100,18 @@ fn validateScalar(secret: [scalar_length]u8) EcdhError!void {
 /// uncompressed SEC1.
 pub fn generate() EcdhError!KeyPair {
     var seed: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
     try osEntropy(&seed);
 
     var csprng = std.Random.DefaultCsprng.init(seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&csprng));
     const rng = csprng.random();
 
     // Rejection-sample a canonical, non-zero scalar.
     var attempts: usize = 0;
     while (attempts < 128) : (attempts += 1) {
         var candidate: [scalar_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &candidate);
         rng.bytes(&candidate);
         validateScalar(candidate) catch continue;
         const public_sec1 = try derivePublic(candidate);
@@ -125,8 +128,10 @@ pub fn generateDeterministic(seed: [scalar_length]u8) EcdhError!KeyPair {
     // Reduce the seed modulo the curve order to obtain a canonical scalar.
     // reduce48 expects 48 bytes; left-pad the 32-byte seed with zeros.
     var wide: [48]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &wide);
     wide[16..48].* = seed;
-    const secret = scalar.reduce48(wide, .big);
+    var secret = scalar.reduce48(wide, .big);
+    defer std.crypto.secureZero(u8, &secret);
 
     try validateScalar(secret);
     const public_sec1 = try derivePublic(secret);

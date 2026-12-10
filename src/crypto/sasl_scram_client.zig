@@ -34,6 +34,8 @@ pub const State = struct {
     client_nonce: []u8,
 
     pub fn deinit(self: *State) void {
+        secureZero(self.client_first_bare);
+        secureZero(self.client_nonce);
         self.allocator.free(self.client_first_bare);
         self.allocator.free(self.client_nonce);
         self.* = undefined;
@@ -56,6 +58,8 @@ pub const Final = struct {
     server_signature: [digest_len]u8,
 
     pub fn deinit(self: *Final, allocator: Allocator) void {
+        secureZero(self.message);
+        secureZero(&self.server_signature);
         allocator.free(self.message);
         self.* = undefined;
     }
@@ -156,6 +160,7 @@ pub fn clientFinal(
 pub fn verifyServerFinalSignature(server_final: []const u8, expected: [digest_len]u8) !void {
     const verifier_b64 = try parseServerFinal(server_final);
     var verifier: [digest_len]u8 = undefined;
+    defer secureZero(&verifier);
     const decoded = try decodeBase64Into(verifier_b64, &verifier);
     if (decoded.len != digest_len) return error.InvalidBase64;
     if (!std.crypto.timing_safe.eql([digest_len]u8, expected, verifier)) {

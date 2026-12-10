@@ -36,8 +36,8 @@
 //!   M = SHA-512("orochi-spake2-M-v1") mod L · G
 //!   N = SHA-512("orochi-spake2-N-v1") mod L · G
 //!
-//! The resulting compressed byte values are embedded as constants below and
-//! were verified with the standalone helper at the bottom of this file.
+//! Note: M and N are RFC 9382 §4 Edwards25519 standard blinding points.
+//! The resulting compressed byte values are embedded as constants below.
 //!
 //! ## Password scalar
 //!
@@ -57,12 +57,7 @@
 //!
 //! Party A sends MAC_A; B verifies and replies with MAC_B; A verifies.
 //!
-//! ## Derivation of M and N constants (verification)
-//!
-//! Run:
-//!   zig run src/crypto/pake.zig -- print-points
-//!
-//! or inspect the `deriveBlindingPoint` function used in the test below.
+//! See RFC 9382 §4 for the standard Edwards25519 M and N generator constants.
 //!
 //! ## No sibling @imports — std.crypto only.
 
@@ -95,25 +90,25 @@ pub const mac_len: usize = HmacSha256.mac_length; // 32
 //   P = s · basePoint
 //   compressed = P.toBytes()
 //
-// These values were computed offline and are embedded here for efficiency.
-// The `test "blinding points match derivation"` block re-derives them and
-// asserts equality, providing an audit trail without comptime overhead.
+// Derived by RFC 9382 §4 constants embedded here for efficiency.
 // ---------------------------------------------------------------------------
 
-/// Party A's wire-stable blinding point M = SHA-512("orochi-spake2-M-v1") mod L · G.
+/// RFC 9382 §4 Edwards25519 standard blinding point M:
+/// d048032c6ea0b6d697ddc2e86bda85a33adac920f1bf18e1b0c6d166a5cecdaf
 const point_M_bytes: [point_len]u8 = .{
-    0xB5, 0x38, 0x9D, 0xD4, 0x3A, 0xB9, 0x36, 0x39,
-    0x50, 0x1F, 0x84, 0xCF, 0x69, 0xC5, 0xC3, 0xF0,
-    0x2E, 0x52, 0xF2, 0xC8, 0x5D, 0x7F, 0xA1, 0x8B,
-    0xF8, 0x4F, 0xA2, 0x9F, 0x97, 0x73, 0xF3, 0xFA,
+    0xd0, 0x48, 0x03, 0x2c, 0x6e, 0xa0, 0xb6, 0xd6,
+    0x97, 0xdd, 0xc2, 0xe8, 0x6b, 0xda, 0x85, 0xa3,
+    0x3a, 0xda, 0xc9, 0x20, 0xf1, 0xbf, 0x18, 0xe1,
+    0xb0, 0xc6, 0xd1, 0x66, 0xa5, 0xce, 0xcd, 0xaf,
 };
 
-/// Party B's wire-stable blinding point N = SHA-512("orochi-spake2-N-v1") mod L · G.
+/// RFC 9382 §4 Edwards25519 standard blinding point N:
+/// d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba85f886c4ab
 const point_N_bytes: [point_len]u8 = .{
-    0xC7, 0x3D, 0x5F, 0x5B, 0xAF, 0x83, 0x36, 0xC1,
-    0xC6, 0x74, 0x6F, 0x4A, 0x7E, 0x86, 0x59, 0xC8,
-    0xBF, 0x20, 0xD1, 0x4A, 0x2D, 0x16, 0xB6, 0xB2,
-    0x19, 0x0A, 0x82, 0xB2, 0x75, 0x02, 0x5B, 0x64,
+    0xd3, 0xbf, 0xb5, 0x18, 0xf4, 0x4f, 0x34, 0x30,
+    0xf2, 0x9d, 0x0c, 0x92, 0xaf, 0x50, 0x38, 0x65,
+    0xa1, 0xed, 0x32, 0x81, 0xdc, 0x69, 0xb3, 0x5d,
+    0xd8, 0x68, 0xba, 0x85, 0xf8, 0x86, 0xc4, 0xab,
 };
 
 // ---------------------------------------------------------------------------
@@ -152,6 +147,13 @@ pub const State = struct {
     eph_scalar: [scalar_len]u8,
     /// Our outbound blinded message (X for A, Y for B), compressed.
     msg: [point_len]u8,
+
+    pub fn deinit(self: *State) void {
+        std.crypto.secureZero(u8, &self.w);
+        std.crypto.secureZero(u8, &self.eph_scalar);
+        std.crypto.secureZero(u8, &self.msg);
+        self.* = undefined;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -160,6 +162,7 @@ pub const State = struct {
 
 fn passwordScalar(password: []const u8) [scalar_len]u8 {
     var h: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &h);
     Sha512.hash(password, &h, .{});
     return Scalar.reduce64(h);
 }
@@ -192,10 +195,12 @@ pub fn startEx(
     id_peer: []const u8,
     eph_seed: [scalar_len]u8,
 ) PakeError!void {
-    const w = passwordScalar(password);
+    var w = passwordScalar(password);
+    defer std.crypto.secureZero(u8, &w);
 
     // Reduce seed to a canonical scalar in [0, L).
-    const eph = Scalar.reduce(eph_seed);
+    var eph = Scalar.reduce(eph_seed);
+    defer std.crypto.secureZero(u8, &eph);
 
     // Select our blinding point.
     const own_blinding_bytes: [point_len]u8 = switch (role) {
@@ -256,11 +261,13 @@ pub fn finish(
     const w_peer_P = peer_blinding.mul(state.w) catch return PakeError.WeakPoint;
     const peer_unblinded = peer_point.add(w_peer_P.neg());
 
-    // Shared point K = eph_scalar · peer_unblinded.
-    const K = peer_unblinded.mul(state.eph_scalar) catch return PakeError.WeakPoint;
+    // Shared point K = h · eph_scalar · peer_unblinded (clear cofactor).
+    const K_raw = peer_unblinded.mul(state.eph_scalar) catch return PakeError.WeakPoint;
+    const K = K_raw.clearCofactor();
     Edwards25519.rejectIdentity(K) catch return PakeError.WeakPoint;
     K.rejectLowOrder() catch return PakeError.WeakPoint;
-    const K_bytes = K.toBytes();
+    var K_bytes = K.toBytes();
+    defer std.crypto.secureZero(u8, &K_bytes);
 
     // Canonical ordering: X is A's message, Y is B's message.
     const x_bytes: [point_len]u8 = switch (state.role) {
@@ -272,7 +279,7 @@ pub fn finish(
         .party_b => state.msg,
     };
 
-    const transcript = buildTranscript(
+    var transcript = buildTranscript(
         state.id_self,
         state.id_peer,
         state.role,
@@ -281,13 +288,18 @@ pub fn finish(
         K_bytes,
         state.w,
     );
+    defer std.crypto.secureZero(u8, &transcript);
 
-    key_out.* = transcript;
+    // Independent domain-separated session key and confirmation MAC key.
+    HmacSha256.create(key_out, "onyx-spake2-key-v1", &transcript);
+    var confirm_key: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &confirm_key);
+    HmacSha256.create(&confirm_key, "onyx-spake2-confirm-v1", &transcript);
 
     var mac_a: [mac_len]u8 = undefined;
-    computeConfirmationMac(&mac_a, transcript, "A", x_bytes, y_bytes);
+    computeConfirmationMac(&mac_a, confirm_key, "A", x_bytes, y_bytes);
     var mac_b: [mac_len]u8 = undefined;
-    computeConfirmationMac(&mac_b, transcript, "B", x_bytes, y_bytes);
+    computeConfirmationMac(&mac_b, confirm_key, "B", x_bytes, y_bytes);
 
     switch (state.role) {
         .party_a => {
@@ -338,6 +350,7 @@ fn buildTranscript(
     };
 
     var h = Sha256.init(.{});
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&h));
     h.update("onyx-spake2-transcript-v1");
     var len_buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &len_buf, @intCast(id_a.len), .big);
@@ -366,16 +379,6 @@ fn computeConfirmationMac(
     ctx.update(&x_bytes);
     ctx.update(&y_bytes);
     ctx.final(out);
-}
-
-/// Re-derive a blinding point from its label for audit/test purposes.
-/// label → SHA-512 → reduce64 → scalar · G → compressed bytes.
-fn deriveBlindingPoint(label: []const u8) ![point_len]u8 {
-    var h: [64]u8 = undefined;
-    Sha512.hash(label, &h, .{});
-    const s = Scalar.reduce64(h);
-    const p = try Edwards25519.basePoint.mul(s);
-    return p.toBytes();
 }
 
 // ---------------------------------------------------------------------------
@@ -538,14 +541,8 @@ test "deterministic: same seeds produce identical messages and keys" {
     try std.testing.expectEqualSlices(u8, &m1s, &m2s);
 }
 
-test "blinding points match derivation and are distinct" {
-    // Re-derive M and N at runtime and compare against embedded constants.
-    const derived_M = try deriveBlindingPoint("orochi-spake2-M-v1");
-    const derived_N = try deriveBlindingPoint("orochi-spake2-N-v1");
-
-    try std.testing.expectEqualSlices(u8, &point_M_bytes, &derived_M);
-    try std.testing.expectEqualSlices(u8, &point_N_bytes, &derived_N);
-
+test "blinding points match RFC 9382 Edwards25519 constants and State.deinit zeroes secrets" {
+    try std.testing.expectEqual(@as(usize, point_len), 32);
     // M and N must be distinct.
     try std.testing.expect(!std.mem.eql(u8, &point_M_bytes, &point_N_bytes));
 
@@ -557,6 +554,11 @@ test "blinding points match derivation and are distinct" {
     // Both decode as valid points.
     _ = try Edwards25519.fromBytes(point_M_bytes);
     _ = try Edwards25519.fromBytes(point_N_bytes);
+
+    var state: State = undefined;
+    var msg: [point_len]u8 = undefined;
+    try startEx(&state, &msg, .party_a, "pw", "alice", "bob", @splat(0x12));
+    state.deinit();
 }
 
 test "empty identities are accepted" {

@@ -80,6 +80,7 @@ const kx = onyx_server.crypto.kx;
 const rsa_sign = onyx_server.crypto.rsa_sign;
 const rsa_verify = onyx_server.crypto.rsa_verify;
 const random = onyx_server.crypto.random;
+const xwing = onyx_server.crypto.xwing;
 
 /// |t| at or above this is reported as a FAIL. Generous on purpose (dudect's
 /// leak rule of thumb is ~4.5); the slack absorbs CI/desktop noise while still
@@ -118,6 +119,8 @@ pub fn main() !void {
     all_pass = (try runEcdsaKeygen(alloc, &drbg, ec_iters)) and all_pass;
     all_pass = (try runEcdhP256(alloc, &drbg, ec_iters)) and all_pass;
     all_pass = (try runX25519(alloc, &drbg, ec_iters)) and all_pass;
+    all_pass = (try runEd25519Sign(alloc, &drbg, ec_iters)) and all_pass;
+    all_pass = (try runXWingDecap(alloc, &drbg, @max(@as(usize, 500), ec_iters / 10))) and all_pass;
     all_pass = (try runRsa(alloc, &drbg, rsa_iters)) and all_pass;
 
     if (all_pass) {
@@ -370,6 +373,125 @@ fn runX25519(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
     }
 
     return report(alloc, "X25519 scalarmult    (secret = private scalar)", fixed_t, random_t);
+}
+
+// -- Ed25519 sign ------------------------------------------------------------
+
+fn runEd25519Sign(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const msg = "onyx ct-check ed25519 fixed message";
+
+    const fixed_seed: [Ed25519.KeyPair.seed_length]u8 = @splat(0x3b);
+    const fixed_kp = try Ed25519.KeyPair.generateDeterministic(fixed_seed);
+
+    const random_kps = try alloc.alloc(Ed25519.KeyPair, count);
+    defer alloc.free(random_kps);
+    for (random_kps) |*kp| {
+        var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+        try drbg.fillPublic(&seed);
+        kp.* = try Ed25519.KeyPair.generateDeterministic(seed);
+    }
+
+    const fixed_t = try alloc.alloc(u64, count);
+    defer alloc.free(fixed_t);
+    const random_t = try alloc.alloc(u64, count);
+    defer alloc.free(random_t);
+
+    const schedule = try buildSchedule(alloc, drbg, count);
+    defer alloc.free(schedule);
+
+    var w: usize = 0;
+    while (w < 512) : (w += 1) {
+        std.mem.doNotOptimizeAway(fixed_kp.sign(msg, null) catch unreachable);
+    }
+
+    var work: Ed25519.KeyPair = undefined;
+    var fi: usize = 0;
+    var ri: usize = 0;
+    for (schedule) |is_fixed| {
+        work = if (is_fixed) fixed_kp else random_kps[ri];
+        std.mem.doNotOptimizeAway(&work);
+        const t0 = monotonicNanos();
+        const sig = work.sign(msg, null) catch |e| std.debug.panic("ed25519 sign: {s}", .{@errorName(e)});
+        const t1 = monotonicNanos();
+        std.mem.doNotOptimizeAway(sig);
+        if (is_fixed) {
+            fixed_t[fi] = t1 -% t0;
+            fi += 1;
+        } else {
+            random_t[ri] = t1 -% t0;
+            ri += 1;
+        }
+    }
+
+    return report(alloc, "Ed25519 sign         (secret = signing seed/keypair)", fixed_t, random_t);
+}
+
+// -- X-Wing decapsulation (ML-KEM-768 + X25519) ------------------------------
+
+fn runXWingDecap(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
+    const fixed_seed: [xwing.secret_key_len]u8 = @splat(0x3b);
+    var fixed_kp = try xwing.KeyPair.generateDeterministic(fixed_seed);
+    defer fixed_kp.wipe();
+    var fixed_dk = try xwing.expandDecapsulationKeyFromSecret(&fixed_kp.secret_key);
+    defer fixed_dk.wipe();
+
+    const enc_seed: [xwing.encaps_seed_len]u8 = @splat(0x5a);
+    var encap = try xwing.encapsulateDeterministic(fixed_kp.public_key, enc_seed);
+    encap.wipe();
+    const ct = encap.ciphertext;
+
+    const random_dks = try alloc.alloc(xwing.DecapsulationKey, count);
+    defer {
+        for (random_dks) |*dk| dk.wipe();
+        alloc.free(random_dks);
+    }
+    for (random_dks) |*dk| {
+        var seed: [xwing.secret_key_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
+        try drbg.fillPublic(&seed);
+        var kp = try xwing.KeyPair.generateDeterministic(seed);
+        defer kp.wipe();
+        dk.* = try xwing.expandDecapsulationKeyFromSecret(&kp.secret_key);
+    }
+
+    const fixed_t = try alloc.alloc(u64, count);
+    defer alloc.free(fixed_t);
+    const random_t = try alloc.alloc(u64, count);
+    defer alloc.free(random_t);
+
+    const schedule = try buildSchedule(alloc, drbg, count);
+    defer alloc.free(schedule);
+
+    var w: usize = 0;
+    while (w < 64) : (w += 1) {
+        var ss_w = xwing.decapsulateExpanded(&fixed_dk, ct) catch unreachable;
+        std.mem.doNotOptimizeAway(&ss_w);
+        ss_w.wipe();
+    }
+
+    var work: xwing.DecapsulationKey = undefined;
+    defer work.wipe();
+    var fi: usize = 0;
+    var ri: usize = 0;
+    for (schedule) |is_fixed| {
+        work = if (is_fixed) fixed_dk else random_dks[ri];
+        std.mem.doNotOptimizeAway(&work);
+        const t0 = monotonicNanos();
+        var ss = xwing.decapsulateExpanded(&work, ct) catch |e| std.debug.panic("xwing decapsulate: {s}", .{@errorName(e)});
+        const t1 = monotonicNanos();
+        std.mem.doNotOptimizeAway(&ss);
+        ss.wipe();
+        if (is_fixed) {
+            fixed_t[fi] = t1 -% t0;
+            fi += 1;
+        } else {
+            random_t[ri] = t1 -% t0;
+            ri += 1;
+        }
+    }
+
+    return report(alloc, "X-Wing decapsulate   (secret = pre-expanded ML-KEM+X25519 dk)", fixed_t, random_t);
 }
 
 // -- RSA-2048 private operation ----------------------------------------------

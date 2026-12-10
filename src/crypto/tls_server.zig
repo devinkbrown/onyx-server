@@ -51,7 +51,10 @@ const max_hash_len = Sha384.hash_len;
 /// firmly bounded `max_client_flight_cert_len` (matches the on-disk
 /// multi-cert PEM bound in `daemon/tls_certs.zig`'s `max_file_bytes`).
 const max_client_flight_small_len: usize = 64 * 1024;
-const max_client_flight_cert_len: usize = 256 * 1024;
+pub const max_client_flight_cert_len: usize = 256 * 1024;
+const max_pre_auth_recv_buf_bytes: usize = 96 * 1024;
+const max_pre_handshake_records: usize = 64;
+const max_empty_early_records: usize = 8;
 
 /// Fixed ceiling on bytes discarded by `skipRejectedEarlyRecords` (a rejected
 /// 0-RTT offer's early data, silently dropped per RFC 8446 §4.2.10).
@@ -742,12 +745,14 @@ pub const Server = struct {
     /// false: only a configured clock and a ticket with sealed freshness
     /// evidence can permit early data.
     accepted_age_within_window: bool = false,
+    empty_early_records_seen: usize = 0,
     legacy_session_id: [32]u8 = @splat(0),
     session_id_len: usize = 0,
 
     transcript: std.ArrayList(u8) = .empty,
     recv_buf: std.ArrayList(u8) = .empty,
     client_hello_reassembly: tls_handshake_reassembly.Reassembly = .{},
+    pre_handshake_records_seen: usize = 0,
     /// Count of unencrypted change_cipher_spec records this peer has sent, over
     /// the whole connection. RFC 8446 lets a TLS 1.3 peer interleave these for
     /// middlebox compatibility and has us drop them, which — unbounded — is a
@@ -1034,6 +1039,7 @@ pub const Server = struct {
             .wait_client_cert, .wait_client_cert_verify, .wait_client_finished, .connected => true,
             .idle => return null,
         };
+        if (encrypted and self.tx_offloaded) return null;
         const seq = if (encrypted) tls_record.reserveAppSeq(self.app_write_seq) catch return null else 0;
         const record = if (encrypted)
             alertRecordEncrypted(self.allocator, err, self.selected_suite orelse return null, &self.server_app_keys, seq) orelse return null
@@ -1324,6 +1330,10 @@ pub const Server = struct {
 
     fn feedCandidate(self: *Server, received: []const u8) Error!FeedResult {
         if (self.state == .idle or self.state == .connected) return error.BadState;
+        if (self.state == .wait_client_hello or self.state == .wait_second_client_hello) {
+            const total = std.math.add(usize, self.recv_buf.items.len, received.len) catch return error.BadRecord;
+            if (total > max_pre_auth_recv_buf_bytes) return error.BadRecord;
+        }
         try self.recv_buf.appendSlice(self.allocator, received);
 
         if (self.state == .wait_client_hello) {
@@ -1464,6 +1474,8 @@ pub const Server = struct {
             }
 
             const rec = try completePlainRecord(self.recv_buf.items) orelse return null;
+            self.pre_handshake_records_seen += 1;
+            if (self.pre_handshake_records_seen > max_pre_handshake_records) return error.BadRecord;
             if (rec.content_type == .change_cipher_spec) {
                 try self.acceptCompatCcs(rec.fragment);
                 consumePrefix(&self.recv_buf, rec.wire_len);
@@ -1474,7 +1486,7 @@ pub const Server = struct {
                 return error.TlsAlert;
             }
             if (rec.content_type != .handshake) return error.BadRecord;
-            try self.client_hello_reassembly.append(self.allocator, rec.fragment);
+            try self.client_hello_reassembly.appendCapped(self.allocator, rec.fragment, tls_handshake_reassembly.max_client_hello_len);
             consumePrefix(&self.recv_buf, rec.wire_len);
         }
     }
@@ -1802,7 +1814,7 @@ pub const Server = struct {
     /// owns) and rotates the server→client application keys. When `request_peer`
     /// is true the client is asked to update its keys in return.
     pub fn initiateKeyUpdate(self: *Server, request_peer: bool) Error![]u8 {
-        if (self.app_write_active != null) return error.BadState;
+        if (self.app_write_active != null or self.tx_offloaded or self.close_notify_sent) return error.BadState;
         if (self.state != .connected) return error.BadState;
         const request: KeyUpdateRequest = if (request_peer) .requested else .not_requested;
         return self.buildKeyUpdateRecord(request);
@@ -1941,6 +1953,7 @@ pub const Server = struct {
         var reply: ?[]u8 = null;
         defer if (reply) |owned| self.allocator.free(owned);
         if (candidate[4] == @backingInt(KeyUpdateRequest.requested)) {
+            if (self.tx_offloaded) return error.BadState;
             const suite = self.selected_suite orelse return error.BadState;
             const seq = try tls_record.reserveAppSeq(self.app_write_seq);
             const reply_hs = [_]u8{ @backingInt(HandshakeType.key_update), 0, 0, 1, 0 };
@@ -1993,13 +2006,14 @@ pub const Server = struct {
     }
 
     fn buildServerFlight(self: *Server, client_hello_body: []const u8, client_hello_raw: []const u8) Error![]u8 {
-        const shared = switch (try self.processClientHello(client_hello_body, client_hello_raw)) {
+        var shared = switch (try self.processClientHello(client_hello_body, client_hello_raw)) {
             // With ECH accepted the HRR carries the §7.2.1 confirmation and the
             // retained HPKE context opens ClientHelloOuter2 (draft-ietf-tls-esni
             // §7.1.1); see `buildHelloRetryRequest` / `openSecondEch`.
             .retry => |group| return try self.buildHelloRetryRequest(group),
             .proceed => |s| s,
         };
+        defer secureZero(&shared.buf);
         // No further ClientHello can follow: retire the ECH HPKE context.
         if (self.ech_ctx) |*ctx| {
             ctx.wipe();
@@ -2625,7 +2639,16 @@ pub const Server = struct {
                     self.accepted_age_within_window)
                 {
                     const guard = self.config.replay_guard orelse &builtin_0rtt_replay;
-                    const replay_ok = guard.checkAndRecord(self.accepted_binder[0..self.accepted_binder_len]);
+                    const skew_ms: u64 = self.config.early_data_age_skew_ms;
+                    const replay_ttl_s: u32 = @intCast(@min(@as(u64, max_ticket_lifetime_seconds), (@divTrunc(skew_ms + 999, 1000) * 2) + 1));
+                    const replay_ok = if (self.config.now_unix_seconds) |now_s|
+                        guard.checkAndRecordAt(
+                            self.accepted_binder[0..self.accepted_binder_len],
+                            now_s,
+                            replay_ttl_s,
+                        )
+                    else
+                        guard.checkAndRecord(self.accepted_binder[0..self.accepted_binder_len]);
                     if (replay_ok) {
                         self.early_data_accepted = true;
                         self.early_data_done = false;
@@ -2674,7 +2697,8 @@ pub const Server = struct {
                 // Combined (EC)DHE secret fed to the key schedule: ml-kem_ss || x25519_ss.
                 var out = KexShared{ .len = 64 };
                 @memcpy(out.buf[0..32], &enc.shared_secret);
-                const x_ss = x_secret.declassify();
+                var x_ss = x_secret.declassify();
+                defer secureZero(&x_ss);
                 @memcpy(out.buf[32..64], &x_ss);
                 return ClientHelloOutcome{ .proceed = out };
             },
@@ -2686,14 +2710,16 @@ pub const Server = struct {
                 var secret = kx.X25519Kx.sharedSecret(&self.x25519_pair.secret_key, peer_pub) catch return error.BadHandshake;
                 defer secret.wipe();
                 var out = KexShared{ .len = 32 };
-                const ss = secret.declassify();
+                var ss = secret.declassify();
+                defer secureZero(&ss);
                 @memcpy(out.buf[0..32], &ss);
                 return ClientHelloOutcome{ .proceed = out };
             },
             .secp256r1 => {
                 const peer = p256_share.?;
                 self.selected_group = .secp256r1;
-                const ss = ecdh_p256.sharedSecret(self.p256_pair.secret, peer[0..ecdh_p256.public_length].*) catch return error.BadHandshake;
+                var ss = ecdh_p256.sharedSecret(self.p256_pair.secret, peer[0..ecdh_p256.public_length].*) catch return error.BadHandshake;
+                defer secureZero(&ss);
                 var out = KexShared{ .len = 32 };
                 @memcpy(out.buf[0..32], &ss);
                 return ClientHelloOutcome{ .proceed = out };
@@ -2746,7 +2772,10 @@ pub const Server = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
-            defer self.allocator.free(opened.plain);
+            defer {
+                std.crypto.secureZero(u8, opened.plain);
+                self.allocator.free(opened.plain);
+            }
             const suite = CipherSuite.fromWire(opened.opened.suite) catch continue;
             if (self.hrr_sent) {
                 const committed = self.hrr_suite orelse return error.BadHandshake;
@@ -2754,6 +2783,12 @@ pub const Server = struct {
             }
             if (!clientOfferedSuite(suites_block, suite)) continue;
             if (opened.opened.psk.len != suite.hashLen()) continue;
+            if (opened.opened.has_binding) {
+                const cur_alpn = self.selected_alpn orelse &.{};
+                if (!std.mem.eql(u8, cur_alpn, opened.opened.alpn)) continue;
+                const ticket_sni: ?[32]u8 = if (opened.opened.has_sni) opened.opened.sni_digest else null;
+                if (!sniDigestEql(self.ch1_sni_digest, ticket_sni)) continue;
+            }
 
             // Ticket-lifetime enforcement once a clock is configured. A missing
             // issue time, or a ticket that does not carry the lifetime advertised
@@ -2794,8 +2829,12 @@ pub const Server = struct {
             // Zero config refuses early data for every ticket. A non-zero config
             // accepts only up to the smaller of this node's limit and the limit
             // sealed when the ticket was minted. RFC 8446 §4.2.10: early data is
-            // only ever keyed to the FIRST identity.
-            self.accepted_early_data_limit = if (index == 0)
+            // only ever keyed to the FIRST identity and MUST match ALPN and SNI.
+            const ticket_sni: ?[32]u8 = if (opened.opened.has_sni) opened.opened.sni_digest else null;
+            const early_binding_ok = opened.opened.has_binding and
+                std.mem.eql(u8, self.selected_alpn orelse &.{}, opened.opened.alpn) and
+                sniDigestEql(self.ch1_sni_digest, ticket_sni);
+            self.accepted_early_data_limit = if (index == 0 and early_binding_ok)
                 @min(opened.opened.max_early_data_size, self.config.max_early_data_size)
             else
                 0;
@@ -3315,7 +3354,10 @@ pub const Server = struct {
                 try body.appendSlice(self.allocator, &sig);
             },
             .ecdsa_p256 => |key| {
-                const sig = ecdsa_p256.sign(input, key) catch return error.BadHandshake;
+                var noise: [ecdsa_p256.noise_length]u8 = undefined;
+                try osEntropy(&noise);
+                defer secureZero(&noise);
+                const sig = ecdsa_p256.signHedged(input, key, noise) catch return error.BadHandshake;
                 var der_buf: [ecdsa_p256.Signature.der_encoded_length_max]u8 = undefined;
                 const der = ecdsa_p256.signatureToDer(sig, &der_buf) catch return error.BadHandshake;
                 try appendU16(self.allocator, &body, @backingInt(tls_signature_scheme.SignatureScheme.ecdsa_secp256r1_sha256));
@@ -3532,6 +3574,7 @@ pub const Server = struct {
 
     fn deriveApplicationKeysT(self: *Server, comptime KS: type) Error!void {
         var sk: [KS.hash_len]u8 = undefined;
+        defer secureZero(&sk);
         @memcpy(&sk, self.master_secret[0..KS.hash_len]);
         var master = KS.SecretBytes.init(sk);
         defer master.wipe();
@@ -3560,6 +3603,7 @@ pub const Server = struct {
 
     fn deriveResumptionMasterSecretT(self: *Server, comptime KS: type) Error!void {
         var sk: [KS.hash_len]u8 = undefined;
+        defer secureZero(&sk);
         @memcpy(&sk, self.master_secret[0..KS.hash_len]);
         var master = KS.SecretBytes.init(sk);
         defer master.wipe();
@@ -3571,6 +3615,7 @@ pub const Server = struct {
 
     fn exportKeyingMaterialT(self: *const Server, comptime KS: type, label: []const u8, context: []const u8, out: []u8) Error!void {
         var sk: [KS.hash_len]u8 = undefined;
+        defer secureZero(&sk);
         @memcpy(&sk, self.exporter_master_secret[0..KS.hash_len]);
         var exporter_master = KS.SecretBytes.init(sk);
         defer exporter_master.wipe();
@@ -3622,7 +3667,7 @@ pub const Server = struct {
         // Restrict early grants to the default-policy lineage; custom sessions
         // still mint valid 1-RTT tickets without an early-data grant.
         const early_limit: u32 = if (self.receive_record_size_limit == tls_record.record_size_limit_max) self.config.max_early_data_size else 0;
-        const sealed = try tls_resumption.sealTicket(
+        const sealed = try tls_resumption.sealTicketBound(
             self.allocator,
             self.ticket_key,
             aead_nonce,
@@ -3636,6 +3681,8 @@ pub const Server = struct {
             // reported obfuscated_ticket_age for the §8.2–8.3 freshness window.
             ticket_age_add,
             lifetime,
+            self.selected_alpn orelse &.{},
+            self.ch1_sni_digest,
         );
         defer self.allocator.free(sealed);
 
@@ -3663,6 +3710,7 @@ pub const Server = struct {
 
     fn deriveTicketPskT(self: *Server, comptime KS: type, ticket_nonce: []const u8, out: *[max_hash_len]u8) Error!usize {
         var sk: [KS.hash_len]u8 = undefined;
+        defer secureZero(&sk);
         @memcpy(&sk, self.resumption_master_secret[0..KS.hash_len]);
         var rms = KS.SecretBytes.init(sk);
         defer rms.wipe();
@@ -3701,6 +3749,10 @@ pub const Server = struct {
             consumePrefix(&self.recv_buf, rec.wire_len);
             switch (opened.content_type) {
                 .application_data => {
+                    if (opened.content.len == 0) {
+                        self.empty_early_records_seen += 1;
+                        if (self.empty_early_records_seen > max_empty_early_records) return error.BadRecord;
+                    }
                     if (opened.content.len > self.accepted_early_data_limit or
                         self.early_data_buf.items.len > self.accepted_early_data_limit - opened.content.len)
                     {
@@ -11261,7 +11313,7 @@ test "suite policy HRR ticket suite commitment fixture" {
             .sha384 => .tls_aes_256_gcm_sha384,
         };
         const psk: []const u8 = if (mode == .sha384) &psk384 else &psk256;
-        const ticket = try tls_resumption.sealTicket(a, ticket_key, @splat(0x20), @backingInt(ticket_suite), psk, "n", 1000, 0, 0, 3600);
+        const ticket = try tls_resumption.sealTicketBound(a, ticket_key, @splat(0x20), @backingInt(ticket_suite), psk, "n", 1000, 0, 0, 3600, &.{}, sniDigest("irc.test"));
         defer a.free(ticket);
         const stored = try tls_resumption.encodeStoredSession(a, .{ .peer_record_size_limit = 16385, .suite = @backingInt(ticket_suite), .ticket_lifetime = 3600, .ticket_age_add = 0, .ticket = ticket, .psk = psk });
         defer a.free(stored);
@@ -12196,31 +12248,32 @@ test "conformance (RFC 8446 §4.2.11 / §4.2.9): PSK identity selection, binder 
     try std.testing.expect(session.suite == 0x1301 or session.suite == 0x1303);
     const suites = [_]u16{session.suite};
     const modes = "\x01\x01"; // psk_dhe_ke
+    const sni_exploit = "\x00\x0f\x00\x00\x0cexploit.test";
 
     const Expect = union(enum) { resumed: u16, full, err: anyerror };
     const Case = struct { opts: ConfHello, want: Expect };
     const cases = [_]Case{
         // One valid identity resumes at index 0.
-        .{ .opts = .{ .suites = &suites, .psk_modes = modes, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{32}, .compute = 0, .psk = session.psk } }, .want = .{ .resumed = 0 } },
+        .{ .opts = .{ .suites = &suites, .sni = sni_exploit, .psk_modes = modes, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{32}, .compute = 0, .psk = session.psk } }, .want = .{ .resumed = 0 } },
         // An unusable identity first is skipped; the second one is selected
         // (BoGo ExtraPSKIdentity-TLS13; before: never resumed with >1 identity).
-        .{ .opts = .{ .suites = &suites, .psk_modes = modes, .psk = .{ .identities = &.{ "not-a-ticket", session.ticket }, .binder_lens = &.{ 32, 32 }, .compute = 1, .psk = session.psk } }, .want = .{ .resumed = 1 } },
+        .{ .opts = .{ .suites = &suites, .sni = sni_exploit, .psk_modes = modes, .psk = .{ .identities = &.{ "not-a-ticket", session.ticket }, .binder_lens = &.{ 32, 32 }, .compute = 1, .psk = session.psk } }, .want = .{ .resumed = 1 } },
         // An invalid binder for the selected identity aborts (before: silent
         // full handshake). BoGo Resume-Server-InvalidPSKBinder.
-        .{ .opts = .{ .suites = &suites, .psk_modes = modes, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{32}, .compute = 0, .psk = session.psk, .corrupt = true } }, .want = .{ .err = error.PskBinderMismatch } },
+        .{ .opts = .{ .suites = &suites, .sni = sni_exploit, .psk_modes = modes, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{32}, .compute = 0, .psk = session.psk, .corrupt = true } }, .want = .{ .err = error.PskBinderMismatch } },
         // A wrong-length binder aborts. BoGo Resume-Server-BinderWrongLength.
-        .{ .opts = .{ .suites = &suites, .psk_modes = modes, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{31}, .compute = 0, .psk = session.psk } }, .want = .{ .err = error.PskBinderMismatch } },
+        .{ .opts = .{ .suites = &suites, .sni = sni_exploit, .psk_modes = modes, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{31}, .compute = 0, .psk = session.psk } }, .want = .{ .err = error.PskBinderMismatch } },
         // Identity/binder count mismatch: illegal_parameter.
-        .{ .opts = .{ .suites = &suites, .psk_modes = modes, .psk = .{ .identities = &.{ session.ticket, session.ticket }, .binder_lens = &.{32} } }, .want = .{ .err = error.IllegalParameter } },
-        .{ .opts = .{ .suites = &suites, .psk_modes = modes, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{ 32, 32 } } }, .want = .{ .err = error.IllegalParameter } },
+        .{ .opts = .{ .suites = &suites, .sni = sni_exploit, .psk_modes = modes, .psk = .{ .identities = &.{ session.ticket, session.ticket }, .binder_lens = &.{32} } }, .want = .{ .err = error.IllegalParameter } },
+        .{ .opts = .{ .suites = &suites, .sni = sni_exploit, .psk_modes = modes, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{ 32, 32 } } }, .want = .{ .err = error.IllegalParameter } },
         // An empty binders list is a decode error.
-        .{ .opts = .{ .suites = &suites, .psk_modes = modes, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{} } }, .want = .{ .err = error.BadHandshake } },
+        .{ .opts = .{ .suites = &suites, .sni = sni_exploit, .psk_modes = modes, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{} } }, .want = .{ .err = error.BadHandshake } },
         // pre_shared_key without psk_key_exchange_modes: §4.2.9 MUST abort.
-        .{ .opts = .{ .suites = &suites, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{32}, .compute = 0, .psk = session.psk } }, .want = .{ .err = error.MissingExtension } },
+        .{ .opts = .{ .suites = &suites, .sni = sni_exploit, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{32}, .compute = 0, .psk = session.psk } }, .want = .{ .err = error.MissingExtension } },
         // psk_ke only (no psk_dhe_ke): the PSK is ignored, full handshake.
-        .{ .opts = .{ .suites = &suites, .psk_modes = "\x01\x00", .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{32}, .compute = 0, .psk = session.psk } }, .want = .full },
+        .{ .opts = .{ .suites = &suites, .sni = sni_exploit, .psk_modes = "\x01\x00", .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{32}, .compute = 0, .psk = session.psk } }, .want = .full },
         // pre_shared_key not last: illegal_parameter (was decode_error).
-        .{ .opts = .{ .suites = &suites, .psk_modes = modes, .psk_not_last = true, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{32} } }, .want = .{ .err = error.IllegalParameter } },
+        .{ .opts = .{ .suites = &suites, .sni = sni_exploit, .psk_modes = modes, .psk_not_last = true, .psk = .{ .identities = &.{session.ticket}, .binder_lens = &.{32} } }, .want = .{ .err = error.IllegalParameter } },
     };
     for (cases) |case| {
         var server = try Server.init(alloc, .{ .cert_chain = &.{fx.der}, .signing_key = fx.kp, .ticket_key = minted.key });
@@ -12421,4 +12474,117 @@ test "conformance: after markTxOffloaded no userspace seal reuses a kernel-owned
     try std.testing.expectError(error.BadState, server.closeNotify());
     try std.testing.expectError(error.BadState, server.encrypt("x"));
     try std.testing.expectEqual(seq, server.app_write_seq);
+}
+
+test "security: pre-auth ClientHello rejects 1-byte-record amplification and >64 KiB bodies" {
+    const alloc = std.testing.allocator;
+    var cert_buf: [1024]u8 = undefined;
+    const fx = try exploitServerFixture(&cert_buf, 0x6b);
+    var s1 = try Server.init(alloc, .{ .cert_chain = &.{fx.der}, .signing_key = fx.kp });
+    defer s1.deinit();
+    const hdr = [_]u8{ 0x01, 0x00, 0x02, 0x00 };
+    var count: usize = 0;
+    while (count < max_pre_handshake_records) : (count += 1) {
+        const b: u8 = if (count < 4) hdr[count] else 0;
+        const one_byte_rec = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x01, b };
+        _ = try s1.feed(&one_byte_rec);
+    }
+    const overflow_rec = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x01, 0x00 };
+    try std.testing.expectError(error.BadRecord, s1.feed(&overflow_rec));
+
+    var s2 = try Server.init(alloc, .{ .cert_chain = &.{fx.der}, .signing_key = fx.kp });
+    defer s2.deinit();
+    const big_header = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x01, 0x00, 0x00 };
+    try std.testing.expectError(error.BadHandshake, s2.feed(&big_header));
+}
+
+test "security: v5 ticket rejects cross-ALPN and cross-SNI resumption" {
+    const tls_client = @import("tls_client.zig");
+    const alloc = std.testing.allocator;
+    var cert_buf: [1024]u8 = undefined;
+    const fx = try exploitServerFixture(&cert_buf, 0x6c);
+    const ticket_key: tls_resumption.TicketKey = @splat(0x55);
+
+    var server1 = try Server.init(alloc, .{
+        .cert_chain = &.{fx.der},
+        .signing_key = fx.kp,
+        .alpn_protocols = &.{"irc"},
+        .enable_session_tickets = true,
+        .ticket_key = ticket_key,
+    });
+    defer server1.deinit();
+    var c1 = try tls_client.Client.init(alloc, .{
+        .server_name = "exploit.test",
+        .trust_anchors = &.{fx.der},
+        .alpn_protocols = &.{"irc"},
+    });
+    defer c1.deinit();
+    const ch1 = try c1.start();
+    defer alloc.free(ch1);
+    const sf1 = switch (try server1.feed(ch1)) {
+        .bytes_to_send => |b| b,
+        .need_more => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(sf1);
+    const cf1 = switch (try c1.feed(sf1)) {
+        .bytes_to_send => |b| b,
+        .need_more => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(cf1);
+    _ = try server1.feed(cf1);
+    const ticket_rec = (try server1.takePendingSend()) orelse return error.TestUnexpectedResult;
+    defer alloc.free(ticket_rec);
+    try std.testing.expectEqual(tls_client.AppRead.control, try c1.decryptApp(ticket_rec));
+    const stored = c1.takeSessionTicket() orelse return error.TestUnexpectedResult;
+    defer alloc.free(stored);
+
+    // Resumption with a mismatched ALPN falls back to a full handshake (resumed = false).
+    var server2 = try Server.init(alloc, .{
+        .cert_chain = &.{fx.der},
+        .signing_key = fx.kp,
+        .alpn_protocols = &.{"http/1.1"},
+        .enable_session_tickets = true,
+        .ticket_key = ticket_key,
+    });
+    defer server2.deinit();
+    var c2 = try tls_client.Client.init(alloc, .{
+        .server_name = "exploit.test",
+        .trust_anchors = &.{fx.der},
+        .alpn_protocols = &.{"http/1.1"},
+    });
+    defer c2.deinit();
+    try c2.setSessionTicket(stored, 0);
+    const ch2 = try c2.start();
+    defer alloc.free(ch2);
+    const sf2 = switch (try server2.feed(ch2)) {
+        .bytes_to_send => |b| b,
+        .need_more => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(sf2);
+    try std.testing.expect(!server2.resumed);
+
+    // Resumption with a mismatched SNI falls back to a full handshake (resumed = false).
+    var server3 = try Server.init(alloc, .{
+        .cert_chain = &.{fx.der},
+        .signing_key = fx.kp,
+        .alpn_protocols = &.{"irc"},
+        .enable_session_tickets = true,
+        .ticket_key = ticket_key,
+    });
+    defer server3.deinit();
+    var c3 = try tls_client.Client.init(alloc, .{
+        .server_name = "other.test",
+        .trust_anchors = &.{fx.der},
+        .alpn_protocols = &.{"irc"},
+    });
+    defer c3.deinit();
+    try c3.setSessionTicket(stored, 0);
+    const ch3 = try c3.start();
+    defer alloc.free(ch3);
+    const sf3 = switch (try server3.feed(ch3)) {
+        .bytes_to_send => |b| b,
+        .need_more => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(sf3);
+    try std.testing.expect(!server3.resumed);
 }

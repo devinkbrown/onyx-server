@@ -218,6 +218,11 @@ pub fn replaceAll(comptime LotusT: type, store: *OroStore, lotus: *const LotusT)
         seq += 1;
     }
     try writeMeta(store, .{ .generation = generation, .count = seq });
+    var old_seq: u64 = 0;
+    while (old_seq < meta.count) : (old_seq += 1) {
+        var old_key_buf: [17]u8 = undefined;
+        try store.delete(.history, messageKey(meta.generation, old_seq, &old_key_buf));
+    }
 }
 
 fn imageMatches(comptime LotusT: type, store: *OroStore, lotus: *const LotusT, meta: Meta) !bool {
@@ -382,4 +387,27 @@ test "UPGRADE GAP-D1 history restore is allocation-failure atomic" {
     try std.testing.expect(live_search.find("sentinel").len == 1);
     try std.testing.expect(live_search.find("secretphrase").len == 0);
     try std.testing.expect(live_search.find("stay").len == 0);
+}
+
+test "history_durable security: replaceAll purges stale previous-generation records" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "history-purge.wal");
+    defer store.deinit();
+
+    const LotusT = test_lotus.Lotus(.{ .max_targets = 4, .max_per_target = 8, .max_text = 128 });
+    var lotus = LotusT.init(std.testing.allocator);
+    defer lotus.deinit();
+    _ = try lotus.append("#chan", .{ .msgid = "m1", .sender = "alice", .text = "secret-msg-1", .timestamp = 1 });
+    try replaceAll(LotusT, &store, &lotus);
+    const meta1 = readMeta(&store);
+    var k1: [17]u8 = undefined;
+    try std.testing.expect(store.get(.history, messageKey(meta1.generation, 0, &k1)) != null);
+
+    var lotus2 = LotusT.init(std.testing.allocator);
+    defer lotus2.deinit();
+    _ = try lotus2.append("#chan", .{ .msgid = "m2", .sender = "alice", .text = "new-msg-2", .timestamp = 2 });
+    try replaceAll(LotusT, &store, &lotus2);
+
+    try std.testing.expect(store.get(.history, messageKey(meta1.generation, 0, &k1)) == null);
 }

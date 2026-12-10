@@ -440,6 +440,7 @@ fn createColdImpl(allocator: std.mem.Allocator, io: std.Io, inputs: ColdInputs, 
             .user = parsed.user,
             .pass = parsed.pass,
             .private_failure_windows = builtin.os.tag == .windows and delivery.failure == .journal,
+            .encryption_key = b.parsed.storage.encryption_key,
         };
         b.expected_mail_failure = switch (delivery.failure) {
             .terminal_without_wal => .terminal_without_wal,

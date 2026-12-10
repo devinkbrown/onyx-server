@@ -134,6 +134,11 @@ pub fn replaceAll(store: *OroStore, box: *const memo_mod.MemoBox) !void {
     var ctx = ReplaceCtx{ .store = store, .generation = meta.generation + 1 };
     try box.forEach(&ctx, replaceOne);
     try writeMeta(store, .{ .generation = ctx.generation, .count = ctx.seq });
+    var old_seq: u64 = 0;
+    while (old_seq < meta.count) : (old_seq += 1) {
+        var old_key_buf: [17]u8 = undefined;
+        try store.delete(.memos, messageKey(meta.generation, old_seq, &old_key_buf));
+    }
 }
 
 pub fn restoreInto(store: *OroStore, box: *memo_mod.MemoBox) !void {
@@ -295,4 +300,22 @@ test "memo durable restore leaves the live mailbox unchanged after a later trunc
     try std.testing.expectEqualStrings("keep", live.pending("alice")[0].from);
     try std.testing.expectEqualStrings("sentinel", live.pending("alice")[0].text);
     try std.testing.expectEqual(@as(i64, 7), live.pending("alice")[0].sent_ms);
+}
+
+test "memo_durable security: replaceAll purges stale previous-generation records" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "memo-purge.wal");
+    defer store.deinit();
+
+    try append(&store, "alice", "bob", "old-secret-memo", 10);
+    const meta1 = readMeta(&store);
+    var k1: [17]u8 = undefined;
+    try std.testing.expect(store.get(.memos, messageKey(meta1.generation, 0, &k1)) != null);
+
+    var box = memo_mod.MemoBox.initWithConfig(std.testing.allocator, .{});
+    defer box.deinit();
+    try replaceAll(&store, &box);
+
+    try std.testing.expect(store.get(.memos, messageKey(meta1.generation, 0, &k1)) == null);
 }

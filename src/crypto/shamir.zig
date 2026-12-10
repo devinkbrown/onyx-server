@@ -25,6 +25,7 @@ pub fn split(
     var initialized: usize = 0;
     errdefer {
         for (shares[0..initialized]) |share| {
+            std.crypto.secureZero(u8, share.y);
             allocator.free(share.y);
         }
     }
@@ -39,13 +40,15 @@ pub fn split(
     }
 
     const coeffs = try allocator.alloc(u8, k);
-    defer allocator.free(coeffs);
+    defer {
+        std.crypto.secureZero(u8, coeffs);
+        allocator.free(coeffs);
+    }
 
     for (secret, 0..) |secret_byte, byte_index| {
         coeffs[0] = secret_byte;
         if (k > 1) {
-            rng.bytes(coeffs[1 .. k - 1]);
-            coeffs[k - 1] = randomNonZero(rng);
+            rng.bytes(coeffs[1..k]);
         }
 
         for (shares) |*share| {
@@ -85,6 +88,7 @@ pub fn combine(allocator: std.mem.Allocator, shares: []const Share) ![]u8 {
 
 pub fn freeShares(allocator: std.mem.Allocator, shares: []Share) void {
     for (shares) |share| {
+        std.crypto.secureZero(u8, share.y);
         allocator.free(share.y);
     }
     allocator.free(shares);
@@ -119,14 +123,6 @@ fn validateShares(shares: []const Share) !void {
     }
 }
 
-fn randomNonZero(rng: std.Random) u8 {
-    var byte: [1]u8 = undefined;
-    while (true) {
-        rng.bytes(&byte);
-        if (byte[0] != 0) return byte[0];
-    }
-}
-
 fn evalPolynomial(coeffs: []const u8, x: u8) u8 {
     var i = coeffs.len - 1;
     var value = coeffs[i];
@@ -144,21 +140,16 @@ fn gfAdd(a: u8, b: u8) u8 {
 }
 
 fn gfMul(a: u8, b: u8) u8 {
-    var aa: u16 = a;
-    var bb = b;
+    var aa: u8 = a;
+    var bb: u8 = b;
     var product: u8 = 0;
 
     var rounds: usize = 0;
     while (rounds < 8) : (rounds += 1) {
-        if ((bb & 1) != 0) {
-            product ^= @as(u8, @intCast(aa & 0xff));
-        }
-
-        const carry = (aa & 0x80) != 0;
-        aa = (aa << 1) & 0xff;
-        if (carry) {
-            aa ^= 0x1b;
-        }
+        const lsb_mask: u8 = 0 -% (bb & 1);
+        product ^= aa & lsb_mask;
+        const carry_mask: u8 = 0 -% ((aa >> 7) & 1);
+        aa = (aa << 1) ^ (0x1b & carry_mask);
         bb >>= 1;
     }
 
@@ -170,10 +161,11 @@ fn gfPow(a: u8, exponent: u8) u8 {
     var exp = exponent;
     var result: u8 = 1;
 
-    while (exp != 0) {
-        if ((exp & 1) != 0) {
-            result = gfMul(result, base);
-        }
+    var rounds: usize = 0;
+    while (rounds < 8) : (rounds += 1) {
+        const bit_mask: u8 = 0 -% (exp & 1);
+        const prod = gfMul(result, base);
+        result = (prod & bit_mask) | (result & ~bit_mask);
         base = gfMul(base, base);
         exp >>= 1;
     }

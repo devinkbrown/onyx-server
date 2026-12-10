@@ -36,6 +36,7 @@ pub const node_short_id = @import("node_short_id.zig");
 pub const ocsp = @import("ocsp.zig");
 pub const p256_ct = @import("p256_ct.zig");
 pub const pake = @import("pake.zig");
+pub const pq_sign = @import("pq_sign.zig");
 pub const random = @import("random.zig");
 pub const ratchet = @import("ratchet.zig");
 pub const rsa_sign = @import("rsa_sign.zig");
@@ -115,6 +116,7 @@ test {
     _ = ocsp;
     _ = p256_ct;
     _ = pake;
+    _ = pq_sign;
     _ = random;
     _ = ratchet;
     _ = rsa_sign;

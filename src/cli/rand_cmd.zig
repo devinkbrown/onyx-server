@@ -60,6 +60,7 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
 pub fn emit(gpa: Allocator, count: usize, encoding: Encoding, out: *Writer) !void {
     const buf = try gpa.alloc(u8, count);
     defer gpa.free(buf);
+    defer std.crypto.secureZero(u8, buf);
 
     var drbg = try random.Drbg.init();
     defer drbg.deinit();
@@ -75,6 +76,7 @@ pub fn emit(gpa: Allocator, count: usize, encoding: Encoding, out: *Writer) !voi
             const enc = std.base64.standard.Encoder;
             const b64 = try gpa.alloc(u8, enc.calcSize(buf.len));
             defer gpa.free(b64);
+            defer std.crypto.secureZero(u8, b64);
             try out.writeAll(enc.encode(b64, buf));
             try out.writeByte('\n');
         },

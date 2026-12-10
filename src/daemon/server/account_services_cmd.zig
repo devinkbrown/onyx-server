@@ -17,6 +17,7 @@ const queueNumeric = server_mod.queueNumeric;
 const registerFailCode = server_mod.LinuxServer.registerFailCode;
 const slotClientId = server_mod.LinuxServer.slotClientId;
 const totpUnixSeconds = server_mod.LinuxServer.totpUnixSeconds;
+const totpUnixSecondsChecked = server_mod.LinuxServer.totpUnixSecondsChecked;
 
 const ClientPrefixBuffer = server_mod.ClientPrefixBuffer;
 const ConnState = server_mod.ConnState;
@@ -136,7 +137,9 @@ pub fn loginThrottleIp(conn: *const ConnState) ?[]const u8 {
 /// else null. Pure read — never records.
 pub fn loginLockedFor(self: anytype, conn: *const ConnState, account: []const u8) ?i64 {
     const now = self.nowMs();
-    if (self.login_throttle.isLocked(.account, account, now)) |ms| return ms;
+    if (account.len > 0) {
+        if (self.login_throttle.isLocked(.account, account, now)) |ms| return ms;
+    }
     if (loginThrottleIp(conn)) |ip| {
         if (self.login_throttle.isLocked(.ip, ip, now)) |ms| return ms;
     }
@@ -146,19 +149,24 @@ pub fn loginLockedFor(self: anytype, conn: *const ConnState, account: []const u8
 /// Record one failed password attempt against `account` + the source IP.
 pub fn loginRecordFailure(self: anytype, conn: *const ConnState, account: []const u8) void {
     const now = self.nowMs();
-    _ = self.login_throttle.recordFailure(.account, account, now);
+    if (account.len > 0) _ = self.login_throttle.recordFailure(.account, account, now);
     if (loginThrottleIp(conn)) |ip| _ = self.login_throttle.recordFailure(.ip, ip, now);
     // SECURITY event: surface auth failures so opers see brute-force activity
     // (and it lands in EVENT REPLAY). Real host — a security/oper-trust feed.
     var mbuf: [256]u8 = undefined;
-    const msg = std.fmt.bufPrint(&mbuf, "auth failure for account {s} from {s}", .{ account, conn.session.realHost() }) catch return;
+    const msg = if (account.len > 0)
+        std.fmt.bufPrint(&mbuf, "auth failure for account {s} from {s}", .{ account, conn.session.realHost() }) catch return
+    else
+        std.fmt.bufPrint(&mbuf, "auth failure from {s}", .{conn.session.realHost()}) catch return;
     self.publishOperEvent(.security, .warn, msg) catch {};
 }
 
-/// Clear throttle state for `account` + the source IP after a success.
+/// Clear throttle state for `account` after a success. Do NOT clear the
+/// source-IP bucket so authenticating to an attacker-owned account cannot reset
+/// IP-level password-spraying limits.
 pub fn loginRecordSuccess(self: anytype, conn: *const ConnState, account: []const u8) void {
-    self.login_throttle.recordSuccess(.account, account);
-    if (loginThrottleIp(conn)) |ip| self.login_throttle.recordSuccess(.ip, ip);
+    _ = conn;
+    if (account.len > 0) self.login_throttle.recordSuccess(.account, account);
 }
 
 /// Reject `cmd` (IDENTIFY/DROP) with ERR_PASSWDMISMATCH carrying the lockout
@@ -333,7 +341,7 @@ pub fn handleIdentify(self: anytype, conn: *ConnState, parsed: *const irc_line.L
     else
         svc.identifyAccount(account, password)) catch {
         loginRecordFailure(self, conn, account);
-        try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account or password");
+        try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
         return;
     };
     // TOTP second factor: a 2FA-active account must also supply a valid code
@@ -342,17 +350,16 @@ pub fn handleIdentify(self: anytype, conn: *ConnState, parsed: *const irc_line.L
     // against the brute-force throttle and never logs in.
     const totp_required = self.totpRequired(account);
     if (totp_required) {
+        const now_s = totpUnixSecondsChecked() orelse
+            return self.failReply(conn, "IDENTIFY", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
         _ = self.totpActiveForAccount(account); // load the secret into the live store
         const code_index = account_index + 2;
         const code = if (args.len > code_index) args[code_index] else "";
-        const ok = code.len != 0 and (self.totp.verify(account, code, totpUnixSeconds()) catch .bad_code) == .ok;
+        const ok = code.len != 0 and (self.totp.verify(account, code, now_s) catch .bad_code) == .ok;
         if (!ok) {
             loginRecordFailure(self, conn, account);
-            const usage = if (attach)
-                "Two-factor code required: IDENTIFY *ATTACH <account> <password> <6-digit-code>"
-            else
-                "Two-factor code required: IDENTIFY <account> <password> <6-digit-code>";
-            return self.failReply(conn, "IDENTIFY", "TOTP_REQUIRED", usage);
+            try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
+            return;
         }
     }
     if (!self.authenticationAvailable())
@@ -676,20 +683,41 @@ pub fn closeDroppedAccountConnections(
     }
 }
 
-/// `DROP <account> <password>` — delete an account (requires its password).
+/// `DROP <account> <password> [<2fa-code>]` — delete an account (requires its
+/// password and, when TOTP 2FA is active, a valid second-factor code).
 pub fn handleDrop(self: anytype, conn: *ConnState, parsed: *const irc_line.LineView) !void {
     const svc = self.account_services orelse return self.failReply(conn, "DROP", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
     if (parsed.param_count < 2) {
-        try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"DROP"}, "Usage: DROP <account> <password>");
+        try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"DROP"}, "Usage: DROP <account> <password> [<2fa-code>]");
         return;
     }
-    const account = parsed.paramSlice()[0];
+    const args = parsed.paramSlice();
+    const account = args[0];
     // Shared brute-force guard: DROP is the same password-auth surface as
     // IDENTIFY, so failed DROP attempts accumulate on the same throttle keys.
     if (loginLockedFor(self, conn, account)) |retry_ms| return rejectLoginLocked(self, conn, retry_ms);
-    _ = svc.dropAccount(account, parsed.paramSlice()[1]) catch {
+    if (self.totpRequired(account)) {
+        if (!conn.is_tls)
+            return self.failReply(conn, "DROP", "INSECURE_TRANSPORT", "Dropping a 2FA-protected account requires TLS");
+        const now_s = totpUnixSecondsChecked() orelse
+            return self.failReply(conn, "DROP", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
+        _ = svc.identifyAccount(account, args[1]) catch {
+            loginRecordFailure(self, conn, account);
+            try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
+            return;
+        };
+        _ = self.totpActiveForAccount(account);
+        const code = if (args.len >= 3) args[2] else "";
+        const ok = code.len != 0 and (self.totp.verify(account, code, now_s) catch .bad_code) == .ok;
+        if (!ok) {
+            loginRecordFailure(self, conn, account);
+            try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
+            return;
+        }
+    }
+    _ = svc.dropAccount(account, args[1]) catch {
         loginRecordFailure(self, conn, account);
-        try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account or password");
+        try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
         return;
     };
     loginRecordSuccess(self, conn, account);
@@ -764,7 +792,20 @@ pub fn handleSetpass(self: anytype, conn: *ConnState, parsed: *const irc_line.Li
         try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"SETPASS"}, "Usage: SETPASS <current-password> <new-password>  (or, on a cert-verified connection, SETPASS <new-password>)");
         return;
     }
+    if (loginLockedFor(self, conn, account)) |retry_ms| return rejectLoginLocked(self, conn, retry_ms);
+    if (conn.session.auth_factor != .password and self.totpRequired(account)) {
+        if (p.len < 3 or p[2].len == 0)
+            return self.failReply(conn, "SETPASS", "NEED_MORE_PARAMS", "Supply your TOTP code on a non-password session: SETPASS <current-password> <new-password> <code>");
+        const now_s = totpUnixSecondsChecked() orelse
+            return self.failReply(conn, "SETPASS", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
+        _ = self.totpActiveForAccount(account);
+        if ((self.totp.verify(account, p[2], now_s) catch .bad_code) != .ok) {
+            loginRecordFailure(self, conn, account);
+            return self.failReply(conn, "SETPASS", "WRONG_CODE", "Incorrect TOTP code");
+        }
+    }
     svc.changeAccountPassword(account, p[0], p[1], &scratch) catch |err| {
+        if (err == error.AuthFailed) loginRecordFailure(self, conn, account);
         const code: []const u8 = switch (err) {
             error.AuthFailed => "WRONG_PASSWORD",
             error.InvalidPassword => "INVALID_PASSWORD",
@@ -778,6 +819,7 @@ pub fn handleSetpass(self: anytype, conn: *ConnState, parsed: *const irc_line.Li
         try self.failReply(conn, "SETPASS", code, msg);
         return;
     };
+    loginRecordSuccess(self, conn, account);
     try self.noticeTo(conn, "SETPASS: your password has been changed");
 }
 

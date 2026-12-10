@@ -35,6 +35,7 @@ esac
         self.stub('zig', '''#!/bin/sh
 if [ "$1" = version ]; then printf '0.17.0-test\\n'; exit 0; fi
 [ "$1" = build ] || exit 1
+if [ "$2" = ct-check ]; then echo "$*" >> "$TMPDIR/ct-check.calls"; exit 0; fi
 target= cpu= prefix=
 while [ "$#" -gt 0 ]; do
  case "$1" in
@@ -45,6 +46,7 @@ while [ "$#" -gt 0 ]; do
  shift
 done
 [ "$cpu" = baseline ] && [ -n "$target" ] && [ -n "$prefix" ] || exit 1
+echo "$*" >> "$TMPDIR/build.calls"
 mkdir -p "$prefix/bin"
 printf 'fixture:%s:%s' "$target" "$cpu" > "$prefix/bin/onyx-server"
 ''')
@@ -52,7 +54,7 @@ printf 'fixture:%s:%s' "$target" "$cpu" > "$prefix/bin/onyx-server"
         self.env['PATH'] = str(self.root / 'bin') + os.pathsep + os.defpath
         self.env.pop('COSIGN_KEY', None)
         self.env.pop('COSIGN_EXPERIMENTAL', None)
-        for gate in ('ONYX_RELEASE_CT_CHECK', 'ONYX_RELEASE_INTEROP', 'ONYX_RELEASE_BOGO'):
+        for gate in ('ONYX_RELEASE_CT_CHECK', 'ONYX_RELEASE_REPRO_CHECK', 'ONYX_RELEASE_INTEROP', 'ONYX_RELEASE_BOGO'):
             self.env.pop(gate, None)
         self.env['TMPDIR'] = str(self.root)
 
@@ -130,17 +132,54 @@ printf 'fixture:%s:%s' "$target" "$cpu" > "$prefix/bin/onyx-server"
         self.assertNotEqual(self.invoke('verify-release.sh', out / 'SHA256SUMS').returncode, 0)
 
     def ct_check_stub(self, rc):
-        # Record every ct-check invocation; exit with `rc` for it.
+        # Update only the ct-check exit code in the zig stub.
         stub = (self.root / 'bin' / 'zig').read_text().replace(
-            '[ "$1" = build ] || exit 1\n',
-            '[ "$1" = build ] || exit 1\n'
+            'if [ "$2" = ct-check ]; then echo "$*" >> "$TMPDIR/ct-check.calls"; exit 0; fi\n',
             'if [ "$2" = ct-check ]; then echo "$*" >> "$TMPDIR/ct-check.calls"; exit %d; fi\n' % rc)
         self.stub('zig', stub)
 
-    def test_ct_check_gate_is_opt_in(self):
+    def test_ct_check_gate_default_on_native_and_opt_out(self):
         self.ct_check_stub(0)
-        self.release('x86_64-linux-musl')
+        native_target = 'x86_64-linux-musl' if platform.machine() == 'x86_64' else 'aarch64-linux-musl'
+        foreign_target = 'aarch64-linux-musl' if native_target == 'x86_64-linux-musl' else 'x86_64-linux-musl'
+        out = self.release(native_target)
+        calls = (self.root / 'ct-check.calls').read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+        sbom = json.loads((out / 'onyx-server.cdx.json').read_text())
+        props = {p['name']: p['value'] for p in sbom['metadata']['properties']}
+        self.assertEqual(props['onyx-server:ctCheck'], 'verified')
+
+        (self.root / 'ct-check.calls').unlink()
+        out_foreign = self.release(foreign_target)
         self.assertFalse((self.root / 'ct-check.calls').exists())
+        sbom_foreign = json.loads((out_foreign / 'onyx-server.cdx.json').read_text())
+        props_foreign = {p['name']: p['value'] for p in sbom_foreign['metadata']['properties']}
+        self.assertEqual(props_foreign['onyx-server:ctCheck'], 'skipped_cross_target')
+
+        self.env['ONYX_RELEASE_CT_CHECK'] = '0'
+        out_off = self.release(native_target)
+        self.assertFalse((self.root / 'ct-check.calls').exists())
+        sbom_off = json.loads((out_off / 'onyx-server.cdx.json').read_text())
+        props_off = {p['name']: p['value'] for p in sbom_off['metadata']['properties']}
+        self.assertEqual(props_off['onyx-server:ctCheck'], 'disabled')
+
+    def test_reproducibility_check_default_on_and_fails_on_nondeterminism(self):
+        out = self.release('x86_64-linux-musl')
+        builds = (self.root / 'build.calls').read_text().splitlines()
+        self.assertEqual(len(builds), 2)
+        sbom = json.loads((out / 'onyx-server.cdx.json').read_text())
+        props = {p['name']: p['value'] for p in sbom['metadata']['properties']}
+        self.assertEqual(props['onyx-server:reproducibility'], 'verified')
+
+        nondet_stub = (self.root / 'bin' / 'zig').read_text().replace(
+            'printf \'fixture:%s:%s\' "$target" "$cpu" > "$prefix/bin/onyx-server"',
+            'n=0; [ -f "$TMPDIR/build.n" ] && n=$(cat "$TMPDIR/build.n"); n=$((n + 1)); echo "$n" > "$TMPDIR/build.n"; '
+            'printf \'fixture:%s:%s:%s\' "$target" "$cpu" "$n" > "$prefix/bin/onyx-server"')
+        self.stub('zig', nondet_stub)
+        failed = self.invoke('release.sh', self.root / 'nondet-out', 'x86_64-linux-musl')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn(b'not reproducible', failed.stderr)
+        self.assertFalse((self.root / 'nondet-out' / 'SHA256SUMS').exists())
 
     def test_ct_check_gate_runs_and_fails_closed(self):
         self.env['ONYX_RELEASE_CT_CHECK'] = '1'

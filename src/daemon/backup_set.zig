@@ -221,6 +221,10 @@ fn readPrivateFileAllocWindows(allocator: std.mem.Allocator, io: std.Io, private
 /// Read `backup_dir/latest.json`, require the included and excluded family
 /// lists, and reopen the account snapshot as `scratch_dir/restored.wal`.
 pub fn restoreDrill(allocator: std.mem.Allocator, io: std.Io, backup_dir: []const u8, scratch_dir: []const u8) !void {
+    return restoreDrillWithEncryptionKey(allocator, io, backup_dir, scratch_dir, null);
+}
+
+pub fn restoreDrillWithEncryptionKey(allocator: std.mem.Allocator, io: std.Io, backup_dir: []const u8, scratch_dir: []const u8, encryption_key: ?[32]u8) !void {
     if (backup_dir.len == 0 or scratch_dir.len == 0) return error.InvalidManifest;
     if (comptime builtin.os.tag == .windows) {
         var private_backup_dir = try os_runtime.openPrivateDirectoryWindows(io, std.Io.Dir.cwd(), backup_dir);
@@ -248,7 +252,7 @@ pub fn restoreDrill(allocator: std.mem.Allocator, io: std.Io, backup_dir: []cons
             else => return err,
         };
         try writePrivateFileAtomicInDirWindows(io, private_scratch_dir, "restored.wal.snap", snap, true);
-        var restored = try store_mod.OroStore.openPrivateWindowsWithConfig(allocator, io, private_scratch_dir, "restored.wal", .{});
+        var restored = try store_mod.OroStore.openPrivateWindowsWithConfig(allocator, io, private_scratch_dir, "restored.wal", .{ .encryption_key = encryption_key });
         restored.deinit();
         return;
     }
@@ -279,7 +283,7 @@ pub fn restoreDrill(allocator: std.mem.Allocator, io: std.Io, backup_dir: []cons
     defer allocator.free(restored_snap);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = restored_snap, .data = snap });
 
-    var restored = try store_mod.OroStore.open(allocator, io, std.Io.Dir.cwd(), wal_path);
+    var restored = try store_mod.OroStore.openWithConfig(allocator, io, std.Io.Dir.cwd(), wal_path, .{ .encryption_key = encryption_key });
     restored.deinit();
 }
 

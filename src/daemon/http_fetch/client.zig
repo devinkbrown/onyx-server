@@ -121,7 +121,7 @@ pub fn getAtAddress(
         if (getTls(allocator, fd, endpointHost(host), request_bytes, opts, &application_phase)) |resp| {
             return resp;
         } else |err| {
-            if (application_phase or err == error.ResponseTooLarge or tlsTrustFailure(err)) return err;
+            if (application_phase or err == error.ResponseTooLarge or tlsTrustFailure(err) or opts.require_sct > 0 or opts.enforce_sct) return err;
         }
     }
     const fd2 = try connectAddr(addr, opts.connect_timeout_ms);

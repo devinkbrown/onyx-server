@@ -57,7 +57,7 @@ FULLSHA="$(git rev-parse HEAD)"
 REF="refs/commits/${FULLSHA}"
 VERSION="$(grep -oE '\.version = "[^"]+"' build.zig.zon | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
 ARTIFACT="onyx-server-${VERSION}-${TARGET}"
-ZIG_BIN="$(command -v zig)"
+ZIG_BIN="${ZIG_BIN:-$(command -v zig)}"
 ZIGVER="$("$ZIG_BIN" version)"
 ZIG_SHA256="$(sha256sum "$ZIG_BIN" | cut -d' ' -f1)"
 [[ "$FULLSHA" =~ ^[0-9a-f]{40,64}$ && "$ZIG_SHA256" =~ ^[0-9a-f]{64}$ && "$VERSION" =~ ^[0-9A-Za-z.+_-]+$ && "$ZIGVER" =~ ^[0-9A-Za-z.+_-]+$ ]] || { echo "release: invalid metadata" >&2; exit 1; }
@@ -81,28 +81,67 @@ mkdir -p "$OUT"
 cp "$CACHE/out/bin/onyx-server" "$OUT/$ARTIFACT"
 chmod 755 "$OUT/$ARTIFACT"
 
-# --- Opt-in release gates ------------------------------------------------------
-# Off by default so a plain release build keeps its current inputs and runtime.
-# Each gate, when requested, must PASS or the release aborts (fail closed: a gate
-# that cannot run — missing tool, wrong host arch — is a failure, not a skip).
-#   ONYX_RELEASE_CT_CHECK=1  dudect constant-time harness (`zig build ct-check`,
-#                            Welch |t| < 10 per primitive; CT_ITERS/CT_RSA_ITERS),
-#                            built for the shipped -Dtarget/-Dcpu, so the host
-#                            must be able to execute $TARGET
-#   ONYX_RELEASE_INTEROP=1   tools/openssl_interop.sh + tools/browser_tls_smoke.py
-#                            against THIS artifact (needs openssl, chromium, and a
-#                            host that can execute $TARGET)
-#   ONYX_RELEASE_BOGO=1      tools/bogo.sh exact BoGo baseline (needs go + network)
-if [ "${ONYX_RELEASE_CT_CHECK:-0}" = "1" ]; then
-  # Measure the shipped codegen ($TARGET, -Dcpu=$CPU), not a host-native build;
-  # a timing harness for a target this host cannot execute is a gate failure.
-  if [ "$(uname -m)" != "$ARCH" ]; then
-    echo "release: FATAL — ct-check gate requested but this host cannot run $TARGET" >&2
+SIZE="$(stat -c%s "$OUT/$ARTIFACT")"
+DIGEST="$(sha256sum "$OUT/$ARTIFACT" | cut -d' ' -f1)"
+
+# --- Mandatory security release gates (default-on) ----------------------------
+# Reproducibility verification runs by default (second clean build in an
+# isolated cache) so non-deterministic release candidates fail closed before
+# emitting manifests/attestations. Opt out only explicitly (=0).
+REPRO_CHECK="${ONYX_RELEASE_REPRO_CHECK:-1}"
+REPRO_STATUS="verification_required"
+if [ "$REPRO_CHECK" = "1" ]; then
+  echo "release: gate reproducibility (clean rebuild comparison, $TARGET cpu=$CPU)…"
+  "$ZIG_BIN" build "-Dtarget=$TARGET" "-Dcpu=$CPU" --release=fast --cache-dir "$CACHE/repro-cache" --prefix "$CACHE/repro-out"
+  DIGEST2="$(sha256sum "$CACHE/repro-out/bin/onyx-server" | cut -d' ' -f1)"
+  if [ "$DIGEST" != "$DIGEST2" ]; then
+    echo "release: FATAL — build is not reproducible (first=${DIGEST}, second=${DIGEST2})" >&2
+    rm -f "$OUT/$ARTIFACT"
     exit 1
   fi
-  echo "release: gate ct-check (dudect constant-time harness, $TARGET cpu=$CPU)…"
-  "$ZIG_BIN" build ct-check "-Dtarget=$TARGET" "-Dcpu=$CPU" --cache-dir "$CACHE" || { echo "release: FATAL — ct-check gate failed" >&2; exit 1; }
+  REPRO_STATUS="verified"
+  echo "release: gate reproducibility OK (${DIGEST})"
+elif [ "$REPRO_CHECK" != "0" ]; then
+  echo "release: invalid ONYX_RELEASE_REPRO_CHECK=$REPRO_CHECK" >&2
+  exit 2
 fi
+
+# Constant-time dudect harness (`zig build ct-check`) runs automatically when
+# the host architecture matches $TARGET; explicit ONYX_RELEASE_CT_CHECK=1 fails
+# on foreign hosts too; ONYX_RELEASE_CT_CHECK=0 skips explicitly.
+#   ONYX_RELEASE_INTEROP=1   tools/openssl_interop.sh + tools/browser_tls_smoke.py
+#   ONYX_RELEASE_BOGO=1      tools/bogo.sh exact BoGo baseline (needs go + network)
+CT_GATE="${ONYX_RELEASE_CT_CHECK:-auto}"
+CT_STATUS="disabled"
+case "$CT_GATE" in
+  1)
+    if [ "$(uname -m)" != "$ARCH" ]; then
+      echo "release: FATAL — ct-check gate requested but this host cannot run $TARGET" >&2
+      rm -f "$OUT/$ARTIFACT"
+      exit 1
+    fi
+    echo "release: gate ct-check (dudect constant-time harness, $TARGET cpu=$CPU)…"
+    "$ZIG_BIN" build ct-check "-Dtarget=$TARGET" "-Dcpu=$CPU" --cache-dir "$CACHE" || { echo "release: FATAL — ct-check gate failed" >&2; rm -f "$OUT/$ARTIFACT"; exit 1; }
+    CT_STATUS="verified"
+    ;;
+  auto)
+    if [ "$(uname -m)" = "$ARCH" ]; then
+      echo "release: gate ct-check (dudect constant-time harness, $TARGET cpu=$CPU)…"
+      "$ZIG_BIN" build ct-check "-Dtarget=$TARGET" "-Dcpu=$CPU" --cache-dir "$CACHE" || { echo "release: FATAL — ct-check gate failed" >&2; rm -f "$OUT/$ARTIFACT"; exit 1; }
+      CT_STATUS="verified"
+    else
+      echo "release: warning — skipping ct-check on foreign host ($(uname -m) != $ARCH); run native verify before publish" >&2
+      CT_STATUS="skipped_cross_target"
+    fi
+    ;;
+  0)
+    CT_STATUS="disabled"
+    ;;
+  *)
+    echo "release: invalid ONYX_RELEASE_CT_CHECK=$CT_GATE" >&2
+    exit 2
+    ;;
+esac
 if [ "${ONYX_RELEASE_INTEROP:-0}" = "1" ]; then
   if [ "$(uname -m)" != "$ARCH" ]; then
     echo "release: FATAL — interop gate requested but this host cannot run $TARGET" >&2
@@ -122,9 +161,6 @@ if [ "${ONYX_RELEASE_BOGO:-0}" = "1" ]; then
   echo "release: gate BoGo baseline…"
   tools/bogo.sh || { echo "release: FATAL — BoGo gate failed" >&2; exit 1; }
 fi
-
-SIZE="$(stat -c%s "$OUT/$ARTIFACT")"
-DIGEST="$(sha256sum "$OUT/$ARTIFACT" | cut -d' ' -f1)"
 
 # Machine-readable reproduction inputs, included in SHA256SUMS below.
 python3 - "$OUT/onyx-server.build.json" "$TARGET" "$ARCH" "$CPU" "$VERSION" "$FULLSHA" "$ZIGVER" "$ZIG_SHA256" "$ARTIFACT" "$DIGEST" "$SOURCE_DATE_EPOCH" <<'PYMETA'
@@ -158,7 +194,8 @@ cat > "$OUT/onyx-server.cdx.json" <<JSON
     },
     "tools": [{ "vendor": "ziglang", "name": "zig", "version": "${ZIGVER}" }],
     "properties": [
-      { "name": "onyx-server:reproducibility", "value": "verification_required" },
+      { "name": "onyx-server:reproducibility", "value": "${REPRO_STATUS}" },
+      { "name": "onyx-server:ctCheck", "value": "${CT_STATUS}" },
       { "name": "onyx-server:target", "value": "${TARGET}" },
       { "name": "onyx-server:linkage", "value": "static" },
       { "name": "onyx-server:commit", "value": "${FULLSHA}" },

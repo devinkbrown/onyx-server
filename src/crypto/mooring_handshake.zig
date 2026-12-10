@@ -12,6 +12,7 @@ const std = @import("std");
 const hash = @import("hash.zig");
 const Secret = @import("secret.zig").Secret;
 const sign = @import("sign.zig");
+const pq_sign = @import("pq_sign.zig");
 const xwing = @import("xwing.zig");
 const toml = @import("../proto/toml.zig");
 const meshpass = @import("../proto/meshpass.zig");
@@ -53,6 +54,12 @@ const schema_m2: u16 = 0x3003;
 const prekey_domain = "tsumugi-prekey-v1";
 const m1_sig_domain = "tsumugi-m1-v1";
 const m2_sig_domain = "tsumugi-m2-v1";
+const prekey_pq_sig_domain = "tsumugi-prekey-mldsa65-v1";
+const m1_pq_sig_domain = "tsumugi-m1-mldsa65-v1";
+const m2_pq_sig_domain = "tsumugi-m2-mldsa65-v1";
+
+/// Feature bit advertising hybrid Ed25519 + ML-DSA-65 node authentication.
+pub const feature_pq_auth_mldsa65: u128 = 1 << 1;
 
 pub const State = enum { idle, m1_sent, m1_recv, m2_sent, established };
 
@@ -65,6 +72,7 @@ pub const Error = error{
     PrekeyExpired,
     IdentityMismatch,
     BadSignature,
+    PqAuthRequired,
     AuthFailed,
     DowngradeAttempt,
     NoCommonBands,
@@ -72,15 +80,64 @@ pub const Error = error{
     MeshPassMismatch,
     MeshPassTokenMissing,
     MeshPassTokenInvalid,
-} || Allocator.Error || xwing.Error || sign.SignError || sign.VerifyError || hash.HkdfError;
+    ReplayDetected,
+} || Allocator.Error || xwing.Error || sign.SignError || sign.VerifyError || pq_sign.Error || hash.HkdfError;
+
+pub const M1ReplayGuard = struct {
+    pub const capacity: usize = 256;
+    pub const default_ttl_ms: u64 = 5 * 60 * 1000;
+
+    const Entry = struct {
+        digest: [32]u8 = @splat(0),
+        seen_at_ms: u64 = 0,
+        expires_at_ms: u64 = 0,
+        occupied: bool = false,
+    };
+
+    entries: [capacity]Entry = @splat(.{}),
+    cursor: usize = 0,
+    ttl_ms: u64 = default_ttl_ms,
+
+    pub fn contains(self: *const M1ReplayGuard, digest: [32]u8, now_ms: u64) bool {
+        for (&self.entries) |*e| {
+            if (e.occupied and now_ms <= e.expires_at_ms and std.crypto.timing_safe.eql([32]u8, e.digest, digest)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn record(self: *M1ReplayGuard, digest: [32]u8, now_ms: u64) void {
+        for (&self.entries) |*e| {
+            if (!e.occupied or now_ms > e.expires_at_ms) {
+                e.* = .{
+                    .digest = digest,
+                    .seen_at_ms = now_ms,
+                    .expires_at_ms = now_ms +| self.ttl_ms,
+                    .occupied = true,
+                };
+                return;
+            }
+        }
+        self.entries[self.cursor] = .{
+            .digest = digest,
+            .seen_at_ms = now_ms,
+            .expires_at_ms = now_ms +| self.ttl_ms,
+            .occupied = true,
+        };
+        self.cursor = (self.cursor + 1) % capacity;
+    }
+};
 
 pub const Config = struct {
     realm: RealmId,
     supported_bands: u128,
     supported_features: u128 = 0,
+    require_pq_auth: bool = false,
     mesh_pass: []const u8 = &.{},
     meshpass_roots: []const meshpass.TrustRoot = &.{},
     now_ms: u64 = 0,
+    m1_replay_guard: ?*M1ReplayGuard = null,
 };
 
 pub const Established = struct {
@@ -126,9 +183,15 @@ pub const Established = struct {
                 off.* += b.len;
             }
         };
-        put.bytes(out, &p, &self.root_key.declassify());
-        put.bytes(out, &p, &self.send_key.declassify());
-        put.bytes(out, &p, &self.recv_key.declassify());
+        var root_k = self.root_key.declassify();
+        defer secureZero(&root_k);
+        var send_k = self.send_key.declassify();
+        defer secureZero(&send_k);
+        var recv_k = self.recv_key.declassify();
+        defer secureZero(&recv_k);
+        put.bytes(out, &p, &root_k);
+        put.bytes(out, &p, &send_k);
+        put.bytes(out, &p, &recv_k);
         put.bytes(out, &p, &self.send_nonce);
         put.bytes(out, &p, &self.recv_nonce);
         put.bytes(out, &p, &self.peer_node_id);
@@ -153,9 +216,12 @@ pub const Established = struct {
                 return a;
             }
         };
-        const root = take.arr(32, in, &p);
-        const send_k = take.arr(32, in, &p);
-        const recv_k = take.arr(32, in, &p);
+        var root = take.arr(32, in, &p);
+        defer secureZero(&root);
+        var send_k = take.arr(32, in, &p);
+        defer secureZero(&send_k);
+        var recv_k = take.arr(32, in, &p);
+        defer secureZero(&recv_k);
         const send_n = take.arr(@sizeOf(Nonce96), in, &p);
         const recv_n = take.arr(@sizeOf(Nonce96), in, &p);
         const peer_id = take.arr(@sizeOf(NodeId), in, &p);
@@ -231,6 +297,8 @@ pub const SignedPrekey = struct {
     supported_bands: u128,
     supported_features: u128,
     sig: sign.Signature,
+    pq_public_key: ?pq_sign.PublicKey = null,
+    pq_sig: ?pq_sign.Signature = null,
 
     pub fn create(
         node: *const sign.KeyPair,
@@ -243,6 +311,8 @@ pub const SignedPrekey = struct {
         supported_bands: u128,
         supported_features: u128,
     ) Error!SignedPrekey {
+        if ((supported_features & feature_pq_auth_mldsa65) != 0) return error.InvalidState;
+        const not_after = std.math.add(u64, now_ms, ttl_ms) catch return error.InvalidMessage;
         var out = SignedPrekey{
             .realm = realm,
             .node_key = node.public_key,
@@ -250,14 +320,50 @@ pub const SignedPrekey = struct {
             .prekey_id = prekey_id,
             .public_key = kem.public_key,
             .not_before_ms = now_ms,
-            .not_after_ms = now_ms + ttl_ms,
+            .not_after_ms = not_after,
             .usage_bits = usage_bits,
             .supported_bands = supported_bands,
             .supported_features = supported_features,
             .sig = @as([sign.signature_len]u8, @splat(0)),
+            .pq_public_key = null,
+            .pq_sig = null,
         };
         const digest = prekeyDigest(&out);
         out.sig = try node.signCtx(prekey_domain, &digest);
+        return out;
+    }
+
+    pub fn createHybrid(
+        node: *const sign.KeyPair,
+        pq_node: *const pq_sign.KeyPair,
+        kem: *const xwing.KeyPair,
+        realm: RealmId,
+        prekey_id: u64,
+        now_ms: u64,
+        ttl_ms: u64,
+        usage_bits: u16,
+        supported_bands: u128,
+        supported_features: u128,
+    ) Error!SignedPrekey {
+        const not_after = std.math.add(u64, now_ms, ttl_ms) catch return error.InvalidMessage;
+        var out = SignedPrekey{
+            .realm = realm,
+            .node_key = node.public_key,
+            .node_id = nodeIdFromKey(node.public_key),
+            .prekey_id = prekey_id,
+            .public_key = kem.public_key,
+            .not_before_ms = now_ms,
+            .not_after_ms = not_after,
+            .usage_bits = usage_bits,
+            .supported_bands = supported_bands,
+            .supported_features = supported_features | feature_pq_auth_mldsa65,
+            .sig = @as([sign.signature_len]u8, @splat(0)),
+            .pq_public_key = pq_node.public_key,
+            .pq_sig = null,
+        };
+        const digest = prekeyDigest(&out);
+        out.sig = try node.signCtx(prekey_domain, &digest);
+        out.pq_sig = try pq_node.signCtx(prekey_pq_sig_domain, &digest, null);
         return out;
     }
 
@@ -266,12 +372,18 @@ pub const SignedPrekey = struct {
         if (now_ms < self.not_before_ms or now_ms > self.not_after_ms) return error.PrekeyExpired;
         const digest = prekeyDigest(self);
         if (!try sign.verifyCtx(prekey_domain, &digest, self.sig, self.node_key)) return error.BadSignature;
+        if ((self.supported_features & feature_pq_auth_mldsa65) != 0) {
+            const pq_pk = self.pq_public_key orelse return error.BadSignature;
+            const pq_sig = self.pq_sig orelse return error.BadSignature;
+            if (!pq_sign.verifyCtx(prekey_pq_sig_domain, &digest, pq_sig, pq_pk)) return error.BadSignature;
+        }
     }
 };
 
 pub const Initiator = struct {
     allocator: Allocator,
     local_node: *const sign.KeyPair,
+    local_pq_node: ?*const pq_sign.KeyPair = null,
     local_prekey: SignedPrekey,
     local_prekey_secret: *const xwing.SecretKey,
     responder_prekey: SignedPrekey,
@@ -298,6 +410,30 @@ pub const Initiator = struct {
         };
     }
 
+    pub fn initWithPq(
+        allocator: Allocator,
+        local_node: *const sign.KeyPair,
+        local_pq_node: *const pq_sign.KeyPair,
+        local_prekey: SignedPrekey,
+        local_prekey_secret: *const xwing.SecretKey,
+        responder_prekey: SignedPrekey,
+        cfg: Config,
+    ) Initiator {
+        return .{
+            .allocator = allocator,
+            .local_node = local_node,
+            .local_pq_node = local_pq_node,
+            .local_prekey = local_prekey,
+            .local_prekey_secret = local_prekey_secret,
+            .responder_prekey = responder_prekey,
+            .cfg = cfg,
+        };
+    }
+
+    pub fn setPqKey(self: *Initiator, local_pq_node: *const pq_sign.KeyPair) void {
+        self.local_pq_node = local_pq_node;
+    }
+
     pub fn deinit(self: *Initiator) void {
         self.allocator.free(self.m1_wire);
         if (self.first_secret) |*s| s.wipe();
@@ -309,6 +445,15 @@ pub const Initiator = struct {
         try self.local_prekey.verify(self.cfg.now_ms);
         if (!std.mem.eql(u8, &self.cfg.realm, &self.responder_prekey.realm)) return error.RealmMismatch;
         if (self.cfg.mesh_pass.len > max_meshpass_len) return error.MeshPassTooLarge;
+        const expected_features = self.cfg.supported_features & self.responder_prekey.supported_features;
+        if (self.cfg.require_pq_auth and (expected_features & feature_pq_auth_mldsa65) == 0) {
+            return error.PqAuthRequired;
+        }
+        if ((expected_features & feature_pq_auth_mldsa65) != 0) {
+            if (self.local_pq_node == null or (self.local_prekey.supported_features & feature_pq_auth_mldsa65) == 0) {
+                return error.InvalidState;
+            }
+        }
 
         var enc = try xwing.encapsulate(self.responder_prekey.public_key, rng);
         errdefer enc.wipe();
@@ -321,8 +466,11 @@ pub const Initiator = struct {
         const nonce = nonceFrom("M1 nonce", &enc.shared, prefix.items);
         try prefix.appendSlice(self.allocator, &nonce);
 
-        const payload = try self.buildM1Payload(prefix.items);
-        defer self.allocator.free(payload);
+        const payload = try self.buildM1PayloadWithRng(prefix.items, rng);
+        defer {
+            secureZero(payload);
+            self.allocator.free(payload);
+        }
         const sealed = try sealPayload(self.allocator, &enc.shared, "M1 key", prefix.items, payload);
         defer self.allocator.free(sealed);
 
@@ -350,7 +498,10 @@ pub const Initiator = struct {
 
         var m2_secret = m2Secret(&first, &second, self.m1_wire, m2.prefix);
         const plaintext = try openPayload(self.allocator, &m2_secret, "M2 key", m2.prefix, m2.enc, m2.tag);
-        defer self.allocator.free(plaintext);
+        defer {
+            secureZero(plaintext);
+            self.allocator.free(plaintext);
+        }
         defer m2_secret.wipe();
 
         const body = try decodeM2Payload(plaintext);
@@ -359,17 +510,28 @@ pub const Initiator = struct {
         const expected_bands = self.cfg.supported_bands & self.responder_prekey.supported_bands;
         const expected_features = self.cfg.supported_features & self.responder_prekey.supported_features;
         if (expected_bands == 0) return error.NoCommonBands;
+        if (self.cfg.require_pq_auth and (expected_features & feature_pq_auth_mldsa65) == 0) return error.PqAuthRequired;
         if (body.accepted_bands != expected_bands or body.accepted_features != expected_features) return error.DowngradeAttempt;
         const sig_digest = digest2(self.m1_wire, m2.prefix, body.signed);
         if (!try sign.verifyCtx(m2_sig_domain, &sig_digest, body.sig, body.node_key)) return error.BadSignature;
+        if ((expected_features & feature_pq_auth_mldsa65) != 0) {
+            const pq_pk = self.responder_prekey.pq_public_key orelse return error.BadSignature;
+            const pq_sig = body.pq_sig orelse return error.BadSignature;
+            if (!pq_sign.verifyCtx(m2_pq_sig_domain, &sig_digest, pq_sig, pq_pk)) return error.BadSignature;
+        }
 
         self.state = .established;
         return deriveEstablished(.initiator, &first, &second, self.m1_wire, bytes, body.node_id, body.node_key, body.accepted_bands, body.accepted_features, 0);
     }
 
     fn buildM1Payload(self: *Initiator, prefix: []const u8) Error![]u8 {
+        return self.buildM1PayloadWithRng(prefix, null);
+    }
+
+    fn buildM1PayloadWithRng(self: *Initiator, prefix: []const u8, rng: ?std.Io) Error![]u8 {
         const expected_bands = self.cfg.supported_bands & self.responder_prekey.supported_bands;
         if (expected_bands == 0) return error.NoCommonBands;
+        const expected_features = self.cfg.supported_features & self.responder_prekey.supported_features;
 
         var body = std.ArrayList(u8).empty;
         errdefer body.deinit(self.allocator);
@@ -378,13 +540,18 @@ pub const Initiator = struct {
         try body.appendSlice(self.allocator, &self.local_node.public_key);
         try encodePrekey(&body, self.allocator, &self.local_prekey);
         try writeU128(&body, self.allocator, expected_bands);
-        try writeU128(&body, self.allocator, self.cfg.supported_features & self.responder_prekey.supported_features);
+        try writeU128(&body, self.allocator, expected_features);
         try writeU64(&body, self.allocator, self.cfg.now_ms);
         try writeBytes16(&body, self.allocator, self.cfg.mesh_pass);
 
         const sig_digest = digest2(prefix, body.items, "");
         const sig = try self.local_node.signCtx(m1_sig_domain, &sig_digest);
         try body.appendSlice(self.allocator, &sig);
+        if ((expected_features & feature_pq_auth_mldsa65) != 0) {
+            const pq_node = self.local_pq_node orelse return error.InvalidState;
+            const pq_sig = try pq_node.signCtx(m1_pq_sig_domain, &sig_digest, rng);
+            try body.appendSlice(self.allocator, &pq_sig);
+        }
         return body.toOwnedSlice(self.allocator);
     }
 };
@@ -392,6 +559,7 @@ pub const Initiator = struct {
 pub const Responder = struct {
     allocator: Allocator,
     local_node: *const sign.KeyPair,
+    local_pq_node: ?*const pq_sign.KeyPair = null,
     local_prekey: SignedPrekey,
     local_prekey_secret: *const xwing.SecretKey,
     cfg: Config,
@@ -408,12 +576,32 @@ pub const Responder = struct {
         return .{ .allocator = allocator, .local_node = local_node, .local_prekey = local_prekey, .local_prekey_secret = local_prekey_secret, .cfg = cfg };
     }
 
+    pub fn initWithPq(
+        allocator: Allocator,
+        local_node: *const sign.KeyPair,
+        local_pq_node: *const pq_sign.KeyPair,
+        local_prekey: SignedPrekey,
+        local_prekey_secret: *const xwing.SecretKey,
+        cfg: Config,
+    ) Responder {
+        return .{ .allocator = allocator, .local_node = local_node, .local_pq_node = local_pq_node, .local_prekey = local_prekey, .local_prekey_secret = local_prekey_secret, .cfg = cfg };
+    }
+
+    pub fn setPqKey(self: *Responder, local_pq_node: *const pq_sign.KeyPair) void {
+        self.local_pq_node = local_pq_node;
+    }
+
     pub fn deinit(self: *Responder) void {
         if (self.established) |*e| e.deinit();
     }
 
     pub fn recv(self: *Responder, bytes: []const u8, rng: std.Io) Error![]u8 {
         if (self.state != .idle) return error.InvalidState;
+        var m1_digest: [32]u8 = undefined;
+        Blake3.hash(bytes, &m1_digest, .{});
+        if (self.cfg.m1_replay_guard) |guard| {
+            if (guard.contains(m1_digest, self.cfg.now_ms)) return error.ReplayDetected;
+        }
         try self.local_prekey.verify(self.cfg.now_ms);
         const m1 = try parseM1(bytes);
         if (m1.version != protocol_version) return error.UnsupportedVersion;
@@ -422,8 +610,18 @@ pub const Responder = struct {
         var first = try xwing.decapsulate(self.local_prekey_secret, m1.ct);
         defer first.wipe();
         const plaintext = try openPayload(self.allocator, &first, "M1 key", m1.prefix, m1.enc, m1.tag);
-        defer self.allocator.free(plaintext);
+        defer {
+            secureZero(plaintext);
+            self.allocator.free(plaintext);
+        }
         const body = try decodeM1Payload(plaintext);
+        if (self.cfg.m1_replay_guard) |guard| {
+            const skew_ms = if (self.cfg.now_ms >= body.timestamp_ms)
+                self.cfg.now_ms - body.timestamp_ms
+            else
+                body.timestamp_ms - self.cfg.now_ms;
+            if (skew_ms > guard.ttl_ms) return error.PrekeyExpired;
+        }
         try body.prekey.verify(self.cfg.now_ms);
         if (!std.mem.eql(u8, &body.prekey.realm, &self.cfg.realm)) return error.RealmMismatch;
         if (!std.mem.eql(u8, &body.node_id, &nodeIdFromKey(body.node_key))) return error.IdentityMismatch;
@@ -431,9 +629,16 @@ pub const Responder = struct {
         const expected_bands = self.local_prekey.supported_bands & body.prekey.supported_bands;
         const expected_features = self.local_prekey.supported_features & body.prekey.supported_features;
         if (expected_bands == 0) return error.NoCommonBands;
+        if (self.cfg.require_pq_auth and (expected_features & feature_pq_auth_mldsa65) == 0) return error.PqAuthRequired;
         if (body.requested_bands != expected_bands or body.requested_features != expected_features) return error.DowngradeAttempt;
         const sig_digest = digest2(m1.prefix, body.signed, "");
         if (!try sign.verifyCtx(m1_sig_domain, &sig_digest, body.sig, body.node_key)) return error.BadSignature;
+        if ((expected_features & feature_pq_auth_mldsa65) != 0) {
+            if (self.local_pq_node == null) return error.InvalidState;
+            const pq_pk = body.prekey.pq_public_key orelse return error.BadSignature;
+            const pq_sig = body.pq_sig orelse return error.BadSignature;
+            if (!pq_sign.verifyCtx(m1_pq_sig_domain, &sig_digest, pq_sig, pq_pk)) return error.BadSignature;
+        }
 
         // Admission gate. Signer roots switch MeshPass into capability-token
         // mode: the encrypted M1 bytes must be a signed token for the peer's
@@ -448,6 +653,9 @@ pub const Responder = struct {
             return error.MeshPassMismatch;
         } else 0;
 
+        if (self.cfg.m1_replay_guard) |guard| {
+            guard.record(m1_digest, self.cfg.now_ms);
+        }
         self.state = .m1_recv;
         var enc2 = try xwing.encapsulate(body.prekey.public_key, rng);
         defer enc2.wipe();
@@ -461,7 +669,7 @@ pub const Responder = struct {
         var m2_secret = m2_secret_value;
         defer m2_secret.wipe();
 
-        const payload = try self.buildM2Payload(prefix.items, bytes, body.node_id, expected_bands, expected_features);
+        const payload = try self.buildM2Payload(prefix.items, bytes, body.node_id, expected_bands, expected_features, rng);
         defer self.allocator.free(payload);
         const sealed = try sealPayload(self.allocator, &m2_secret, "M2 key", prefix.items, payload);
         defer self.allocator.free(sealed);
@@ -485,6 +693,7 @@ pub const Responder = struct {
         peer: NodeId,
         bands: u128,
         features: u128,
+        rng: std.Io,
     ) Error![]u8 {
         _ = peer;
         var body = std.ArrayList(u8).empty;
@@ -500,6 +709,11 @@ pub const Responder = struct {
         const sig_digest = digest2(m1_wire, prefix, body.items);
         const sig = try self.local_node.signCtx(m2_sig_domain, &sig_digest);
         try body.appendSlice(self.allocator, &sig);
+        if ((features & feature_pq_auth_mldsa65) != 0) {
+            const pq_node = self.local_pq_node orelse return error.InvalidState;
+            const pq_sig = try pq_node.signCtx(m2_pq_sig_domain, &sig_digest, rng);
+            try body.appendSlice(self.allocator, &pq_sig);
+        }
         return body.toOwnedSlice(self.allocator);
     }
 };
@@ -507,8 +721,8 @@ pub const Responder = struct {
 const Role = enum { initiator, responder };
 const ParsedM1 = struct { version: u16, prekey_id: u64, ct: xwing.Ciphertext, prefix: []const u8, enc: []const u8, tag: [ChaCha.tag_length]u8 };
 const ParsedM2 = struct { ct: xwing.Ciphertext, prefix: []const u8, enc: []const u8, tag: [ChaCha.tag_length]u8 };
-const M1Body = struct { signed: []const u8, node_id: NodeId, node_key: sign.PublicKey, prekey: SignedPrekey, requested_bands: u128, requested_features: u128, mesh_pass: []const u8, sig: sign.Signature };
-const M2Body = struct { signed: []const u8, node_id: NodeId, node_key: sign.PublicKey, accepted_bands: u128, accepted_features: u128, sig: sign.Signature };
+const M1Body = struct { signed: []const u8, node_id: NodeId, node_key: sign.PublicKey, prekey: SignedPrekey, requested_bands: u128, requested_features: u128, timestamp_ms: u64, mesh_pass: []const u8, sig: sign.Signature, pq_sig: ?pq_sign.Signature = null };
+const M2Body = struct { signed: []const u8, node_id: NodeId, node_key: sign.PublicKey, accepted_bands: u128, accepted_features: u128, sig: sign.Signature, pq_sig: ?pq_sign.Signature = null };
 
 fn nodeIdFromKey(pk: sign.PublicKey) NodeId {
     var full: [Blake3.digest_length]u8 = undefined;
@@ -529,6 +743,9 @@ fn prekeyDigest(p: *const SignedPrekey) [32]u8 {
     updateInt(u16, &h, p.usage_bits);
     updateInt(u128, &h, p.supported_bands);
     updateInt(u128, &h, p.supported_features);
+    if ((p.supported_features & feature_pq_auth_mldsa65) != 0) {
+        if (p.pq_public_key) |*pq_pk| h.update(pq_pk);
+    }
     var out: [32]u8 = undefined;
     h.final(&out);
     return out;
@@ -553,14 +770,19 @@ fn updateInt(comptime T: type, h: *Blake3, value: T) void {
 
 fn deriveEstablished(role: Role, first: *const xwing.SharedSecret, second: *const xwing.SharedSecret, m1: []const u8, m2: []const u8, peer: NodeId, peer_key: sign.PublicKey, bands: u128, features: u128, admitted_frame_families: u32) Error!Established {
     var hs: [32]u8 = undefined;
+    var f_bytes = first.declassify();
+    defer secureZero(&f_bytes);
+    var s_bytes = second.declassify();
+    defer secureZero(&s_bytes);
     var h = Blake3.init(.{});
     h.update("MZ-TSUMUGI-XWING-IK-v1");
-    h.update(&first.declassify());
-    h.update(&second.declassify());
+    h.update(&f_bytes);
+    h.update(&s_bytes);
     h.update(m1);
     h.update(m2);
     h.final(&hs);
     var root = Hkdf.extractRaw("MZ root", &hs);
+    errdefer root.wipe();
     secureZero(&hs);
 
     var c2s_key: [32]u8 = undefined;
@@ -583,10 +805,14 @@ fn deriveEstablished(role: Role, first: *const xwing.SharedSecret, second: *cons
 }
 
 fn m2Secret(first: *const xwing.SharedSecret, second: *const xwing.SharedSecret, m1: []const u8, prefix: []const u8) xwing.SharedSecret {
+    var f_bytes = first.declassify();
+    defer secureZero(&f_bytes);
+    var s_bytes = second.declassify();
+    defer secureZero(&s_bytes);
     var h = Blake3.init(.{});
     h.update("MZ-TSUMUGI-M2-SECRET-v1");
-    h.update(&first.declassify());
-    h.update(&second.declassify());
+    h.update(&f_bytes);
+    h.update(&s_bytes);
     h.update(m1);
     h.update(prefix);
     var out: [32]u8 = undefined;
@@ -597,9 +823,11 @@ fn m2Secret(first: *const xwing.SharedSecret, second: *const xwing.SharedSecret,
 }
 
 fn nonceFrom(comptime label: []const u8, secret: *const xwing.SharedSecret, aad: []const u8) [12]u8 {
+    var sec_bytes = secret.declassify();
+    defer secureZero(&sec_bytes);
     var h = Blake3.init(.{});
     h.update(label);
-    h.update(&secret.declassify());
+    h.update(&sec_bytes);
     h.update(aad);
     var full: [32]u8 = undefined;
     h.final(&full);
@@ -634,7 +862,9 @@ fn deriveHandshakeKey(secret: *const xwing.SharedSecret, comptime label: []const
     h.update(label);
     h.update(aad);
     h.final(&salt);
-    var prk = Hkdf.extractRaw(&salt, &secret.declassify());
+    var sec_bytes = secret.declassify();
+    defer secureZero(&sec_bytes);
+    var prk = Hkdf.extractRaw(&salt, &sec_bytes);
     defer prk.wipe();
     Hkdf.expand(&prk, label, out) catch unreachable;
 }
@@ -702,6 +932,12 @@ fn encodePrekey(out: *std.ArrayList(u8), allocator: Allocator, p: *const SignedP
     try writeU128(out, allocator, p.supported_bands);
     try writeU128(out, allocator, p.supported_features);
     try out.appendSlice(allocator, &p.sig);
+    if ((p.supported_features & feature_pq_auth_mldsa65) != 0) {
+        const pq_pk = p.pq_public_key orelse return error.InvalidState;
+        const pq_sig = p.pq_sig orelse return error.InvalidState;
+        try out.appendSlice(allocator, &pq_pk);
+        try out.appendSlice(allocator, &pq_sig);
+    }
 }
 
 const Reader = struct {
@@ -770,6 +1006,13 @@ fn decodePrekey(r: *Reader) Error!SignedPrekey {
     p.supported_bands = try r.readU128();
     p.supported_features = try r.readU128();
     p.sig = (try r.take(sign.signature_len))[0..sign.signature_len].*;
+    if ((p.supported_features & feature_pq_auth_mldsa65) != 0) {
+        p.pq_public_key = (try r.take(pq_sign.public_key_len))[0..pq_sign.public_key_len].*;
+        p.pq_sig = (try r.take(pq_sign.signature_len))[0..pq_sign.signature_len].*;
+    } else {
+        p.pq_public_key = null;
+        p.pq_sig = null;
+    }
     return p;
 }
 
@@ -781,14 +1024,18 @@ fn decodeM1Payload(bytes: []const u8) Error!M1Body {
     const prekey = try decodePrekey(&r);
     const requested_bands = try r.readU128();
     const requested_features = try r.readU128();
-    _ = try r.readU64();
+    const timestamp_ms = try r.readU64();
     const pass_len = try r.readU16();
     if (pass_len > max_meshpass_len) return error.MeshPassTooLarge;
     const mesh_pass = try r.take(pass_len);
     const signed = bytes[0..r.pos];
     const sig = (try r.take(sign.signature_len))[0..sign.signature_len].*;
+    const pq_sig: ?pq_sign.Signature = if ((requested_features & feature_pq_auth_mldsa65) != 0)
+        (try r.take(pq_sign.signature_len))[0..pq_sign.signature_len].*
+    else
+        null;
     if (r.pos != bytes.len) return error.InvalidMessage;
-    return .{ .signed = signed, .node_id = node_id, .node_key = node_key, .prekey = prekey, .requested_bands = requested_bands, .requested_features = requested_features, .mesh_pass = mesh_pass, .sig = sig };
+    return .{ .signed = signed, .node_id = node_id, .node_key = node_key, .prekey = prekey, .requested_bands = requested_bands, .requested_features = requested_features, .timestamp_ms = timestamp_ms, .mesh_pass = mesh_pass, .sig = sig, .pq_sig = pq_sig };
 }
 
 fn decodeM2Payload(bytes: []const u8) Error!M2Body {
@@ -803,8 +1050,12 @@ fn decodeM2Payload(bytes: []const u8) Error!M2Body {
     _ = try r.readU32();
     const signed = bytes[0..r.pos];
     const sig = (try r.take(sign.signature_len))[0..sign.signature_len].*;
+    const pq_sig: ?pq_sign.Signature = if ((accepted_features & feature_pq_auth_mldsa65) != 0)
+        (try r.take(pq_sign.signature_len))[0..pq_sign.signature_len].*
+    else
+        null;
     if (r.pos != bytes.len) return error.InvalidMessage;
-    return .{ .signed = signed, .node_id = node_id, .node_key = node_key, .accepted_bands = accepted_bands, .accepted_features = accepted_features, .sig = sig };
+    return .{ .signed = signed, .node_id = node_id, .node_key = node_key, .accepted_bands = accepted_bands, .accepted_features = accepted_features, .sig = sig, .pq_sig = pq_sig };
 }
 
 fn secureZero(buf: []u8) void {
@@ -822,9 +1073,14 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
 /// The length branch is unavoidable for variable-length secrets; the per-byte
 /// loop runs in time independent of where a mismatch occurs.
 fn constantTimeEqlBytes(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    var diff: u8 = 0;
-    for (a, b) |x, y| diff |= (x ^ y);
+    const max_len = @max(a.len, b.len);
+    var diff: u8 = if (a.len == b.len) 0 else 1;
+    var i: usize = 0;
+    while (i < max_len) : (i += 1) {
+        const av: u8 = if (i < a.len) a[i] else 0;
+        const bv: u8 = if (i < b.len) b[i] else 0;
+        diff |= (av ^ bv);
+    }
     return diff == 0;
 }
 
@@ -1304,4 +1560,165 @@ test "responder M1 decode rejects oversized MeshPass and accepts capped pass" {
     const oversized_payload = try oversized_initr.buildM1Payload("test-prefix");
     defer std.testing.allocator.free(oversized_payload);
     try std.testing.expectError(error.MeshPassTooLarge, decodeM1Payload(oversized_payload));
+}
+
+test "M1ReplayGuard rejects replayed M1 and SignedPrekey rejects overflowing ttl" {
+    var fx = try makeFixture(std.testing.allocator);
+    defer fx.deinit();
+
+    // Overflowing ttl fails closed instead of trapping.
+    try std.testing.expectError(
+        error.InvalidMessage,
+        SignedPrekey.create(&fx.i_node, &fx.i_kem, fx.cfg_r.realm, 9, std.math.maxInt(u64) - 10, 100, 1, 1, 1),
+    );
+
+    var guard = M1ReplayGuard{};
+    var cfg_r = fx.cfg_r;
+    cfg_r.m1_replay_guard = &guard;
+
+    var initr = Initiator.init(std.testing.allocator, &fx.i_node, fx.i_pre, &fx.i_kem.secret_key, fx.r_pre, fx.cfg_i);
+    defer initr.deinit();
+    const m1 = try initr.start(std.testing.io);
+    defer std.testing.allocator.free(m1);
+
+    var r1 = Responder.init(std.testing.allocator, &fx.r_node, fx.r_pre, &fx.r_kem.secret_key, cfg_r);
+    defer r1.deinit();
+    const m2 = try r1.recv(m1, std.testing.io);
+    defer std.testing.allocator.free(m2);
+
+    var r2 = Responder.init(std.testing.allocator, &fx.r_node, fx.r_pre, &fx.r_kem.secret_key, cfg_r);
+    defer r2.deinit();
+    try std.testing.expectError(error.ReplayDetected, r2.recv(m1, std.testing.io));
+}
+
+test "hybrid Ed25519 + ML-DSA-65 Mooring handshake negotiates PQ auth and rejects PQ signature tamper" {
+    const realm = @as([32]u8, @splat(0xB2));
+    var i_node = try sign.KeyPair.fromSeed(@as([32]u8, @splat(0x11)));
+    defer i_node.deinit();
+    var r_node = try sign.KeyPair.fromSeed(@as([32]u8, @splat(0x22)));
+    defer r_node.deinit();
+    var i_pq = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x31)));
+    defer i_pq.deinit();
+    var r_pq = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x41)));
+    defer r_pq.deinit();
+    var i_kem = try xwing.KeyPair.generateDeterministic(@as([32]u8, @splat(0x33)));
+    defer i_kem.wipe();
+    var r_kem = try xwing.KeyPair.generateDeterministic(@as([32]u8, @splat(0x44)));
+    defer r_kem.wipe();
+
+    const bands: u128 = 0b1111;
+    const features: u128 = 0b1 | feature_pq_auth_mldsa65;
+    const i_pre = try SignedPrekey.createHybrid(&i_node, &i_pq, &i_kem, realm, 1, 10, 1000, 1, bands, features);
+    const r_pre = try SignedPrekey.createHybrid(&r_node, &r_pq, &r_kem, realm, 2, 10, 1000, 1, bands, features);
+    try i_pre.verify(20);
+    try r_pre.verify(20);
+
+    // Encode/decode roundtrip preserves PQ public key and signature.
+    const r_pre_wire = try encodeSignedPrekey(std.testing.allocator, &r_pre);
+    defer std.testing.allocator.free(r_pre_wire);
+    const r_pre_decoded = try decodeSignedPrekey(r_pre_wire);
+    try r_pre_decoded.verify(20);
+
+    // Tampering the ML-DSA-65 prekey signature fails even when Ed25519 sig is valid.
+    var bad_r_pre = r_pre_decoded;
+    bad_r_pre.pq_sig.?[0] ^= 0x01;
+    try std.testing.expectError(error.BadSignature, bad_r_pre.verify(20));
+
+    var rng = DeterministicIo{ .s = 0x5151 };
+    const cfg_i = Config{ .realm = realm, .supported_bands = bands, .supported_features = features, .require_pq_auth = true, .mesh_pass = "meshpass secret", .now_ms = 20 };
+    const cfg_r = Config{ .realm = realm, .supported_bands = bands, .supported_features = features, .require_pq_auth = true, .now_ms = 20 };
+
+    var initr = Initiator.initWithPq(std.testing.allocator, &i_node, &i_pq, i_pre, &i_kem.secret_key, r_pre_decoded, cfg_i);
+    defer initr.deinit();
+    var respr = Responder.initWithPq(std.testing.allocator, &r_node, &r_pq, r_pre, &r_kem.secret_key, cfg_r);
+    defer respr.deinit();
+
+    const m1 = try initr.start(rng.io());
+    defer std.testing.allocator.free(m1);
+    const m2 = try respr.recv(m1, rng.io());
+    defer std.testing.allocator.free(m2);
+    var est_i = try initr.recv(m2);
+    defer est_i.deinit();
+    const est_r = &respr.established.?;
+
+    try std.testing.expect((est_i.accepted_features & feature_pq_auth_mldsa65) != 0);
+    try std.testing.expect((est_r.accepted_features & feature_pq_auth_mldsa65) != 0);
+    try std.testing.expectEqualSlices(u8, &est_i.send_key.declassify(), &est_r.recv_key.declassify());
+
+    // Tampering M1 PQ signature (mismatched ML-DSA-65 signer key while Ed25519 & prekey remain valid)
+    var wrong_pq = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x99)));
+    defer wrong_pq.deinit();
+    var bad_m1_initr = Initiator.initWithPq(std.testing.allocator, &i_node, &wrong_pq, i_pre, &i_kem.secret_key, r_pre_decoded, cfg_i);
+    defer bad_m1_initr.deinit();
+    const bad_m1 = try bad_m1_initr.start(rng.io());
+    defer std.testing.allocator.free(bad_m1);
+    var m1_check_respr = Responder.initWithPq(std.testing.allocator, &r_node, &r_pq, r_pre, &r_kem.secret_key, cfg_r);
+    defer m1_check_respr.deinit();
+    try std.testing.expectError(error.BadSignature, m1_check_respr.recv(bad_m1, rng.io()));
+
+    // Tampering M2 PQ signature (mismatched ML-DSA-65 signer on responder while Ed25519 & prekey remain valid)
+    var m2_check_initr = Initiator.initWithPq(std.testing.allocator, &i_node, &i_pq, i_pre, &i_kem.secret_key, r_pre_decoded, cfg_i);
+    defer m2_check_initr.deinit();
+    const good_m1_for_m2 = try m2_check_initr.start(rng.io());
+    defer std.testing.allocator.free(good_m1_for_m2);
+    var bad_m2_respr = Responder.initWithPq(std.testing.allocator, &r_node, &wrong_pq, r_pre, &r_kem.secret_key, cfg_r);
+    defer bad_m2_respr.deinit();
+    const bad_m2 = try bad_m2_respr.recv(good_m1_for_m2, rng.io());
+    defer std.testing.allocator.free(bad_m2);
+    try std.testing.expectError(error.BadSignature, m2_check_initr.recv(bad_m2));
+}
+
+test "hybrid Mooring mixed-peer negotiation falls back cleanly unless require_pq_auth is set" {
+    const realm = @as([32]u8, @splat(0xB3));
+    var i_node = try sign.KeyPair.fromSeed(@as([32]u8, @splat(0x12)));
+    defer i_node.deinit();
+    var r_node = try sign.KeyPair.fromSeed(@as([32]u8, @splat(0x23)));
+    defer r_node.deinit();
+    var r_pq = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x42)));
+    defer r_pq.deinit();
+    var i_kem = try xwing.KeyPair.generateDeterministic(@as([32]u8, @splat(0x34)));
+    defer i_kem.wipe();
+    var r_kem = try xwing.KeyPair.generateDeterministic(@as([32]u8, @splat(0x45)));
+    defer r_kem.wipe();
+
+    const bands: u128 = 0b1111;
+    const i_pre = try SignedPrekey.create(&i_node, &i_kem, realm, 1, 10, 1000, 1, bands, 0b1);
+    const r_pre = try SignedPrekey.createHybrid(&r_node, &r_pq, &r_kem, realm, 2, 10, 1000, 1, bands, 0b1 | feature_pq_auth_mldsa65);
+
+    var rng = DeterministicIo{ .s = 0x6161 };
+    const cfg_i = Config{ .realm = realm, .supported_bands = bands, .supported_features = 0b1, .require_pq_auth = false, .now_ms = 20 };
+    const cfg_r = Config{ .realm = realm, .supported_bands = bands, .supported_features = 0b1 | feature_pq_auth_mldsa65, .require_pq_auth = false, .now_ms = 20 };
+
+    // Permissive peers negotiate classical features cleanly.
+    var initr = Initiator.init(std.testing.allocator, &i_node, i_pre, &i_kem.secret_key, r_pre, cfg_i);
+    defer initr.deinit();
+    var respr = Responder.initWithPq(std.testing.allocator, &r_node, &r_pq, r_pre, &r_kem.secret_key, cfg_r);
+    defer respr.deinit();
+    const m1 = try initr.start(rng.io());
+    defer std.testing.allocator.free(m1);
+    const m2 = try respr.recv(m1, rng.io());
+    defer std.testing.allocator.free(m2);
+    var est_i = try initr.recv(m2);
+    defer est_i.deinit();
+    try std.testing.expectEqual(@as(u128, 0b1), est_i.accepted_features);
+
+    // Responder requiring PQ auth refuses classical-only initiator.
+    var strict_cfg_r = cfg_r;
+    strict_cfg_r.require_pq_auth = true;
+    var initr_strict_test = Initiator.init(std.testing.allocator, &i_node, i_pre, &i_kem.secret_key, r_pre, cfg_i);
+    defer initr_strict_test.deinit();
+    var respr_strict = Responder.initWithPq(std.testing.allocator, &r_node, &r_pq, r_pre, &r_kem.secret_key, strict_cfg_r);
+    defer respr_strict.deinit();
+    const m1_s = try initr_strict_test.start(rng.io());
+    defer std.testing.allocator.free(m1_s);
+    try std.testing.expectError(error.PqAuthRequired, respr_strict.recv(m1_s, rng.io()));
+
+    // Initiator requiring PQ auth refuses classical-only responder.
+    const r_classical_pre = try SignedPrekey.create(&r_node, &r_kem, realm, 3, 10, 1000, 1, bands, 0b1);
+    var strict_cfg_i = cfg_i;
+    strict_cfg_i.supported_features = 0b1 | feature_pq_auth_mldsa65;
+    strict_cfg_i.require_pq_auth = true;
+    var initr_fail = Initiator.init(std.testing.allocator, &i_node, i_pre, &i_kem.secret_key, r_classical_pre, strict_cfg_i);
+    defer initr_fail.deinit();
+    try std.testing.expectError(error.PqAuthRequired, initr_fail.start(rng.io()));
 }

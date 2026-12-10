@@ -31,6 +31,8 @@ pub const nonce_len = ChaCha20.nonce_length;
 pub const block_len = ChaCha20.block_length;
 /// OS seed material: key || nonce.
 pub const seed_len = key_len + nonce_len;
+/// Force an automatic OS reseed once a single DRBG state emits 1 MiB.
+pub const max_bytes_before_reseed: u64 = 1024 * 1024;
 
 /// Fill `buf` directly from Linux `getrandom(2)`, retrying EINTR and handling
 /// short reads. This is the slow root entropy source; hot callers should keep a
@@ -47,6 +49,8 @@ pub const Drbg = struct {
     nonce: [nonce_len]u8,
     counter: u64,
     owner_pid: i32,
+    bytes_generated: u64 = 0,
+    last_mono_ms: ?i64 = null,
 
     /// Seed a new DRBG from the OS CSPRNG.
     pub fn init() Error!Drbg {
@@ -55,6 +59,8 @@ pub const Drbg = struct {
             .nonce = @as([nonce_len]u8, @splat(0)),
             .counter = 0,
             .owner_pid = platform.currentPid(),
+            .bytes_generated = 0,
+            .last_mono_ms = platform.monotonicMillisChecked(),
         };
         try self.reseed();
         return self;
@@ -67,6 +73,8 @@ pub const Drbg = struct {
         secureZero(&self.nonce);
         self.counter = 0;
         self.owner_pid = 0;
+        self.bytes_generated = 0;
+        self.last_mono_ms = null;
     }
 
     /// Reseed from the OS CSPRNG and reset the stream counter.
@@ -76,12 +84,15 @@ pub const Drbg = struct {
 
         try fillOsEntropy(&seed);
         var next_key: [key_len]u8 = undefined;
+        defer secureZero(&next_key);
         @memcpy(&next_key, seed[0..key_len]);
         self.key.wipe();
         self.key = Secret([key_len]u8).init(next_key);
         @memcpy(&self.nonce, seed[key_len..][0..nonce_len]);
         self.counter = 0;
+        self.bytes_generated = 0;
         self.owner_pid = platform.currentPid();
+        self.last_mono_ms = platform.monotonicMillisChecked();
     }
 
     /// Fill public/non-secret bytes from the DRBG.
@@ -89,10 +100,11 @@ pub const Drbg = struct {
         try self.ensureCurrentProcess();
         if (buf.len == 0) return;
         try self.stream(buf);
+        self.bytes_generated +|= buf.len;
         try self.rekey();
     }
 
-    /// Fill a `Secret(T)` wrapper's backing bytes from the DRBG.
+    /// Fill a `Secret(T)` wrapper's backing bytes from the DRBG mixed with fresh OS entropy.
     ///
     /// `T` must be an inline value (for example `[32]u8` or `u64`), not a
     /// pointer or slice. Filling a pointer-shaped secret would only randomize
@@ -106,7 +118,20 @@ pub const Drbg = struct {
             const value_info = @typeInfo(@TypeOf(secret.*.value));
             if (value_info == .pointer) @compileError("fillSecret refuses pointer-shaped Secret(T)");
         }
-        try self.fillPublic(std.mem.asBytes(&secret.*.value));
+        const dst = std.mem.asBytes(&secret.*.value);
+        errdefer secureZero(dst);
+        try self.fillPublic(dst);
+        var os_buf: [64]u8 = undefined;
+        defer secureZero(&os_buf);
+        var off: usize = 0;
+        while (off < dst.len) {
+            const chunk_len = @min(os_buf.len, dst.len - off);
+            try fillOsEntropy(os_buf[0..chunk_len]);
+            for (dst[off..][0..chunk_len], os_buf[0..chunk_len]) |*d, s| {
+                d.* ^= s;
+            }
+            off += chunk_len;
+        }
     }
 
     /// Return a uniformly random `u64`.
@@ -184,7 +209,16 @@ pub const Drbg = struct {
 
     fn ensureCurrentProcess(self: *Drbg) Error!void {
         const pid = platform.currentPid();
-        if (self.owner_pid != pid) try self.reseed();
+        const now_ms = platform.monotonicMillisChecked();
+        const rollback = if (now_ms) |now|
+            if (self.last_mono_ms) |prev| now < prev else false
+        else
+            false;
+        if (self.owner_pid != pid or self.bytes_generated >= max_bytes_before_reseed or rollback) {
+            try self.reseed();
+            return;
+        }
+        if (now_ms) |now| self.last_mono_ms = now;
     }
 
     fn stream(self: *Drbg, out: []u8) Error!void {
@@ -192,7 +226,8 @@ pub const Drbg = struct {
         if (blocks == 0) return;
         if (blocks > std.math.maxInt(u64) - self.counter) return Error.StreamExhausted;
 
-        const key = self.key.declassify();
+        var key = self.key.declassify();
+        defer secureZero(&key);
         ChaCha20.stream(out, self.counter, key, self.nonce);
         self.counter += blocks;
     }
@@ -222,6 +257,7 @@ fn secureZero(ptr: anytype) void {
 
 fn testDrbg(seed: [seed_len]u8) Drbg {
     var key: [key_len]u8 = undefined;
+    defer secureZero(&key);
     var nonce: [nonce_len]u8 = undefined;
     @memcpy(&key, seed[0..key_len]);
     @memcpy(&nonce, seed[key_len..][0..nonce_len]);
@@ -230,6 +266,8 @@ fn testDrbg(seed: [seed_len]u8) Drbg {
         .nonce = nonce,
         .counter = 0,
         .owner_pid = platform.currentPid(),
+        .bytes_generated = 0,
+        .last_mono_ms = platform.monotonicMillisChecked(),
     };
 }
 
@@ -346,6 +384,34 @@ test "rangeLessThan handles signed ranges" {
         try testing.expect(v < 9);
     }
     try testing.expectError(Error.InvalidBound, rng.rangeLessThan(i16, 4, 4));
+}
+
+test "byte cap and monotonic rollback force reseed and fillSecret mixes OS entropy" {
+    var rng_a = testDrbg(@as([seed_len]u8, @splat(0x88)));
+    defer rng_a.deinit();
+    var rng_b = testDrbg(@as([seed_len]u8, @splat(0x88)));
+    defer rng_b.deinit();
+
+    // Even from identical DRBG states, fillSecret mixes fresh OS entropy.
+    var s_a = Secret([32]u8).init(@as([32]u8, @splat(0)));
+    defer s_a.wipe();
+    var s_b = Secret([32]u8).init(@as([32]u8, @splat(0)));
+    defer s_b.wipe();
+    try rng_a.fillSecret(&s_a);
+    try rng_b.fillSecret(&s_b);
+    try testing.expect(!std.mem.eql(u8, &s_a.declassify(), &s_b.declassify()));
+
+    // Hitting the byte cap forces an OS reseed and resets bytes_generated.
+    rng_a.bytes_generated = max_bytes_before_reseed;
+    var out: [16]u8 = undefined;
+    try rng_a.fillPublic(&out);
+    try testing.expectEqual(@as(u64, out.len), rng_a.bytes_generated);
+
+    // Simulating a VM/clock rollback forces a reseed.
+    rng_b.last_mono_ms = std.math.maxInt(i64);
+    rng_b.bytes_generated = 123;
+    try rng_b.fillPublic(&out);
+    try testing.expectEqual(@as(u64, out.len), rng_b.bytes_generated);
 }
 
 test {

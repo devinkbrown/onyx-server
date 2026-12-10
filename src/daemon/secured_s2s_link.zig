@@ -28,6 +28,7 @@ const std = @import("std");
 const node_identity = @import("node_identity.zig");
 const mooring_session = @import("../crypto/mooring_session.zig");
 const hs = @import("../crypto/mooring_handshake.zig");
+const xwing = @import("../crypto/xwing.zig");
 const node_short_id = @import("../crypto/node_short_id.zig");
 const s2s_link = @import("s2s_link.zig");
 const mesh_config_compat = @import("mesh_config_compat.zig");
@@ -151,6 +152,7 @@ pub const SecuredLink = struct {
 
     phase: Phase,
     session: ?mooring_session.Session = null,
+    ephemeral_kem: ?*xwing.KeyPair = null,
     /// Set ONLY on a link resumed across a Helix hot-upgrade: the post-AKE
     /// `Established` (record keys + peer identity) rebuilt from its capsule instead
     /// of re-running the handshake. When present, `session` is null and every
@@ -248,19 +250,77 @@ pub const SecuredLink = struct {
             .phase = if (opts.role == .responder) .ake else .await_prekey,
         };
         if (opts.role == .responder) {
-            self.session = mooring_session.Session.initResponder(
-                opts.allocator,
-                &opts.identity.sign_kp,
-                opts.local_prekey,
-                &opts.identity.kem_kp.secret_key,
-                opts.cfg,
-            );
-            // Preamble: announce our signed prekey so the initiator can run IK.
-            const wire = try hs.encodeSignedPrekey(opts.allocator, &opts.local_prekey);
+            const ephem = try opts.allocator.create(xwing.KeyPair);
+            var ephem_owned = true;
+            errdefer if (ephem_owned) {
+                ephem.wipe();
+                opts.allocator.destroy(ephem);
+            };
+            ephem.* = xwing.KeyPair.generate(opts.rng);
+            const ttl_ms = opts.local_prekey.not_after_ms -| opts.local_prekey.not_before_ms;
+            const use_pq_auth = (opts.local_prekey.supported_features & hs.feature_pq_auth_mldsa65) != 0 and
+                (opts.cfg.supported_features & hs.feature_pq_auth_mldsa65) != 0;
+            if (opts.cfg.require_pq_auth and !use_pq_auth) return error.PqAuthRequired;
+            const ephem_prekey = if (use_pq_auth)
+                try hs.SignedPrekey.createHybrid(
+                    &opts.identity.sign_kp,
+                    &opts.identity.pq_sign_kp,
+                    ephem,
+                    opts.local_prekey.realm,
+                    opts.local_prekey.prekey_id,
+                    opts.local_prekey.not_before_ms,
+                    ttl_ms,
+                    opts.local_prekey.usage_bits,
+                    opts.local_prekey.supported_bands,
+                    opts.local_prekey.supported_features,
+                )
+            else
+                try hs.SignedPrekey.create(
+                    &opts.identity.sign_kp,
+                    ephem,
+                    opts.local_prekey.realm,
+                    opts.local_prekey.prekey_id,
+                    opts.local_prekey.not_before_ms,
+                    ttl_ms,
+                    opts.local_prekey.usage_bits,
+                    opts.local_prekey.supported_bands,
+                    opts.local_prekey.supported_features & ~hs.feature_pq_auth_mldsa65,
+                );
+            self.ephemeral_kem = ephem;
+            ephem_owned = false;
+            errdefer self.wipeEphemeralKem();
+            self.session = if (use_pq_auth)
+                mooring_session.Session.initResponderWithPq(
+                    opts.allocator,
+                    &opts.identity.sign_kp,
+                    &opts.identity.pq_sign_kp,
+                    ephem_prekey,
+                    &ephem.secret_key,
+                    opts.cfg,
+                )
+            else
+                mooring_session.Session.initResponder(
+                    opts.allocator,
+                    &opts.identity.sign_kp,
+                    ephem_prekey,
+                    &ephem.secret_key,
+                    opts.cfg,
+                );
+            errdefer if (self.session) |*s| s.deinit();
+            // Preamble: announce our signed ephemeral prekey so the initiator runs IK with full FS.
+            const wire = try hs.encodeSignedPrekey(opts.allocator, &ephem_prekey);
             defer opts.allocator.free(wire);
             try self.writeFramed(wire);
         }
         return self;
+    }
+
+    fn wipeEphemeralKem(self: *SecuredLink) void {
+        if (self.ephemeral_kem) |kp| {
+            kp.wipe();
+            self.allocator.destroy(kp);
+            self.ephemeral_kem = null;
+        }
     }
 
     /// Everything needed to rebuild an established secured link across a Helix hot
@@ -361,6 +421,7 @@ pub const SecuredLink = struct {
 
     pub fn deinit(self: *SecuredLink) void {
         if (self.session) |*s| s.deinit();
+        self.wipeEphemeralKem();
         if (self.resumed_established) |*e| e.deinit();
         if (self.inner) |l| {
             l.deinit();
@@ -1709,32 +1770,99 @@ pub const SecuredLink = struct {
         switch (self.phase) {
             .await_prekey => {
                 // Initiator: verify + adopt the responder's announced prekey (TOFU).
+                if (now_ms > self.cfg.now_ms) self.cfg.now_ms = now_ms;
                 const remote_prekey = hs.decodeSignedPrekey(msg) catch return error.PrekeyRejected;
                 remote_prekey.verify(self.cfg.now_ms) catch return error.PrekeyRejected;
                 if (!self.allowsExpectedRemote(remote_prekey.node_id)) return error.UnexpectedRemote;
                 if (!self.trustRootAllows(remote_prekey.node_key)) return error.PrekeyRejected;
-                self.session = mooring_session.Session.initInitiator(
-                    self.allocator,
-                    &self.identity.sign_kp,
-                    self.local_prekey,
-                    &self.identity.kem_kp.secret_key,
-                    remote_prekey,
-                    self.cfg,
-                );
+                const nego_pq = ((remote_prekey.supported_features & hs.feature_pq_auth_mldsa65) != 0) and
+                    ((self.cfg.supported_features & hs.feature_pq_auth_mldsa65) != 0) and
+                    ((self.local_prekey.supported_features & hs.feature_pq_auth_mldsa65) != 0);
+                if (self.cfg.require_pq_auth and !nego_pq) return error.PqAuthRequired;
+                self.wipeEphemeralKem();
+                const ephem = try self.allocator.create(xwing.KeyPair);
+                var ephem_owned = true;
+                errdefer if (ephem_owned) {
+                    ephem.wipe();
+                    self.allocator.destroy(ephem);
+                };
+                ephem.* = xwing.KeyPair.generate(self.rng);
+                const ttl_ms = self.local_prekey.not_after_ms -| self.local_prekey.not_before_ms;
+                const ephem_prekey = if (nego_pq)
+                    try hs.SignedPrekey.createHybrid(
+                        &self.identity.sign_kp,
+                        &self.identity.pq_sign_kp,
+                        ephem,
+                        self.local_prekey.realm,
+                        self.local_prekey.prekey_id,
+                        self.local_prekey.not_before_ms,
+                        ttl_ms,
+                        self.local_prekey.usage_bits,
+                        self.local_prekey.supported_bands,
+                        self.local_prekey.supported_features,
+                    )
+                else
+                    try hs.SignedPrekey.create(
+                        &self.identity.sign_kp,
+                        ephem,
+                        self.local_prekey.realm,
+                        self.local_prekey.prekey_id,
+                        self.local_prekey.not_before_ms,
+                        ttl_ms,
+                        self.local_prekey.usage_bits,
+                        self.local_prekey.supported_bands,
+                        self.local_prekey.supported_features & ~hs.feature_pq_auth_mldsa65,
+                    );
+                self.ephemeral_kem = ephem;
+                ephem_owned = false;
+                errdefer {
+                    if (self.session) |*s| {
+                        s.deinit();
+                        self.session = null;
+                    }
+                    self.wipeEphemeralKem();
+                }
+                self.session = if (nego_pq)
+                    mooring_session.Session.initInitiatorWithPq(
+                        self.allocator,
+                        &self.identity.sign_kp,
+                        &self.identity.pq_sign_kp,
+                        ephem_prekey,
+                        &ephem.secret_key,
+                        remote_prekey,
+                        self.cfg,
+                    )
+                else
+                    mooring_session.Session.initInitiator(
+                        self.allocator,
+                        &self.identity.sign_kp,
+                        ephem_prekey,
+                        &ephem.secret_key,
+                        remote_prekey,
+                        self.cfg,
+                    );
                 const m1 = try self.session.?.open(self.rng);
                 defer self.allocator.free(m1);
                 try self.writeFramed(m1);
                 self.phase = .ake;
             },
             .ake => {
-                if (try self.session.?.feed(msg, self.rng)) |reply| {
-                    defer self.allocator.free(reply);
-                    try self.writeFramed(reply);
-                }
+                if (now_ms > self.cfg.now_ms) self.cfg.now_ms = now_ms;
+                if (self.session) |*sess| sess.setNowMs(self.cfg.now_ms);
+                const reply_opt = try self.session.?.feed(msg, self.rng);
+                defer if (reply_opt) |r| self.allocator.free(r);
                 if (self.session.?.isEstablished()) {
                     if (self.session.?.peerNodeId()) |peer| {
                         if (!self.allowsExpectedRemote(peer)) return error.UnexpectedRemote;
                     }
+                    if (self.peerNodeKey()) |key| {
+                        if (!self.trustRootAllows(key)) return error.PrekeyRejected;
+                    }
+                }
+                if (reply_opt) |reply| {
+                    try self.writeFramed(reply);
+                }
+                if (self.session.?.isEstablished()) {
                     try self.beginCrdt(now_ms);
                 }
             },
@@ -1754,6 +1882,7 @@ pub const SecuredLink = struct {
         if (self.peerNodeKey()) |key| {
             if (!self.trustRootAllows(key)) return error.PrekeyRejected;
         }
+        self.wipeEphemeralKem();
         const peer_short = self.session.?.peerShortId().?;
         const link = try self.allocator.create(s2s_link.S2sLink);
         errdefer self.allocator.destroy(link);
@@ -1886,13 +2015,14 @@ pub const SecuredLink = struct {
             const ct = body[0 .. body.len - record_tag_len];
             const tag = body[body.len - record_tag_len ..][0..record_tag_len].*;
 
+            if (self.recv_counter == std.math.maxInt(u64)) return error.SequenceExhausted;
             const aad = recordAad(self.recv_counter);
             // Exact aliasing is supported by the pinned ChaCha xor path.
             // Header length, tag and AAD are copied before mutating ciphertext.
             // Authentication completes before xor; failed output is undefined,
             // so feedInner poisons/wipes carry on every error from this routine.
             try keys.openRecord(self.recv_counter, &aad, ct, tag, ct);
-            self.recv_counter +%= 1;
+            self.recv_counter += 1;
 
             self.feed_seq +%= 1;
             try link.feed(ct, now_ms, self.feed_seq);
@@ -1944,6 +2074,7 @@ pub const SecuredLink = struct {
     /// Seal `pt` into one record (`[u32 len][ct][tag]`) and append to `self.out`.
     fn sealRecordTo(self: *SecuredLink, pt: []const u8) anyerror!void {
         if (pt.len > max_outbound_record_plaintext) return error.RecordTooLarge;
+        if (self.send_counter == std.math.maxInt(u64)) return error.SequenceExhausted;
         const keys = self.establishedKeys();
         const body_len = pt.len + record_tag_len;
 
@@ -1954,7 +2085,7 @@ pub const SecuredLink = struct {
 
         const aad = recordAad(self.send_counter);
         keys.sealRecord(self.send_counter, &aad, pt, rec[record_len_prefix..]);
-        self.send_counter +%= 1;
+        self.send_counter += 1;
     }
 };
 
@@ -3854,4 +3985,198 @@ test "secured link: Helix-resumed link keeps the config-compat session binding" 
     try testing.expect(a2.configCompatReport(&compat_shared) == null);
     a2.retainConfigCompat(try pair.b.sealConfigCompat(&compat_shared, &buf));
     try testing.expectEqual(mesh_config_compat.Status.compatible, a2.configCompatReport(&compat_shared).?.status);
+}
+
+test "Mooring security: ephemeral X-Wing keys provide FS and counters fail closed on exhaustion" {
+    var ida = try node_identity.fromSeed(@as([32]u8, @splat(0xaa)), "fs.realm");
+    defer ida.deinit();
+    var idb = try node_identity.fromSeed(@as([32]u8, @splat(0xbb)), "fs.realm");
+    defer idb.deinit();
+    const pre_a = try ida.signedPrekey(1, 10, 1000, 0b1111, 0b1);
+    const pre_b = try idb.signedPrekey(1, 10, 1000, 0b1111, 0b1);
+    var rng = DeterministicIo{ .s = 0xfeedface };
+
+    var b1 = try SecuredLink.init(.{
+        .allocator = testing.allocator,
+        .role = .responder,
+        .identity = &idb,
+        .local_prekey = pre_b,
+        .cfg = cfgFor(idb.realm, ""),
+        .rng = rng.io(),
+        .server_name = "b.onyx",
+    });
+    defer b1.deinit();
+    var b2 = try SecuredLink.init(.{
+        .allocator = testing.allocator,
+        .role = .responder,
+        .identity = &idb,
+        .local_prekey = pre_b,
+        .cfg = cfgFor(idb.realm, ""),
+        .rng = rng.io(),
+        .server_name = "b.onyx",
+    });
+    defer b2.deinit();
+
+    const p1_wire = b1.outbound()[4..];
+    const p2_wire = b2.outbound()[4..];
+    const p1 = try hs.decodeSignedPrekey(p1_wire);
+    const p2 = try hs.decodeSignedPrekey(p2_wire);
+    try testing.expect(!std.mem.eql(u8, &p1.public_key, &p2.public_key));
+    try testing.expect(!std.mem.eql(u8, &p1.public_key, &idb.kem_kp.public_key));
+
+    var a1 = try SecuredLink.init(.{
+        .allocator = testing.allocator,
+        .role = .initiator,
+        .identity = &ida,
+        .local_prekey = pre_a,
+        .cfg = cfgFor(ida.realm, ""),
+        .rng = rng.io(),
+        .server_name = "a.onyx",
+    });
+    defer a1.deinit();
+    try pump(&a1, &b1, false);
+    try testing.expect(a1.established() and b1.established());
+    try testing.expect(a1.ephemeral_kem == null);
+    try testing.expect(b1.ephemeral_kem == null);
+
+    // Exhausted send/recv sequence counters must fail closed rather than wrapping nonces.
+    a1.send_counter = std.math.maxInt(u64);
+    try testing.expectError(error.SequenceExhausted, a1.sealRecordTo("x"));
+    b1.recv_counter = std.math.maxInt(u64);
+    var dummy: [4 + 16]u8 = @splat(0);
+    std.mem.writeInt(u32, dummy[0..4], 16, .little);
+    try testing.expectError(error.SequenceExhausted, b1.feed(&dummy, 30));
+}
+
+test "Mooring security: zero-bands prekey error leaves no UAF/double-free and pinned responder suppresses M2" {
+    var ida = try node_identity.fromSeed(@as([32]u8, @splat(0xac)), "uaf.realm");
+    defer ida.deinit();
+    var idb = try node_identity.fromSeed(@as([32]u8, @splat(0xbc)), "uaf.realm");
+    defer idb.deinit();
+    var idc = try node_identity.fromSeed(@as([32]u8, @splat(0xcc)), "uaf.realm");
+    defer idc.deinit();
+
+    const pre_a = try ida.signedPrekey(1, 10, 1000, 0b1111, 0b1);
+    const bad_pre_b = try idb.signedPrekey(1, 10, 1000, 0, 0);
+    var rng = DeterministicIo{ .s = 0x12345678 };
+
+    // (a) Initiator fails open() on supported_bands == 0: deinit must not double-free ephemeral_kem.
+    {
+        var init_link = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .initiator,
+            .identity = &ida,
+            .local_prekey = pre_a,
+            .cfg = cfgFor(ida.realm, ""),
+            .rng = rng.io(),
+            .server_name = "a.onyx",
+        });
+        defer init_link.deinit();
+        const wire = try hs.encodeSignedPrekey(testing.allocator, &bad_pre_b);
+        defer testing.allocator.free(wire);
+        var frame: [4 + 2048]u8 = undefined;
+        std.mem.writeInt(u32, frame[0..4], @intCast(wire.len), .little);
+        @memcpy(frame[4..][0..wire.len], wire);
+        try testing.expectError(error.NoCommonBands, init_link.feed(frame[0 .. 4 + wire.len], 20));
+        try testing.expect(init_link.ephemeral_kem == null);
+    }
+
+    // (b) Pinned responder suppresses M2 reply on unauthorized peer M1.
+    const pre_b = try idb.signedPrekey(2, 10, 1000, 0b1111, 0b1);
+    var resp_link = try SecuredLink.init(.{
+        .allocator = testing.allocator,
+        .role = .responder,
+        .identity = &idb,
+        .local_prekey = pre_b,
+        .cfg = cfgFor(idb.realm, ""),
+        .rng = rng.io(),
+        .expected_remote = idc.node_id,
+        .server_name = "b.onyx",
+    });
+    defer resp_link.deinit();
+    const preamble = try testing.allocator.dupe(u8, resp_link.outbound());
+    defer testing.allocator.free(preamble);
+    try testing.expect(resp_link.consumeOutboundPrefix(preamble.len));
+
+    var rogue_init = try SecuredLink.init(.{
+        .allocator = testing.allocator,
+        .role = .initiator,
+        .identity = &ida,
+        .local_prekey = pre_a,
+        .cfg = cfgFor(ida.realm, ""),
+        .rng = rng.io(),
+        .server_name = "a.onyx",
+    });
+    defer rogue_init.deinit();
+    try rogue_init.feed(preamble, 20);
+    try testing.expectError(error.UnexpectedRemote, resp_link.feed(rogue_init.outbound(), 20));
+    try testing.expectEqual(@as(usize, 0), resp_link.outbound().len);
+}
+
+test "secured link negotiates hybrid Ed25519 + ML-DSA-65 authentication and enforces require_pq_auth" {
+    var ida = try node_identity.fromSeed(@as([32]u8, @splat(0x51)), "local");
+    defer ida.deinit();
+    var idb = try node_identity.fromSeed(@as([32]u8, @splat(0x52)), "local");
+    defer idb.deinit();
+    const pq_features: u128 = 0b1 | hs.feature_pq_auth_mldsa65;
+    const pre_a = try ida.signedPrekey(1, 10, 1000, 0b1111, pq_features);
+    const pre_b = try idb.signedPrekey(2, 10, 1000, 0b1111, pq_features);
+
+    var rng = DeterministicIo{ .s = 0xBEEF01 };
+    var cfg_a = cfgFor(ida.realm, "mp");
+    cfg_a.supported_features = pq_features;
+    cfg_a.require_pq_auth = true;
+    var cfg_b = cfgFor(idb.realm, "mp");
+    cfg_b.supported_features = pq_features;
+    cfg_b.require_pq_auth = true;
+
+    var a = try SecuredLink.init(.{
+        .allocator = testing.allocator,
+        .role = .initiator,
+        .identity = &ida,
+        .local_prekey = pre_a,
+        .cfg = cfg_a,
+        .rng = rng.io(),
+        .server_name = "a.onyx",
+    });
+    defer a.deinit();
+    var b = try SecuredLink.init(.{
+        .allocator = testing.allocator,
+        .role = .responder,
+        .identity = &idb,
+        .local_prekey = pre_b,
+        .cfg = cfg_b,
+        .rng = rng.io(),
+        .server_name = "b.onyx",
+    });
+    defer b.deinit();
+
+    try pump(&a, &b, false);
+    try testing.expect(a.established());
+    try testing.expect(b.established());
+    try testing.expect((a.session.?.established().?.accepted_features & hs.feature_pq_auth_mldsa65) != 0);
+
+    // A classical-only responder must be refused when require_pq_auth = true.
+    const classical_pre_b = try idb.signedPrekey(3, 10, 1000, 0b1111, 0b1);
+    var strict_a = try SecuredLink.init(.{
+        .allocator = testing.allocator,
+        .role = .initiator,
+        .identity = &ida,
+        .local_prekey = pre_a,
+        .cfg = cfg_a,
+        .rng = rng.io(),
+        .server_name = "a.onyx",
+    });
+    defer strict_a.deinit();
+    var classical_b = try SecuredLink.init(.{
+        .allocator = testing.allocator,
+        .role = .responder,
+        .identity = &idb,
+        .local_prekey = classical_pre_b,
+        .cfg = cfgFor(idb.realm, "mp"),
+        .rng = rng.io(),
+        .server_name = "b-legacy.onyx",
+    });
+    defer classical_b.deinit();
+    try testing.expectError(error.PqAuthRequired, strict_a.feed(classical_b.outbound(), 20));
 }

@@ -19,22 +19,25 @@
 const std = @import("std");
 
 const sign = @import("../crypto/sign.zig");
+const pq_sign = @import("../crypto/pq_sign.zig");
 const xwing = @import("../crypto/xwing.zig");
 const hs = @import("../crypto/mooring_handshake.zig");
 const node_short_id = @import("../crypto/node_short_id.zig");
 
 const Blake3 = std.crypto.hash.Blake3;
 
-pub const Error = error{ BadSeed, BadRealm, SecretPageUnavailable } || std.crypto.errors.IdentityElementError || xwing.Error;
+pub const Error = error{ BadSeed, BadRealm, SecretPageUnavailable } || std.crypto.errors.IdentityElementError || xwing.Error || pq_sign.Error;
 
 pub const NodeIdentity = struct {
     sign_kp: sign.KeyPair,
+    pq_sign_kp: pq_sign.KeyPair,
     kem_kp: xwing.KeyPair,
     node_id: [20]u8,
     realm: [32]u8,
 
     pub fn deinit(self: *NodeIdentity) void {
         self.sign_kp.deinit();
+        self.pq_sign_kp.deinit();
         self.kem_kp.wipe();
         self.* = undefined;
     }
@@ -53,6 +56,9 @@ pub const NodeIdentity = struct {
         bands: u128,
         features: u128,
     ) hs.Error!hs.SignedPrekey {
+        if ((features & hs.feature_pq_auth_mldsa65) != 0) {
+            return hs.SignedPrekey.createHybrid(&self.sign_kp, &self.pq_sign_kp, &self.kem_kp, self.realm, prekey_id, now_ms, ttl_ms, 1, bands, features);
+        }
         return hs.SignedPrekey.create(&self.sign_kp, &self.kem_kp, self.realm, prekey_id, now_ms, ttl_ms, 1, bands, features);
     }
 };
@@ -83,18 +89,33 @@ fn kemSeed(seed: *const [32]u8) [32]u8 {
     return out;
 }
 
+fn pqSignSeed(seed: *const [32]u8) [32]u8 {
+    var h = Blake3.init(.{});
+    h.update("MZ-MLDSA65");
+    h.update(seed);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
 /// Derive a full identity from a raw 32-byte Ed25519 seed and a realm name.
 pub fn fromSeed(seed: [32]u8, realm: []const u8) Error!NodeIdentity {
-    // Work from one mutable stack copy and wipe it (and the derived KEM
-    // seed) on every exit; by-value copies inside callees are theirs.
+    // Work from one mutable stack copy and wipe it (and the derived KEM/PQ-sign
+    // seeds) on every exit; by-value copies inside callees are theirs.
     var seed_local = seed;
     defer std.crypto.secureZero(u8, &seed_local);
     var kem_seed = kemSeed(&seed_local);
     defer std.crypto.secureZero(u8, &kem_seed);
-    const sign_kp = try sign.KeyPair.fromSeed(seed_local);
+    var pq_seed = pqSignSeed(&seed_local);
+    defer std.crypto.secureZero(u8, &pq_seed);
+    var sign_kp = try sign.KeyPair.fromSeed(seed_local);
+    errdefer sign_kp.deinit();
+    var pq_sign_kp = try pq_sign.KeyPair.fromSeed(pq_seed);
+    errdefer pq_sign_kp.deinit();
     const kem_kp = try xwing.KeyPair.generateDeterministic(kem_seed);
     return .{
         .sign_kp = sign_kp,
+        .pq_sign_kp = pq_sign_kp,
         .kem_kp = kem_kp,
         .node_id = nodeIdFromKey(sign_kp.public_key),
         .realm = realmId(realm),
@@ -155,6 +176,22 @@ test "fromConfig parses a hex seed and rejects bad input" {
 
     try testing.expectError(error.BadSeed, fromConfig("abcd", "local")); // too short
     try testing.expectError(error.BadSeed, fromConfig(&repeatBytes("zz", 32), "local")); // non-hex
+}
+
+test "fromSeed derives deterministic domain-separated ML-DSA-65 identity and hybrid prekey" {
+    const seed = @as([32]u8, @splat(0x73));
+    var id1 = try fromSeed(seed, "local");
+    defer id1.deinit();
+    var id2 = try fromSeed(seed, "local");
+    defer id2.deinit();
+
+    try testing.expectEqualSlices(u8, &id1.pq_sign_kp.public_key, &id2.pq_sign_kp.public_key);
+    try testing.expect(!std.mem.eql(u8, &id1.pq_sign_kp.public_key[0..32].*, &id1.sign_kp.public_key));
+
+    const pre = try id1.signedPrekey(7, 1000, 10_000, 0b1111, 0b1 | hs.feature_pq_auth_mldsa65);
+    try pre.verify(1500);
+    try testing.expect(pre.pq_public_key != null);
+    try testing.expectEqualSlices(u8, &id1.pq_sign_kp.public_key, &pre.pq_public_key.?);
 }
 
 fn repeatBytes(comptime s: []const u8, comptime n: usize) [s.len * n]u8 {

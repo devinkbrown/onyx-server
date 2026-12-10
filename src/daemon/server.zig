@@ -2500,6 +2500,9 @@ pub const Config = struct {
     session_resume_composite_issuance: bool = false,
     session_migrate_on_detach: bool = true,
     session_max_pending_migrations: u32 = 4096,
+    /// Bounded lifetime (seconds) for local `SESSION TOKEN` credentials and
+    /// detached session rows. 0 disables expiration (used by bare unit-test configs).
+    session_local_token_ttl_seconds: u64 = 0,
     /// Exact terminal-fact pins for retired issuers; never active peer or ACK trust.
     retired_session_group_fences: []const @import("session_group_retired_policy.zig").Grant = &.{},
     /// Runtime memo offline-mailbox limits. Configurable via `[bouncer]`.
@@ -2694,6 +2697,9 @@ pub const Config = struct {
     /// clear. Signed MeshPass admission roots also require this secured S2S path.
     /// Default false preserves the plaintext fallback for unsigned deployments.
     require_secured: bool = false,
+    /// `[mesh].require_pq_auth` — when true, reject Mooring peers that do not
+    /// negotiate hybrid Ed25519 + ML-DSA-65 authentication.
+    require_pq_auth: bool = false,
     /// `[mesh].trust_roots` as configured strings; decoded at init into
     /// Ed25519 node signing keys for secured-S2S peer allowlisting.
     mesh_trust_roots: []const []const u8 = &.{},
@@ -5674,6 +5680,7 @@ pub const LinuxServer = struct {
     /// Decoded `[mesh].admission_roots` MeshPass token signer roots. Empty keeps
     /// the shared-secret admission path; non-empty requires signed tokens.
     meshpass_roots: []meshpass.TrustRoot = &.{},
+    s2s_m1_replay_guard: mooring_hs.M1ReplayGuard = .{},
     /// Decoded local `[mesh].admission_token` bytes sent in encrypted M1.
     mesh_admission_token: []u8 = &.{},
     /// W07 node-local enrollment ledger, loaded at init from
@@ -11135,6 +11142,9 @@ pub const LinuxServer = struct {
             // bounds what a signed peer can pin in memory. Reactor-0-gated
             // shared-state maintenance like the sweeps above.
             if (self.pending_migrations) |*pm| _ = pm.sweep(self.nowMs(), mesh_reclaim_ttl_ms);
+            if (self.config.session_local_token_ttl_seconds != 0) {
+                _ = self.sessions.pruneExpiredDetached(self.nowMs(), self.config.session_local_token_ttl_seconds *| 1000);
+            }
             self.pruneSessionCredentialChurn();
             self.sweepSessionReplicaStore();
             self.retryDeferredRelayV2();
@@ -14774,7 +14784,7 @@ pub const LinuxServer = struct {
 
     /// Bands/features advertised by this node's S2S prekeys.
     pub const s2s_bands: u128 = 0b1111;
-    pub const s2s_features: u128 = 0b1;
+    pub const s2s_features: u128 = 0b1 | mooring_hs.feature_pq_auth_mldsa65;
 
     /// True when PQ-secured S2S is configured (node identity + a CSPRNG io).
     /// W09: may this shard admit one more client under its equal share of
@@ -14804,7 +14814,8 @@ pub const LinuxServer = struct {
     /// Validity uses the wall clock so the window is comparable across nodes.
     pub fn newSecuredLink(self: *LinuxServer, role: secured_s2s_link.Role) !*secured_s2s_link.SecuredLink {
         const ident = self.config.node_identity.?;
-        const wall: u64 = @intCast(@max(0, platform.realtimeMillis()));
+        const raw_wall = platform.realtimeMillisChecked() orelse return error.ClockUnavailable;
+        const wall: u64 = std.math.cast(u64, raw_wall) orelse return error.ClockUnavailable;
         // Back-date not_before so a peer that captured its verify-clock slightly
         // earlier (connect/accept ordering + modest skew) still sees the prekey as
         // valid; the validity window stays long via the ttl.
@@ -14845,9 +14856,11 @@ pub const LinuxServer = struct {
                 .realm = ident.realm,
                 .supported_bands = s2s_bands,
                 .supported_features = s2s_features,
+                .require_pq_auth = self.config.require_pq_auth,
                 .mesh_pass = if (self.mesh_admission_token.len != 0) self.mesh_admission_token else self.config.mesh_pass,
                 .meshpass_roots = self.meshpass_roots,
                 .now_ms = wall,
+                .m1_replay_guard = &self.s2s_m1_replay_guard,
             },
             .rng = self.config.crypto_io.?,
             .server_name = self.serverName(),
@@ -19513,6 +19526,12 @@ pub const LinuxServer = struct {
         conn.session.sasl_decode_max_bytes = @min(@as(usize, self.config.sasl_decode_max_bytes), sasl_mechrouter.MAX_RAW_MESSAGE);
         if (self.account_services != null) {
             conn.session.login_audit = .{ .ptr = self, .record = recordSaslLogin };
+            conn.session.login_throttle = .{
+                .ptr = self,
+                .lockedFn = saslThrottleLocked,
+                .recordFailureFn = saslThrottleFailure,
+                .recordSuccessFn = saslThrottleSuccess,
+            };
         }
     }
 
@@ -29795,6 +29814,20 @@ pub const LinuxServer = struct {
         self.drainKeyTransHeadsAdmitted(link);
     }
 
+    fn keyTransHeadOriginAuthorized(self: *const LinuxServer, head: key_transparency.SignedHead, link_peer_key: ?[32]u8) bool {
+        if (head.node_id != message_relay.originShortId(head.public_key)) return false;
+        if (self.mesh_trusted_node_keys.len != 0) {
+            for (self.mesh_trusted_node_keys) |trusted| {
+                if (std.crypto.timing_safe.eql([32]u8, trusted, head.public_key)) return true;
+            }
+            return false;
+        }
+        if (link_peer_key) |peer_key| {
+            return std.crypto.timing_safe.eql([32]u8, peer_key, head.public_key);
+        }
+        return true;
+    }
+
     fn drainKeyTransHeadsAdmitted(self: *LinuxServer, link: anytype) void {
         const payloads = link.takeKeyTransHeads() catch return;
         defer {
@@ -29802,8 +29835,10 @@ pub const LinuxServer = struct {
             if (payloads.len != 0) self.allocator.free(payloads);
         }
         const svc = self.account_services orelse return;
+        const link_peer_key: ?[32]u8 = if (@hasDecl(@TypeOf(link.*), "peerNodeKey")) link.peerNodeKey() else null;
         for (payloads) |payload| {
             const head = key_transparency.decodeHeadWire(payload) catch continue;
+            if (!self.keyTransHeadOriginAuthorized(head, link_peer_key)) continue;
             svc.storeKeyTransparencyHead(head) catch continue;
         }
     }
@@ -29908,6 +29943,10 @@ pub const LinuxServer = struct {
 
     pub fn totpUnixSeconds() i64 {
         return misc_user_cmd.totpUnixSeconds();
+    }
+
+    pub fn totpUnixSecondsChecked() ?i64 {
+        return misc_user_cmd.totpUnixSecondsChecked();
     }
 
     pub fn totpRequired(self: *LinuxServer, account: []const u8) bool {
@@ -31028,6 +31067,7 @@ pub const LinuxServer = struct {
         target_config.mesh_trust_roots = parsed.mesh.trust_roots;
         target_config.node_public_key = parsed.node.public_key;
         target_config.require_secured = parsed.mesh.require_secured;
+        target_config.require_pq_auth = parsed.mesh.require_pq_auth;
         target_config.s2s_config.require_signed_frames = parsed.mesh.require_signed_frames;
         const direct = try self.allocator.alloc([32]u8, parsed.mesh.trust_roots.len);
         defer self.allocator.free(direct);
@@ -34104,8 +34144,8 @@ pub const LinuxServer = struct {
         defer if (windows_acme_wire) |wire| self.allocator.free(wire);
         var windows_tls_material_wire: ?[]u8 = null;
         defer if (windows_tls_material_wire) |wire| native_windows_tls_material.freeEncoded(self.allocator, wire);
-        var windows_tls_replay_wire: ?[]u8 = null;
-        defer if (windows_tls_replay_wire) |wire| {
+        var tls_replay_wire: ?[]u8 = null;
+        defer if (tls_replay_wire) |wire| {
             std.crypto.secureZero(u8, wire);
             self.allocator.free(wire);
         };
@@ -34542,22 +34582,20 @@ pub const LinuxServer = struct {
             self.publishOperEvent(.oper_action, .critical, "UPGRADE refused: incomplete TLS ticket-key seal") catch {};
             return error.SessionReplicaConverging;
         }
-        if (comptime builtin.os.tag == .windows) {
-            if (self.config.tls_enable_resumption) {
-                // Every TLS owner is paused at the World-locked handoff cut.
-                // Ticket keys and the exact shared replay ring are one logical
-                // authority: never let a candidate inherit one without both.
-                const wire = sealTlsReplayUpgradeCheckpoint(
-                    self.allocator,
-                    &self.tls_replay_guard,
-                    &pieces,
-                ) catch |err| {
-                    self.deferredUpgradeNotice(request, "UPGRADE refused: TLS replay history could not be sealed exactly");
-                    srvLog("onyx-server: UPGRADE TLS replay checkpoint seal failed ({s})\n", .{@errorName(err)});
-                    return error.SessionReplicaConverging;
-                };
-                windows_tls_replay_wire = wire;
-            }
+        if (self.config.tls_enable_resumption) {
+            // Every TLS owner is paused at the World-locked handoff cut.
+            // Ticket keys and the exact shared replay ring are one logical
+            // authority: never let a candidate inherit one without both.
+            const wire = sealTlsReplayUpgradeCheckpoint(
+                self.allocator,
+                &self.tls_replay_guard,
+                &pieces,
+            ) catch |err| {
+                self.deferredUpgradeNotice(request, "UPGRADE refused: TLS replay history could not be sealed exactly");
+                srvLog("onyx-server: UPGRADE TLS replay checkpoint seal failed ({s})\n", .{@errorName(err)});
+                return error.SessionReplicaConverging;
+            };
+            tls_replay_wire = wire;
         }
         const replica_now_wall: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
         self.validateInheritedReplicaIssuerTrust(&self.session_replica_store, if (self.pending_migrations) |*pending| pending else null) catch {
@@ -35874,8 +35912,8 @@ pub const LinuxServer = struct {
                 };
             }
         }
-        if (relations.tls_replay != @as(usize, @intFromBool(builtin.os.tag == .windows and self.config.tls_enable_resumption))) {
-            self.abandonInheritedSessionState(caps, arena_fd, "missing or unexpected Windows TLS replay authority");
+        if (relations.tls_replay != @as(usize, @intFromBool(self.config.tls_enable_resumption))) {
+            self.abandonInheritedSessionState(caps, arena_fd, "missing or unexpected TLS replay authority");
             return error.InvalidInheritedHandoff;
         }
         if (relations.history_material != @as(usize, @intFromBool(builtin.os.tag == .windows and self.history_https != null))) {
@@ -35888,17 +35926,15 @@ pub const LinuxServer = struct {
         }
         var tls_replay_replacement: ?native_windows_tls_replay.Owned = null;
         defer if (tls_replay_replacement) |*replacement| replacement.deinit();
-        if (comptime builtin.os.tag == .windows) {
-            tls_replay_replacement = stageTlsReplayUpgradeCheckpoint(
-                self.allocator,
-                self.config.tls_enable_resumption,
-                caps,
-            ) catch |err| {
-                self.abandonInheritedSessionState(caps, arena_fd, "invalid Windows TLS replay checkpoint");
-                srvLog("onyx-server: Windows TLS replay stage failed ({s})\n", .{@errorName(err)});
-                return error.InvalidInheritedHandoff;
-            };
-        }
+        tls_replay_replacement = stageTlsReplayUpgradeCheckpoint(
+            self.allocator,
+            self.config.tls_enable_resumption,
+            caps,
+        ) catch |err| {
+            self.abandonInheritedSessionState(caps, arena_fd, "invalid TLS replay checkpoint");
+            srvLog("onyx-server: TLS replay stage failed ({s})\n", .{@errorName(err)});
+            return error.InvalidInheritedHandoff;
+        };
         var throttle_replacement: ?clone_detect_mod.CloneDetector = null;
         defer if (throttle_replacement) |*replacement| replacement.deinit();
         var mesh_clones_replacement: ?mesh_clones_mod.MeshClones = null;
@@ -38478,12 +38514,10 @@ pub const LinuxServer = struct {
         // client/session restore, redial append, and preserved-link rebuild has
         // completed. The boot stores displaced by swaps remain owned by the
         // replacement values and are destroyed by the existing defers.
-        if (comptime builtin.os.tag == .windows) {
-            if (tls_replay_replacement) |*replacement| {
-                // TLS configs borrow this exact address. Install the fully
-                // decoded ring in place only after authenticated COMMIT.
-                replacement.install(&self.tls_replay_guard);
-            }
+        if (tls_replay_replacement) |*replacement| {
+            // TLS configs borrow this exact address. Install the fully
+            // decoded ring in place only after authenticated COMMIT.
+            replacement.install(&self.tls_replay_guard);
         }
         std.mem.swap(
             event_spine_replay_guard.Guard,
@@ -40021,7 +40055,16 @@ pub const LinuxServer = struct {
         }
         self.captureClientHost(conn);
 
-        const wall: u64 = @intCast(@max(0, platform.realtimeMillis()));
+        const raw_wall = platform.realtimeMillisChecked() orelse {
+            _ = self.rx().clients.free(id);
+            if (close_fd_on_failure) closeFd(snap.fd);
+            return null;
+        };
+        const wall: u64 = std.math.cast(u64, raw_wall) orelse {
+            _ = self.rx().clients.free(id);
+            if (close_fd_on_failure) closeFd(snap.fd);
+            return null;
+        };
         const not_before = wall -| (5 * 60 * 1000);
         const prekey = ident.signedPrekey(1, not_before, 24 * 60 * 60 * 1000, s2s_bands, s2s_features) catch {
             _ = self.rx().clients.free(id);
@@ -40077,9 +40120,11 @@ pub const LinuxServer = struct {
                 .realm = ident.realm,
                 .supported_bands = s2s_bands,
                 .supported_features = s2s_features,
+                .require_pq_auth = self.config.require_pq_auth,
                 .mesh_pass = if (self.mesh_admission_token.len != 0) self.mesh_admission_token else self.config.mesh_pass,
                 .meshpass_roots = self.meshpass_roots,
                 .now_ms = wall,
+                .m1_replay_guard = &self.s2s_m1_replay_guard,
             },
             .rng = io,
             .server_name = self.serverName(),
@@ -42584,6 +42629,24 @@ pub const LinuxServer = struct {
         fingerprint: []const u8,
     ) void {
         account_services_cmd.recordSaslLogin(ptr, session, account, mechanism, tls_on, fingerprint);
+    }
+
+    fn saslThrottleLocked(ptr: *anyopaque, session: *const dispatch.ClientSession, account: []const u8) bool {
+        const self: *LinuxServer = @ptrCast(@alignCast(ptr));
+        const conn: *const ConnState = @fieldParentPtr("session", session);
+        return self.loginLockedFor(conn, account) != null;
+    }
+
+    fn saslThrottleFailure(ptr: *anyopaque, session: *const dispatch.ClientSession, account: []const u8) void {
+        const self: *LinuxServer = @ptrCast(@alignCast(ptr));
+        const conn: *const ConnState = @fieldParentPtr("session", session);
+        self.loginRecordFailure(conn, account);
+    }
+
+    fn saslThrottleSuccess(ptr: *anyopaque, session: *const dispatch.ClientSession, account: []const u8) void {
+        const self: *LinuxServer = @ptrCast(@alignCast(ptr));
+        const conn: *const ConnState = @fieldParentPtr("session", session);
+        self.loginRecordSuccess(conn, account);
     }
 
     pub fn loginMechanismFromIrcx(package: ircx_auth.Package) ?services_mod.LoginMechanism {
@@ -57111,23 +57174,21 @@ pub fn appendCurrentMandatoryUpgradeStateForTest(
         pieces,
         blobs,
     )) return error.TlsTicketKeySealFailed;
-    if (comptime builtin.os.tag == .windows) {
-        if (server.config.tls_enable_resumption) {
-            const wire = try native_windows_tls_replay.encodeSnapshot(
-                server.allocator,
-                &server.tls_replay_guard,
-            );
-            blobs.append(server.allocator, wire) catch |err| {
-                std.crypto.secureZero(u8, wire);
-                server.allocator.free(wire);
-                return err;
-            };
-            try pieces.append(server.allocator, .{
-                .kind = .mesh_checkpoint,
-                .bytes = wire,
-                .min_supported = 2,
-            });
-        }
+    if (server.config.tls_enable_resumption) {
+        const wire = try native_windows_tls_replay.encodeSnapshot(
+            server.allocator,
+            &server.tls_replay_guard,
+        );
+        blobs.append(server.allocator, wire) catch |err| {
+            std.crypto.secureZero(u8, wire);
+            server.allocator.free(wire);
+            return err;
+        };
+        try pieces.append(server.allocator, .{
+            .kind = .mesh_checkpoint,
+            .bytes = wire,
+            .min_supported = 2,
+        });
     }
 }
 

@@ -4706,7 +4706,7 @@ test "threaded server: account logout and replacement retire old physical media 
 
     switch_sibling.reset();
     try writeAllFd(fd_switch, "IDENTIFY bob wrong-password\r\n");
-    try recvUntil(&switch_client, "Invalid account or password", 200);
+    try recvUntil(&switch_client, "Invalid account, password, or authentication code", 200);
     try writeAllFd(fd_switch, try std.fmt.bufPrint(&command_buf, "MEDIA E2EE-HANDSHAKE #switch-media :{s}\r\n", .{switch_hs}));
     try recvUntil(&switch_sibling, "MEDIA E2EE-HANDSHAKE #switch-media Switch", 200);
     try std.testing.expect(std.mem.indexOf(u8, switch_sibling.written(), "MEDIA E2EE-DETACH #switch-media Switch") == null);
@@ -8210,7 +8210,7 @@ test "threaded server: IDENTIFY brute-force throttle locks after repeated failur
     // engaged) — proving the guard does not reject before any failure. Loopback is
     // IP-exempt, so this exercises the ACCOUNT-scope throttle.
     try writeAllFd(fd, "IDENTIFY bob wrongpass\r\n");
-    try recvUntil(&c, "Invalid account or password", 300);
+    try recvUntil(&c, "Invalid account, password, or authentication code", 300);
     // Hammer past the lock threshold. Each attempt answers with a 464 (the generic
     // mismatch, or the lockout once armed); the exact crossover beat is fuzzy
     // because the failure score decays continuously, so just drive well past it.
@@ -8282,7 +8282,7 @@ test "threaded server: SETPASS changes an account password (verified by re-login
     try writeAllFd(fd2, "NICK B2\r\nUSER b 0 * :B2\r\n");
     try recvUntil(&c2, " 001 B2 ", 200);
     try writeAllFd(fd2, "IDENTIFY bob correcthorse\r\n");
-    try recvUntil(&c2, "Invalid account or password", 300);
+    try recvUntil(&c2, "Invalid account, password, or authentication code", 300);
     try writeAllFd(fd2, "IDENTIFY bob newpassword99\r\n");
     try recvUntil(&c2, "You are now identified as bob", 300);
 }
@@ -8837,7 +8837,7 @@ test "threaded server: ACCOUNTINFO LOGINS and WEBAUTHN LOCK" {
     try writeAllFd(fd_b, "NICK B\r\nUSER b 0 * :B\r\n");
     try recvUntil(&b, " 001 B ", 200);
     try writeAllFd(fd_b, "IDENTIFY alice correcthorse\r\n");
-    try recvUntil(&b, "Invalid account or password", 300);
+    try recvUntil(&b, "Invalid account, password, or authentication code", 300);
     b.reset();
     try writeAllFd(fd_b, "IDENTIFY bob correcthorse\r\n");
     try recvUntil(&b, "You are now identified as bob", 300);
@@ -8849,7 +8849,7 @@ test "threaded server: ACCOUNTINFO LOGINS and WEBAUTHN LOCK" {
     try writeAllFd(fd_a, "ACCOUNTINFO LOGINS\r\n");
     try recvUntil(&a, "mechanism=password", 300);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "mechanism=password") != null);
-    try std.testing.expect(std.mem.indexOf(u8, a.written(), "Invalid account or password") == null);
+    try std.testing.expect(std.mem.indexOf(u8, a.written(), "Invalid account, password, or authentication code") == null);
 }
 
 test "threaded server: SESSIONS lists connections and filters (oper)" {

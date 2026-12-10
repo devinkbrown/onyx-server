@@ -54,6 +54,7 @@ pub const KeyPair = struct {
 
     pub fn generate(rng: std.Io) KeyPair {
         var seed: [secret_key_len]u8 = undefined;
+        defer secureZero(&seed);
         while (true) {
             rng.random(&seed);
             return generateDeterministic(seed) catch {
@@ -64,7 +65,8 @@ pub const KeyPair = struct {
     }
 
     pub fn generateDeterministic(seed: [secret_key_len]u8) Error!KeyPair {
-        const expanded = try expandDecapsulationKey(seed);
+        var expanded = try expandDecapsulationKey(seed);
+        defer expanded.wipe();
         return .{
             .public_key = publicKeyFromExpanded(&expanded),
             .secret_key = SecretKey.init(seed),
@@ -99,9 +101,11 @@ pub fn encapsulateDeterministic(pk: PublicKey, seed: [encaps_seed_len]u8) Error!
     var pq = pk_m.encapsDeterministic(seed[0..MlKem768.encaps_seed_length]);
     defer secureZero(&pq.shared_secret);
 
-    const ek_x = seed[MlKem768.encaps_seed_length..encaps_seed_len].*;
+    var ek_x = seed[MlKem768.encaps_seed_length..encaps_seed_len].*;
+    defer secureZero(&ek_x);
     const ct_x = zig_compat.x25519RecoverPublicKey(ek_x) catch return error.LowOrderPoint;
-    const ss_x = X25519.scalarmult(ek_x, pk_x) catch return error.LowOrderPoint;
+    var ss_x = X25519.scalarmult(ek_x, pk_x) catch return error.LowOrderPoint;
+    defer secureZero(&ss_x);
     try rejectAllZero(ss_x);
 
     var ct: Ciphertext = undefined;
@@ -115,19 +119,40 @@ pub fn encapsulateDeterministic(pk: PublicKey, seed: [encaps_seed_len]u8) Error!
 }
 
 pub fn decapsulate(sk: *const SecretKey, ct: Ciphertext) Error!SharedSecret {
-    var expanded = try expandDecapsulationKey(sk.declassify());
-    defer expanded.wipe();
+    var dk = try expandDecapsulationKeyFromSecret(sk);
+    defer dk.wipe();
+    return decapsulateExpanded(&dk, ct);
+}
 
+pub fn expandDecapsulationKeyFromSecret(sk: *const SecretKey) Error!DecapsulationKey {
+    var seed = sk.declassify();
+    defer secureZero(&seed);
+    var expanded = try expandDecapsulationKey(seed);
+    errdefer expanded.wipe();
+    const out = DecapsulationKey{
+        .sk_m = expanded.sk_m,
+        .sk_x = Secret([x25519_secret_len]u8).init(expanded.sk_x),
+        .pk_m = expanded.pk_m,
+        .pk_x = expanded.pk_x,
+    };
+    expanded.wipe();
+    return out;
+}
+
+pub fn decapsulateExpanded(dk: *const DecapsulationKey, ct: Ciphertext) Error!SharedSecret {
     const ct_m = ct[0..mlkem_ciphertext_len].*;
     const ct_x = ct[mlkem_ciphertext_len..ciphertext_len].*;
 
-    var ss_m = try expanded.sk_m.decaps(&ct_m);
+    var ss_m = try dk.sk_m.decaps(&ct_m);
     defer secureZero(&ss_m);
 
-    const ss_x = X25519.scalarmult(expanded.sk_x, ct_x) catch return error.LowOrderPoint;
+    var sk_x = dk.sk_x.declassify();
+    defer secureZero(&sk_x);
+    var ss_x = X25519.scalarmult(sk_x, ct_x) catch return error.LowOrderPoint;
+    defer secureZero(&ss_x);
     try rejectAllZero(ss_x);
 
-    return combine(ss_m, ss_x, ct_x, expanded.pk_x);
+    return combine(ss_m, ss_x, ct_x, dk.pk_x);
 }
 
 pub fn combine(
@@ -144,9 +169,24 @@ pub fn combine(
     hasher.update(xwing_label);
 
     var out: [shared_len]u8 = undefined;
+    defer secureZero(&out);
     hasher.final(&out);
     return SharedSecret.init(out);
 }
+
+pub const DecapsulationKey = struct {
+    sk_m: MlKem768.SecretKey,
+    sk_x: Secret([x25519_secret_len]u8),
+    pk_m: [mlkem_public_len]u8,
+    pk_x: [x25519_public_len]u8,
+
+    pub fn wipe(self: *DecapsulationKey) void {
+        secureZero(&self.sk_m);
+        self.sk_x.wipe();
+        secureZero(&self.pk_m);
+        secureZero(&self.pk_x);
+    }
+};
 
 const ExpandedSecret = struct {
     sk_m: MlKem768.SecretKey,
@@ -170,9 +210,11 @@ fn expandDecapsulationKey(seed: [secret_key_len]u8) Error!ExpandedSecret {
 
     var mlkem_seed = expanded_bytes[0..MlKem768.seed_length].*;
     defer secureZero(&mlkem_seed);
-    const kp_m = try MlKem768.KeyPair.generateDeterministic(mlkem_seed);
+    var kp_m = try MlKem768.KeyPair.generateDeterministic(mlkem_seed);
+    defer secureZero(std.mem.asBytes(&kp_m.secret_key));
 
-    const sk_x = expanded_bytes[MlKem768.seed_length..expanded_secret_len].*;
+    var sk_x = expanded_bytes[MlKem768.seed_length..expanded_secret_len].*;
+    defer secureZero(&sk_x);
     const pk_x = zig_compat.x25519RecoverPublicKey(sk_x) catch return error.LowOrderPoint;
 
     return .{
@@ -330,4 +372,28 @@ test "X-Wing public key binding changes encapsulated secret" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "xwing security: pre-expanded DecapsulationKey matches decapsulate and wipes state" {
+    const seed: [secret_key_len]u8 = @splat(0x42);
+    var kp = try KeyPair.generateDeterministic(seed);
+    defer kp.wipe();
+
+    const enc_seed: [encaps_seed_len]u8 = @splat(0x7a);
+    var encap = try encapsulateDeterministic(kp.public_key, enc_seed);
+    defer encap.wipe();
+
+    var dk = try expandDecapsulationKeyFromSecret(&kp.secret_key);
+    var ss_exp = try decapsulateExpanded(&dk, encap.ciphertext);
+    defer ss_exp.wipe();
+
+    var ss_plain = try decapsulate(&kp.secret_key, encap.ciphertext);
+    defer ss_plain.wipe();
+
+    try std.testing.expectEqualSlices(u8, &encap.shared.declassify(), &ss_exp.declassify());
+    try std.testing.expectEqualSlices(u8, &ss_plain.declassify(), &ss_exp.declassify());
+
+    dk.wipe();
+    var all_zero: [x25519_secret_len]u8 = @splat(0);
+    try std.testing.expectEqualSlices(u8, &all_zero, &dk.sk_x.declassify());
 }

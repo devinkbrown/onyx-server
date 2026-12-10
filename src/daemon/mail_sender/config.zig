@@ -29,6 +29,8 @@ pub const Config = struct {
     /// Production Windows mail requires a private, handle-bound failure WAL.
     /// Tests can retain the generic store by leaving this false.
     private_failure_windows: bool = false,
+    /// Optional 32-byte key to encrypt the durable failure WAL at rest.
+    encryption_key: ?[32]u8 = null,
 };
 
 /// Commits configured value fields. The actual failure-store Io/Dir lineage is
@@ -53,5 +55,6 @@ pub fn configDigest(config: Config) ![32]u8 {
     try runtime_pause.hashOptional(&hash, config.failure_wal);
     hash.update(&.{ @intFromBool(config.failure_io != null), @intFromBool(config.failure_dir != null) });
     if (config.private_failure_windows) hash.update("windows-private-failure-wal");
+    if (config.encryption_key != null) hash.update("encrypted-failure-wal");
     return hash.finalResult();
 }

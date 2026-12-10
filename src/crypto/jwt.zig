@@ -154,8 +154,10 @@ fn signInput(allocator: Allocator, input: []const u8, alg: Algorithm, key: Signi
                 .HS256 => |k| k,
                 else => return error.InvalidKey,
             };
+            if (raw_key.len == 0) return error.InvalidKey;
             const out = try allocator.alloc(u8, HmacSha256.mac_length);
             var mac: [HmacSha256.mac_length]u8 = undefined;
+            defer std.crypto.secureZero(u8, &mac);
             HmacSha256.create(&mac, input, raw_key);
             @memcpy(out, &mac);
             return out;
@@ -165,8 +167,10 @@ fn signInput(allocator: Allocator, input: []const u8, alg: Algorithm, key: Signi
                 .EdDSA => |k| k,
                 else => return error.InvalidKey,
             };
-            const secret = try Ed25519.SecretKey.fromBytes(raw_key);
-            const kp = try Ed25519.KeyPair.fromSecretKey(secret);
+            var secret = try Ed25519.SecretKey.fromBytes(raw_key);
+            defer std.crypto.secureZero(u8, &secret.bytes);
+            var kp = try Ed25519.KeyPair.fromSecretKey(secret);
+            defer std.crypto.secureZero(u8, &kp.secret_key.bytes);
             const sig = try kp.sign(input, null);
             const bytes = sig.toBytes();
             const out = try allocator.alloc(u8, bytes.len);
@@ -197,8 +201,10 @@ fn verifySignature(input: []const u8, signature: []const u8, alg: Algorithm, key
                 .HS256 => |k| k,
                 else => return error.InvalidKey,
             };
+            if (raw_key.len == 0) return error.InvalidKey;
             if (signature.len != HmacSha256.mac_length) return error.InvalidSignature;
             var expected: [HmacSha256.mac_length]u8 = undefined;
+            defer std.crypto.secureZero(u8, &expected);
             HmacSha256.create(&expected, input, raw_key);
             if (!std.crypto.timing_safe.eql([HmacSha256.mac_length]u8, expected, signature[0..HmacSha256.mac_length].*)) {
                 return error.InvalidSignature;
@@ -247,15 +253,15 @@ fn verifyClaimsTime(allocator: Allocator, claims_json: []const u8, now: i64, lee
 
     if (obj.get("exp")) |v| {
         const exp = try intDate(v);
-        if (now > exp +| leeway) return error.TokenExpired;
+        if (@as(i128, now) - @as(i128, leeway) >= @as(i128, exp)) return error.TokenExpired;
     }
     if (obj.get("nbf")) |v| {
         const nbf = try intDate(v);
-        if (now +| leeway < nbf) return error.TokenNotYetValid;
+        if (@as(i128, now) + @as(i128, leeway) < @as(i128, nbf)) return error.TokenNotYetValid;
     }
     if (obj.get("iat")) |v| {
         const iat = try intDate(v);
-        if (now +| leeway < iat) return error.TokenIssuedInFuture;
+        if (@as(i128, now) + @as(i128, leeway) < @as(i128, iat)) return error.TokenIssuedInFuture;
     }
 }
 
@@ -436,7 +442,7 @@ test "clock skew leeway is applied to exp nbf and iat" {
     const allocator = std.testing.allocator;
     const token = try sign(
         allocator,
-        "{\"sub\":\"alice\",\"exp\":995,\"nbf\":1005,\"iat\":1005}",
+        "{\"sub\":\"alice\",\"exp\":996,\"nbf\":1005,\"iat\":1005}",
         .HS256,
         .{ .HS256 = "secret" },
     );
@@ -444,5 +450,19 @@ test "clock skew leeway is applied to exp nbf and iat" {
 
     const got = try verifyAt(allocator, token, .HS256, .{ .HS256 = "secret" }, 1000, 5);
     defer allocator.free(got);
-    try std.testing.expectEqualStrings("{\"sub\":\"alice\",\"exp\":995,\"nbf\":1005,\"iat\":1005}", got);
+    try std.testing.expectEqualStrings("{\"sub\":\"alice\",\"exp\":996,\"nbf\":1005,\"iat\":1005}", got);
+}
+
+test "JWT security: strict exp boundary now==exp and empty HS256 secret rejected" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.InvalidKey, sign(alloc, "{\"sub\":\"alice\"}", .HS256, .{ .HS256 = "" }));
+
+    const tok = try sign(alloc, "{\"sub\":\"alice\",\"exp\":1000,\"nbf\":900}", .HS256, .{ .HS256 = "secret-key" });
+    defer alloc.free(tok);
+
+    try expectVerifyError(error.TokenNotYetValid, tok, .HS256, .{ .HS256 = "secret-key" }, 899, 0);
+    const res = try verifyAt(alloc, tok, .HS256, .{ .HS256 = "secret-key" }, 900, 0);
+    alloc.free(res);
+    try expectVerifyError(error.TokenExpired, tok, .HS256, .{ .HS256 = "secret-key" }, 1000, 0);
+    try expectVerifyError(error.InvalidKey, tok, .HS256, .{ .HS256 = "" }, 950, 0);
 }

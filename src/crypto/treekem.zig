@@ -11,10 +11,12 @@
 //! cannot decrypt the new epoch.
 const std = @import("std");
 const random = @import("random.zig");
+const sign = @import("sign.zig");
 const zig_compat = @import("zig_compat.zig");
 
 const X25519 = std.crypto.dh.X25519;
 const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
+const ChaCha = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 const testing = std.testing;
 
 pub const member_seed_len = X25519.seed_length;
@@ -47,6 +49,10 @@ pub const Error = error{
     InvalidEnvelope,
     KeyChangedWithoutSecret,
     InvalidPublicKey,
+    InvalidCommit,
+    InvalidSignature,
+    StaleEpoch,
+    TreeHashMismatch,
 };
 
 pub const Operation = enum(u8) {
@@ -72,17 +78,20 @@ pub const KeyPair = struct {
 pub const MemberPublic = struct {
     id: MemberId,
     public_key: PublicKey,
+    signing_key: sign.PublicKey,
 };
 
 const Member = struct {
     id: MemberId,
     key_pair: KeyPair,
+    sign_pair: sign.KeyPair,
 };
 
 pub const Envelope = struct {
     member_id: MemberId,
     ephemeral_public: PublicKey,
     ciphertext: Secret,
+    tag: [ChaCha.tag_length]u8,
 };
 
 pub const Commit = struct {
@@ -92,7 +101,10 @@ pub const Commit = struct {
     sender_id: MemberId,
     roster: []MemberPublic,
     envelopes: []Envelope,
+    prev_tree_hash: Secret,
     tree_hash: Secret,
+    confirmation_tag: [32]u8,
+    signature: sign.Signature,
 
     pub fn deinit(self: Commit) void {
         self.allocator.free(self.roster);
@@ -104,7 +116,9 @@ pub const MemberView = struct {
     allocator: std.mem.Allocator,
     member_id: MemberId,
     key_pair: KeyPair,
+    sign_pair: sign.KeyPair,
     epoch: u64,
+    tree_hash: Secret,
     root_secret: Secret,
     roster: []MemberPublic,
 
@@ -114,17 +128,29 @@ pub const MemberView = struct {
         seed_value: MemberSeed,
         commit: *const Commit,
     ) (std.mem.Allocator.Error || Error)!MemberView {
+        try validateRosterAndEnvelopes(commit);
+        if (!equalSecret(rosterHash(commit.roster, commit.epoch, commit.operation, commit.prev_tree_hash), commit.tree_hash)) {
+            return error.TreeHashMismatch;
+        }
+        const sender_pub = findPublic(commit.roster, commit.sender_id) orelse return error.InvalidCommit;
+        if (!verifyCommitSignature(commit, sender_pub.signing_key)) return error.InvalidSignature;
+
         var key_pair = try KeyPair.fromSeed(seed_value);
         errdefer key_pair.wipe();
+        var sign_pair = try signingKeyPairFromSeed(seed_value);
+        errdefer sign_pair.deinit();
 
         var root_secret = try decryptCommitRoot(member_id, key_pair.secret_key, commit);
         errdefer secureZero(&root_secret);
+        if (!verifyConfirmationTag(root_secret, commit)) return error.InvalidCommit;
 
         const roster = try copyRosterSlice(allocator, commit.roster);
         errdefer allocator.free(roster);
 
         const roster_public = findPublic(roster, member_id) orelse return error.Evicted;
-        if (!equalPublic(roster_public.public_key, key_pair.public_key)) {
+        if (!equalPublic(roster_public.public_key, key_pair.public_key) or
+            !std.crypto.timing_safe.eql(sign.PublicKey, roster_public.signing_key, sign_pair.public_key))
+        {
             return error.KeyChangedWithoutSecret;
         }
 
@@ -132,7 +158,9 @@ pub const MemberView = struct {
             .allocator = allocator,
             .member_id = member_id,
             .key_pair = key_pair,
+            .sign_pair = sign_pair,
             .epoch = commit.epoch,
+            .tree_hash = commit.tree_hash,
             .root_secret = root_secret,
             .roster = roster,
         };
@@ -140,44 +168,64 @@ pub const MemberView = struct {
 
     pub fn deinit(self: *MemberView) void {
         self.key_pair.wipe();
+        self.sign_pair.deinit();
         secureZero(&self.root_secret);
         self.allocator.free(self.roster);
         self.* = undefined;
     }
 
     pub fn apply(self: *MemberView, commit: *const Commit) (std.mem.Allocator.Error || Error)!Secret {
-        if (findPublic(commit.roster, self.member_id) == null) return error.Evicted;
+        return self.applyInternal(commit, null);
+    }
 
-        try self.refreshOwnKey(commit);
-        const new_root = try decryptCommitRoot(self.member_id, self.key_pair.secret_key, commit);
+    pub fn applyOwnUpdate(self: *MemberView, commit: *const Commit, new_key_pair: KeyPair) (std.mem.Allocator.Error || Error)!Secret {
+        return self.applyInternal(commit, new_key_pair);
+    }
+
+    fn applyInternal(
+        self: *MemberView,
+        commit: *const Commit,
+        own_next_key: ?KeyPair,
+    ) (std.mem.Allocator.Error || Error)!Secret {
+        if (commit.epoch != self.epoch + 1) return error.StaleEpoch;
+        const roster_self = findPublic(commit.roster, self.member_id) orelse return error.Evicted;
+        if (!equalSecret(commit.prev_tree_hash, self.tree_hash)) return error.TreeHashMismatch;
+        try validateRosterAndEnvelopes(commit);
+        if (!equalSecret(rosterHash(commit.roster, commit.epoch, commit.operation, commit.prev_tree_hash), commit.tree_hash)) {
+            return error.TreeHashMismatch;
+        }
+        const sender_pub = findPublic(self.roster, commit.sender_id) orelse return error.InvalidCommit;
+        if (!verifyCommitSignature(commit, sender_pub.signing_key)) return error.InvalidSignature;
+        try validateRosterTransitions(self.roster, commit);
+
+        const active_key: KeyPair = if (own_next_key) |next_kp| blk: {
+            if (commit.sender_id != self.member_id) return error.KeyChangedWithoutSecret;
+            if (commit.operation != .update and commit.operation != .remove) return error.KeyChangedWithoutSecret;
+            if (!equalPublic(roster_self.public_key, next_kp.public_key)) return error.KeyChangedWithoutSecret;
+            break :blk next_kp;
+        } else blk: {
+            if (!equalPublic(roster_self.public_key, self.key_pair.public_key)) return error.KeyChangedWithoutSecret;
+            break :blk self.key_pair;
+        };
+
+        var new_root = try decryptCommitRoot(self.member_id, active_key.secret_key, commit);
+        errdefer secureZero(&new_root);
+        if (!verifyConfirmationTag(new_root, commit)) return error.InvalidCommit;
 
         const new_roster = try copyRosterSlice(self.allocator, commit.roster);
         errdefer self.allocator.free(new_roster);
 
+        if (own_next_key) |next_kp| {
+            self.key_pair.wipe();
+            self.key_pair = next_kp;
+        }
         secureZero(&self.root_secret);
         self.allocator.free(self.roster);
         self.root_secret = new_root;
         self.roster = new_roster;
         self.epoch = commit.epoch;
+        self.tree_hash = commit.tree_hash;
         return new_root;
-    }
-
-    fn refreshOwnKey(self: *MemberView, commit: *const Commit) Error!void {
-        const current = findPublic(commit.roster, self.member_id) orelse return error.Evicted;
-        if (equalPublic(current.public_key, self.key_pair.public_key)) return;
-
-        if (commit.sender_id != self.member_id) return error.KeyChangedWithoutSecret;
-
-        const label = switch (commit.operation) {
-            .update => "op-update",
-            .remove => "op-remove",
-            else => return error.KeyChangedWithoutSecret,
-        };
-        const next_key = try operationKeyPair(self.member_id, commit.epoch, label, self.root_secret);
-        if (!equalPublic(current.public_key, next_key.public_key)) return error.KeyChangedWithoutSecret;
-
-        self.key_pair.wipe();
-        self.key_pair = next_key;
     }
 };
 
@@ -186,6 +234,7 @@ pub const Group = struct {
     members: std.ArrayList(Member) = .empty,
     next_id: MemberId = 1,
     epoch: u64 = 0,
+    tree_hash: Secret = @splat(0),
     root_secret: Secret = @splat(0),
 
     pub fn init(allocator: std.mem.Allocator, seeds: []const MemberSeed) (std.mem.Allocator.Error || Error)!Group {
@@ -196,19 +245,31 @@ pub const Group = struct {
         errdefer group.deinit();
 
         for (seeds) |seed_value| {
+            var kp = try KeyPair.fromSeed(seed_value);
+            errdefer kp.wipe();
+            var sp = try signingKeyPairFromSeed(seed_value);
+            errdefer sp.deinit();
             try group.members.append(allocator, .{
                 .id = group.next_id,
-                .key_pair = try KeyPair.fromSeed(seed_value),
+                .key_pair = kp,
+                .sign_pair = sp,
             });
             group.next_id += 1;
         }
+        const initial_roster = try group.copyRoster();
+        defer allocator.free(initial_roster);
+        group.tree_hash = rosterHash(initial_roster, 0, .init, @splat(0));
         group.root_secret = try deriveRoot(group.members.items);
         return group;
     }
 
     pub fn deinit(self: *Group) void {
-        for (self.members.items) |*member| member.key_pair.wipe();
+        for (self.members.items) |*member| {
+            member.key_pair.wipe();
+            member.sign_pair.deinit();
+        }
         secureZero(&self.root_secret);
+        secureZero(&self.tree_hash);
         self.members.deinit(self.allocator);
         self.* = undefined;
     }
@@ -217,16 +278,26 @@ pub const Group = struct {
         return self.root_secret;
     }
 
+    pub fn memberKeyPair(self: *const Group, member_id: MemberId) Error!KeyPair {
+        const member = self.findMember(member_id) orelse return error.UnknownMember;
+        return member.key_pair;
+    }
+
     pub fn viewFor(self: *const Group, member_id: MemberId) (std.mem.Allocator.Error || Error)!MemberView {
         const member = self.findMember(member_id) orelse return error.UnknownMember;
         const roster = try self.copyRoster();
         errdefer self.allocator.free(roster);
 
+        var sp = member.sign_pair.clone() catch return error.InvalidPublicKey;
+        errdefer sp.deinit();
+
         return .{
             .allocator = self.allocator,
             .member_id = member_id,
             .key_pair = member.key_pair,
+            .sign_pair = sp,
             .epoch = self.epoch,
+            .tree_hash = self.tree_hash,
             .root_secret = self.root_secret,
             .roster = roster,
         };
@@ -234,51 +305,123 @@ pub const Group = struct {
 
     pub fn update(self: *Group, member_id: MemberId) (std.mem.Allocator.Error || Error)!Commit {
         const idx = self.findMemberIndex(member_id) orelse return error.UnknownMember;
+        var fresh_seed: MemberSeed = undefined;
+        random.fillOsEntropy(&fresh_seed) catch return error.InvalidPublicKey;
+        defer secureZero(&fresh_seed);
+        var next_kp = try KeyPair.fromSeed(fresh_seed);
+        var next_kp_owned = true;
+        errdefer if (next_kp_owned) next_kp.wipe();
+
+        var prev_kp = self.members.items[idx].key_pair;
+        const prev_epoch = self.epoch;
+        const prev_root = self.root_secret;
+        const prev_tree_hash = self.tree_hash;
         self.epoch += 1;
-        const previous_root = self.root_secret;
-        self.members.items[idx].key_pair.wipe();
-        self.members.items[idx].key_pair = try operationKeyPair(member_id, self.epoch, "op-update", previous_root);
+        self.members.items[idx].key_pair = next_kp;
+        next_kp_owned = false;
+        errdefer {
+            self.members.items[idx].key_pair.wipe();
+            self.members.items[idx].key_pair = prev_kp;
+            self.epoch = prev_epoch;
+            self.root_secret = prev_root;
+            self.tree_hash = prev_tree_hash;
+        }
         self.root_secret = try deriveRoot(self.members.items);
-        return self.makeCommit(.update, member_id);
+        const commit = try self.makeCommit(.update, member_id, &self.members.items[idx].sign_pair, prev_tree_hash);
+        self.tree_hash = commit.tree_hash;
+        prev_kp.wipe();
+        return commit;
     }
 
     pub fn add(self: *Group, seed_value: MemberSeed) (std.mem.Allocator.Error || Error)!Commit {
         if (self.members.items.len >= max_members) return error.TooManyMembers;
 
         const member_id = self.next_id;
-        self.epoch += 1;
+        const committer_id = self.members.items[0].id;
+        var kp = try KeyPair.fromSeed(seed_value);
+        var kp_owned = true;
+        errdefer if (kp_owned) kp.wipe();
+        var sp = try signingKeyPairFromSeed(seed_value);
+        var sp_owned = true;
+        errdefer if (sp_owned) sp.deinit();
+
+        const prev_epoch = self.epoch;
+        const prev_next_id = self.next_id;
+        const prev_root = self.root_secret;
+        const prev_tree_hash = self.tree_hash;
         try self.members.append(self.allocator, .{
             .id = member_id,
-            .key_pair = try KeyPair.fromSeed(seed_value),
+            .key_pair = kp,
+            .sign_pair = sp,
         });
+        kp_owned = false;
+        sp_owned = false;
+        self.epoch += 1;
         self.next_id += 1;
+        errdefer {
+            var pushed = self.members.pop().?;
+            pushed.key_pair.wipe();
+            pushed.sign_pair.deinit();
+            self.epoch = prev_epoch;
+            self.next_id = prev_next_id;
+            self.root_secret = prev_root;
+            self.tree_hash = prev_tree_hash;
+        }
         self.root_secret = try deriveRoot(self.members.items);
-        return self.makeCommit(.add, member_id);
+        const commit = try self.makeCommit(.add, committer_id, &self.members.items[0].sign_pair, prev_tree_hash);
+        self.tree_hash = commit.tree_hash;
+        return commit;
     }
 
     pub fn remove(self: *Group, member_id: MemberId) (std.mem.Allocator.Error || Error)!Commit {
         const idx = self.findMemberIndex(member_id) orelse return error.UnknownMember;
         if (self.members.items.len <= 1) return error.EmptyGroup;
+        // Pick an existing non-removed member as committer so sender_id stays in self.roster on both sides.
+        if (idx == 0) return error.UnknownMember;
 
+        var fresh_seed: MemberSeed = undefined;
+        random.fillOsEntropy(&fresh_seed) catch return error.InvalidPublicKey;
+        defer secureZero(&fresh_seed);
+        var next_kp = try KeyPair.fromSeed(fresh_seed);
+        var next_kp_owned = true;
+        errdefer if (next_kp_owned) next_kp.wipe();
+
+        const prev_epoch = self.epoch;
+        const prev_root = self.root_secret;
+        const prev_tree_hash = self.tree_hash;
+        var prev_sender_kp = self.members.items[0].key_pair;
         var removed = self.members.orderedRemove(idx);
-        removed.key_pair.wipe();
-
         self.epoch += 1;
+        self.members.items[0].key_pair = next_kp;
+        next_kp_owned = false;
+        errdefer {
+            self.members.items[0].key_pair.wipe();
+            self.members.items[0].key_pair = prev_sender_kp;
+            self.members.insertAssumeCapacity(idx, removed);
+            self.epoch = prev_epoch;
+            self.root_secret = prev_root;
+            self.tree_hash = prev_tree_hash;
+        }
         const sender_id = self.members.items[0].id;
-        const previous_root = self.root_secret;
-        self.members.items[0].key_pair.wipe();
-        self.members.items[0].key_pair = try operationKeyPair(sender_id, self.epoch, "op-remove", previous_root);
         self.root_secret = try deriveRoot(self.members.items);
-        return self.makeCommit(.remove, sender_id);
+        const commit = try self.makeCommit(.remove, sender_id, &self.members.items[0].sign_pair, prev_tree_hash);
+        self.tree_hash = commit.tree_hash;
+        prev_sender_kp.wipe();
+        removed.key_pair.wipe();
+        removed.sign_pair.deinit();
+        return commit;
     }
 
     fn makeCommit(
         self: *const Group,
         operation: Operation,
         sender_id: MemberId,
+        signer: *const sign.KeyPair,
+        prev_tree_hash: Secret,
     ) (std.mem.Allocator.Error || Error)!Commit {
         const roster = try self.copyRoster();
         errdefer self.allocator.free(roster);
+        const tree_hash = rosterHash(roster, self.epoch, operation, prev_tree_hash);
 
         var envelopes: std.ArrayList(Envelope) = .empty;
         errdefer envelopes.deinit(self.allocator);
@@ -288,20 +431,39 @@ pub const Group = struct {
                 self.root_secret,
                 self.epoch,
                 operation,
+                sender_id,
+                tree_hash,
                 member.id,
                 member.key_pair.public_key,
             ));
         }
 
-        return .{
+        const owned_envelopes = try envelopes.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_envelopes);
+
+        const confirmation_tag = computeConfirmationTag(
+            self.root_secret,
+            self.epoch,
+            operation,
+            sender_id,
+            prev_tree_hash,
+            tree_hash,
+        );
+        var commit = Commit{
             .allocator = self.allocator,
             .epoch = self.epoch,
             .operation = operation,
             .sender_id = sender_id,
             .roster = roster,
-            .envelopes = try envelopes.toOwnedSlice(self.allocator),
-            .tree_hash = rosterHash(roster, self.epoch, operation),
+            .envelopes = owned_envelopes,
+            .prev_tree_hash = prev_tree_hash,
+            .tree_hash = tree_hash,
+            .confirmation_tag = confirmation_tag,
+            .signature = @splat(0),
         };
+        const digest = commitDigest(&commit);
+        commit.signature = signer.signCtx("onyx-treekem-commit-v1", &digest) catch return error.InvalidCommit;
+        return commit;
     }
 
     fn copyRoster(self: *const Group) std.mem.Allocator.Error![]MemberPublic {
@@ -311,6 +473,7 @@ pub const Group = struct {
             try out.append(self.allocator, .{
                 .id = member.id,
                 .public_key = member.key_pair.public_key,
+                .signing_key = member.sign_pair.public_key,
             });
         }
         return out.toOwnedSlice(self.allocator);
@@ -347,6 +510,7 @@ fn deriveRange(members: []const Member, start: usize, count: usize) Error!Secret
 
 fn leafSecret(member: *const Member) Error!Secret {
     var ikm: [8 + public_key_len + secret_key_len]u8 = undefined;
+    defer secureZero(&ikm);
     std.mem.writeInt(u64, ikm[0..8], member.id, .big);
     @memcpy(ikm[8..][0..public_key_len], &member.key_pair.public_key);
     @memcpy(ikm[8 + public_key_len ..], &member.key_pair.secret_key);
@@ -355,6 +519,7 @@ fn leafSecret(member: *const Member) Error!Secret {
 
 fn parentSecret(left: Secret, right: Secret, start: usize, count: usize) Secret {
     var ikm: [secret_len * 2 + 16]u8 = undefined;
+    defer secureZero(&ikm);
     @memcpy(ikm[0..secret_len], &left);
     @memcpy(ikm[secret_len..][0..secret_len], &right);
     std.mem.writeInt(u64, ikm[secret_len * 2 ..][0..8], @intCast(start), .big);
@@ -371,10 +536,55 @@ fn leftBalancedSplit(count: usize) usize {
     return p;
 }
 
+const EnvelopeAeadKeys = struct {
+    key: [ChaCha.key_length]u8,
+    nonce: [ChaCha.nonce_length]u8,
+};
+
+fn envelopeAeadKeys(
+    dh: [X25519.shared_length]u8,
+    aad: []const u8,
+) EnvelopeAeadKeys {
+    var prk = HkdfSha256.extract("onyx-treekem-env-salt", &dh);
+    defer secureZero(&prk);
+    var material: [ChaCha.key_length + ChaCha.nonce_length]u8 = undefined;
+    defer secureZero(&material);
+    var ctx = std.crypto.hash.sha2.Sha256.init(.{});
+    ctx.update("onyx-treekem-aead");
+    ctx.update(aad);
+    var info_hash: [32]u8 = undefined;
+    ctx.final(&info_hash);
+    HkdfSha256.expand(&material, &info_hash, prk);
+    return .{
+        .key = material[0..ChaCha.key_length].*,
+        .nonce = material[ChaCha.key_length..][0..ChaCha.nonce_length].*,
+    };
+}
+
+fn envelopeAad(
+    epoch: u64,
+    operation: Operation,
+    sender_id: MemberId,
+    target_id: MemberId,
+    tree_hash: Secret,
+    ephemeral_public: PublicKey,
+) [8 + 1 + 8 + 8 + secret_len + public_key_len]u8 {
+    var aad: [8 + 1 + 8 + 8 + secret_len + public_key_len]u8 = undefined;
+    std.mem.writeInt(u64, aad[0..8], epoch, .big);
+    aad[8] = @backingInt(operation);
+    std.mem.writeInt(u64, aad[9..17], sender_id, .big);
+    std.mem.writeInt(u64, aad[17..25], target_id, .big);
+    @memcpy(aad[25..][0..secret_len], &tree_hash);
+    @memcpy(aad[25 + secret_len ..], &ephemeral_public);
+    return aad;
+}
+
 fn sealRootFor(
     root_secret: Secret,
     epoch: u64,
     operation: Operation,
+    sender_id: MemberId,
+    tree_hash: Secret,
     member_id: MemberId,
     recipient_public: PublicKey,
 ) Error!Envelope {
@@ -383,11 +593,17 @@ fn sealRootFor(
     var dh = X25519.scalarmult(eph.secret_key, recipient_public) catch return error.InvalidPublicKey;
     defer secureZero(&dh);
 
-    const mask = envelopeMask(dh, epoch, operation, member_id, eph.public_key);
+    const aad = envelopeAad(epoch, operation, sender_id, member_id, tree_hash, eph.public_key);
+    var keys = envelopeAeadKeys(dh, &aad);
+    defer secureZero(&keys);
+    var ct: Secret = undefined;
+    var tag: [ChaCha.tag_length]u8 = undefined;
+    ChaCha.encrypt(&ct, &tag, &root_secret, &aad, keys.nonce, keys.key);
     return .{
         .member_id = member_id,
         .ephemeral_public = eph.public_key,
-        .ciphertext = xorSecret(root_secret, mask),
+        .ciphertext = ct,
+        .tag = tag,
     };
 }
 
@@ -400,31 +616,149 @@ fn decryptCommitRoot(
     var dh = X25519.scalarmult(secret_key, envelope.ephemeral_public) catch return error.InvalidEnvelope;
     defer secureZero(&dh);
 
-    const mask = envelopeMask(dh, commit.epoch, commit.operation, member_id, envelope.ephemeral_public);
-    return xorSecret(envelope.ciphertext, mask);
+    const aad = envelopeAad(commit.epoch, commit.operation, commit.sender_id, member_id, commit.tree_hash, envelope.ephemeral_public);
+    var keys = envelopeAeadKeys(dh, &aad);
+    defer secureZero(&keys);
+    var pt: Secret = undefined;
+    ChaCha.decrypt(&pt, &envelope.ciphertext, envelope.tag, &aad, keys.nonce, keys.key) catch return error.InvalidEnvelope;
+    return pt;
 }
 
-fn envelopeMask(
-    dh: [X25519.shared_length]u8,
+fn signingKeyPairFromSeed(seed_value: MemberSeed) Error!sign.KeyPair {
+    var derived = hkdfExpand(&seed_value, "onyx-treekem-sign-v1", suite_label);
+    defer secureZero(&derived);
+    return sign.KeyPair.fromSeed(derived) catch return error.InvalidPublicKey;
+}
+
+fn validateRosterAndEnvelopes(commit: *const Commit) Error!void {
+    if (commit.roster.len == 0 or commit.roster.len > max_members) return error.InvalidCommit;
+    if (commit.envelopes.len != commit.roster.len) return error.InvalidCommit;
+    for (commit.roster, 0..) |m, i| {
+        for (commit.roster[0..i]) |prev| {
+            if (prev.id == m.id) return error.InvalidCommit;
+        }
+        const env = findEnvelope(commit.envelopes, m.id) orelse return error.MissingEnvelope;
+        _ = env;
+    }
+    for (commit.envelopes, 0..) |env, i| {
+        for (commit.envelopes[0..i]) |prev| {
+            if (prev.member_id == env.member_id) return error.InvalidCommit;
+        }
+        if (findPublic(commit.roster, env.member_id) == null) return error.InvalidCommit;
+    }
+}
+
+fn validateRosterTransitions(prev_roster: []const MemberPublic, commit: *const Commit) Error!void {
+    switch (commit.operation) {
+        .init => return error.InvalidCommit,
+        .add => {
+            if (commit.roster.len != prev_roster.len + 1) return error.InvalidCommit;
+            for (prev_roster) |prev| {
+                const cur = findPublic(commit.roster, prev.id) orelse return error.InvalidCommit;
+                if (!equalPublic(cur.public_key, prev.public_key) or
+                    !std.crypto.timing_safe.eql(sign.PublicKey, cur.signing_key, prev.signing_key))
+                {
+                    return error.InvalidCommit;
+                }
+            }
+        },
+        .remove => {
+            if (prev_roster.len <= 1 or commit.roster.len != prev_roster.len - 1) return error.InvalidCommit;
+            if (findPublic(commit.roster, commit.sender_id) == null) return error.InvalidCommit;
+            for (commit.roster) |cur| {
+                const prev = findPublic(prev_roster, cur.id) orelse return error.InvalidCommit;
+                if (!std.crypto.timing_safe.eql(sign.PublicKey, cur.signing_key, prev.signing_key)) {
+                    return error.InvalidCommit;
+                }
+                if (cur.id != commit.sender_id and !equalPublic(cur.public_key, prev.public_key)) {
+                    return error.InvalidCommit;
+                }
+            }
+        },
+        .update => {
+            if (commit.roster.len != prev_roster.len) return error.InvalidCommit;
+            for (commit.roster) |cur| {
+                const prev = findPublic(prev_roster, cur.id) orelse return error.InvalidCommit;
+                if (!std.crypto.timing_safe.eql(sign.PublicKey, cur.signing_key, prev.signing_key)) {
+                    return error.InvalidCommit;
+                }
+                if (cur.id != commit.sender_id and !equalPublic(cur.public_key, prev.public_key)) {
+                    return error.InvalidCommit;
+                }
+            }
+        },
+    }
+}
+
+fn computeConfirmationTag(
+    root_secret: Secret,
     epoch: u64,
     operation: Operation,
-    member_id: MemberId,
-    ephemeral_public: PublicKey,
-) Secret {
-    var ctx: [8 + 1 + 8 + public_key_len]u8 = undefined;
-    std.mem.writeInt(u64, ctx[0..8], epoch, .big);
-    ctx[8] = @backingInt(operation);
-    std.mem.writeInt(u64, ctx[9..17], member_id, .big);
-    @memcpy(ctx[17..], &ephemeral_public);
-    return hkdfExpand(&dh, "envelope", &ctx);
+    sender_id: MemberId,
+    prev_tree_hash: Secret,
+    tree_hash: Secret,
+) [32]u8 {
+    var confirm_key = hkdfExpand(&root_secret, "onyx-treekem-confirm-key-v1", &tree_hash);
+    defer secureZero(&confirm_key);
+    var h = std.crypto.auth.hmac.sha2.HmacSha256.init(&confirm_key);
+    defer secureZero(&h);
+    var buf8: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf8, epoch, .big);
+    h.update(&buf8);
+    h.update(&[_]u8{@backingInt(operation)});
+    std.mem.writeInt(u64, &buf8, sender_id, .big);
+    h.update(&buf8);
+    h.update(&prev_tree_hash);
+    h.update(&tree_hash);
+    var tag: [32]u8 = undefined;
+    h.final(&tag);
+    return tag;
 }
 
-fn operationKeyPair(member_id: MemberId, epoch: u64, label: []const u8, previous_root: Secret) Error!KeyPair {
-    var material: [16 + secret_len]u8 = undefined;
-    std.mem.writeInt(u64, material[0..8], member_id, .big);
-    std.mem.writeInt(u64, material[8..16], epoch, .big);
-    @memcpy(material[16..], &previous_root);
-    return keyPairFromMaterial(label, &material);
+fn verifyConfirmationTag(root_secret: Secret, commit: *const Commit) bool {
+    var expected = computeConfirmationTag(
+        root_secret,
+        commit.epoch,
+        commit.operation,
+        commit.sender_id,
+        commit.prev_tree_hash,
+        commit.tree_hash,
+    );
+    defer secureZero(&expected);
+    return std.crypto.timing_safe.eql([32]u8, expected, commit.confirmation_tag);
+}
+
+fn commitDigest(commit: *const Commit) [32]u8 {
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update("onyx-treekem-commit-digest-v2");
+    var buf8: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf8, commit.epoch, .big);
+    h.update(&buf8);
+    h.update(&[_]u8{@backingInt(commit.operation)});
+    std.mem.writeInt(u64, &buf8, commit.sender_id, .big);
+    h.update(&buf8);
+    h.update(&commit.prev_tree_hash);
+    h.update(&commit.tree_hash);
+    h.update(&commit.confirmation_tag);
+    for (commit.envelopes) |env| {
+        std.mem.writeInt(u64, &buf8, env.member_id, .big);
+        h.update(&buf8);
+        h.update(&env.ephemeral_public);
+        h.update(&env.ciphertext);
+        h.update(&env.tag);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn verifyCommitSignature(commit: *const Commit, signer_pub: sign.PublicKey) bool {
+    const digest = commitDigest(commit);
+    return sign.verifyCtx("onyx-treekem-commit-v1", &digest, commit.signature, signer_pub) catch false;
+}
+
+fn equalSecret(a: Secret, b: Secret) bool {
+    return std.crypto.timing_safe.eql(Secret, a, b);
 }
 
 fn envelopeKeyPair() Error!KeyPair {
@@ -439,7 +773,8 @@ fn keyPairFromMaterial(label: []const u8, material: []const u8) Error!KeyPair {
     var counter: u8 = 0;
     while (true) : (counter +%= 1) {
         var seed_ctx: [1]u8 = .{counter};
-        const seed_bytes = hkdfExpand(material, label, &seed_ctx);
+        var seed_bytes = hkdfExpand(material, label, &seed_ctx);
+        defer secureZero(&seed_bytes);
         const kp = zig_compat.x25519GenerateDeterministic(seed_bytes) catch {
             if (counter == std.math.maxInt(u8)) return error.InvalidPublicKey;
             continue;
@@ -452,18 +787,22 @@ fn labeledSecret(label: []const u8, ikm: []const u8) Secret {
     return hkdfExpand(ikm, label, suite_label);
 }
 
-fn rosterHash(roster: []const MemberPublic, epoch: u64, operation: Operation) Secret {
+fn rosterHash(roster: []const MemberPublic, epoch: u64, operation: Operation, prev_tree_hash: Secret) Secret {
     var prk = HkdfSha256.extract(suite_label, "roster-hash");
+    defer secureZero(&prk);
     var out: Secret = undefined;
-    var ctx: [9]u8 = undefined;
-    std.mem.writeInt(u64, ctx[0..8], epoch, .big);
-    ctx[8] = @backingInt(operation);
+    var ctx: [secret_len + 9]u8 = undefined;
+    @memcpy(ctx[0..secret_len], &prev_tree_hash);
+    std.mem.writeInt(u64, ctx[secret_len..][0..8], epoch, .big);
+    ctx[secret_len + 8] = @backingInt(operation);
     HkdfSha256.expand(&out, &ctx, prk);
     for (roster) |member| {
-        var ikm: [secret_len + 8 + public_key_len]u8 = undefined;
+        var ikm: [secret_len + 8 + public_key_len + sign.public_key_len]u8 = undefined;
+        defer secureZero(&ikm);
         @memcpy(ikm[0..secret_len], &out);
         std.mem.writeInt(u64, ikm[secret_len..][0..8], member.id, .big);
-        @memcpy(ikm[secret_len + 8 ..], &member.public_key);
+        @memcpy(ikm[secret_len + 8 ..][0..public_key_len], &member.public_key);
+        @memcpy(ikm[secret_len + 8 + public_key_len ..], &member.signing_key);
         prk = HkdfSha256.extract(suite_label, &ikm);
         HkdfSha256.expand(&out, "roster-member", prk);
     }
@@ -500,12 +839,6 @@ fn findEnvelope(envelopes: []const Envelope, member_id: MemberId) ?Envelope {
         if (envelope.member_id == member_id) return envelope;
     }
     return null;
-}
-
-fn xorSecret(a: Secret, b: Secret) Secret {
-    var out: Secret = undefined;
-    for (&out, a, b) |*o, x, y| o.* = x ^ y;
-    return out;
 }
 
 fn equalPublic(a: PublicKey, b: PublicKey) bool {
@@ -569,10 +902,16 @@ test "update changes root and all retained members converge" {
     defer for (&views) |*view| view.deinit();
 
     const old_root = group.rootSecret();
+    var stale_v2 = try group.viewFor(2);
+    defer stale_v2.deinit();
     var commit = try group.update(2);
     defer commit.deinit();
 
-    for (&views) |*view| _ = try view.apply(&commit);
+    // Without the newly generated local keypair, even a view holding the pre-update keypair cannot open the update.
+    try testing.expectError(error.KeyChangedWithoutSecret, stale_v2.apply(&commit));
+    _ = try views[0].apply(&commit);
+    _ = try views[1].applyOwnUpdate(&commit, try group.memberKeyPair(2));
+    _ = try views[2].apply(&commit);
 
     try testing.expect(!std.mem.eql(u8, &old_root, &group.root_secret));
     try expectSameRoot(&group, &views);
@@ -626,7 +965,7 @@ test "remove evicts a member and retained members converge" {
     var commit = try group.remove(3);
     defer commit.deinit();
 
-    _ = try one.apply(&commit);
+    _ = try one.applyOwnUpdate(&commit, try group.memberKeyPair(1));
     _ = try two.apply(&commit);
     try testing.expectError(error.Evicted, three.apply(&commit));
     _ = try four.apply(&commit);
@@ -655,19 +994,115 @@ test "deterministic fixed seeds reproduce roots and public commit metadata" {
     var right_commit = try right.update(1);
     defer right_commit.deinit();
 
-    try testing.expectEqualSlices(u8, &left.root_secret, &right.root_secret);
-    try testing.expectEqualSlices(u8, &left_commit.tree_hash, &right_commit.tree_hash);
+    // Updates mix fresh OS entropy so identical initial groups never derive identical update roots.
+    try testing.expect(!std.mem.eql(u8, &left.root_secret, &right.root_secret));
     try testing.expectEqual(left_commit.envelopes.len, right_commit.envelopes.len);
-    var saw_randomized_envelope = false;
     for (left_commit.envelopes, right_commit.envelopes) |a, b| {
         try testing.expectEqual(a.member_id, b.member_id);
-        if (!std.mem.eql(u8, &a.ephemeral_public, &b.ephemeral_public) or
-            !std.mem.eql(u8, &a.ciphertext, &b.ciphertext))
-        {
-            saw_randomized_envelope = true;
-        }
+        try testing.expect(!std.mem.eql(u8, &a.ephemeral_public, &b.ephemeral_public));
     }
-    try testing.expect(saw_randomized_envelope);
+}
+
+test "treekem security: removed member cannot derive post-removal secret and commit verification fails closed" {
+    const allocator = testing.allocator;
+    const seeds = [_]MemberSeed{ fixedSeed(0xe1), fixedSeed(0xe2), fixedSeed(0xe3) };
+
+    var group = try Group.init(allocator, &seeds);
+    defer group.deinit();
+
+    var v1 = try group.viewFor(1);
+    defer v1.deinit();
+    var v2 = try group.viewFor(2);
+    defer v2.deinit();
+    var v3 = try group.viewFor(3);
+    defer v3.deinit();
+
+    var rm = try group.remove(3);
+    defer rm.deinit();
+
+    // Tampered envelope tag is caught both by commit signature verification and direct AEAD decrypt.
+    const saved_v2_root = v2.root_secret;
+    const saved_v2_epoch = v2.epoch;
+    rm.envelopes[1].tag[0] ^= 0x01;
+    try testing.expectError(error.InvalidSignature, v2.apply(&rm));
+    try testing.expectError(error.InvalidEnvelope, decryptCommitRoot(2, v2.key_pair.secret_key, &rm));
+    try testing.expectEqual(saved_v2_epoch, v2.epoch);
+    try testing.expectEqualSlices(u8, &saved_v2_root, &v2.root_secret);
+    rm.envelopes[1].tag[0] ^= 0x01;
+
+    // Tampered commit signature, tree_hash, confirmation_tag, and stale/replay epoch fail closed.
+    rm.signature[0] ^= 0x01;
+    try testing.expectError(error.InvalidSignature, v2.apply(&rm));
+    rm.signature[0] ^= 0x01;
+
+    rm.tree_hash[0] ^= 0x01;
+    try testing.expectError(error.TreeHashMismatch, v2.apply(&rm));
+    rm.tree_hash[0] ^= 0x01;
+
+    // Resigned commit with wrong confirmation_tag is caught after decrypting root_secret.
+    const saved_tag = rm.confirmation_tag;
+    const saved_sig = rm.signature;
+    rm.confirmation_tag[0] ^= 0x01;
+    const committer = group.findMember(1).?;
+    const tampered_digest = commitDigest(&rm);
+    rm.signature = try committer.sign_pair.signCtx("onyx-treekem-commit-v1", &tampered_digest);
+    try testing.expectError(error.InvalidCommit, v2.apply(&rm));
+    rm.confirmation_tag = saved_tag;
+    rm.signature = saved_sig;
+
+    // Genuine apply succeeds for retained members and rejects epoch replay afterwards.
+    _ = try v1.applyOwnUpdate(&rm, try group.memberKeyPair(1));
+    _ = try v2.apply(&rm);
+    try testing.expectError(error.StaleEpoch, v2.apply(&rm));
+
+    // Removed member v3 fails apply and cannot open v1's or v2's envelope.
+    try testing.expectError(error.Evicted, v3.apply(&rm));
+    try testing.expectError(error.InvalidEnvelope, decryptCommitRoot(1, v3.key_pair.secret_key, &rm));
+    try testing.expectError(error.InvalidEnvelope, decryptCommitRoot(2, v3.key_pair.secret_key, &rm));
+}
+
+test "treekem security: malicious committer roster/key substitution and bad op deltas fail closed" {
+    const allocator = testing.allocator;
+    const seeds = [_]MemberSeed{ fixedSeed(0xf1), fixedSeed(0xf2), fixedSeed(0xf3) };
+
+    var group = try Group.init(allocator, &seeds);
+    defer group.deinit();
+    var v2 = try group.viewFor(2);
+    defer v2.deinit();
+    const attacker = group.findMember(1).?;
+
+    // (a) Update commit trying to swap member 3's signing_key or public_key fails closed.
+    var bad_swap = try group.update(1);
+    defer bad_swap.deinit();
+    bad_swap.roster[2].public_key[0] ^= 0x01;
+    bad_swap.tree_hash = rosterHash(bad_swap.roster, bad_swap.epoch, bad_swap.operation, bad_swap.prev_tree_hash);
+    const swap_digest = commitDigest(&bad_swap);
+    bad_swap.signature = try attacker.sign_pair.signCtx("onyx-treekem-commit-v1", &swap_digest);
+    try testing.expectError(error.InvalidCommit, v2.apply(&bad_swap));
+
+    // (b) Duplicate member_id in roster fails closed (cannot silently shadow/duplicate ID).
+    const dup_roster = try allocator.alloc(MemberPublic, bad_swap.roster.len);
+    defer allocator.free(dup_roster);
+    @memcpy(dup_roster, bad_swap.roster);
+    dup_roster[2].id = dup_roster[1].id;
+    const saved_roster = bad_swap.roster;
+    bad_swap.roster = dup_roster;
+    bad_swap.tree_hash = rosterHash(bad_swap.roster, bad_swap.epoch, bad_swap.operation, bad_swap.prev_tree_hash);
+    const dup_digest = commitDigest(&bad_swap);
+    bad_swap.signature = try attacker.sign_pair.signCtx("onyx-treekem-commit-v1", &dup_digest);
+    try testing.expectError(error.InvalidCommit, v2.apply(&bad_swap));
+    bad_swap.roster = saved_roster;
+
+    // (c) Broken prev_tree_hash chain fails closed with TreeHashMismatch.
+    var v2_e1 = try group.viewFor(2);
+    defer v2_e1.deinit();
+    var prev_chain_bad = try group.add(fixedSeed(0xf4));
+    defer prev_chain_bad.deinit();
+    prev_chain_bad.prev_tree_hash[0] ^= 0xff;
+    prev_chain_bad.tree_hash = rosterHash(prev_chain_bad.roster, prev_chain_bad.epoch, prev_chain_bad.operation, prev_chain_bad.prev_tree_hash);
+    const chain_digest = commitDigest(&prev_chain_bad);
+    prev_chain_bad.signature = try attacker.sign_pair.signCtx("onyx-treekem-commit-v1", &chain_digest);
+    try testing.expectError(error.TreeHashMismatch, v2_e1.apply(&prev_chain_bad));
 }
 
 test "max_members caps group init" {

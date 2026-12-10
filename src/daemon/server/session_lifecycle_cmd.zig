@@ -1151,6 +1151,12 @@ pub fn handleExactLocalResume(
         try self.failReply(conn, "SESSION", "SESSION_REVOKED", "Logical session is revoked");
         return;
     }
+    if (self.config.session_local_token_ttl_seconds != 0 and
+        self.sessions.attachmentExpiredForAccount(account, token, attachment_id, self.nowMs(), self.config.session_local_token_ttl_seconds *| 1000))
+    {
+        try self.failReply(conn, "SESSION", "TOKEN_EXPIRED", "Local session token has expired");
+        return;
+    }
     if (sessionAttachmentFenced(self, token, attachment_id.raw)) {
         try self.failReply(conn, "SESSION", "SESSION_REVOKED", "Session attachment is revoked");
         return;
@@ -1262,6 +1268,12 @@ pub fn handleSessionResume(self: anytype, id: client_model.ClientId, conn: *Conn
     };
     if (self.session_group_restart_required or self.session_replica_store.groupRevokeForToken(token) != null) {
         try self.failReply(conn, "SESSION", "SESSION_REVOKED", "Logical session is revoked");
+        return;
+    }
+    if (self.config.session_local_token_ttl_seconds != 0 and
+        self.sessions.tokenExpiredForAccount(account, token, self.nowMs(), self.config.session_local_token_ttl_seconds *| 1000))
+    {
+        try self.failReply(conn, "SESSION", "TOKEN_EXPIRED", "Local session token has expired");
         return;
     }
     if (self.sessions.clientHasToken(account, cid, token)) {

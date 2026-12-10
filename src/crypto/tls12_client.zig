@@ -151,6 +151,10 @@ pub const Options = struct {
     /// When true AND `crl` is set, a missing clock, unparseable CRL,
     /// wrong-issuer signature, or stale window fails closed (`BadCertificate`).
     require_crl: bool = false,
+    /// Set by callers using this client as a fallback after a TLS 1.3 failure
+    /// (e.g. http_fetch). Emits TLS_FALLBACK_SCSV (RFC 7507) and activates the
+    /// RFC 8446 §4.1.3 ServerHello.random downgrade sentinel check.
+    fallback_from_tls13: bool = false,
 };
 
 pub const FeedResult = union(enum) {
@@ -171,6 +175,16 @@ const State = enum {
     wait_resumed_server_ccs,
     wait_resumed_server_finished,
     connected,
+};
+
+const FlightStage = enum {
+    start,
+    after_sh,
+    after_cert,
+    after_cert_status,
+    after_ske,
+    after_cr,
+    after_shd,
 };
 
 const HandshakeMsg = struct {
@@ -310,9 +324,14 @@ pub const Client = struct {
     leaf_must_staple: bool = false,
     leaf_serial: ?[]u8 = null,
     issuer_spki: ?[]u8 = null,
+    issuer_subject_der: ?[]u8 = null,
+    issuer_public_key: ?[]u8 = null,
     ocsp_staple: ?[]u8 = null,
+    seen_new_session_ticket: bool = false,
+    flight_stage: FlightStage = .start,
     crl: ?[]u8 = null,
     require_crl: bool = false,
+    fallback_from_tls13: bool = false,
 
     pub fn init(allocator: Allocator, options: Options) Error!Client {
         if (options.receive_record_size_limit < tls_record.record_size_limit_min or options.receive_record_size_limit > tls_record.record_size_limit_max12) return error.BadHandshake;
@@ -336,6 +355,7 @@ pub const Client = struct {
             .client_random = random,
             .crl = crl_copy,
             .require_crl = options.require_crl,
+            .fallback_from_tls13 = options.fallback_from_tls13,
         };
     }
 
@@ -346,6 +366,8 @@ pub const Client = struct {
         if (self.captured_session_ticket) |t| self.allocator.free(t);
         if (self.leaf_serial) |s| self.allocator.free(s);
         if (self.issuer_spki) |s| self.allocator.free(s);
+        if (self.issuer_subject_der) |s| self.allocator.free(s);
+        if (self.issuer_public_key) |s| self.allocator.free(s);
         if (self.ocsp_staple) |s| self.allocator.free(s);
         if (self.crl) |d| self.allocator.free(d);
         self.recv_buf.deinit(self.allocator);
@@ -421,9 +443,7 @@ pub const Client = struct {
                     while (parseHandshakeMaybe(self.hs_plain.items, &off)) |msg| {
                         try self.handleServerHandshake(msg);
                         if (self.state == .wait_server_ccs) {
-                            // ServerHelloDone ends this flight; discard
-                            // whatever's buffered (matches the pre-fix
-                            // behavior of dropping the whole record here).
+                            if (off != self.hs_plain.items.len) return error.BadHandshake;
                             self.hs_plain.clearRetainingCapacity();
                             const reply = try self.buildClientFlight();
                             return .{ .bytes_to_send = reply };
@@ -474,6 +494,7 @@ pub const Client = struct {
                         try self.foldHandshakeFragment(rec);
                         var off: usize = 0;
                         while (parseHandshakeMaybe(self.hs_plain.items, &off)) |msg| {
+                            if (msg.typ != .new_session_ticket) return error.BadHandshake;
                             try self.handleServerHandshake(msg);
                         }
                         consumePrefix(&self.hs_plain, off);
@@ -770,6 +791,9 @@ pub const Client = struct {
         } else {
             for (tls12.allowed_suites) |suite| try appendU16(self.allocator, &suites, @backingInt(suite));
         }
+        if (self.fallback_from_tls13) {
+            try appendU16(self.allocator, &suites, 0x5600);
+        }
         try appendU16(self.allocator, out, @intCast(suites.items.len));
         try out.appendSlice(self.allocator, suites.items);
         try out.appendSlice(self.allocator, &.{ 1, 0 }); // null compression only
@@ -840,49 +864,65 @@ pub const Client = struct {
     fn handleServerHandshake(self: *Client, msg: HandshakeMsg) Error!void {
         switch (msg.typ) {
             .server_hello => {
+                if (self.flight_stage != .start) return error.BadHandshake;
                 try self.parseServerHello(msg.body);
                 try self.transcript.appendSlice(self.allocator, msg.raw);
+                self.flight_stage = .after_sh;
                 // The resume-vs-full decision is made by the feed loop after
                 // ServerHello (abbreviated iff we presented a ticket and no
                 // Certificate follows in the record).
             },
             .new_session_ticket => {
+                if (!self.server_signaled_ticket or self.seen_new_session_ticket) return error.BadHandshake;
+                if (self.resuming) {
+                    if (self.flight_stage != .after_sh) return error.BadHandshake;
+                } else {
+                    if (self.flight_stage != .after_shd) return error.BadHandshake;
+                }
+                self.seen_new_session_ticket = true;
                 try self.captureNewSessionTicket(msg.body);
                 try self.transcript.appendSlice(self.allocator, msg.raw);
             },
             .certificate => {
-                if (self.resuming) return error.BadHandshake;
+                if (self.resuming or self.flight_stage != .after_sh) return error.BadHandshake;
                 try self.parseCertificate(msg.body);
                 try self.transcript.appendSlice(self.allocator, msg.raw);
+                self.flight_stage = .after_cert;
             },
             .certificate_status => {
-                if (self.resuming) return error.BadHandshake;
+                if (self.resuming or self.flight_stage != .after_cert or !self.server_signaled_ocsp) return error.BadHandshake;
                 if (self.leaf_key == null) return error.BadHandshake;
                 if (self.ocsp_staple != null) return error.BadHandshake;
                 try self.parseCertificateStatus(msg.body);
                 try self.transcript.appendSlice(self.allocator, msg.raw);
+                self.flight_stage = .after_cert_status;
             },
             .server_key_exchange => {
                 if (self.resuming) return error.BadHandshake;
+                if (self.flight_stage != .after_cert and self.flight_stage != .after_cert_status) return error.BadHandshake;
                 try self.verifyServerKeyExchange(msg.body);
                 try self.transcript.appendSlice(self.allocator, msg.raw);
+                self.flight_stage = .after_ske;
             },
             .certificate_request => {
                 // mTLS: the server asks for a client cert. We don't need the body
                 // (our cert/scheme is fixed); record that a Certificate +
                 // CertificateVerify must lead the client flight.
-                if (self.resuming) return error.BadHandshake;
+                if (self.resuming or self.flight_stage != .after_ske) return error.BadHandshake;
                 self.cert_requested = true;
                 try self.transcript.appendSlice(self.allocator, msg.raw);
+                self.flight_stage = .after_cr;
             },
             .server_hello_done => {
                 if (self.resuming) return error.BadHandshake;
+                if (self.flight_stage != .after_ske and self.flight_stage != .after_cr) return error.BadHandshake;
                 if (msg.body.len != 0) return error.BadHandshake;
                 if (self.server_signaled_ocsp and self.ocsp_staple == null)
                     return error.BadCertificate;
                 if (self.leaf_must_staple and self.ocsp_staple == null)
                     return error.BadCertificate;
                 try self.transcript.appendSlice(self.allocator, msg.raw);
+                self.flight_stage = .after_shd;
                 self.state = .wait_server_ccs;
             },
             else => return error.BadHandshake,
@@ -943,10 +983,23 @@ pub const Client = struct {
         // RFC 8446 §4.1.3 downgrade protection, wired at the natural parse point.
         // Inert for this 1.2-only engine (see checkDowngradeSentinel), so it goes
         // live the moment the client is taught to offer TLS 1.3.
-        try checkDowngradeSentinel(client_offered_tls13, &self.server_random);
+        try checkDowngradeSentinel(client_offered_tls13 or self.fallback_from_tls13, &self.server_random);
         const sid_len = try c.readU8();
         _ = try c.take(sid_len);
         const suite = try tls12.CipherSuite.fromWire(try c.readU16());
+        const offered_suite = if (self.force_chacha_only_for_test)
+            suite == .tls_ecdhe_ecdsa_with_chacha20_poly1305_sha256
+        else if (self.force_aes128_only_for_test)
+            suite == .tls_ecdhe_ecdsa_with_aes_128_gcm_sha256
+        else if (self.force_aes256_only_for_test)
+            suite == .tls_ecdhe_ecdsa_with_aes_256_gcm_sha384
+        else blk: {
+            for (tls12.allowed_suites) |allowed| {
+                if (allowed == suite) break :blk true;
+            }
+            break :blk false;
+        };
+        if (!offered_suite) return error.UnsupportedCipherSuite;
         self.selected_suite = suite;
         if (try c.readU8() != 0) return error.BadHandshake;
         if (c.remaining() != 0) {
@@ -967,24 +1020,40 @@ pub const Client = struct {
 
     fn parseServerExtensions(self: *Client, bytes: []const u8) Error!void {
         var c = Cursor.init(bytes);
+        var seen_alpn = false;
+        var seen_ticket = false;
+        var seen_ems = false;
+        var seen_ocsp = false;
+        var seen_reneg = false;
+        var seen_sni = false;
+        var seen_point_formats = false;
         while (c.remaining() != 0) {
             const typ = try c.readU16();
             const len = try c.readU16();
             const body = try c.take(len);
             switch (typ) {
                 0x0010 => {
+                    if (seen_alpn) return error.BadHandshake;
+                    seen_alpn = true;
                     var a = Cursor.init(body);
                     const list = try a.take(try a.readU16());
                     var l = Cursor.init(list);
                     const proto = try l.take(try l.readU8());
                     try l.expectEmpty();
                     try a.expectEmpty();
+                    var offered = false;
+                    for (self.alpn_protocols) |p| {
+                        if (std.mem.eql(u8, p, proto)) offered = true;
+                    }
+                    if (!offered) return error.BadHandshake;
                     const copy = try self.allocator.dupe(u8, proto);
                     errdefer self.allocator.free(copy);
                     if (self.selected_alpn) |old| self.allocator.free(old);
                     self.selected_alpn = copy;
                 },
                 ext_session_ticket => {
+                    if (seen_ticket) return error.BadHandshake;
+                    seen_ticket = true;
                     // RFC 5077: an (empty) SessionTicket extension in ServerHello
                     // means the server will issue a NewSessionTicket. It is sent BOTH
                     // when resuming AND when issuing a fresh ticket on a full
@@ -994,17 +1063,23 @@ pub const Client = struct {
                     self.server_signaled_ticket = true;
                 },
                 ext_extended_master_secret => {
+                    if (seen_ems) return error.BadHandshake;
+                    seen_ems = true;
                     // RFC 7627: always empty; the echo commits both sides to the
                     // session-hash master-secret derivation.
                     if (body.len != 0) return error.BadHandshake;
                     self.ems_negotiated = true;
                 },
                 ext_status_request => {
+                    if (seen_ocsp) return error.BadHandshake;
+                    seen_ocsp = true;
                     // RFC 6066: empty echo announces CertificateStatus.
                     if (body.len != 0) return error.BadHandshake;
                     self.server_signaled_ocsp = true;
                 },
                 0xff01 => {
+                    if (seen_reneg) return error.BadHandshake;
+                    seen_reneg = true;
                     // RFC 5746 §3.4: on the initial handshake the server's
                     // renegotiated_connection MUST be empty; anything else means
                     // a renegotiation splice and the client must abort.
@@ -1026,8 +1101,14 @@ pub const Client = struct {
                 // server_name ack (RFC 6066 §3) and ec_point_formats (RFC 8422 —
                 // servers commonly echo it; the list must be well-formed and
                 // include uncompressed(0), the only format we ever emit/parse).
-                0x0000 => if (body.len != 0) return error.BadHandshake,
+                0x0000 => {
+                    if (seen_sni) return error.BadHandshake;
+                    seen_sni = true;
+                    if (body.len != 0) return error.BadHandshake;
+                },
                 0x000b => {
+                    if (seen_point_formats) return error.BadHandshake;
+                    seen_point_formats = true;
                     if (body.len < 2 or body[0] != body.len - 1) return error.BadHandshake;
                     if (std.mem.indexOfScalar(u8, body[1..], 0) == null) return error.BadHandshake;
                 },
@@ -1079,6 +1160,10 @@ pub const Client = struct {
         const issuer = try x509.parse(issuer_der);
         if (self.issuer_spki) |old| self.allocator.free(old);
         self.issuer_spki = try self.allocator.dupe(u8, issuer.spki_der);
+        if (self.issuer_subject_der) |old| self.allocator.free(old);
+        self.issuer_subject_der = try self.allocator.dupe(u8, issuer.subject_der);
+        if (self.issuer_public_key) |old| self.allocator.free(old);
+        self.issuer_public_key = try self.allocator.dupe(u8, issuer.subject_public_key);
         if (self.crl) |der| {
             try checkCrlRevocation(der, issuer.spki_der, leaf.serial_der, self.now_unix_seconds, self.require_crl);
         }
@@ -1093,8 +1178,14 @@ pub const Client = struct {
             return;
         }
         const issuer_spki = self.issuer_spki orelse return error.BadCertificate;
+        const issuer_subject = self.issuer_subject_der orelse return error.BadCertificate;
+        const issuer_key = self.issuer_public_key orelse return error.BadCertificate;
         const serial = self.leaf_serial orelse return error.BadCertificate;
-        try verifyOcspStapleForLeaf(staple, issuer_spki, serial, self.now_unix_seconds);
+        try verifyOcspStapleForLeaf(staple, issuer_spki, .{
+            .issuer_name_der = issuer_subject,
+            .issuer_key_bytes = issuer_key,
+            .serial_der = serial,
+        }, self.now_unix_seconds);
         self.ocsp_staple = copy;
     }
 
@@ -1127,7 +1218,14 @@ pub const Client = struct {
         try signed.appendSlice(self.allocator, &self.client_random);
         try signed.appendSlice(self.allocator, &self.server_random);
         try signed.appendSlice(self.allocator, body[params_start..params_end]);
-        try verifySignature(self.leaf_key orelse return error.NoServerCertificate, scheme, signed.items, sig);
+        const lk = self.leaf_key orelse return error.NoServerCertificate;
+        const suite = self.selected_suite orelse return error.BadState;
+        if (suite.isEcdsa()) {
+            if (lk != .ecdsa_p256) return error.BadCertificate;
+        } else {
+            if (lk != .rsa) return error.BadCertificate;
+        }
+        try verifySignature(lk, scheme, signed.items, sig);
     }
 
     fn buildClientFlight(self: *Client) Error![]u8 {
@@ -1229,7 +1327,10 @@ pub const Client = struct {
         defer body.deinit(self.allocator);
         switch (key) {
             .ecdsa_p256 => |kp| {
-                const sig = ecdsa_p256.sign(signed, kp) catch return error.BadSignature;
+                var noise: [ecdsa_p256.noise_length]u8 = undefined;
+                try osEntropy(&noise);
+                defer std.crypto.secureZero(u8, &noise);
+                const sig = ecdsa_p256.signHedged(signed, kp, noise) catch return error.BadSignature;
                 var der_buf: [ecdsa_p256.Signature.der_encoded_length_max]u8 = undefined;
                 const der = ecdsa_p256.signatureToDer(sig, &der_buf) catch return error.BadSignature;
                 try appendU16(self.allocator, &body, sig_ecdsa_secp256r1_sha256);
@@ -1392,16 +1493,21 @@ fn checkCrlRevocation(
     if (crl.isSerialRevoked(parsed, leaf_serial_der)) return error.CertificateRevoked;
 }
 
-fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, leaf_serial: []const u8, now_unix: ?i64) Error!void {
+fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, cert_id: ocsp.CertIdInput, now_unix: ?i64) Error!void {
     const parsed = ocsp.parse(staple_der) catch return error.BadCertificate;
     const authenticated = if (now_unix) |now|
         ocsp.verifyResponseSignatureWithChain(parsed, issuer_spki_der, now)
     else
         ocsp.verifyResponseSignature(parsed, issuer_spki_der);
     if (!authenticated) return error.BadCertificate;
-    try enforceOcspStatusForSerial(parsed, leaf_serial);
+    const single = ocsp.singleForCertId(parsed, cert_id) orelse return error.BadCertificate;
+    switch (single.cert_status) {
+        .revoked => return error.CertificateRevoked,
+        .unknown => return error.BadCertificate,
+        .good => {},
+    }
     if (now_unix) |now| {
-        if (!ocsp.isStapleServable(staple_der, issuer_spki_der, leaf_serial, now, 60))
+        if (!ocsp.isStapleServableForCertId(staple_der, issuer_spki_der, cert_id, now, 60))
             return error.BadCertificate;
     }
 }
@@ -1436,6 +1542,7 @@ fn parseCertificateChain(allocator: Allocator, body: []const u8) Error![][]u8 {
     }
     var certs = Cursor.init(list);
     while (certs.remaining() != 0) {
+        if (out.items.len >= 128) return error.BadCertificate;
         const der = try certs.take(try certs.readU24());
         // RFC 5246 ASN.1Cert<1..2^24-1>: a zero-length entry is malformed.
         if (der.len == 0) return error.BadCertificate;
@@ -1558,6 +1665,8 @@ fn ipSanMatches(cert: x509.Certificate, ip: x509.IpAddress) bool {
 fn wildcardMatches(pattern: []const u8, name: []const u8) bool {
     if (pattern.len < 3 or pattern[0] != '*' or pattern[1] != '.') return false;
     const suffix = pattern[1..];
+    if (std.mem.indexOfScalar(u8, suffix, '*') != null) return false;
+    if (std.mem.indexOfScalar(u8, suffix[1..], '.') == null) return false;
     if (name.len <= suffix.len) return false;
     if (!asciiEqlIgnoreCase(name[name.len - suffix.len ..], suffix)) return false;
     return std.mem.indexOfScalar(u8, name[0 .. name.len - suffix.len], '.') == null;
@@ -2890,4 +2999,40 @@ test "TLS 1.2 client: a peer close_notify is a clean EndOfStream, not a failure 
         try std.testing.expectError(error.TlsAlert, other.decrypt(rec));
         try std.testing.expect(other.read_failed);
     }
+}
+
+test "TLS 1.2 client fallback_from_tls13 emits TLS_FALLBACK_SCSV and rejects downgrade sentinel" {
+    const a = std.testing.allocator;
+    var client = try Client.init(a, .{
+        .server_name = "fallback.test",
+        .trust_anchors = &.{},
+        .fallback_from_tls13 = true,
+    });
+    defer client.deinit();
+    const hello = try client.start();
+    defer a.free(hello);
+
+    // Inspect ClientHello cipher suites for 0x5600 (TLS_FALLBACK_SCSV).
+    // Record(5) + HS(4) + ver(2) + random(32) = 43, then sid_len(1) + sid
+    const sid_len = hello[43];
+    const suites_off: usize = 44 + sid_len;
+    const suites_len = std.mem.readInt(u16, hello[suites_off..][0..2], .big);
+    const suites_bytes = hello[suites_off + 2 ..][0..suites_len];
+    var found_scsv = false;
+    var i: usize = 0;
+    while (i + 1 < suites_bytes.len) : (i += 2) {
+        if (std.mem.readInt(u16, suites_bytes[i..][0..2], .big) == 0x5600) {
+            found_scsv = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_scsv);
+
+    // ServerHello carrying RFC 8446 TLS 1.2 downgrade sentinel must fail closed.
+    var sh_body: [38]u8 = @splat(0);
+    std.mem.writeInt(u16, sh_body[0..2], tls12.tls_version, .big);
+    @memcpy(sh_body[2 + 24 .. 2 + 32], &downgrade_sentinel_tls12);
+    // sid_len = 0 (at index 34), suite = 0xc02b (at 35..37), comp = 0 (at 37)
+    std.mem.writeInt(u16, sh_body[35..37], @backingInt(tls12.CipherSuite.tls_ecdhe_ecdsa_with_aes_128_gcm_sha256), .big);
+    try std.testing.expectError(error.DowngradeDetected, client.parseServerHello(&sh_body));
 }

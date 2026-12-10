@@ -1474,6 +1474,7 @@ pub const Client = struct {
 
     fn deriveTicketPskT(self: *Client, comptime KS: type, ticket_nonce: []const u8, out: *[max_hash_len]u8) Error!usize {
         var sk: [KS.hash_len]u8 = undefined;
+        defer secureZero(&sk);
         @memcpy(&sk, self.resumption_master_secret[0..KS.hash_len]);
         var rms = KS.SecretBytes.init(sk);
         defer rms.wipe();
@@ -2058,6 +2059,15 @@ pub const Client = struct {
         try eb.addTyped(.signature_algorithms_cert, body);
     }
 
+    fn offeredSuite(self: *const Client, suite: CipherSuite) bool {
+        const aes128 = if (builtin.is_test) self.force_aes128_only_for_test else false;
+        const wire = @backingInt(suite);
+        if (aes128) return wire == 0x1301;
+        if (self.force_chacha_only_for_test) return wire == 0x1303;
+        if (self.force_aes256_only_for_test) return wire == 0x1302;
+        return wire == 0x1302 or wire == 0x1303 or wire == 0x1301;
+    }
+
     fn appendOfferedCipherSuites(self: *Client, body: *std.ArrayList(u8)) Error!void {
         const aes128 = if (builtin.is_test) self.force_aes128_only_for_test else false;
         const forced = @as(u8, @intFromBool(aes128)) + @intFromBool(self.force_chacha_only_for_test) + @intFromBool(self.force_aes256_only_for_test);
@@ -2338,11 +2348,13 @@ pub const Client = struct {
         const sid = try c.take(try c.readU8());
         if (!std.mem.eql(u8, sid, &self.legacy_session_id)) return error.BadHandshake;
         const suite = try CipherSuite.fromWire(try c.readU16());
+        if (!self.offeredSuite(suite)) return error.BadHandshake;
         if (try c.readU8() != 0) return error.BadHandshake;
         const ext_block = try c.take(try c.readU16());
         try c.expectEmpty();
 
         var selected_version = false;
+        var seen_key_share = false;
         var hrr_group: ?u16 = null;
         var cookie_bytes: ?[]const u8 = null;
         var ech_conf_off: ?usize = null;
@@ -2363,26 +2375,31 @@ pub const Client = struct {
             }
             switch (ext.typed()) {
                 .supported_versions => {
+                    if (selected_version) return error.BadHandshake;
                     if (try tls_supported_versions.parseServer(ext.data) != tls_supported_versions.tls13) {
                         return error.ProtocolVersion;
                     }
                     selected_version = true;
                 },
                 .key_share => {
+                    if (seen_key_share) return error.BadHandshake;
+                    seen_key_share = true;
                     // In a HelloRetryRequest the key_share carries only the group.
                     if (ext.data.len != 2) return error.BadHandshake;
                     hrr_group = std.mem.readInt(u16, ext.data[0..2], .big);
                 },
                 .cookie => {
+                    if (cookie_bytes != null) return error.BadHandshake;
                     if (ext.data.len < 2) return error.BadHandshake;
                     const clen = std.mem.readInt(u16, ext.data[0..2], .big);
-                    if (ext.data.len != 2 + @as(usize, clen)) return error.BadHandshake;
+                    if (clen == 0 or ext.data.len != 2 + @as(usize, clen)) return error.BadHandshake;
                     cookie_bytes = ext.data[2..];
                 },
-                else => {},
+                else => return error.BadHandshake,
             }
         }
         if (!selected_version) return error.MissingExtension;
+        if (hrr_group == null and cookie_bytes == null and ech_conf_off == null) return error.BadHandshake;
         self.selected_suite = suite; // selects the transcript hash below
         self.hrr_suite = suite; // §4.1.4: the ServerHello MUST keep this suite
 
@@ -2561,6 +2578,7 @@ pub const Client = struct {
         const sid = try c.take(try c.readU8());
         if (!std.mem.eql(u8, sid, &self.legacy_session_id)) return error.BadHandshake;
         const suite = try CipherSuite.fromWire(try c.readU16());
+        if (!self.offeredSuite(suite)) return error.BadHandshake;
         // RFC 8446 §4.1.4: after a HelloRetryRequest the ServerHello MUST carry
         // the same cipher suite the HRR committed to. Enforced explicitly — two
         // suites sharing a transcript hash (0x1301 ↔ 0x1303) would otherwise
@@ -2581,14 +2599,21 @@ pub const Client = struct {
             if (tls_grease.isGrease(ext.ext_type)) return error.BadHandshake;
             switch (ext.typed()) {
                 .supported_versions => {
+                    if (selected_version) return error.BadHandshake;
                     if (try tls_supported_versions.parseServer(ext.data) != tls_supported_versions.tls13) {
                         return error.ProtocolVersion;
                     }
                     selected_version = true;
                 },
-                .key_share => selected_share = try tls_keyshare.parseServerShare(ext.data),
-                .pre_shared_key => selected_psk = try tls_psk.parseServerPsk(ext.data),
-                else => {},
+                .key_share => {
+                    if (selected_share != null) return error.BadHandshake;
+                    selected_share = try tls_keyshare.parseServerShare(ext.data);
+                },
+                .pre_shared_key => {
+                    if (selected_psk != null) return error.BadHandshake;
+                    selected_psk = try tls_psk.parseServerPsk(ext.data);
+                },
+                else => return error.BadHandshake,
             }
         }
         if (!selected_version or selected_share == null) return error.MissingExtension;
@@ -2618,13 +2643,15 @@ pub const Client = struct {
                 @memcpy(&peer, share.key_exchange);
                 var secret = try kx.X25519Kx.sharedSecret(&self.x25519_pair.secret_key, peer);
                 defer secret.wipe();
-                const ss = secret.declassify();
+                var ss = secret.declassify();
+                defer secureZero(&ss);
                 @memcpy(out.buf[0..32], &ss);
                 out.len = 32;
             },
             .secp256r1 => {
                 if (share.key_exchange.len != ecdh_p256.public_length) return error.BadHandshake;
-                const ss = try ecdh_p256.sharedSecret(self.p256_pair.secret, share.key_exchange[0..ecdh_p256.public_length].*);
+                var ss = try ecdh_p256.sharedSecret(self.p256_pair.secret, share.key_exchange[0..ecdh_p256.public_length].*);
+                defer secureZero(&ss);
                 @memcpy(out.buf[0..32], &ss);
                 out.len = 32;
             },
@@ -2643,7 +2670,8 @@ pub const Client = struct {
                 @memcpy(&x_peer, share.key_exchange[ct_len..]);
                 var x_secret = try kx.X25519Kx.sharedSecret(&self.hybrid_pair.x25519.secret_key, x_peer);
                 defer x_secret.wipe();
-                const x_ss = x_secret.declassify();
+                var x_ss = x_secret.declassify();
+                defer secureZero(&x_ss);
                 @memcpy(out.buf[0..32], &mlkem_ss);
                 @memcpy(out.buf[32..64], &x_ss);
                 out.len = 64;
@@ -2657,6 +2685,11 @@ pub const Client = struct {
         const extensions = try tls_extension.unwrap(body);
         var it = tls_extension.Iterator.init(extensions);
         var server_accepted_early = false;
+        var seen_ech = false;
+        var seen_alpn = false;
+        var seen_cert_type = false;
+        var seen_server_name = false;
+        var seen_supported_groups = false;
         while (try it.next()) |ext| {
             // draft-ietf-tls-esni §7.1: the server delivers retry_configs in the
             // `encrypted_client_hello` EE extension when it could not decrypt our
@@ -2667,6 +2700,8 @@ pub const Client = struct {
             // than treating it as unsolicited). Not applied this connection; the
             // caller may adopt it on the next.
             if (ext.ext_type == ech.extension_type) {
+                if (seen_ech) return error.BadHandshake;
+                seen_ech = true;
                 if (self.ech_active and !(self.ech_accepted orelse false) and self.ech_retry_configs == null) {
                     self.ech_retry_configs = try self.allocator.dupe(u8, ext.data);
                 } else if (!self.ech_active and self.ech_grease_ext != null) {
@@ -2681,6 +2716,8 @@ pub const Client = struct {
             if (tls_grease.isGrease(ext.ext_type)) return error.BadHandshake;
             switch (ext.typed()) {
                 .alpn => {
+                    if (seen_alpn) return error.BadHandshake;
+                    seen_alpn = true;
                     var names = try tls_alpn.Iterator.fromBlock(ext.data);
                     const selected = (try names.next()) orelse return error.BadHandshake;
                     if ((try names.next()) != null) return error.BadHandshake;
@@ -2695,6 +2732,7 @@ pub const Client = struct {
                     self.selected_alpn = self.selected_alpn_buf[0..selected.len];
                 },
                 .early_data => {
+                    if (server_accepted_early) return error.BadHandshake;
                     if (ext.data.len != 0 or self.early_data == null or !self.psk_accepted) return error.BadHandshake;
                     server_accepted_early = true;
                 },
@@ -2716,6 +2754,8 @@ pub const Client = struct {
                 // (a server MUST NOT send an unsolicited extension response) and
                 // may only name a type we offered ([RawPublicKey, X509]).
                 .server_certificate_type => {
+                    if (seen_cert_type) return error.BadHandshake;
+                    seen_cert_type = true;
                     if (!self.offer_raw_public_key) return error.BadHandshake;
                     self.server_cert_type = switch (try tls_extension.parseSelectedCertType(ext.data)) {
                         .raw_public_key => .raw_public_key,
@@ -2726,14 +2766,20 @@ pub const Client = struct {
                 // We never offer client_certificate_type (we present no client
                 // cert by default), so any response for it is unsolicited.
                 .client_certificate_type => return error.BadHandshake,
+                .server_name => {
+                    if (seen_server_name or ext.data.len != 0 or self.server_name.len == 0) return error.BadHandshake;
+                    seen_server_name = true;
+                },
+                .supported_groups => {
+                    if (seen_supported_groups) return error.BadHandshake;
+                    seen_supported_groups = true;
+                },
                 // key_share / supported_versions / signature_algorithms belong to
-                // ServerHello/CertificateRequest and are illegal here. server_name
-                // (empty SNI ack) and supported_groups ARE permitted in EE
-                // (RFC 8446 §4.3.1), so only reject the genuinely-illegal ones.
+                // ServerHello/CertificateRequest and are illegal here.
                 .supported_versions, .key_share, .signature_algorithms => {
                     return error.BadHandshake;
                 },
-                else => {},
+                else => return error.BadHandshake,
             }
         }
         if (self.early_data != null) self.early_data_accepted = server_accepted_early;
@@ -2791,17 +2837,26 @@ pub const Client = struct {
             const der = try certs.take(try certs.readU24());
             const ext = try certs.take(try certs.readU16());
             if (ext.len != 0) {
+                var seen_status_req = false;
+                var seen_sct = false;
+                var seen_dc = false;
                 var eit = tls_extension.Iterator.init(ext);
                 while (try eit.next()) |entry_ext| {
                     if (count == 0 and entry_ext.ext_type == ext_status_request) {
+                        if (seen_status_req) return error.BadHandshake;
+                        seen_status_req = true;
                         leaf_ocsp_staple = try parseCertificateStatusOcsp(entry_ext.data);
                     } else if (count == 0 and self.ct_logs.len != 0 and
                         entry_ext.ext_type == ext_signed_certificate_timestamp)
                     {
+                        if (seen_sct) return error.BadHandshake;
+                        seen_sct = true;
                         leaf_tls_ext_scts = entry_ext.data;
                     } else if (count == 0 and self.offer_delegated_credential and
                         entry_ext.ext_type == delegated_credential.extension_type)
                     {
+                        if (seen_dc) return error.BadHandshake;
+                        seen_dc = true;
                         leaf_dc_raw = entry_ext.data;
                     }
                 }
@@ -2832,8 +2887,12 @@ pub const Client = struct {
         }
         if (leaf_ocsp_staple) |staple| {
             const leaf = try x509.parse(chain[0]);
-            const issuer_parts = try extractCertParts(leaf_issuer_der);
-            try verifyOcspStapleForLeaf(staple, issuer_parts.spki_der, leaf.serial_der, self.verify_time);
+            const issuer = try x509.parse(leaf_issuer_der);
+            try verifyOcspStapleForLeaf(staple, issuer.spki_der, .{
+                .issuer_name_der = issuer.subject_der,
+                .issuer_key_bytes = issuer.subject_public_key,
+                .serial_der = leaf.serial_der,
+            }, self.verify_time);
         }
         if (self.crl) |crl_der| {
             const leaf = try x509.parse(chain[0]);
@@ -3715,19 +3774,24 @@ fn enforceOcspMustStaplePolicy(must_staple: bool, staple: ?[]const u8) Error!voi
     if (must_staple and staple == null) return error.BadCertificate;
 }
 
-fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, leaf_serial: []const u8, now_unix: ?i64) Error!void {
+fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, cert_id: ocsp.CertIdInput, now_unix: ?i64) Error!void {
     const parsed = try ocsp.parse(staple_der);
     const authenticated = if (now_unix) |now|
         ocsp.verifyResponseSignatureWithChain(parsed, issuer_spki_der, now)
     else
         ocsp.verifyResponseSignature(parsed, issuer_spki_der);
     if (!authenticated) return error.BadCertificate;
-    try enforceOcspStatusForSerial(parsed, leaf_serial);
+    const single = ocsp.singleForCertId(parsed, cert_id) orelse return error.BadCertificate;
+    switch (single.cert_status) {
+        .revoked => return error.CertificateRevoked,
+        .unknown => return error.BadCertificate,
+        .good => {},
+    }
     if (now_unix) |now| {
-        // Status is `good` for this serial; still reject a stale/not-yet-valid
-        // window. `isStapleServable` re-authenticates — a false here is the
-        // freshness gate, not a second policy.
-        if (!ocsp.isStapleServable(staple_der, issuer_spki_der, leaf_serial, now, 60))
+        // Status is `good` for this CertID; still reject a stale/not-yet-valid
+        // window. `isStapleServableForCertId` re-authenticates — a false here is
+        // the freshness gate, not a second policy.
+        if (!ocsp.isStapleServableForCertId(staple_der, issuer_spki_der, cert_id, now, 60))
             return error.BadCertificate;
     }
 }
@@ -4177,15 +4241,7 @@ fn verifySignatureScheme(key: LeafPublicKey, scheme: tls_signature_scheme.Signat
             std.crypto.hash.sha2.Sha256.hash(msg, &digest, .{});
             if (!rsa_verify.verifyPss(pk, .sha256, &digest, sig, 32)) return error.BadSignature;
         },
-        .rsa_pkcs1_sha256 => {
-            const pk = switch (key) {
-                .rsa => |pk| pk,
-                else => return error.UnsupportedPublicKey,
-            };
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(msg, &digest, .{});
-            if (!rsa_verify.verifyPkcs1v15(pk, .sha256, &digest, sig)) return error.BadSignature;
-        },
+        .rsa_pkcs1_sha256 => return error.UnsupportedSignatureScheme,
         .ed25519 => {
             const pk = switch (key) {
                 .ed25519 => |pk| pk,
@@ -4265,6 +4321,8 @@ fn dnsPatternMatches(pattern: []const u8, name: []const u8) bool {
     if (asciiEqlIgnoreCase(pattern, name)) return true;
     if (pattern.len < 3 or pattern[0] != '*' or pattern[1] != '.') return false;
     const suffix = pattern[1..];
+    if (std.mem.indexOfScalar(u8, suffix, '*') != null) return false;
+    if (std.mem.indexOfScalar(u8, suffix[1..], '.') == null) return false;
     if (!asciiEndsWithIgnoreCase(name, suffix)) return false;
     const prefix = name[0 .. name.len - suffix.len];
     return prefix.len != 0 and std.mem.indexOfScalar(u8, prefix, '.') == null;
@@ -9442,4 +9500,15 @@ test "TLS 1.3 client: a peer close_notify is a clean EndOfStream, not a failure 
     defer a.free(mid);
     try std.testing.expectError(error.BadHandshake, split.decryptApp(mid));
     try std.testing.expect(split.read_failed);
+}
+
+test "TLS 1.3 security: rejects PKCS#1 v1.5 schemes and single-label wildcards" {
+    const key = LeafPublicKey{ .rsa = .{ .n = &.{ 0x80, 0x01 }, .e = &.{ 0x01, 0x00, 0x01 } } };
+    try std.testing.expectError(
+        error.UnsupportedSignatureScheme,
+        verifySignatureScheme(key, .rsa_pkcs1_sha256, "msg", "sig"),
+    );
+    try std.testing.expect(!dnsPatternMatches("*.com", "example.com"));
+    try std.testing.expect(!dnsPatternMatches("*.*.example.com", "a.b.example.com"));
+    try std.testing.expect(dnsPatternMatches("*.example.com", "sub.example.com"));
 }

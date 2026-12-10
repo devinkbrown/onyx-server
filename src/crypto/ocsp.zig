@@ -383,12 +383,15 @@ pub fn verifyResponseSignatureWithChain(parsed: anytype, issuer_spki_der: []cons
     var reader = x509.DerReader.init(parsed.certs_der);
     const seq = reader.readExpected(x509.Tag.sequence) catch return false;
     var certs = reader.child(seq) catch return false;
+    var checked: usize = 0;
     while (certs.hasRemaining()) {
+        if (checked >= 8) break;
         // `readTlv` (not `readExpected`) so a non-Certificate element is SKIPPED,
         // not fatal: a valid responder cert after a malformed sibling is still
         // tried. A length-malformed TLV can't be skipped safely, so stop there.
         const cert_tlv = certs.readTlv() catch break;
         if (cert_tlv.tag != x509.Tag.sequence) continue;
+        checked += 1;
         if (delegateAuthorizesResponse(parsed, cert_tlv.raw, issuer_spki_der, now_unix)) return true;
     }
     return false;
@@ -398,8 +401,10 @@ pub fn verifyResponseSignatureWithChain(parsed: anytype, issuer_spki_der: []cons
 /// `parsed`. See `verifyResponseSignatureWithChain` for the authorization rules.
 fn delegateAuthorizesResponse(parsed: anytype, cert_der: []const u8, issuer_spki_der: []const u8, now_unix: i64) bool {
     const cert = x509.Certificate.parse(cert_der) catch return false;
-    // (a) Authorized for OCSP signing by the exact EKU (RFC 6960 §4.2.2.2).
+    // (a) Authorized for OCSP signing by the exact EKU (RFC 6960 §4.2.2.2) and
+    // KeyUsage (RFC 5280 §4.2.1.3) when present.
     if (!cert.eku_ocsp_signing) return false;
+    if (cert.key_usage_present and !cert.key_usage_digital_signature) return false;
     // (b) Is the responder the response committed to in its ResponderID.
     if (!responderIdMatchesCert(parsed, cert)) return false;
     // (c) Within its own validity window at `now_unix`.
@@ -521,6 +526,7 @@ fn parseResponseData(
             // SEQUENCE; capture it whole for a byte-compare against subject_der.
             var inner = try parent.child(responder);
             const name = try inner.readExpected(x509.Tag.sequence);
+            try inner.expectEmpty();
             parsed.responder_id_kind = .by_name;
             parsed.responder_id_value = name.raw;
         },
@@ -529,6 +535,7 @@ fn parseResponseData(
             // responder's subjectPublicKey.
             var inner = try parent.child(responder);
             const oct = try inner.readExpected(x509.Tag.octet_string);
+            try inner.expectEmpty();
             parsed.responder_id_kind = .by_key;
             parsed.responder_id_value = oct.value;
         },
@@ -551,8 +558,12 @@ fn parseResponseData(
         parsed.response_count += 1;
     }
 
+    // responseExtensions [1] EXPLICIT Extensions
     if (tbs.hasRemaining()) {
-        _ = try tbs.readExpected(x509.Tag.context_1_constructed); // responseExtensions
+        var explicit = try tbs.child(try tbs.readExpected(x509.Tag.context_1_constructed));
+        const ext_seq = try explicit.readExpected(x509.Tag.sequence);
+        try explicit.expectEmpty();
+        try validateOcspExtensions(explicit, ext_seq);
     }
     try tbs.expectEmpty();
 }
@@ -584,6 +595,7 @@ fn parseSingleResponse(parent: x509.DerReader, single_tlv: x509.Tlv) Error!Singl
         var explicit = try single.child(try single.readExpected(x509.Tag.context_1_constructed));
         const seq = try explicit.readExpected(x509.Tag.sequence);
         try explicit.expectEmpty();
+        try validateOcspExtensions(explicit, seq);
         single_extensions_der = seq.value;
     }
     try single.expectEmpty();
@@ -598,6 +610,33 @@ fn parseSingleResponse(parent: x509.DerReader, single_tlv: x509.Tlv) Error!Singl
         .next_update = next_update,
         .single_extensions_der = single_extensions_der,
     };
+}
+
+fn validateOcspExtensions(parent: x509.DerReader, extensions_tlv: x509.Tlv) Error!void {
+    const oid_ocsp_nonce = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x02 };
+    const oid_ct_ocsp_sct = [_]u8{ 0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x79, 0x02, 0x04, 0x05 };
+    var exts = try parent.child(extensions_tlv);
+    while (exts.hasRemaining()) {
+        const ext_tlv = try exts.readExpected(x509.Tag.sequence);
+        var ext = try exts.child(ext_tlv);
+        const oid_tlv = try ext.readExpected(x509.Tag.oid);
+        try validateOid(oid_tlv.value);
+        var critical = false;
+        if (ext.hasRemaining() and try ext.peekTag() == x509.Tag.boolean) {
+            const b_tlv = try ext.readTlv();
+            if (b_tlv.value.len != 1 or (b_tlv.value[0] != 0x00 and b_tlv.value[0] != 0xFF)) return error.InvalidOcspResponse;
+            critical = b_tlv.value[0] == 0xFF;
+        }
+        _ = try ext.readExpected(x509.Tag.octet_string);
+        try ext.expectEmpty();
+        if (critical) {
+            if (!std.mem.eql(u8, oid_tlv.value, &oid_ocsp_nonce) and
+                !std.mem.eql(u8, oid_tlv.value, &oid_ct_ocsp_sct))
+            {
+                return error.UnsupportedCriticalExtension;
+            }
+        }
+    }
 }
 
 const CertId = struct {

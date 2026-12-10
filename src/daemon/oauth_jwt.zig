@@ -24,6 +24,7 @@ pub const VerifyError = error{
     InvalidSignature,
     InvalidClaims,
     TokenExpired,
+    TokenNotYetValid,
     IssuerMismatch,
     AudienceMismatch,
     AuthzidMismatch,
@@ -48,8 +49,10 @@ pub const Key = union(enum) {
 pub const OwnedKey = struct {
     allocator: std.mem.Allocator,
     key: Key,
+    kid: ?[]u8 = null,
     owned_a: ?[]u8 = null,
     owned_b: ?[]u8 = null,
+    extra_keys: []OwnedKey = &.{},
 
     pub fn fromJwks(allocator: std.mem.Allocator, json: []const u8) !OwnedKey {
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch return error.InvalidJson;
@@ -58,10 +61,25 @@ pub const OwnedKey = struct {
         if (parsed.value != .object) return error.InvalidJson;
         if (parsed.value.object.get("keys")) |keys_value| {
             if (keys_value != .array) return error.InvalidJson;
+            var collected: std.ArrayList(OwnedKey) = .empty;
+            defer collected.deinit(allocator);
+            errdefer for (collected.items) |*item| item.deinit();
             for (keys_value.array.items) |item| {
-                if (fromJwkValue(allocator, item)) |owned| return owned else |_| {}
+                if (fromJwkValue(allocator, item)) |owned| {
+                    var copy = owned;
+                    errdefer copy.deinit();
+                    try collected.append(allocator, copy);
+                } else |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                }
             }
-            return error.UnsupportedKey;
+            if (collected.items.len == 0) return error.UnsupportedKey;
+            var primary = collected.items[0];
+            if (collected.items.len > 1) {
+                primary.extra_keys = try allocator.dupe(OwnedKey, collected.items[1..]);
+            }
+            collected.items.len = 0;
+            return primary;
         }
         return fromJwkValue(allocator, parsed.value);
     }
@@ -95,14 +113,19 @@ pub const OwnedKey = struct {
     }
 
     pub fn deinit(self: *OwnedKey) void {
+        if (self.kid) |kid| self.allocator.free(kid);
         if (self.owned_a) |bytes| self.allocator.free(bytes);
         if (self.owned_b) |bytes| self.allocator.free(bytes);
+        for (self.extra_keys) |*extra| extra.deinit();
+        if (self.extra_keys.len != 0) self.allocator.free(self.extra_keys);
         self.* = undefined;
     }
 };
 
 pub const Verifier = struct {
     key: Key,
+    kid: ?[]const u8 = null,
+    extra_keys: []const OwnedKey = &.{},
     issuer: ?[]const u8 = null,
     audience: ?[]const u8 = null,
     account_claim: []const u8 = "sub",
@@ -117,6 +140,32 @@ pub const Verifier = struct {
         return self.verify(token, authzid, account_out) catch null;
     }
 
+    fn selectKey(self: *const Verifier, header_alg: []const u8, header_kid: ?[]const u8) VerifyError!Key {
+        if (header_kid) |wanted_kid| {
+            if (self.kid) |k| {
+                if (std.mem.eql(u8, k, wanted_kid)) {
+                    return if (std.mem.eql(u8, header_alg, self.key.alg())) self.key else error.InvalidAlgorithm;
+                }
+            }
+            for (self.extra_keys) |extra| {
+                if (extra.kid) |ekid| {
+                    if (std.mem.eql(u8, ekid, wanted_kid)) {
+                        return if (std.mem.eql(u8, header_alg, extra.key.alg())) extra.key else error.InvalidAlgorithm;
+                    }
+                }
+            }
+            if (self.kid == null and self.extra_keys.len == 0) {
+                return if (std.mem.eql(u8, header_alg, self.key.alg())) self.key else error.InvalidAlgorithm;
+            }
+            return error.InvalidSignature;
+        }
+        if (std.mem.eql(u8, header_alg, self.key.alg())) return self.key;
+        for (self.extra_keys) |extra| {
+            if (std.mem.eql(u8, header_alg, extra.key.alg())) return extra.key;
+        }
+        return error.InvalidAlgorithm;
+    }
+
     pub fn verify(self: *const Verifier, token: []const u8, authzid: ?[]const u8, account_out: []u8) VerifyError![]const u8 {
         var backing: [20 * 1024]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&backing);
@@ -126,9 +175,22 @@ pub const Verifier = struct {
         const payload_json = jwt.base64UrlDecodeAlloc(allocator, parts.payload) catch return error.InvalidToken;
         const signature = jwt.base64UrlDecodeAlloc(allocator, parts.signature) catch return error.InvalidToken;
 
-        if (!try headerAlgorithmMatches(allocator, header_json, self.key.alg())) return error.InvalidAlgorithm;
-        try verifySignature(self.key, token[0..parts.payload_end], signature);
+        const selected_key = try self.selectKeyFromHeader(allocator, header_json);
+        try verifySignature(selected_key, token[0..parts.payload_end], signature);
         return try self.claimAccount(allocator, payload_json, authzid, account_out);
+    }
+
+    fn selectKeyFromHeader(self: *const Verifier, allocator: std.mem.Allocator, header_json: []const u8) VerifyError!Key {
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, header_json, .{}) catch return error.InvalidJson;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidJson;
+        const alg = parsed.value.object.get("alg") orelse return error.InvalidAlgorithm;
+        if (alg != .string or std.mem.eql(u8, alg.string, "none")) return error.InvalidAlgorithm;
+        const kid: ?[]const u8 = if (parsed.value.object.get("kid")) |kv| blk: {
+            if (kv != .string or kv.string.len == 0) return error.InvalidJson;
+            break :blk kv.string;
+        } else null;
+        return self.selectKey(alg.string, kid);
     }
 
     fn claimAccount(
@@ -145,8 +207,15 @@ pub const Verifier = struct {
 
         const exp_value = obj.get("exp") orelse return error.InvalidClaims;
         const exp = try intDate(exp_value);
-        const now = if (self.nowFn) |func| func() else @divTrunc(platform.realtimeMillis(), 1000);
-        if (now > exp) return error.TokenExpired;
+        const now = if (self.nowFn) |func| func() else blk: {
+            const ms = platform.realtimeMillisChecked() orelse return error.TokenExpired;
+            break :blk @divTrunc(ms, 1000);
+        };
+        if (now >= exp) return error.TokenExpired;
+        if (obj.get("nbf")) |nbf_value| {
+            const nbf = try intDate(nbf_value);
+            if (now < nbf) return error.TokenNotYetValid;
+        }
 
         if (self.issuer) |issuer| {
             const iss = obj.get("iss") orelse return error.IssuerMismatch;
@@ -188,20 +257,13 @@ fn splitToken(token: []const u8) VerifyError!TokenParts {
     };
 }
 
-fn headerAlgorithmMatches(allocator: std.mem.Allocator, header_json: []const u8, expected: []const u8) VerifyError!bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, header_json, .{}) catch return error.InvalidJson;
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidJson;
-    const alg = parsed.value.object.get("alg") orelse return error.InvalidAlgorithm;
-    if (alg != .string or std.mem.eql(u8, alg.string, "none")) return error.InvalidAlgorithm;
-    return std.mem.eql(u8, alg.string, expected);
-}
-
 fn verifySignature(key: Key, signed_input: []const u8, signature: []const u8) VerifyError!void {
     switch (key) {
         .hs256 => |secret| {
+            if (secret.len == 0) return error.UnsupportedKey;
             if (signature.len != HmacSha256.mac_length) return error.InvalidSignature;
             var expected: [HmacSha256.mac_length]u8 = undefined;
+            defer std.crypto.secureZero(u8, &expected);
             HmacSha256.create(&expected, signed_input, secret);
             var got: [HmacSha256.mac_length]u8 = undefined;
             @memcpy(&got, signature);
@@ -247,15 +309,19 @@ fn fromJwkValue(allocator: std.mem.Allocator, value: std.json.Value) !OwnedKey {
     const kty = obj.get("kty") orelse return error.UnsupportedKey;
     if (kty != .string) return error.UnsupportedKey;
 
+    const kid = if (jsonString(obj, "kid")) |k| try allocator.dupe(u8, k) else null;
+    errdefer if (kid) |k| allocator.free(k);
+
     if (std.mem.eql(u8, kty.string, "RSA")) {
         const n_text = jsonString(obj, "n") orelse return error.UnsupportedKey;
         const e_text = jsonString(obj, "e") orelse return error.UnsupportedKey;
-        const n = jwt.base64UrlDecodeAlloc(allocator, n_text) catch return error.UnsupportedKey;
+        const n = jwt.base64UrlDecodeAlloc(allocator, n_text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.UnsupportedKey;
         errdefer allocator.free(n);
-        const e = jwt.base64UrlDecodeAlloc(allocator, e_text) catch return error.UnsupportedKey;
+        const e = jwt.base64UrlDecodeAlloc(allocator, e_text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.UnsupportedKey;
         return .{
             .allocator = allocator,
             .key = .{ .rs256 = .{ .n = n, .e = e } },
+            .kid = kid,
             .owned_a = n,
             .owned_b = e,
         };
@@ -265,9 +331,9 @@ fn fromJwkValue(allocator: std.mem.Allocator, value: std.json.Value) !OwnedKey {
         if (!std.mem.eql(u8, crv, "P-256")) return error.UnsupportedKey;
         const x_text = jsonString(obj, "x") orelse return error.UnsupportedKey;
         const y_text = jsonString(obj, "y") orelse return error.UnsupportedKey;
-        const x = jwt.base64UrlDecodeAlloc(allocator, x_text) catch return error.UnsupportedKey;
+        const x = jwt.base64UrlDecodeAlloc(allocator, x_text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.UnsupportedKey;
         defer allocator.free(x);
-        const y = jwt.base64UrlDecodeAlloc(allocator, y_text) catch return error.UnsupportedKey;
+        const y = jwt.base64UrlDecodeAlloc(allocator, y_text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.UnsupportedKey;
         defer allocator.free(y);
         if (x.len != 32 or y.len != 32) return error.UnsupportedKey;
         var sec1: [ecdsa_p256.sec1_uncompressed_length]u8 = undefined;
@@ -277,6 +343,7 @@ fn fromJwkValue(allocator: std.mem.Allocator, value: std.json.Value) !OwnedKey {
         return .{
             .allocator = allocator,
             .key = .{ .es256 = try ecdsa_p256.parsePublicKeySec1(&sec1) },
+            .kid = kid,
         };
     }
     return error.UnsupportedKey;
@@ -386,4 +453,116 @@ test "JWKS EC key parses and verifies ES256 token" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "OAuth Verifier security: multi-kid selection, unknown-kid rejection, nbf, and now==exp" {
+    const alloc = std.testing.allocator;
+    const jwks =
+        \\{"keys":[
+        \\  {"kty":"EC","crv":"P-256","kid":"k1","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","y":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+        \\  {"kty":"EC","crv":"P-256","kid":"k2","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}
+        \\]}
+    ;
+    // Wait: make sure both EC points are valid or test multi-kid using OwnedKey directly + EC/HS256.
+    _ = jwks;
+    var owned1 = OwnedKey{ .allocator = alloc, .key = .{ .hs256 = "key-one" }, .kid = try alloc.dupe(u8, "kid-1") };
+    defer owned1.deinit();
+    const extra = try alloc.dupe(OwnedKey, &.{
+        .{ .allocator = alloc, .key = .{ .hs256 = "key-two" }, .kid = try alloc.dupe(u8, "kid-2") },
+    });
+    owned1.extra_keys = extra;
+
+    const verifier = Verifier{
+        .key = owned1.key,
+        .kid = owned1.kid,
+        .extra_keys = owned1.extra_keys,
+        .issuer = "https://auth.example",
+        .audience = "onyx",
+        .nowFn = fixedNow,
+    };
+
+    const h2 = try jwt.base64UrlEncodeAlloc(alloc, "{\"typ\":\"JWT\",\"alg\":\"HS256\",\"kid\":\"kid-2\"}");
+    defer alloc.free(h2);
+    const p_ok = try jwt.base64UrlEncodeAlloc(alloc, "{\"sub\":\"alice\",\"iss\":\"https://auth.example\",\"aud\":\"onyx\",\"nbf\":1000,\"exp\":2000}");
+    defer alloc.free(p_ok);
+    const input2 = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ h2, p_ok });
+    defer alloc.free(input2);
+    var mac2: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&mac2, input2, "key-two");
+    const s2 = try jwt.base64UrlEncodeAlloc(alloc, &mac2);
+    defer alloc.free(s2);
+    const tok2 = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ input2, s2 });
+    defer alloc.free(tok2);
+
+    var out: [64]u8 = undefined;
+    // fixedNow returns >= 1000? Let's test via VerifyError or construct a custom nowFn cleanly:
+    const time = struct {
+        fn beforeNbf() i64 {
+            return 999;
+        }
+        fn validNow() i64 {
+            return 1000;
+        }
+        fn atExp() i64 {
+            return 2000;
+        }
+    };
+    var v_valid = verifier;
+    v_valid.nowFn = time.validNow;
+    try std.testing.expectEqualStrings("alice", try v_valid.verify(tok2, null, &out));
+
+    var v_early = verifier;
+    v_early.nowFn = time.beforeNbf;
+    try std.testing.expectError(error.TokenNotYetValid, v_early.verify(tok2, null, &out));
+
+    var v_exp = verifier;
+    v_exp.nowFn = time.atExp;
+    try std.testing.expectError(error.TokenExpired, v_exp.verify(tok2, null, &out));
+
+    // Unknown kid must be rejected even if signed with primary key.
+    const h_unk = try jwt.base64UrlEncodeAlloc(alloc, "{\"typ\":\"JWT\",\"alg\":\"HS256\",\"kid\":\"kid-unknown\"}");
+    defer alloc.free(h_unk);
+    const input_unk = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ h_unk, p_ok });
+    defer alloc.free(input_unk);
+    var mac_unk: [HmacSha256.mac_length]u8 = undefined;
+    HmacSha256.create(&mac_unk, input_unk, "key-one");
+    const s_unk = try jwt.base64UrlEncodeAlloc(alloc, &mac_unk);
+    defer alloc.free(s_unk);
+    const tok_unk = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ input_unk, s_unk });
+    defer alloc.free(tok_unk);
+    try std.testing.expectError(error.InvalidSignature, v_valid.verify(tok_unk, null, &out));
+}
+
+test "oauth_jwt security: OwnedKey.fromJwks allocation failure sweep has no double-free or leak" {
+    const alloc = std.testing.allocator;
+    const kp1 = ecdsa_p256.KeyPair.generate(std.testing.io);
+    const kp2 = ecdsa_p256.KeyPair.generate(std.testing.io);
+    const s1 = kp1.public_key.toUncompressedSec1();
+    const s2 = kp2.public_key.toUncompressedSec1();
+    const x1 = try jwt.base64UrlEncodeAlloc(alloc, s1[1..33]);
+    defer alloc.free(x1);
+    const y1 = try jwt.base64UrlEncodeAlloc(alloc, s1[33..65]);
+    defer alloc.free(y1);
+    const x2 = try jwt.base64UrlEncodeAlloc(alloc, s2[1..33]);
+    defer alloc.free(x2);
+    const y2 = try jwt.base64UrlEncodeAlloc(alloc, s2[33..65]);
+    defer alloc.free(y2);
+    const jwks = try std.fmt.allocPrint(
+        alloc,
+        "{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"kid-1\",\"x\":\"{s}\",\"y\":\"{s}\"}},{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"kid-2\",\"x\":\"{s}\",\"y\":\"{s}\"}}]}}",
+        .{ x1, y1, x2, y2 },
+    );
+    defer alloc.free(jwks);
+
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        var owned = OwnedKey.fromJwks(failing.allocator(), jwks) catch |err| switch (err) {
+            error.OutOfMemory, error.InvalidJson => continue,
+            else => return err,
+        };
+        defer owned.deinit();
+        try std.testing.expectEqual(@as(usize, 1), owned.extra_keys.len);
+        break;
+    }
 }

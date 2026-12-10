@@ -36,14 +36,42 @@ pub const Nh: usize = HkdfSha256.prk_length; // 32
 
 const MLS_PREFIX = "MLS 1.0 ";
 
+pub const Error = error{
+    OutputTooLong,
+    LabelTooLong,
+    ContextTooLong,
+};
+
+fn encodeVarInt(buf: *[4]u8, len: usize) usize {
+    if (len < 64) {
+        buf[0] = @intCast(len);
+        return 1;
+    } else if (len < 16384) {
+        std.mem.writeInt(u16, buf[0..2], @as(u16, 0x4000) | @as(u16, @intCast(len)), .big);
+        return 2;
+    } else {
+        std.mem.writeInt(u32, buf, @as(u32, 0x8000_0000) | @as(u32, @intCast(len)), .big);
+        return 4;
+    }
+}
+
+fn varIntSize(len: usize) usize {
+    if (len < 64) return 1;
+    if (len < 16384) return 2;
+    return 4;
+}
+
 /// Encode a KDFLabel into `buf` and return the number of bytes written.
-/// `buf` must be large enough:  2 + 1 + mls_prefix.len + label.len + 4 + context.len
 fn encodeKdfLabel(
     buf: []u8,
     length: u16,
     label: []const u8,
     context: []const u8,
-) usize {
+) Error!usize {
+    const full_label_len: usize = MLS_PREFIX.len + label.len;
+    if (full_label_len > 255) return error.LabelTooLong;
+    if (context.len > (1 << 30) - 1) return error.ContextTooLong;
+
     var offset: usize = 0;
 
     // uint16 length (big-endian)
@@ -51,22 +79,20 @@ fn encodeKdfLabel(
     buf[offset + 1] = @truncate(length & 0xFF);
     offset += 2;
 
-    // opaque label<V> — 1-byte length prefix
-    const full_label_len: usize = MLS_PREFIX.len + label.len;
-    buf[offset] = @intCast(full_label_len);
-    offset += 1;
+    // opaque label<V> — RFC 9420 §2.1.2 variable-length vector
+    var len_buf: [4]u8 = undefined;
+    const label_v_len = encodeVarInt(&len_buf, full_label_len);
+    @memcpy(buf[offset..][0..label_v_len], len_buf[0..label_v_len]);
+    offset += label_v_len;
     @memcpy(buf[offset .. offset + MLS_PREFIX.len], MLS_PREFIX);
     offset += MLS_PREFIX.len;
     @memcpy(buf[offset .. offset + label.len], label);
     offset += label.len;
 
-    // opaque context<V> — 4-byte length prefix (big-endian)
-    const ctx_len: u32 = @intCast(context.len);
-    buf[offset] = @truncate(ctx_len >> 24);
-    buf[offset + 1] = @truncate((ctx_len >> 16) & 0xFF);
-    buf[offset + 2] = @truncate((ctx_len >> 8) & 0xFF);
-    buf[offset + 3] = @truncate(ctx_len & 0xFF);
-    offset += 4;
+    // opaque context<V> — RFC 9420 §2.1.2 variable-length vector
+    const ctx_v_len = encodeVarInt(&len_buf, context.len);
+    @memcpy(buf[offset..][0..ctx_v_len], len_buf[0..ctx_v_len]);
+    offset += ctx_v_len;
     @memcpy(buf[offset .. offset + context.len], context);
     offset += context.len;
 
@@ -75,7 +101,7 @@ fn encodeKdfLabel(
 
 /// Compute the maximum buffer size needed for `encodeKdfLabel`.
 fn kdfLabelSize(label: []const u8, context: []const u8) usize {
-    return 2 + 1 + MLS_PREFIX.len + label.len + 4 + context.len;
+    return 2 + varIntSize(MLS_PREFIX.len + label.len) + MLS_PREFIX.len + label.len + varIntSize(context.len) + context.len;
 }
 
 // ---------------------------------------------------------------------------
@@ -91,23 +117,58 @@ pub fn expandWithLabel(
     secret: *const [Nh]u8,
     label: []const u8,
     context: []const u8,
-) void {
-    const buf_size = kdfLabelSize(label, context);
-    // Buffer sized to cover a realistic MLS GroupContext (with extensions). The
-    // assert is the documented hard precondition for this low-level primitive;
-    // all in-module callers pass <= 32-byte secrets / hashed contexts.
-    var stack_buf: [4096]u8 = undefined;
-    std.debug.assert(buf_size <= stack_buf.len);
-    const n = encodeKdfLabel(&stack_buf, @intCast(out.len), label, context);
-    HkdfSha256.expand(out, stack_buf[0..n], secret.*);
+) Error!void {
+    if (out.len > 255 * Nh) return error.OutputTooLong;
+    const full_label_len: usize = MLS_PREFIX.len + label.len;
+    if (full_label_len > 255) return error.LabelTooLong;
+    if (context.len > (1 << 30) - 1) return error.ContextTooLong;
+    if (out.len == 0) return;
+
+    const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    const out_len: u16 = @intCast(out.len);
+
+    var len_be: [2]u8 = undefined;
+    std.mem.writeInt(u16, &len_be, out_len, .big);
+
+    var label_v_buf: [4]u8 = undefined;
+    const label_v_len = encodeVarInt(&label_v_buf, full_label_len);
+
+    var ctx_v_buf: [4]u8 = undefined;
+    const ctx_v_len = encodeVarInt(&ctx_v_buf, context.len);
+
+    var prev: [Nh]u8 = undefined;
+    defer std.crypto.secureZero(u8, &prev);
+    var block: [Nh]u8 = undefined;
+    defer std.crypto.secureZero(u8, &block);
+
+    var off: usize = 0;
+    var counter: u8 = 1;
+    while (off < out.len) : (counter += 1) {
+        var h = HmacSha256.init(secret);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&h));
+        if (counter > 1) h.update(&prev);
+        h.update(&len_be);
+        h.update(label_v_buf[0..label_v_len]);
+        h.update(MLS_PREFIX);
+        h.update(label);
+        h.update(ctx_v_buf[0..ctx_v_len]);
+        h.update(context);
+        h.update(&[_]u8{counter});
+        h.final(&block);
+
+        const copy_len = @min(Nh, out.len - off);
+        @memcpy(out[off..][0..copy_len], block[0..copy_len]);
+        prev = block;
+        off += copy_len;
+    }
 }
 
 /// RFC 9420 §5.2  DeriveSecret(secret, label)
 ///
 /// Returns a [Nh]u8 derived with empty context.
-pub fn deriveSecret(secret: *const [Nh]u8, label: []const u8) [Nh]u8 {
+pub fn deriveSecret(secret: *const [Nh]u8, label: []const u8) Error![Nh]u8 {
     var out: [Nh]u8 = undefined;
-    expandWithLabel(&out, secret, label, "");
+    try expandWithLabel(&out, secret, label, "");
     return out;
 }
 
@@ -131,6 +192,10 @@ pub const EpochSecrets = struct {
     membership_key: [Nh]u8,
     resumption_psk: [Nh]u8,
     epoch_authenticator: [Nh]u8,
+
+    pub fn wipe(self: *EpochSecrets) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(self));
+    }
 };
 
 /// Derive the MLS PSK secret from a slice of pre-shared keys.
@@ -158,41 +223,39 @@ pub fn deriveEpochSecrets(
     commit_secret: *const [Nh]u8,
     group_context: []const u8,
     psk_secret: ?*const [Nh]u8,
-) EpochSecrets {
-    // Step 1: joiner_secret = HKDF-Extract(init_secret_[n-1], commit_secret)
-    //         RFC 9420 uses DeriveSecret + Extract here; the salt is the
-    //         ExpandWithLabel of init_secret with "joiner".
-    //
-    //   joiner_secret = HKDF-Extract(
-    //       ExpandWithLabel(init_secret, "joiner", GroupContext, Nh),
-    //       commit_secret)
-    var joiner_salt: [Nh]u8 = undefined;
-    expandWithLabel(&joiner_salt, prev_init_secret, "joiner", group_context);
+) Error!EpochSecrets {
+    // RFC 9420 §8.1:
+    //   joiner_secret = ExpandWithLabel(
+    //       HKDF-Extract(init_secret_[n-1], commit_secret),
+    //       "joiner", GroupContext, Nh)
+    //   member_secret = HKDF-Extract(joiner_secret, psk_secret)
+    //   epoch_secret  = ExpandWithLabel(member_secret, "epoch", GroupContext, Nh)
+    var intermediate = HkdfSha256.extract(prev_init_secret, commit_secret);
+    defer std.crypto.secureZero(u8, &intermediate);
 
-    const joiner_secret = HkdfSha256.extract(&joiner_salt, commit_secret);
+    var joiner_secret: [Nh]u8 = undefined;
+    try expandWithLabel(&joiner_secret, &intermediate, "joiner", group_context);
 
-    // Step 2: epoch_secret = HKDF-Extract(
-    //             ExpandWithLabel(joiner_secret, "member", psk_secret, Nh),
-    //             "")
-    //   where psk_secret is the PSK input.
-    const psk = pskOrZero(psk_secret);
-    var member_salt: [Nh]u8 = undefined;
-    expandWithLabel(&member_salt, &joiner_secret, "member", &psk);
+    var psk = pskOrZero(psk_secret);
+    defer std.crypto.secureZero(u8, &psk);
+    var member_secret = HkdfSha256.extract(&joiner_secret, &psk);
+    defer std.crypto.secureZero(u8, &member_secret);
 
-    const epoch_secret = HkdfSha256.extract(&member_salt, "");
+    var epoch_secret: [Nh]u8 = undefined;
+    try expandWithLabel(&epoch_secret, &member_secret, "epoch", group_context);
 
     // Step 3: derive all named secrets from epoch_secret.
-    const sender_data_secret = deriveSecret(&epoch_secret, "sender data");
-    const encryption_secret = deriveSecret(&epoch_secret, "encryption");
-    const exporter_secret = deriveSecret(&epoch_secret, "exporter");
-    const external_secret = deriveSecret(&epoch_secret, "external");
-    const confirmation_key = deriveSecret(&epoch_secret, "confirm");
-    const membership_key = deriveSecret(&epoch_secret, "membership");
-    const resumption_psk = deriveSecret(&epoch_secret, "resumption");
-    const epoch_authenticator = deriveSecret(&epoch_secret, "authentication");
+    const sender_data_secret = try deriveSecret(&epoch_secret, "sender data");
+    const encryption_secret = try deriveSecret(&epoch_secret, "encryption");
+    const exporter_secret = try deriveSecret(&epoch_secret, "exporter");
+    const external_secret = try deriveSecret(&epoch_secret, "external");
+    const confirmation_key = try deriveSecret(&epoch_secret, "confirm");
+    const membership_key = try deriveSecret(&epoch_secret, "membership");
+    const resumption_psk = try deriveSecret(&epoch_secret, "resumption");
+    const epoch_authenticator = try deriveSecret(&epoch_secret, "authentication");
 
     // Step 4: init_secret for next epoch.
-    const init_secret = deriveSecret(&epoch_secret, "init");
+    const init_secret = try deriveSecret(&epoch_secret, "init");
 
     return .{
         .init_secret = init_secret,
@@ -228,18 +291,19 @@ pub fn exporter(
     exporter_secret: *const [Nh]u8,
     label: []const u8,
     context: []const u8,
-) void {
+) Error!void {
     const Sha256 = std.crypto.hash.sha2.Sha256;
 
     // DeriveSecret(exporter_secret, label)
-    const derived = deriveSecret(exporter_secret, label);
+    var derived = try deriveSecret(exporter_secret, label);
+    defer std.crypto.secureZero(u8, &derived);
 
     // Hash(context)
     var ctx_hash: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(context, &ctx_hash, .{});
 
     // ExpandWithLabel(derived, "exporter", Hash(context), len(out))
-    expandWithLabel(out, &derived, "exporter", &ctx_hash);
+    try expandWithLabel(out, &derived, "exporter", &ctx_hash);
 }
 
 // ---------------------------------------------------------------------------
@@ -250,17 +314,17 @@ test "encodeKdfLabel basic structure" {
     const label = "test";
     const context = "ctx";
     var buf: [64]u8 = undefined;
-    const n = encodeKdfLabel(&buf, 32, label, context);
+    const n = try encodeKdfLabel(&buf, 32, label, context);
 
-    // 2 (length) + 1 (label len prefix) + 8 (MLS_PREFIX) + 4 (label) + 4 (ctx len prefix) + 3 (ctx)
-    const expected_n: usize = 2 + 1 + MLS_PREFIX.len + label.len + 4 + context.len;
+    // 2 (length) + 1 (label varint <64) + 8 (MLS_PREFIX) + 4 (label) + 1 (ctx varint <64) + 3 (ctx)
+    const expected_n: usize = 2 + 1 + MLS_PREFIX.len + label.len + 1 + context.len;
     try std.testing.expectEqual(expected_n, n);
 
     // uint16 length = 32
     try std.testing.expectEqual(@as(u8, 0), buf[0]);
     try std.testing.expectEqual(@as(u8, 32), buf[1]);
 
-    // label length byte
+    // label length varint
     try std.testing.expectEqual(@as(u8, MLS_PREFIX.len + label.len), buf[2]);
 }
 
@@ -270,9 +334,9 @@ test "expandWithLabel output length correctness" {
     var out32: [32]u8 = undefined;
     var out64: [64]u8 = undefined;
 
-    expandWithLabel(&out16, &secret, "test", "");
-    expandWithLabel(&out32, &secret, "test", "");
-    expandWithLabel(&out64, &secret, "test", "");
+    try expandWithLabel(&out16, &secret, "test", "");
+    try expandWithLabel(&out32, &secret, "test", "");
+    try expandWithLabel(&out64, &secret, "test", "");
 
     // Each call produces the correct number of bytes.
     try std.testing.expectEqual(@as(usize, 16), out16.len);
@@ -287,7 +351,7 @@ test "expandWithLabel output length correctness" {
 
     // Requesting the same label/context/length again must be identical (determinism).
     var out32b: [32]u8 = undefined;
-    expandWithLabel(&out32b, &secret, "test", "");
+    try expandWithLabel(&out32b, &secret, "test", "");
     try std.testing.expectEqualSlices(u8, &out32, &out32b);
 }
 
@@ -296,8 +360,8 @@ test "expandWithLabel determinism" {
     var a: [Nh]u8 = undefined;
     var b: [Nh]u8 = undefined;
 
-    expandWithLabel(&a, &secret, "sender data", "group-ctx");
-    expandWithLabel(&b, &secret, "sender data", "group-ctx");
+    try expandWithLabel(&a, &secret, "sender data", "group-ctx");
+    try expandWithLabel(&b, &secret, "sender data", "group-ctx");
 
     try std.testing.expectEqualSlices(u8, &a, &b);
 }
@@ -307,8 +371,8 @@ test "expandWithLabel label separation" {
     var a: [Nh]u8 = undefined;
     var b: [Nh]u8 = undefined;
 
-    expandWithLabel(&a, &secret, "label-one", "ctx");
-    expandWithLabel(&b, &secret, "label-two", "ctx");
+    try expandWithLabel(&a, &secret, "label-one", "ctx");
+    try expandWithLabel(&b, &secret, "label-two", "ctx");
 
     try std.testing.expect(!mem.eql(u8, &a, &b));
 }
@@ -318,24 +382,24 @@ test "expandWithLabel context separation" {
     var a: [Nh]u8 = undefined;
     var b: [Nh]u8 = undefined;
 
-    expandWithLabel(&a, &secret, "key", "context-A");
-    expandWithLabel(&b, &secret, "key", "context-B");
+    try expandWithLabel(&a, &secret, "key", "context-A");
+    try expandWithLabel(&b, &secret, "key", "context-B");
 
     try std.testing.expect(!mem.eql(u8, &a, &b));
 }
 
 test "deriveSecret determinism and Nh-length output" {
     const secret = @as([Nh]u8, @splat(0xFF));
-    const a = deriveSecret(&secret, "encryption");
-    const b = deriveSecret(&secret, "encryption");
+    const a = try deriveSecret(&secret, "encryption");
+    const b = try deriveSecret(&secret, "encryption");
     try std.testing.expectEqualSlices(u8, &a, &b);
     try std.testing.expectEqual(Nh, a.len);
 }
 
 test "deriveSecret label separation" {
     const secret = @as([Nh]u8, @splat(0x10));
-    const a = deriveSecret(&secret, "init");
-    const b = deriveSecret(&secret, "member");
+    const a = try deriveSecret(&secret, "init");
+    const b = try deriveSecret(&secret, "member");
     try std.testing.expect(!mem.eql(u8, &a, &b));
 }
 
@@ -344,8 +408,8 @@ test "epoch derivation is deterministic" {
     const commit = @as([Nh]u8, @splat(0x11));
     const gc = "group-context-v1";
 
-    const e1 = deriveEpochSecrets(&init, &commit, gc, null);
-    const e2 = deriveEpochSecrets(&init, &commit, gc, null);
+    const e1 = try deriveEpochSecrets(&init, &commit, gc, null);
+    const e2 = try deriveEpochSecrets(&init, &commit, gc, null);
 
     try std.testing.expectEqualSlices(u8, &e1.epoch_secret, &e2.epoch_secret);
     try std.testing.expectEqualSlices(u8, &e1.sender_data_secret, &e2.sender_data_secret);
@@ -364,7 +428,7 @@ test "all named epoch secrets are distinct" {
     const commit = @as([Nh]u8, @splat(0x22));
     const gc = "group-context-separation";
 
-    const e = deriveEpochSecrets(&init, &commit, gc, null);
+    const e = try deriveEpochSecrets(&init, &commit, gc, null);
 
     const secrets = [_]*const [Nh]u8{
         &e.sender_data_secret,
@@ -391,8 +455,8 @@ test "different commit_secret produces different epoch_secret" {
     const commit_b = @as([Nh]u8, @splat(0x44));
     const gc = "group-context";
 
-    const ea = deriveEpochSecrets(&init, &commit_a, gc, null);
-    const eb = deriveEpochSecrets(&init, &commit_b, gc, null);
+    const ea = try deriveEpochSecrets(&init, &commit_a, gc, null);
+    const eb = try deriveEpochSecrets(&init, &commit_b, gc, null);
 
     try std.testing.expect(!mem.eql(u8, &ea.epoch_secret, &eb.epoch_secret));
 }
@@ -403,8 +467,8 @@ test "different init_secret produces different epoch_secret" {
     const commit = @as([Nh]u8, @splat(0x55));
     const gc = "group-context";
 
-    const ea = deriveEpochSecrets(&init_a, &commit, gc, null);
-    const eb = deriveEpochSecrets(&init_b, &commit, gc, null);
+    const ea = try deriveEpochSecrets(&init_a, &commit, gc, null);
+    const eb = try deriveEpochSecrets(&init_b, &commit, gc, null);
 
     try std.testing.expect(!mem.eql(u8, &ea.epoch_secret, &eb.epoch_secret));
 }
@@ -416,8 +480,8 @@ test "PSK changes epoch_secret" {
 
     const psk = @as([Nh]u8, @splat(0x77));
 
-    const e_no_psk = deriveEpochSecrets(&init, &commit, gc, null);
-    const e_psk = deriveEpochSecrets(&init, &commit, gc, &psk);
+    const e_no_psk = try deriveEpochSecrets(&init, &commit, gc, null);
+    const e_psk = try deriveEpochSecrets(&init, &commit, gc, &psk);
 
     try std.testing.expect(!mem.eql(u8, &e_no_psk.epoch_secret, &e_psk.epoch_secret));
 }
@@ -428,11 +492,11 @@ test "epoch chaining: init_secret of epoch N feeds epoch N+1" {
     const commit1 = @as([Nh]u8, @splat(0xC1));
     const gc = "chain-test";
 
-    const e0 = deriveEpochSecrets(&init0, &commit0, gc, null);
-    const e1_from_chain = deriveEpochSecrets(&e0.init_secret, &commit1, gc, null);
+    const e0 = try deriveEpochSecrets(&init0, &commit0, gc, null);
+    const e1_from_chain = try deriveEpochSecrets(&e0.init_secret, &commit1, gc, null);
 
     // Recompute e1 from the same inputs — must be identical
-    const e1_repeat = deriveEpochSecrets(&e0.init_secret, &commit1, gc, null);
+    const e1_repeat = try deriveEpochSecrets(&e0.init_secret, &commit1, gc, null);
 
     try std.testing.expectEqualSlices(u8, &e1_from_chain.epoch_secret, &e1_repeat.epoch_secret);
     try std.testing.expectEqualSlices(u8, &e1_from_chain.init_secret, &e1_repeat.init_secret);
@@ -448,9 +512,9 @@ test "epoch chaining is sensitive to commit_secret at each epoch" {
     const commit1_b = @as([Nh]u8, @splat(0xD2));
     const gc = "chain-sensitivity";
 
-    const e0 = deriveEpochSecrets(&init0, &commit0, gc, null);
-    const e1_a = deriveEpochSecrets(&e0.init_secret, &commit1_a, gc, null);
-    const e1_b = deriveEpochSecrets(&e0.init_secret, &commit1_b, gc, null);
+    const e0 = try deriveEpochSecrets(&init0, &commit0, gc, null);
+    const e1_a = try deriveEpochSecrets(&e0.init_secret, &commit1_a, gc, null);
+    const e1_b = try deriveEpochSecrets(&e0.init_secret, &commit1_b, gc, null);
 
     try std.testing.expect(!mem.eql(u8, &e1_a.epoch_secret, &e1_b.epoch_secret));
 }
@@ -460,8 +524,8 @@ test "exporter is deterministic" {
     var out_a: [32]u8 = undefined;
     var out_b: [32]u8 = undefined;
 
-    exporter(&out_a, &es, "test-label", "app-context");
-    exporter(&out_b, &es, "test-label", "app-context");
+    try exporter(&out_a, &es, "test-label", "app-context");
+    try exporter(&out_b, &es, "test-label", "app-context");
 
     try std.testing.expectEqualSlices(u8, &out_a, &out_b);
 }
@@ -471,8 +535,8 @@ test "exporter label separation" {
     var out_a: [32]u8 = undefined;
     var out_b: [32]u8 = undefined;
 
-    exporter(&out_a, &es, "label-alpha", "ctx");
-    exporter(&out_b, &es, "label-beta", "ctx");
+    try exporter(&out_a, &es, "label-alpha", "ctx");
+    try exporter(&out_b, &es, "label-beta", "ctx");
 
     try std.testing.expect(!mem.eql(u8, &out_a, &out_b));
 }
@@ -482,8 +546,8 @@ test "exporter context separation" {
     var out_a: [32]u8 = undefined;
     var out_b: [32]u8 = undefined;
 
-    exporter(&out_a, &es, "shared-label", "ctx-1");
-    exporter(&out_b, &es, "shared-label", "ctx-2");
+    try exporter(&out_a, &es, "shared-label", "ctx-1");
+    try exporter(&out_b, &es, "shared-label", "ctx-2");
 
     try std.testing.expect(!mem.eql(u8, &out_a, &out_b));
 }
@@ -493,8 +557,8 @@ test "exporter variable output lengths" {
     var out16: [16]u8 = undefined;
     var out48: [48]u8 = undefined;
 
-    exporter(&out16, &es, "var-len", "ctx");
-    exporter(&out48, &es, "var-len", "ctx");
+    try exporter(&out16, &es, "var-len", "ctx");
+    try exporter(&out48, &es, "var-len", "ctx");
 
     // Both outputs have the requested length (compile-time guarantee, but sanity-check).
     try std.testing.expectEqual(@as(usize, 16), out16.len);
@@ -508,7 +572,7 @@ test "exporter variable output lengths" {
 
     // Repeating same call produces same result.
     var out16b: [16]u8 = undefined;
-    exporter(&out16b, &es, "var-len", "ctx");
+    try exporter(&out16b, &es, "var-len", "ctx");
     try std.testing.expectEqualSlices(u8, &out16, &out16b);
 }
 
@@ -517,23 +581,39 @@ test "exporter uses epoch exporter_secret correctly" {
     const commit = @as([Nh]u8, @splat(0xEE));
     const gc = "exporter-epoch-test";
 
-    const epoch = deriveEpochSecrets(&init, &commit, gc, null);
+    const epoch = try deriveEpochSecrets(&init, &commit, gc, null);
 
     var out: [Nh]u8 = undefined;
-    exporter(&out, &epoch.exporter_secret, "app", "data");
+    try exporter(&out, &epoch.exporter_secret, "app", "data");
 
     // Re-derive and compare
     var out2: [Nh]u8 = undefined;
-    exporter(&out2, &epoch.exporter_secret, "app", "data");
+    try exporter(&out2, &epoch.exporter_secret, "app", "data");
 
     try std.testing.expectEqualSlices(u8, &out, &out2);
 
     // Using a different epoch's exporter_secret must produce a different value
     const init2 = @as([Nh]u8, @splat(0x01));
-    const epoch2 = deriveEpochSecrets(&init2, &commit, gc, null);
+    const epoch2 = try deriveEpochSecrets(&init2, &commit, gc, null);
 
     var out3: [Nh]u8 = undefined;
-    exporter(&out3, &epoch2.exporter_secret, "app", "data");
+    try exporter(&out3, &epoch2.exporter_secret, "app", "data");
 
     try std.testing.expect(!mem.eql(u8, &out, &out3));
+}
+
+test "mls keyschedule supports large contexts without stack overflow and EpochSecrets.wipe clears state" {
+    const secret = @as([Nh]u8, @splat(0x42));
+    var big_ctx: [5000]u8 = @splat(0x7a);
+    var derived: [Nh]u8 = undefined;
+    try expandWithLabel(&derived, &secret, "epoch", &big_ctx);
+    try std.testing.expect(!mem.eql(u8, &derived, &@as([Nh]u8, @splat(0))));
+    try std.testing.expectError(error.LabelTooLong, expandWithLabel(&derived, &secret, &@as([250]u8, @splat('x')), ""));
+
+    const init = @as([Nh]u8, @splat(0x11));
+    const commit = @as([Nh]u8, @splat(0x22));
+    var ep = try deriveEpochSecrets(&init, &commit, "ctx", null);
+    ep.wipe();
+    try std.testing.expectEqualSlices(u8, &@as([Nh]u8, @splat(0)), &ep.epoch_secret);
+    try std.testing.expectEqualSlices(u8, &@as([Nh]u8, @splat(0)), &ep.init_secret);
 }

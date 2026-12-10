@@ -165,6 +165,21 @@ pub const MetricsSnapshot = struct {
         defer self.mutex.unlock();
         return self.text.len;
     }
+
+    /// Render a 200 OK HTTP response atomically under the snapshot mutex so
+    /// Content-Length always matches the serialized body bytes.
+    pub fn writeHttpResponse(self: *MetricsSnapshot, resp_content_type: []const u8, out: []u8) error{NoSpaceLeft}![]const u8 {
+        lockSpin(&self.mutex);
+        defer self.mutex.unlock();
+        const header = std.fmt.bufPrint(
+            out,
+            "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+            .{ resp_content_type, self.text.len },
+        ) catch return error.NoSpaceLeft;
+        if (out.len - header.len < self.text.len) return error.NoSpaceLeft;
+        @memcpy(out[header.len..][0..self.text.len], self.text);
+        return out[0 .. header.len + self.text.len];
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -213,27 +228,9 @@ pub fn handleRequest(
     }
 }
 
-/// 200 OK with the Prometheus content type and the snapshot body copied inline.
+/// 200 OK with the Prometheus content type and the snapshot body copied atomically.
 fn writeMetricsResponse(snapshot: *MetricsSnapshot, out: []u8) error{NoSpaceLeft}![]const u8 {
-    // The header length depends on the body length, so render the snapshot into
-    // the tail of `out` first, then prefix the header. We hold the snapshot
-    // mutex only for the copy (inside copyInto).
-    var header_buf: [max_header]u8 = undefined;
-    // Probe the snapshot length to size the header without holding the lock long.
-    const body_len = snapshot.len();
-    const header = std.fmt.bufPrint(
-        &header_buf,
-        "HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-        .{ content_type, body_len },
-    ) catch return error.NoSpaceLeft;
-
-    if (out.len < header.len) return error.NoSpaceLeft;
-    @memcpy(out[0..header.len], header);
-
-    // Copy the live snapshot into the body region. If it grew between the length
-    // probe and here, copyInto reports NoSpaceLeft against the remaining buffer.
-    const body = try snapshot.copyInto(out[header.len..]);
-    return out[0 .. header.len + body.len];
+    return snapshot.writeHttpResponse(content_type, out);
 }
 
 /// A small fixed-body response (used for 404/405).

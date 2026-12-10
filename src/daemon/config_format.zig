@@ -426,12 +426,16 @@ pub const Config = struct {
         /// When true, refuse plaintext S2S entirely (reject inbound plaintext
         /// peers, never dial plaintext outbound). Only the Mooring-secured path
         /// is permitted; if secured S2S is unavailable, all S2S is dropped rather
-        /// than falling back to clear. Default false keeps the plaintext fallback.
-        require_secured: bool = false,
+        /// than falling back to clear. Default true keeps S2S fail-closed.
+        require_secured: bool = true,
         /// When a secured S2S link has a node signing key, require the remote
         /// peer to advertise signed-frame support and reject unsigned state
         /// frames. Default true; explicit false keeps the old mixed-rollout path.
         require_signed_frames: bool = true,
+        /// Require hybrid Ed25519 + ML-DSA-65 post-quantum node authentication
+        /// on Mooring S2S links (refuse classical-only peers). Default false
+        /// permits mixed-version fallback during rolling upgrades.
+        require_pq_auth: bool = false,
     };
 
     pub const Limits = struct {
@@ -548,6 +552,9 @@ pub const Config = struct {
         /// resume credential. Runtime kill switch for rolling deploys.
         migrate_on_detach: bool = true,
         max_pending_migrations: u32 = 4096,
+        /// Maximum lifetime (in seconds) for local `SESSION TOKEN` / detached
+        /// session rows (default 7 days; 0 disables expiration).
+        local_token_ttl_seconds: u64 = 7 * 24 * 3600,
     };
 
     /// `[ircv3]` — live IRCv3 protocol limits surfaced in CAP values and
@@ -1149,6 +1156,7 @@ pub const Config = struct {
     }
 
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
+        if (self.storage.encryption_key) |*k| std.crypto.secureZero(u8, k);
         if (self.node.public_key) |value| allocator.free(value);
         if (self.node.secret_key) |value| freeSecret(allocator, value);
         allocator.free(self.network.name);
@@ -1283,7 +1291,6 @@ pub const Config = struct {
 // (InvalidSyntax/UnexpectedEof/DuplicateKey/...) are threaded through UNCHANGED
 // so `--check-config` and the REHASH notice can report the actionable reason a
 // TOML file was rejected rather than a single opaque `ParseError`.
-/// Parse standard TOML and project it onto a defaulted `Config`.
 pub const TomlError = toml.ParseError || error{
     ParseError,
     @"listen.trusted_proxies",
@@ -1348,6 +1355,14 @@ pub fn containsOcg2Intent(source: []const u8) bool {
             std.mem.indexOf(u8, line, "ocg2") != null) return true;
     }
     return false;
+}
+
+fn optBool(doc: *const toml.Document, path: []const u8) error{ParseError}!?bool {
+    return doc.getBoolStrict(path) catch return error.ParseError;
+}
+
+fn itemOptBool(val: *const toml.Value, path: []const u8) error{ParseError}!?bool {
+    return val.getBoolStrict(path) catch return error.ParseError;
 }
 
 /// Parse standard TOML and project it onto a defaulted `Config`.
@@ -1417,7 +1432,7 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     try setOpt(allocator, resolver, doc.getString("network.server_name"), &cfg.network.server_name);
     try setOpt(allocator, resolver, doc.getString("network.description"), &cfg.network.description);
     try setOpt(allocator, resolver, doc.getString("network.icon_url"), &cfg.network.icon_url);
-    if (doc.getBool("network.discoverable")) |b| cfg.network.discoverable = b;
+    if (try optBool(&doc, "network.discoverable")) |b| cfg.network.discoverable = b;
 
     // [motd] — `text` may use `@file:path` to load from disk.
     try setOpt(allocator, resolver, doc.getString("motd.text"), &cfg.motd.text);
@@ -1427,20 +1442,20 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     try setStr(allocator, resolver, doc.getString("admin.email"), &cfg.admin.email);
 
     // [weather]
-    if (doc.getBool("weather.enabled")) |b| cfg.weather.enabled = b;
+    if (try optBool(&doc, "weather.enabled")) |b| cfg.weather.enabled = b;
     try setOpt(allocator, resolver, doc.getString("weather.location"), &cfg.weather.location);
     try setOpt(allocator, resolver, doc.getString("weather.country"), &cfg.weather.country);
     try setOpt(allocator, resolver, doc.getString("weather.units"), &cfg.weather.units);
     try setOpt(allocator, resolver, doc.getString("weather.source"), &cfg.weather.source);
 
     // [news]
-    if (doc.getBool("news.enabled")) |b| cfg.news.enabled = b;
+    if (try optBool(&doc, "news.enabled")) |b| cfg.news.enabled = b;
     try setOpt(allocator, resolver, doc.getString("news.source"), &cfg.news.source);
     cfg.news.count = @intCast(try uintField(doc, "news.count", cfg.news.count, 1, 20));
 
     // [geo]
-    if (doc.getBool("geo.enabled")) |b| cfg.geo.enabled = b;
-    if (doc.getBool("geo.news_insecure_tls")) |b| cfg.geo.news_insecure_tls = b;
+    if (try optBool(&doc, "geo.enabled")) |b| cfg.geo.enabled = b;
+    if (try optBool(&doc, "geo.news_insecure_tls")) |b| cfg.geo.news_insecure_tls = b;
     cfg.geo.cmd_cooldown_ms = @intCast(try uintField(doc, "geo.cmd_cooldown_ms", cfg.geo.cmd_cooldown_ms, 0, 600000));
     try setOpt(allocator, resolver, doc.getString("geo.default_location"), &cfg.geo.default_location);
     try setOpt(allocator, resolver, doc.getString("geo.news_cache_dir"), &cfg.geo.news_cache_dir);
@@ -1462,8 +1477,8 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
         if (log_path.len == 0 or log_path.len >= 4096 or std.mem.indexOfScalar(u8, log_path, 0) != null)
             return error.ParseError;
     }
-    if (doc.getBool("oper.auto_override")) |b| cfg.oper.auto_override = b;
-    if (doc.getBool("oper.two_person_rule")) |b| cfg.oper.two_person_rule = b;
+    if (try optBool(&doc, "oper.auto_override")) |b| cfg.oper.auto_override = b;
+    if (try optBool(&doc, "oper.two_person_rule")) |b| cfg.oper.two_person_rule = b;
     try setOpt(allocator, resolver, doc.getString("wasm.plugin_dir"), &cfg.wasm.plugin_dir);
     cfg.wasm.max_plugin_bytes = @intCast(try uintField(doc, "wasm.max_plugin_bytes", cfg.wasm.max_plugin_bytes, 1024, 64 * 1024 * 1024));
     cfg.wasm.max_memory_bytes = @intCast(try uintField(doc, "wasm.max_memory_bytes", cfg.wasm.max_memory_bytes, 64 * 1024, 16 * 1024 * 1024));
@@ -1487,9 +1502,9 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     try setStr(allocator, resolver, doc.getString("listen.host"), &cfg.listen.host);
     cfg.listen.irc = try portField(doc, "listen.irc", cfg.listen.irc);
     cfg.listen.ws = try portField(doc, "listen.ws", cfg.listen.ws);
-    if (doc.getBool("listen.ws_plain")) |b| cfg.listen.ws_plain = b;
+    if (try optBool(&doc, "listen.ws_plain")) |b| cfg.listen.ws_plain = b;
     cfg.listen.webtransport = try portField(doc, "listen.webtransport", cfg.listen.webtransport);
-    if (doc.getBool("listen.proxy_protocol")) |b| cfg.listen.proxy_protocol = b;
+    if (try optBool(&doc, "listen.proxy_protocol")) |b| cfg.listen.proxy_protocol = b;
     if (doc.get("listen.trusted_proxies") != null) {
         const arr = doc.getArray("listen.trusted_proxies") orelse return error.@"listen.trusted_proxies";
         const resolved = ownStringArray(allocator, resolver, arr) catch |err| switch (err) {
@@ -1571,8 +1586,9 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
         freeStringList(allocator, cfg.mesh.connect);
         cfg.mesh.connect = try ownStringArray(allocator, resolver, arr);
     }
-    if (doc.getBool("mesh.require_secured")) |b| cfg.mesh.require_secured = b;
-    if (doc.getBool("mesh.require_signed_frames")) |b| cfg.mesh.require_signed_frames = b;
+    if (try optBool(&doc, "mesh.require_secured")) |b| cfg.mesh.require_secured = b;
+    if (try optBool(&doc, "mesh.require_signed_frames")) |b| cfg.mesh.require_signed_frames = b;
+    if (try optBool(&doc, "mesh.require_pq_auth")) |b| cfg.mesh.require_pq_auth = b;
     try validateRelayV2ActivationConfig(allocator, cfg);
     try parseMeshS2sConfig(doc, &cfg.mesh.s2s);
     cfg.mesh.s2s.require_signed_frames = cfg.mesh.require_signed_frames;
@@ -1596,7 +1612,7 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     if (!cfg.community_reporting.valid()) return error.ParseError;
 
     // [dnsbl]
-    if (doc.getBool("dnsbl.enabled")) |b| cfg.dnsbl.enabled = b;
+    if (try optBool(&doc, "dnsbl.enabled")) |b| cfg.dnsbl.enabled = b;
     if (doc.getArray("dnsbl.zones")) |arr| {
         freeStringList(allocator, cfg.dnsbl.zones);
         cfg.dnsbl.zones = try ownStringArray(allocator, resolver, arr);
@@ -1604,11 +1620,11 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     if (doc.getString("dnsbl.action")) |a| cfg.dnsbl.ward = std.ascii.eqlIgnoreCase(a, "ward");
 
     // [mail]
-    if (doc.getBool("mail.enabled")) |b| cfg.mail.enabled = b;
+    if (try optBool(&doc, "mail.enabled")) |b| cfg.mail.enabled = b;
     try setOpt(allocator, resolver, doc.getString("mail.relay_host"), &cfg.mail.relay_host);
     cfg.mail.relay_port = @intCast(try uintField(doc, "mail.relay_port", cfg.mail.relay_port, 1, 65535));
-    if (doc.getBool("mail.starttls")) |b| cfg.mail.starttls = b;
-    if (doc.getBool("mail.insecure_skip_verify")) |b| cfg.mail.insecure_skip_verify = b;
+    if (try optBool(&doc, "mail.starttls")) |b| cfg.mail.starttls = b;
+    if (try optBool(&doc, "mail.insecure_skip_verify")) |b| cfg.mail.insecure_skip_verify = b;
     try setOpt(allocator, resolver, doc.getString("mail.trust_store_path"), &cfg.mail.trust_store_path);
     try setOpt(allocator, resolver, doc.getString("mail.from"), &cfg.mail.from);
     try setOpt(allocator, resolver, doc.getString("mail.user"), &cfg.mail.user);
@@ -1620,8 +1636,8 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
         freeStringList(allocator, cfg.webauthn.origins);
         cfg.webauthn.origins = try ownStringArray(allocator, resolver, arr);
     }
-    if (doc.getBool("webauthn.require_uv")) |b| cfg.webauthn.require_uv = b;
-    if (doc.getBool("webauthn.require_attestation")) |b| cfg.webauthn.require_attestation = b;
+    if (try optBool(&doc, "webauthn.require_uv")) |b| cfg.webauthn.require_uv = b;
+    if (try optBool(&doc, "webauthn.require_attestation")) |b| cfg.webauthn.require_attestation = b;
 
     // [limits]
     cfg.limits.backlog = @intCast(try uintField(doc, "limits.backlog", cfg.limits.backlog, 1, 32767));
@@ -1665,8 +1681,8 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     // [io]
     cfg.io.ring_entries = @intCast(try uintField(doc, "io.ring_entries", cfg.io.ring_entries, 8, 4096));
     cfg.io.cqe_batch = @intCast(try uintField(doc, "io.cqe_batch", cfg.io.cqe_batch, 16, 4096));
-    if (doc.getBool("io.defer_taskrun")) |b| cfg.io.defer_taskrun = b;
-    if (doc.getBool("io.sqpoll")) |b| cfg.io.sqpoll = b;
+    if (try optBool(&doc, "io.defer_taskrun")) |b| cfg.io.defer_taskrun = b;
+    if (try optBool(&doc, "io.sqpoll")) |b| cfg.io.sqpoll = b;
     if (doc.get("io.sqpoll_idle_ms") != null) {
         const idle = doc.getInt("io.sqpoll_idle_ms") orelse return error.ParseError;
         if (idle < 1 or idle > 60_000) return error.ParseError;
@@ -1699,16 +1715,31 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     cfg.storage.max_record_bytes = @intCast(try uintField(doc, "storage.max_record_bytes", cfg.storage.max_record_bytes, 65536, 268435456));
     cfg.storage.max_wal_bytes = @intCast(try uintField(doc, "storage.max_wal_bytes", cfg.storage.max_wal_bytes, 1048576, 4294967296));
     cfg.storage.changefeed_capacity = @intCast(try uintField(doc, "storage.changefeed_capacity", cfg.storage.changefeed_capacity, 8, 4096));
+    if (doc.get("storage.encryption_key") != null) {
+        const raw = doc.getString("storage.encryption_key") orelse return error.ParseError;
+        const resolved = try resolveStr(allocator, resolver, raw);
+        defer {
+            std.crypto.secureZero(u8, @constCast(resolved));
+            allocator.free(resolved);
+        }
+        const trimmed = std.mem.trim(u8, resolved, " \t\r\n");
+        if (trimmed.len != 64) return error.ParseError;
+        var key: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        _ = std.fmt.hexToBytes(&key, trimmed) catch return error.ParseError;
+        cfg.storage.encryption_key = key;
+    }
 
     // [sessions]
     cfg.sessions.max_accounts = try uintField(doc, "sessions.max_accounts", cfg.sessions.max_accounts, 1, std.math.maxInt(u32));
     // Session registry capsules encode the per-account count as u16. Keep the
     // runtime cap inside that durable/hot-upgrade representation.
     cfg.sessions.max_per_account = @intCast(try uintField(doc, "sessions.max_per_account", cfg.sessions.max_per_account, 1, std.math.maxInt(u16)));
-    if (doc.getBool("sessions.resume_composite_issuance")) |b|
+    if (try optBool(&doc, "sessions.resume_composite_issuance")) |b|
         cfg.sessions.resume_composite_issuance = b;
-    if (doc.getBool("sessions.migrate_on_detach")) |b| cfg.sessions.migrate_on_detach = b;
+    if (try optBool(&doc, "sessions.migrate_on_detach")) |b| cfg.sessions.migrate_on_detach = b;
     cfg.sessions.max_pending_migrations = @intCast(try uintField(doc, "sessions.max_pending_migrations", cfg.sessions.max_pending_migrations, 16, 1_000_000));
+    cfg.sessions.local_token_ttl_seconds = try uintField(doc, "sessions.local_token_ttl_seconds", cfg.sessions.local_token_ttl_seconds, 0, 365 * 24 * 3600);
 
     // [ircv3]
     cfg.ircv3.multiline_max_bytes = try uintField(doc, "ircv3.multiline_max_bytes", cfg.ircv3.multiline_max_bytes, 4096, 262144);
@@ -1723,12 +1754,10 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
 
     // [media]
     // A recorder that bypasses the in-call consent bit cannot be configured.
-    if (doc.getBool("media.hidden_recorder") != null or
-        doc.getString("media.hidden_recorder") != null or
-        doc.getBool("media.record_without_consent") != null or
-        doc.getString("media.record_without_consent") != null)
+    if (doc.get("media.hidden_recorder") != null or
+        doc.get("media.record_without_consent") != null)
         return error.HiddenRecorderRefused;
-    if (doc.getBool("media.enabled")) |b| cfg.media.enabled = b;
+    if (try optBool(&doc, "media.enabled")) |b| cfg.media.enabled = b;
     cfg.media.max_upload_bytes = try uintField(doc, "media.max_upload_bytes", cfg.media.max_upload_bytes, 0, 1024 * 1024 * 1024);
     cfg.media.max_frame_bytes = try uintField(doc, "media.max_frame_bytes", cfg.media.max_frame_bytes, 0, 16 * 1024 * 1024);
     cfg.media.reorder_window_frames = @intCast(try uintField(doc, "media.reorder_window_frames", cfg.media.reorder_window_frames, 1, cadence_frame.window_cap));
@@ -1741,12 +1770,12 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     cfg.media.pins_max_per_channel = try uintField(doc, "media.pins.max_per_channel", cfg.media.pins_max_per_channel, 1, 1024);
     cfg.media.pins_max_msgid_bytes = try uintField(doc, "media.pins.max_msgid_bytes", cfg.media.pins_max_msgid_bytes, 8, 256);
     cfg.media.reactions_max_token_bytes = try uintField(doc, "media.reactions.max_token_bytes", cfg.media.reactions_max_token_bytes, 8, 256);
-    if (doc.getBool("media.native_media_require_mac")) |b| cfg.media.native_media_require_mac = b;
-    if (doc.getBool("media.ws_media_relay")) |b| cfg.media.ws_media_relay = b;
-    if (doc.getBool("media.ws_media_require_mac")) |b| cfg.media.ws_media_require_mac = b;
-    if (doc.getBool("media.dtls_srtp")) |b| cfg.media.dtls_srtp = b;
-    if (doc.getBool("media.dtls13")) |b| cfg.media.dtls13 = b;
-    if (doc.getBool("media.recording_enabled")) |b| cfg.media.recording_enabled = b;
+    if (try optBool(&doc, "media.native_media_require_mac")) |b| cfg.media.native_media_require_mac = b;
+    if (try optBool(&doc, "media.ws_media_relay")) |b| cfg.media.ws_media_relay = b;
+    if (try optBool(&doc, "media.ws_media_require_mac")) |b| cfg.media.ws_media_require_mac = b;
+    if (try optBool(&doc, "media.dtls_srtp")) |b| cfg.media.dtls_srtp = b;
+    if (try optBool(&doc, "media.dtls13")) |b| cfg.media.dtls13 = b;
+    if (try optBool(&doc, "media.recording_enabled")) |b| cfg.media.recording_enabled = b;
     try setOpt(allocator, resolver, doc.getString("media.recording_dir"), &cfg.media.recording_dir);
     cfg.media.recording_retention_days = @intCast(try uintField(doc, "media.recording_retention_days", cfg.media.recording_retention_days, 0, 3650));
     cfg.media.recording_max_total_bytes = try uintField(doc, "media.recording_max_total_bytes", cfg.media.recording_max_total_bytes, 65536, 64 * 1024 * 1024 * 1024);
@@ -1770,11 +1799,11 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     cfg.metrics.listen = try portField(doc, "metrics.listen", cfg.metrics.listen);
     try setStr(allocator, resolver, doc.getString("metrics.bind"), &cfg.metrics.bind);
 
-    if (doc.getBool("e2ee.group_authoring_enabled")) |b|
+    if (try optBool(&doc, "e2ee.group_authoring_enabled")) |b|
         cfg.e2ee.group_authoring_enabled = b;
 
     // [webhook] — Discord-compatible incoming webhook endpoint. OFF by default.
-    if (doc.getBool("webhook.enabled")) |b| cfg.webhook.enabled = b;
+    if (try optBool(&doc, "webhook.enabled")) |b| cfg.webhook.enabled = b;
     cfg.webhook.listen = try portField(doc, "webhook.listen", cfg.webhook.listen);
     try setOpt(allocator, resolver, doc.getString("webhook.bind"), &cfg.webhook.bind);
     try setOpt(allocator, resolver, doc.getString("webhook.store_path"), &cfg.webhook.store_path);
@@ -1782,10 +1811,10 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     cfg.webhook.rate_per_min = @intCast(try uintField(doc, "webhook.rate_per_min", cfg.webhook.rate_per_min, 0, 1_000_000));
     cfg.webhook.rate_burst = @intCast(try uintField(doc, "webhook.rate_burst", cfg.webhook.rate_burst, 1, 1_000_000));
     try setOpt(allocator, resolver, doc.getString("webhook.public_url_base"), &cfg.webhook.public_url_base);
-    if (doc.getBool("webhook.allow_private_targets")) |b| cfg.webhook.allow_private_targets = b;
+    if (try optBool(&doc, "webhook.allow_private_targets")) |b| cfg.webhook.allow_private_targets = b;
     // [filehost] — Comic Chat art host. OFF by default; required keys are
     // enforced by config_boot.filehostConfigError when enabled.
-    if (doc.getBool("filehost.enabled")) |b| cfg.filehost.enabled = b;
+    if (try optBool(&doc, "filehost.enabled")) |b| cfg.filehost.enabled = b;
     cfg.filehost.listen = try portField(doc, "filehost.listen", cfg.filehost.listen);
     try setOpt(allocator, resolver, doc.getString("filehost.bind"), &cfg.filehost.bind);
     try setOpt(allocator, resolver, doc.getString("filehost.dir"), &cfg.filehost.dir);
@@ -1800,14 +1829,14 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     cfg.media.stun_port = try portField(doc, "media.stun_port", cfg.media.stun_port);
 
     // [sasl]
-    if (doc.getBool("sasl.enabled")) |b| {
+    if (try optBool(&doc, "sasl.enabled")) |b| {
         cfg.sasl.enabled = b;
         cfg.sasl.enabled_explicit = true;
     }
     try setOpt(allocator, resolver, doc.getString("sasl.realm"), &cfg.sasl.realm);
     try setOpt(allocator, resolver, doc.getString("sasl.account_db"), &cfg.sasl.account_db);
-    if (doc.getBool("sasl.allow_anonymous")) |b| cfg.sasl.allow_anonymous = b;
-    if (doc.getBool("sasl.oauth_auto_provision")) |b| cfg.sasl.oauth_auto_provision = b;
+    if (try optBool(&doc, "sasl.allow_anonymous")) |b| cfg.sasl.allow_anonymous = b;
+    if (try optBool(&doc, "sasl.oauth_auto_provision")) |b| cfg.sasl.oauth_auto_provision = b;
     try setOpt(allocator, resolver, doc.getString("sasl.oauth_issuer"), &cfg.sasl.oauth_issuer);
     try setOpt(allocator, resolver, doc.getString("sasl.oauth_audience"), &cfg.sasl.oauth_audience);
     try setOpt(allocator, resolver, doc.getString("sasl.oauth_account_claim"), &cfg.sasl.oauth_account_claim);
@@ -1867,22 +1896,22 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
         var suffix_buf: [253]u8 = undefined;
         _ = @import("../proto/cloak.zig").normalizeSuffix(&suffix_buf, suffix) catch return error.ParseError;
     }
-    if (doc.getBool("cloak.account_cloak")) |b| cfg.cloak.account_cloak = b;
+    if (try optBool(&doc, "cloak.account_cloak")) |b| cfg.cloak.account_cloak = b;
     // 0 disables anon rotation; cap at ~1 year so a fat-fingered value can't
     // wedge the epoch far in the future.
     cfg.cloak.anon_epoch_secs = try uintField(doc, "cloak.anon_epoch_secs", cfg.cloak.anon_epoch_secs, 0, 31_536_000);
 
     // [tls]
-    if (doc.getBool("tls.enabled")) |b| cfg.tls.enabled = b;
+    if (try optBool(&doc, "tls.enabled")) |b| cfg.tls.enabled = b;
     cfg.tls.port = try portField(doc, "tls.port", cfg.tls.port);
     try setOpt(allocator, resolver, doc.getString("tls.cert_path"), &cfg.tls.cert_path);
     try setOpt(allocator, resolver, doc.getString("tls.key_path"), &cfg.tls.key_path);
     try setStr(allocator, resolver, doc.getString("tls.dns_name"), &cfg.tls.dns_name);
-    if (doc.getBool("tls.request_client_cert")) |b| cfg.tls.request_client_cert = b;
-    if (doc.getBool("tls.enable_tls12")) |b| cfg.tls.enable_tls12 = b;
-    if (doc.getBool("tls.enable_resumption")) |b| cfg.tls.enable_resumption = b;
+    if (try optBool(&doc, "tls.request_client_cert")) |b| cfg.tls.request_client_cert = b;
+    if (try optBool(&doc, "tls.enable_tls12")) |b| cfg.tls.enable_tls12 = b;
+    if (try optBool(&doc, "tls.enable_resumption")) |b| cfg.tls.enable_resumption = b;
     cfg.tls.early_data_max_size = @intCast(try uintField(doc, "tls.early_data_max_size", cfg.tls.early_data_max_size, 0, std.math.maxInt(u32)));
-    if (doc.getBool("tls.raw_public_key")) |b| cfg.tls.raw_public_key = b;
+    if (try optBool(&doc, "tls.raw_public_key")) |b| cfg.tls.raw_public_key = b;
     if (doc.getString("tls.ktls")) |s| cfg.tls.ktls = parseKtlsMode(s) orelse return error.ParseError;
     try parseTlsPolicy(allocator, resolver, doc, &cfg);
     try parseWebTransportPolicy(allocator, resolver, doc, &cfg);
@@ -1947,7 +1976,7 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     }
 
     // [acme]
-    if (doc.getBool("acme.enabled")) |b| cfg.acme.enabled = b;
+    if (try optBool(&doc, "acme.enabled")) |b| cfg.acme.enabled = b;
     try setStr(allocator, resolver, doc.getString("acme.directory_url"), &cfg.acme.directory_url);
     try setOpt(allocator, resolver, doc.getString("acme.domain"), &cfg.acme.domain);
     try setOpt(allocator, resolver, doc.getString("acme.contact"), &cfg.acme.contact);
@@ -1958,7 +1987,7 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     cfg.acme.challenge_port = try portField(doc, "acme.challenge_port", cfg.acme.challenge_port);
     if (cfg.acme.challenge_port == 0) return error.ParseError;
     cfg.acme.max_steps = @intCast(try uintField(doc, "acme.max_steps", cfg.acme.max_steps, 8, 1024));
-    if (doc.getBool("acme.debug")) |b| cfg.acme.debug = b;
+    if (try optBool(&doc, "acme.debug")) |b| cfg.acme.debug = b;
     cfg.acme.max_response_bytes = try uintField(doc, "acme.max_response_bytes", cfg.acme.max_response_bytes, 16 * 1024, 4 * 1024 * 1024);
     cfg.acme.error_body_preview_bytes = try uintField(doc, "acme.error_body_preview_bytes", cfg.acme.error_body_preview_bytes, 0, 4096);
     cfg.acme.resolv_conf_max_bytes = try uintField(doc, "acme.resolv_conf_max_bytes", cfg.acme.resolv_conf_max_bytes, 4 * 1024, 1024 * 1024);
@@ -2003,19 +2032,19 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     if (cfg.acme.challenge == .dns_01 and cfg.acme.dns_hook == null) return error.ParseError;
 
     // [ocsp]
-    if (doc.getBool("ocsp.enabled")) |b| cfg.ocsp.enabled = b;
+    if (try optBool(&doc, "ocsp.enabled")) |b| cfg.ocsp.enabled = b;
     if (doc.getString("ocsp.check_interval")) |s| cfg.ocsp.check_interval_ms = try durationMs(s);
 
     // [webpush]
-    if (doc.getBool("webpush.enabled")) |b| cfg.webpush.enabled = b;
+    if (try optBool(&doc, "webpush.enabled")) |b| cfg.webpush.enabled = b;
     try setStr(allocator, resolver, doc.getString("webpush.subject"), &cfg.webpush.subject);
     try setStr(allocator, resolver, doc.getString("webpush.vapid_key_path"), &cfg.webpush.vapid_key_path);
 
     // [sts]
-    if (doc.getBool("sts.enabled")) |b| cfg.sts.enabled = b;
+    if (try optBool(&doc, "sts.enabled")) |b| cfg.sts.enabled = b;
     cfg.sts.duration = @intCast(try uintField(doc, "sts.duration", cfg.sts.duration, 0, std.math.maxInt(u32)));
     cfg.sts.port = try portField(doc, "sts.port", cfg.sts.port);
-    if (doc.getBool("sts.preload")) |b| cfg.sts.preload = b;
+    if (try optBool(&doc, "sts.preload")) |b| cfg.sts.preload = b;
 
     // [[opers]] arrays-of-tables
     if (doc.getArray("opers")) |arr| {
@@ -2122,10 +2151,10 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
                 policy.flood_window_ms = try classDur(item, "flood_window", policy.flood_window_ms);
                 policy.flood_excess = try classU32(item, "flood_excess", policy.flood_excess);
                 policy.flood_targets = try classU32(item, "flood_targets", policy.flood_targets);
-                policy.require_tls = item.getBool("require_tls") orelse policy.require_tls;
-                policy.require_sasl = item.getBool("require_sasl") orelse policy.require_sasl;
-                policy.flood_exempt = item.getBool("flood_exempt") orelse policy.flood_exempt;
-                policy.nick_delay_exempt = item.getBool("nick_delay_exempt") orelse policy.nick_delay_exempt;
+                policy.require_tls = (try itemOptBool(item, "require_tls")) orelse policy.require_tls;
+                policy.require_sasl = (try itemOptBool(item, "require_sasl")) orelse policy.require_sasl;
+                policy.flood_exempt = (try itemOptBool(item, "flood_exempt")) orelse policy.flood_exempt;
+                policy.nick_delay_exempt = (try itemOptBool(item, "nick_delay_exempt")) orelse policy.nick_delay_exempt;
                 policy.max_targets = try classU32(item, "max_targets", policy.max_targets);
                 policy.monitor = try classU32(item, "monitor", policy.monitor);
                 policy.silence = try classU32(item, "silence", policy.silence);
@@ -2142,9 +2171,9 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
                     .name = name,
                     .policy = policy,
                     .match_texts = match_texts,
-                    .match_tls = item.getBool("match_tls") orelse false,
-                    .match_account = item.getBool("match_account") orelse false,
-                    .match_oper = item.getBool("match_oper") orelse false,
+                    .match_tls = (try itemOptBool(item, "match_tls")) orelse false,
+                    .match_account = (try itemOptBool(item, "match_account")) orelse false,
+                    .match_oper = (try itemOptBool(item, "match_oper")) orelse false,
                     .ident_glob = ident_glob,
                     .host_glob = host_glob,
                 });
@@ -4156,6 +4185,7 @@ test "parseToml: [sessions] registry and composite issuance parse with safe defa
         \\resume_composite_issuance = false
         \\migrate_on_detach = false
         \\max_pending_migrations = 128
+        \\local_token_ttl_seconds = 3600
         \\
     ;
     var cfg = try parseToml(allocator, text, .{});
@@ -4165,6 +4195,7 @@ test "parseToml: [sessions] registry and composite issuance parse with safe defa
     try testing.expect(!cfg.sessions.resume_composite_issuance);
     try testing.expect(!cfg.sessions.migrate_on_detach);
     try testing.expectEqual(@as(u32, 128), cfg.sessions.max_pending_migrations);
+    try testing.expectEqual(@as(u64, 3600), cfg.sessions.local_token_ttl_seconds);
 
     var omitted = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n", .{});
     defer omitted.deinit(allocator);
@@ -4173,6 +4204,7 @@ test "parseToml: [sessions] registry and composite issuance parse with safe defa
     try testing.expect(!omitted.sessions.resume_composite_issuance);
     try testing.expect(omitted.sessions.migrate_on_detach);
     try testing.expectEqual(@as(u32, 4096), omitted.sessions.max_pending_migrations);
+    try testing.expectEqual(@as(u64, 7 * 24 * 3600), omitted.sessions.local_token_ttl_seconds);
 
     var enabled = try parseToml(allocator,
         \\[node]
@@ -4469,9 +4501,9 @@ test "parseToml: [sasl] rejects multiple OAuth key sources" {
     try testing.expectError(error.ParseError, parseToml(allocator, text, .{}));
 }
 
-test "parseToml: [mesh].require_secured projects onto Config and defaults false" {
+test "parseToml: [mesh].require_secured projects onto Config and defaults true" {
     const allocator = testing.allocator;
-    // Explicit true.
+    // Explicit false.
     {
         const text =
             \\[node]
@@ -4480,17 +4512,17 @@ test "parseToml: [mesh].require_secured projects onto Config and defaults false"
             \\irc = 6680
             \\[mesh]
             \\realm = "ircxnet"
-            \\require_secured = true
+            \\require_secured = false
             \\require_signed_frames = false
             \\
         ;
         var cfg = try parseToml(allocator, text, .{});
         defer cfg.deinit(allocator);
-        try testing.expect(cfg.mesh.require_secured);
+        try testing.expect(!cfg.mesh.require_secured);
         try testing.expect(!cfg.mesh.require_signed_frames);
         try testing.expect(!cfg.mesh.s2s.require_signed_frames);
     }
-    // Omitted → backward-compatible default (plaintext fallback allowed).
+    // Omitted → secure-by-default.
     {
         const text =
             \\[node]
@@ -4503,7 +4535,7 @@ test "parseToml: [mesh].require_secured projects onto Config and defaults false"
         ;
         var cfg = try parseToml(allocator, text, .{});
         defer cfg.deinit(allocator);
-        try testing.expect(!cfg.mesh.require_secured);
+        try testing.expect(cfg.mesh.require_secured);
         try testing.expect(cfg.mesh.require_signed_frames);
         try testing.expect(cfg.mesh.s2s.require_signed_frames);
     }
@@ -5330,6 +5362,9 @@ test "parseToml: [tls] policy keys fail closed on bad values" {
         .{ .text = "[mesh]\nadmission_token = \"!!\"\n[tls]\nmooring_max_meshpass_len = 447\n", .err = error.@"tls.mooring_max_meshpass_len" },
         .{ .text = "[tls]\nratchet_max_skip = 64\n", .err = error.@"tls.ratchet_max_skip was removed: it never applied to the daemon" },
         .{ .text = "[tls]\ntreekem_max_members = 2\n", .err = error.@"tls.treekem_max_members was removed: it never applied to the daemon" },
+        .{ .text = "[mesh]\nrequire_secured = \"false\"\n", .err = error.ParseError },
+        .{ .text = "[tls]\nenabled = \"true\"\n", .err = error.ParseError },
+        .{ .text = "[media]\nhidden_recorder = 1\n", .err = error.HiddenRecorderRefused },
     };
     for (cases) |case| {
         const text = try std.fmt.allocPrint(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n{s}", .{case.text});
@@ -6160,4 +6195,42 @@ test "parseToml: [mesh].presence_store_path is owned and optional" {
     var defaults = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6667\n", .{});
     defer defaults.deinit(allocator);
     try testing.expect(defaults.mesh.presence_store_path == null);
+}
+
+test "parseToml: [storage].encryption_key validates 64-hex key and rejects malformed inputs" {
+    const allocator = testing.allocator;
+    const valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const good_text =
+        \\[node]
+        \\id = 1
+        \\[listen]
+        \\irc = 6680
+        \\[storage]
+        \\encryption_key = "
+    ++ valid_hex ++ "\"\n";
+    var cfg = try parseToml(allocator, good_text, .{});
+    defer cfg.deinit(allocator);
+    try testing.expect(cfg.storage.encryption_key != null);
+
+    const bad_len =
+        \\[node]
+        \\id = 1
+        \\[listen]
+        \\irc = 6680
+        \\[storage]
+        \\encryption_key = "abcd"
+        \\
+    ;
+    try testing.expectError(error.ParseError, parseToml(allocator, bad_len, .{}));
+
+    const bad_hex =
+        \\[node]
+        \\id = 1
+        \\[listen]
+        \\irc = 6680
+        \\[storage]
+        \\encryption_key = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        \\
+    ;
+    try testing.expectError(error.ParseError, parseToml(allocator, bad_hex, .{}));
 }

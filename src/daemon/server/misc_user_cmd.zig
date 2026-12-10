@@ -549,12 +549,14 @@ pub fn handleVerify(self: anytype, conn: *ConnState, parsed: *const irc_line.Lin
         };
         code = params[0];
     }
+    if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
     if (self.account_services) |svc| {
         var scratch: [1024]u8 = undefined;
         const now_u: u64 = @intCast(@max(0, self.nowMs()));
         const durable = svc.confirmAccountEmail(account, code, now_u, &scratch) catch null;
         if (durable) |result| switch (result) {
             .verified => {
+                self.loginRecordSuccess(conn, account);
                 _ = self.account_verifies.cancel(account);
                 try self.noticeTo(conn, "VERIFY: your account email is now verified");
                 return;
@@ -565,7 +567,14 @@ pub fn handleVerify(self: anytype, conn: *ConnState, parsed: *const irc_line.Lin
                 return;
             },
             .bad_token => {
+                self.loginRecordFailure(conn, account);
                 try self.failReply(conn, "VERIFY", "INVALID_CODE", "Incorrect verification code");
+                return;
+            },
+            .locked => {
+                self.loginRecordFailure(conn, account);
+                _ = self.account_verifies.cancel(account);
+                try self.failReply(conn, "VERIFY", "TOO_MANY_ATTEMPTS", "Too many attempts; verification locked");
                 return;
             },
             .no_pending => {},
@@ -573,11 +582,23 @@ pub fn handleVerify(self: anytype, conn: *ConnState, parsed: *const irc_line.Lin
     }
     const now_u: u64 = @intCast(@max(0, self.nowMs()));
     switch (self.account_verifies.confirm(account, code, now_u)) {
-        .verified => try self.noticeTo(conn, "VERIFY: your account email is now verified"),
+        .verified => {
+            self.loginRecordSuccess(conn, account);
+            try self.noticeTo(conn, "VERIFY: your account email is now verified");
+        },
         .expired => try self.failReply(conn, "VERIFY", "EXPIRED", "Verification code expired; re-register or request a new one"),
-        .no_pending => try self.noticeTo(conn, "VERIFY: nothing to verify for your account"),
-        .bad_token => try self.failReply(conn, "VERIFY", "INVALID_CODE", "Incorrect verification code"),
-        .locked => try self.failReply(conn, "VERIFY", "TOO_MANY_ATTEMPTS", "Too many attempts; verification locked"),
+        .no_pending => {
+            self.loginRecordFailure(conn, account);
+            try self.noticeTo(conn, "VERIFY: nothing to verify for your account");
+        },
+        .bad_token => {
+            self.loginRecordFailure(conn, account);
+            try self.failReply(conn, "VERIFY", "INVALID_CODE", "Incorrect verification code");
+        },
+        .locked => {
+            self.loginRecordFailure(conn, account);
+            try self.failReply(conn, "VERIFY", "TOO_MANY_ATTEMPTS", "Too many attempts; verification locked");
+        },
     }
 }
 
@@ -591,6 +612,11 @@ const totp_secret_symbols = 32;
 /// app uses, never the daemon's monotonic `nowMs`.
 pub fn totpUnixSeconds() i64 {
     return @divFloor(platform.realtimeMillis(), 1000);
+}
+
+pub fn totpUnixSecondsChecked() ?i64 {
+    const ms = platform.realtimeMillisChecked() orelse return null;
+    return @divFloor(ms, 1000);
 }
 
 /// Whether `account` has active TOTP 2FA — the ENFORCEMENT source of truth.
@@ -690,6 +716,32 @@ pub fn handleTotp(self: anytype, conn: *ConnState, parsed: *const irc_line.LineV
     }
 
     if (std.ascii.eqlIgnoreCase(sub, "DISABLE")) {
+        if (!conn.is_tls)
+            return self.failReply(conn, "TOTP", "INSECURE_TRANSPORT", "Disable TOTP only over TLS");
+        if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
+        if (parsed.param_count >= 2) {
+            _ = svc.identifyAccount(account, parsed.paramSlice()[1]) catch |err| switch (err) {
+                error.AuthFailed => {
+                    self.loginRecordFailure(conn, account);
+                    return self.failReply(conn, "TOTP", "AUTH_FAILED", "Password incorrect");
+                },
+                else => return self.failReply(conn, "TOTP", "TEMPORARILY_UNAVAILABLE", "Could not verify password"),
+            };
+        } else if (conn.session.auth_factor != .password) {
+            return self.failReply(conn, "TOTP", "NEED_MORE_PARAMS", "Supply your account password to disable TOTP on a non-password session: TOTP DISABLE <password>");
+        }
+        if (conn.session.auth_factor != .password and totpRequired(self, account)) {
+            if (parsed.param_count < 3)
+                return self.failReply(conn, "TOTP", "NEED_MORE_PARAMS", "Supply your TOTP code on a non-password session: TOTP DISABLE <password> <code>");
+            const now_s = totpUnixSecondsChecked() orelse
+                return self.failReply(conn, "TOTP", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
+            _ = totpActiveForAccount(self, account);
+            if ((self.totp.verify(account, parsed.paramSlice()[2], now_s) catch .bad_code) != .ok) {
+                self.loginRecordFailure(conn, account);
+                return self.failReply(conn, "TOTP", "INVALID_CODE", "Incorrect TOTP code");
+            }
+        }
+        self.loginRecordSuccess(conn, account);
         // Fixed lock order: TotpStore -> Services -> prepared WAL batch.
         // Pin the runtime entry through durable deletion + token revocation;
         // a failed admission leaves active/pending state and replay intact.
@@ -723,6 +775,7 @@ pub fn handleTotp(self: anytype, conn: *ConnState, parsed: *const irc_line.LineV
             return self.failReply(conn, "TOTP", "INTERNAL_ERROR", "Could not start enrollment");
         const issuer = self.serverName();
         var uri: [320]u8 = undefined;
+        defer std.crypto.secureZero(u8, &uri);
         const otpauth = std.fmt.bufPrint(&uri, "otpauth://totp/{s}:{s}?secret={s}&issuer={s}&algorithm=SHA1&digits=6&period=30", .{ issuer, account, &secret, issuer }) catch "";
         try channelNotice(conn, "TOTP: add this to your authenticator, then run TOTP CONFIRM <code>", .{});
         try channelNotice(conn, "TOTP: secret {s}", .{&secret});
@@ -731,11 +784,15 @@ pub fn handleTotp(self: anytype, conn: *ConnState, parsed: *const irc_line.LineV
     }
 
     if (std.ascii.eqlIgnoreCase(sub, "CONFIRM")) {
+        if (!conn.is_tls)
+            return self.failReply(conn, "TOTP", "INSECURE_TRANSPORT", "Confirm TOTP only over TLS");
         if (parsed.param_count < 2)
             return self.failReply(conn, "TOTP", "NEED_MORE_PARAMS", "Usage: TOTP CONFIRM <code>");
+        const now_s = totpUnixSecondsChecked() orelse
+            return self.failReply(conn, "TOTP", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
         const code = parsed.paramSlice()[1];
         const outcome = blk: {
-            var change = self.totp.stageConfirmation(account, code, totpUnixSeconds());
+            var change = self.totp.stageConfirmation(account, code, now_s);
             defer change.deinit();
             if (change.outcome == .ok) {
                 // The borrowed secret stays pinned by the TOTP lock. The
@@ -783,19 +840,39 @@ pub fn handleRecoveryCodes(self: anytype, conn: *ConnState, parsed: *const irc_l
         const account = conn.session.account() orelse
             return self.failReply(conn, "RECOVERYCODES", "ACCOUNT_REQUIRED", "Log in before generating recovery codes");
         if (!conn.is_tls) return self.failReply(conn, "RECOVERYCODES", "INSECURE_TRANSPORT", "Generate recovery codes only over TLS");
+        if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
         if (p.len >= 2) {
             _ = svc.identifyAccount(account, p[1]) catch |err| switch (err) {
-                error.AuthFailed => return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Password incorrect"),
+                error.AuthFailed => {
+                    self.loginRecordFailure(conn, account);
+                    return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Password incorrect");
+                },
                 else => return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not verify password"),
             };
+        } else if (conn.session.auth_factor != .password) {
+            return self.failReply(conn, "RECOVERYCODES", "NEED_MORE_PARAMS", "Supply your account password on a non-password session: RECOVERYCODES GENERATE <password>");
         }
+        if (conn.session.auth_factor != .password and totpRequired(self, account)) {
+            if (p.len < 3)
+                return self.failReply(conn, "RECOVERYCODES", "NEED_MORE_PARAMS", "Supply your TOTP code on a non-password session: RECOVERYCODES GENERATE <password> <code>");
+            const now_s = totpUnixSecondsChecked() orelse
+                return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
+            _ = totpActiveForAccount(self, account);
+            if ((self.totp.verify(account, p[2], now_s) catch .bad_code) != .ok) {
+                self.loginRecordFailure(conn, account);
+                return self.failReply(conn, "RECOVERYCODES", "INVALID_CODE", "Incorrect TOTP code");
+            }
+        }
+        self.loginRecordSuccess(conn, account);
         const io = self.config.crypto_io orelse
             return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "No randomness source configured");
         var plain: [services_mod.Services.recovery_code_count][services_mod.Services.recovery_code_raw_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&plain));
         var code_slices: [services_mod.Services.recovery_code_count][]const u8 = undefined;
         var i: usize = 0;
         while (i < plain.len) : (i += 1) {
             var raw: [services_mod.Services.recovery_code_raw_len]u8 = undefined;
+            defer std.crypto.secureZero(u8, &raw);
             io.random(&raw);
             const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
             for (&plain[i], raw) |*out, b| out.* = alphabet[b % alphabet.len];
@@ -807,6 +884,7 @@ pub fn handleRecoveryCodes(self: anytype, conn: *ConnState, parsed: *const irc_l
         i = 0;
         while (i < plain.len) : (i += 1) {
             var shown: [11]u8 = undefined;
+            defer std.crypto.secureZero(u8, &shown);
             @memcpy(shown[0..5], plain[i][0..5]);
             shown[5] = '-';
             @memcpy(shown[6..11], plain[i][5..10]);
@@ -817,12 +895,31 @@ pub fn handleRecoveryCodes(self: anytype, conn: *ConnState, parsed: *const irc_l
     if (std.ascii.eqlIgnoreCase(sub, "CLEAR")) {
         const account = conn.session.account() orelse
             return self.failReply(conn, "RECOVERYCODES", "ACCOUNT_REQUIRED", "Log in before clearing recovery codes");
+        if (!conn.is_tls) return self.failReply(conn, "RECOVERYCODES", "INSECURE_TRANSPORT", "Clear recovery codes only over TLS");
+        if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
         if (p.len >= 2) {
             _ = svc.identifyAccount(account, p[1]) catch |err| switch (err) {
-                error.AuthFailed => return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Password incorrect"),
+                error.AuthFailed => {
+                    self.loginRecordFailure(conn, account);
+                    return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Password incorrect");
+                },
                 else => return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not verify password"),
             };
+        } else if (conn.session.auth_factor != .password) {
+            return self.failReply(conn, "RECOVERYCODES", "NEED_MORE_PARAMS", "Supply your account password on a non-password session: RECOVERYCODES CLEAR <password>");
         }
+        if (conn.session.auth_factor != .password and totpRequired(self, account)) {
+            if (p.len < 3)
+                return self.failReply(conn, "RECOVERYCODES", "NEED_MORE_PARAMS", "Supply your TOTP code on a non-password session: RECOVERYCODES CLEAR <password> <code>");
+            const now_s = totpUnixSecondsChecked() orelse
+                return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
+            _ = totpActiveForAccount(self, account);
+            if ((self.totp.verify(account, p[2], now_s) catch .bad_code) != .ok) {
+                self.loginRecordFailure(conn, account);
+                return self.failReply(conn, "RECOVERYCODES", "INVALID_CODE", "Incorrect TOTP code");
+            }
+        }
+        self.loginRecordSuccess(conn, account);
         svc.recoveryCodesClear(account) catch
             return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not clear recovery codes");
         try channelNotice(conn, "RECOVERYCODES: all recovery codes cleared", .{});
@@ -832,8 +929,11 @@ pub fn handleRecoveryCodes(self: anytype, conn: *ConnState, parsed: *const irc_l
         if (p.len < 3) {
             return self.failReply(conn, "RECOVERYCODES", "NEED_MORE_PARAMS", "Usage: RECOVERYCODES LOGIN <account> <code>");
         }
+        if (!conn.is_tls) return self.failReply(conn, "RECOVERYCODES", "INSECURE_TRANSPORT", "Recovery code login requires TLS");
         const account = p[1];
+        if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
         var code_buf: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &code_buf);
         var code_len: usize = 0;
         for (p[2]) |c| {
             if (c == '-' or c == ' ') continue;
@@ -843,9 +943,13 @@ pub fn handleRecoveryCodes(self: anytype, conn: *ConnState, parsed: *const irc_l
         }
         const code = code_buf[0..code_len];
         svc.recoveryCodeConsume(account, code) catch |err| switch (err) {
-            error.AuthFailed, error.NotFound => return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Invalid or already-used recovery code"),
+            error.AuthFailed, error.NotFound => {
+                self.loginRecordFailure(conn, account);
+                return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Invalid or already-used recovery code");
+            },
             else => return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not consume recovery code"),
         };
+        self.loginRecordSuccess(conn, account);
         self.finishLoginWithFactor(conn, account, .recovery) catch |err| switch (err) {
             error.StorePoisoned => return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery"),
             error.GuestPresenceUnavailable => return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "Could not retire the previous guest route"),

@@ -34,7 +34,7 @@ pub const Error = error{
 pub const Algorithm = enum(i64) {
     es256 = -7,
     eddsa = -8,
-    hmac_256_256 = -16,
+    hmac_256_256 = 5,
 };
 
 pub const P256PublicKey = struct {
@@ -86,6 +86,7 @@ pub fn verifySign1(
     const root = unwrapTag(decoded.root, 18) orelse decoded.root;
     if (root != .array or root.array.len != 4) return error.BadCbor;
     const protected = expectBytes(root.array[0]) orelse return error.BadHeader;
+    if (root.array[1] != .map) return error.BadHeader;
     const payload = expectBytes(root.array[2]) orelse return error.DetachedPayload;
     const signature = expectBytes(root.array[3]) orelse return error.BadSignature;
     const alg = try protectedAlg(allocator, protected);
@@ -147,6 +148,7 @@ pub fn verifyMac0(
     const root = unwrapTag(decoded.root, 17) orelse decoded.root;
     if (root != .array or root.array.len != 4) return error.BadCbor;
     const protected = expectBytes(root.array[0]) orelse return error.BadHeader;
+    if (root.array[1] != .map) return error.BadHeader;
     if (try protectedAlg(allocator, protected) != .hmac_256_256) return error.UnsupportedAlgorithm;
     const payload = expectBytes(root.array[2]) orelse return error.DetachedPayload;
     const got = expectBytes(root.array[3]) orelse return error.BadMac;
@@ -167,11 +169,20 @@ pub fn parseCoseKey(allocator: std.mem.Allocator, encoded: []const u8) Error!Pub
     const x = bytesField(decoded.root, -2) orelse return error.BadCoseKey;
     if (kty == 1 and crv == 6) {
         if (x.len != 32) return error.BadCoseKey;
+        const pk = Ed25519.PublicKey.fromBytes(x[0..32].*) catch return error.BadCoseKey;
+        const pt = std.crypto.ecc.Edwards25519.fromBytes(pk.toBytes()) catch return error.BadCoseKey;
+        pt.rejectIdentity() catch return error.BadCoseKey;
+        pt.rejectLowOrder() catch return error.BadCoseKey;
         return .{ .ed25519 = x[0..32].* };
     }
     if (kty == 2 and crv == 1) {
         const y = bytesField(decoded.root, -3) orelse return error.BadCoseKey;
         if (x.len != 32 or y.len != 32) return error.BadCoseKey;
+        var sec1: [65]u8 = undefined;
+        sec1[0] = 0x04;
+        sec1[1..33].* = x[0..32].*;
+        sec1[33..65].* = y[0..32].*;
+        _ = Es256.PublicKey.fromSec1(&sec1) catch return error.BadCoseKey;
         return .{ .p256 = .{ .x = x[0..32].*, .y = y[0..32].* } };
     }
     return error.UnsupportedKey;
@@ -256,11 +267,21 @@ fn protectedAlg(allocator: std.mem.Allocator, protected: []const u8) Error!Algor
     var decoded = try Cbor.decode(allocator, protected);
     defer decoded.deinit(allocator);
     if (decoded.root != .map) return error.BadHeader;
+    for (decoded.root.map) |entry| {
+        const entry_key = cborInt(entry.key) catch continue;
+        if (entry_key == 2) {
+            if (entry.value != .array or entry.value.array.len == 0) return error.BadHeader;
+            for (entry.value.array) |crit_item| {
+                const label = cborInt(crit_item) catch return error.BadHeader;
+                if (label != 1) return error.BadHeader;
+            }
+        }
+    }
     const alg = try intField(decoded.root, 1) orelse return error.BadHeader;
     return switch (alg) {
         -7 => .es256,
         -8 => .eddsa,
-        -16 => .hmac_256_256,
+        5 => .hmac_256_256,
         else => error.UnsupportedAlgorithm,
     };
 }
@@ -277,7 +298,7 @@ fn expectBytes(value: Cbor.Value) ?[]const u8 {
 fn intField(value: Cbor.Value, key: i64) Error!?i64 {
     if (value != .map) return error.BadCbor;
     for (value.map) |entry| {
-        const entry_key = try cborInt(entry.key);
+        const entry_key = cborInt(entry.key) catch continue;
         if (entry_key == key) return try cborInt(entry.value);
     }
     return null;
@@ -415,6 +436,7 @@ pub const Cbor = struct {
     }
 
     const max_depth = 32;
+    const max_container_items = 256;
 
     const Parser = struct {
         buf: []const u8,
@@ -446,7 +468,7 @@ pub const Cbor = struct {
         }
 
         fn readArray(self: *Parser, allocator: std.mem.Allocator, len: u64) Error!Value {
-            if (len > std.math.maxInt(usize)) return error.BadCbor;
+            if (len > std.math.maxInt(usize) or len > max_container_items) return error.BadCbor;
             // Each element needs >= 1 byte on the wire; reject a declared count
             // that can't fit the remaining input (allocation-bomb amplifier).
             if (len > self.buf.len - self.pos) return error.BadCbor;
@@ -461,7 +483,7 @@ pub const Cbor = struct {
         }
 
         fn readMap(self: *Parser, allocator: std.mem.Allocator, len: u64) Error!Value {
-            if (len > std.math.maxInt(usize)) return error.BadCbor;
+            if (len > std.math.maxInt(usize) or len > max_container_items) return error.BadCbor;
             // Each pair needs >= 2 bytes; reject counts that can't fit remaining
             // input (allocation-bomb amplifier).
             if (len > (self.buf.len - self.pos)) return error.BadCbor;
@@ -473,11 +495,34 @@ pub const Cbor = struct {
                 item.value.deinit(allocator);
             };
             while (filled < items.len) : (filled += 1) {
-                items[filled].key = try self.readValue(allocator);
+                const k = try self.readValue(allocator);
+                var duplicate = false;
+                for (items[0..filled]) |prev| {
+                    if (cborKeyEqual(prev.key, k)) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (duplicate) {
+                    k.deinit(allocator);
+                    return error.BadCbor;
+                }
+                items[filled].key = k;
                 errdefer items[filled].key.deinit(allocator);
                 items[filled].value = try self.readValue(allocator);
             }
             return .{ .map = items };
+        }
+
+        fn cborKeyEqual(a: Value, b: Value) bool {
+            return switch (a) {
+                .unsigned => |x| b == .unsigned and b.unsigned == x,
+                .negative => |x| b == .negative and b.negative == x,
+                .bytes => |x| b == .bytes and std.mem.eql(u8, x, b.bytes),
+                .text => |x| b == .text and std.mem.eql(u8, x, b.text),
+                .null => b == .null,
+                else => false,
+            };
         }
 
         fn readTag(self: *Parser, allocator: std.mem.Allocator, number: u64) Error!Value {
@@ -512,9 +557,10 @@ pub const Cbor = struct {
         fn takeSlice(self: *Parser, len64: u64) Error![]const u8 {
             if (len64 > std.math.maxInt(usize)) return error.BadCbor;
             const len: usize = @intCast(len64);
-            if (self.pos + len < self.pos or self.pos + len > self.buf.len) return error.BadCbor;
-            defer self.pos += len;
-            return self.buf[self.pos .. self.pos + len];
+            const end = std.math.add(usize, self.pos, len) catch return error.BadCbor;
+            if (end > self.buf.len) return error.BadCbor;
+            defer self.pos = end;
+            return self.buf[self.pos..end];
         }
     };
 };
@@ -648,4 +694,30 @@ test "CBOR round-trip for COSE structures" {
     const mac = try encodeMac0(allocator, "round", "aad", "secret");
     defer allocator.free(mac);
     try std.testing.expect(try verifyMac0(allocator, mac, "aad", "secret"));
+}
+
+test "cose security: RFC 9053 alg 5, duplicate keys, takeSlice overflow, and non-map header" {
+    const allocator = std.testing.allocator;
+    const prot = try protectedHeader(allocator, .hmac_256_256);
+    defer allocator.free(prot);
+    try std.testing.expectEqual(@as(i64, 5), @backingInt(Algorithm.hmac_256_256));
+
+    // Duplicate integer keys {1: 5, 1: -8} rejected with BadCbor.
+    const dup_map = [_]u8{ 0xa2, 0x01, 0x05, 0x01, 0x27 };
+    try std.testing.expectError(error.BadCbor, Cbor.decode(allocator, &dup_map));
+
+    // Integer overflow length inside byte string header fails cleanly with BadCbor.
+    const overflow_bstr = [_]u8{ 0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    try std.testing.expectError(error.BadCbor, Cbor.decode(allocator, &overflow_bstr));
+
+    // Non-map unprotected header fails closed with BadHeader.
+    var bad_mac: std.ArrayList(u8) = .empty;
+    defer bad_mac.deinit(allocator);
+    try Cbor.writeTag(&bad_mac, allocator, 17);
+    try Cbor.writeArray(&bad_mac, allocator, 4);
+    try Cbor.writeBytes(&bad_mac, allocator, prot);
+    try Cbor.writeArray(&bad_mac, allocator, 0);
+    try Cbor.writeBytes(&bad_mac, allocator, "p");
+    try Cbor.writeBytes(&bad_mac, allocator, &@as([32]u8, @splat(0)));
+    try std.testing.expectError(error.BadHeader, verifyMac0(allocator, bad_mac.items, "", "k"));
 }

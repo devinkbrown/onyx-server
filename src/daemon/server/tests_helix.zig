@@ -5434,8 +5434,10 @@ const RemotePublicationCandidateForTest = struct {
         errdefer a.destroy(pair);
         pair.* = if (pumped)
             try SessionReplayTestPair.initWithSeeds(a, 0x31, remote_seed)
-        else
-            try SessionReplayTestPair.initUnpumpedWithSeedsNamesAndGroup(a, 0x31, remote_seed, "replay-a.test", "replay-b.test", false);
+        else blk: {
+            const base_now: u64 = @intCast(@max(20, f.server.nowMs()));
+            break :blk try SessionReplayTestPair.initUnpumpedWithSeedsNamesGroupAndNow(a, 0x31, remote_seed, "replay-a.test", "replay-b.test", false, base_now, 60_000);
+        };
         pair.rebindIdentities();
         errdefer pair.deinit();
         const owned = try a.create(secured_s2s_link.SecuredLink);
@@ -5498,7 +5500,7 @@ test "canonical mesh capture refuses genuine JUPE establishment after canceled r
         defer a.free(queued);
         try outgoing.appendSlice(a, queued);
         resetTestSendQ(candidate);
-        if (outgoing.items.len != 0) try candidate_fixture.pair.b.feed(outgoing.items, @intCast(round + 21));
+        if (outgoing.items.len != 0) try candidate_fixture.pair.b.feed(outgoing.items, @as(u64, @intCast(@max(20, f.server.nowMs()))) + @as(u64, @intCast(round + 1)));
         const incoming = try a.dupe(u8, candidate_fixture.pair.b.outbound());
         defer a.free(incoming);
         candidate_fixture.pair.b.clearOutbound();
@@ -5885,7 +5887,7 @@ test "retained remote publication candidate establishing signed presence stays o
                 const outbound = try a.dupe(u8, link.outbound());
                 defer a.free(outbound);
                 link.clearOutbound();
-                if (outbound.len != 0) try candidate_fixture.pair.b.feed(outbound, @intCast(round + 21));
+                if (outbound.len != 0) try candidate_fixture.pair.b.feed(outbound, @as(u64, @intCast(@max(20, f.server.nowMs()))) + @as(u64, @intCast(round + 1)));
                 if (!presence_queued and candidate_fixture.pair.b.supportsGuestPresence()) {
                     try std.testing.expect(!link.established());
                     const now = f.server.guestNowMs();

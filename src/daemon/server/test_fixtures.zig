@@ -169,6 +169,10 @@ pub const SessionReplayTestPair = struct {
     }
 
     pub fn initUnpumpedWithSeedsNamesAndGroup(allocator: std.mem.Allocator, local_seed: u8, remote_seed: u8, name_a: []const u8, name_b: []const u8, group_transport: bool) !SessionReplayTestPair {
+        return initUnpumpedWithSeedsNamesGroupAndNow(allocator, local_seed, remote_seed, name_a, name_b, group_transport, 20, 1000);
+    }
+
+    pub fn initUnpumpedWithSeedsNamesGroupAndNow(allocator: std.mem.Allocator, local_seed: u8, remote_seed: u8, name_a: []const u8, name_b: []const u8, group_transport: bool, base_now_ms: u64, ttl_ms: u64) !SessionReplayTestPair {
         var ida = try node_identity.fromSeed(
             @as([32]u8, @splat(local_seed)),
             "session-replay-test",
@@ -179,8 +183,9 @@ pub const SessionReplayTestPair = struct {
             "session-replay-test",
         );
         errdefer idb.deinit();
-        const pre_a = try ida.signedPrekey(1, 10, 1000, LinuxServer.s2s_bands, LinuxServer.s2s_features);
-        const pre_b = try idb.signedPrekey(2, 10, 1000, LinuxServer.s2s_bands, LinuxServer.s2s_features);
+        const pre_now = base_now_ms -| 10;
+        const pre_a = try ida.signedPrekey(1, pre_now, ttl_ms, LinuxServer.s2s_bands, LinuxServer.s2s_features);
+        const pre_b = try idb.signedPrekey(2, pre_now, ttl_ms, LinuxServer.s2s_bands, LinuxServer.s2s_features);
         var a = try secured_s2s_link.SecuredLink.init(.{
             .allocator = allocator,
             .role = .initiator,
@@ -191,7 +196,7 @@ pub const SessionReplayTestPair = struct {
                 .supported_bands = LinuxServer.s2s_bands,
                 .supported_features = LinuxServer.s2s_features,
                 .mesh_pass = "session-replay-secret",
-                .now_ms = 20,
+                .now_ms = base_now_ms,
             },
             .rng = std.testing.io,
             .server_name = name_a,
@@ -208,7 +213,7 @@ pub const SessionReplayTestPair = struct {
                 .supported_bands = LinuxServer.s2s_bands,
                 .supported_features = LinuxServer.s2s_features,
                 .mesh_pass = "",
-                .now_ms = 20,
+                .now_ms = base_now_ms,
             },
             .rng = std.testing.io,
             .server_name = name_b,
@@ -223,11 +228,13 @@ pub const SessionReplayTestPair = struct {
         if (link.session) |*session| switch (session.inner) {
             .initiator => |*handshake| {
                 handshake.local_node = &identity.sign_kp;
-                handshake.local_prekey_secret = &identity.kem_kp.secret_key;
+                if (handshake.local_pq_node != null) handshake.local_pq_node = &identity.pq_sign_kp;
+                handshake.local_prekey_secret = if (link.ephemeral_kem) |ek| &ek.secret_key else &identity.kem_kp.secret_key;
             },
             .responder => |*handshake| {
                 handshake.local_node = &identity.sign_kp;
-                handshake.local_prekey_secret = &identity.kem_kp.secret_key;
+                if (handshake.local_pq_node != null) handshake.local_pq_node = &identity.pq_sign_kp;
+                handshake.local_prekey_secret = if (link.ephemeral_kem) |ek| &ek.secret_key else &identity.kem_kp.secret_key;
             },
         };
     }
@@ -1106,6 +1113,7 @@ pub fn totpAtomicClientForTest(server: *Server) !client_model.ClientId {
     const id = try addTestLocalClient(server, "kain", "kain");
     const conn = server.connFor(id).?;
     conn.session.registration.registered = true;
+    conn.session.auth_factor = .password;
     conn.is_tls = true;
     return id;
 }

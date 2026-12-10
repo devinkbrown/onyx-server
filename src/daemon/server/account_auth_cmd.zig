@@ -461,13 +461,69 @@ pub fn handleKeyTrans(self: anytype, conn: *ConnState, parsed: *const irc_line.L
         var b: [360]u8 = undefined;
         const body = std.fmt.bufPrint(
             &b,
-            "CONSISTENCY old_size={d} old_root={s} size={d} root={s} prefix={s} scheme=checkpoint-comparison",
+            "CONSISTENCY old_size={d} old_root={s} size={d} root={s} prefix={s} scheme=mmr-consistency-v1",
             .{ cmp.old_size, &old_root_hex, cmp.size, &root_hex, prefix },
         ) catch return;
         return self.keyTransReply(conn, body);
     }
 
+    if (std.ascii.eqlIgnoreCase(sub, "CONSISTENCY-PROOF")) {
+        if (p.len < 2) return self.failReply(conn, "KEYTRANS", "NEED_MORE_PARAMS", "Usage: KEYTRANS CONSISTENCY-PROOF <old-size>");
+        const old_size = std.fmt.parseInt(usize, p[1], 10) catch
+            return self.failReply(conn, "KEYTRANS", "BAD_SIZE", "Old size must be a decimal integer");
+        var res = svc.keyTransparencyConsistencyProof(old_size) catch |err| {
+            const code: []const u8 = switch (err) {
+                error.Disabled => "DISABLED",
+                error.Unavailable => "TEMPORARILY_UNAVAILABLE",
+                error.SizeAhead => "BAD_SIZE",
+                error.UnknownCheckpoint => "UNKNOWN_CHECKPOINT",
+                error.Corrupt => "CORRUPT_CHECKPOINT",
+                error.OutOfMemory => "TEMPORARILY_UNAVAILABLE",
+            };
+            const reason: []const u8 = switch (err) {
+                error.Disabled => "Observational key log is not enabled",
+                error.Unavailable => "Observational key log is unavailable",
+                error.SizeAhead => "Requested size is ahead of the current log",
+                error.UnknownCheckpoint => "No durable checkpoint exists at that size",
+                error.Corrupt => "Durable checkpoint is corrupt or does not match this log",
+                error.OutOfMemory => "Could not compute consistency proof",
+            };
+            return self.failReply(conn, "KEYTRANS", code, reason);
+        };
+        defer res.deinit();
+        const old_root_hex = std.fmt.bytesToHex(res.old_root, .lower);
+        const root_hex = std.fmt.bytesToHex(res.root, .lower);
+        var hb: [256]u8 = undefined;
+        const header = std.fmt.bufPrint(
+            &hb,
+            "CONSISTENCY-PROOF old_size={d} old_root={s} size={d} root={s} old_peaks={d} rhs={d} scheme=mmr-consistency-v1",
+            .{ res.old_size, &old_root_hex, res.size, &root_hex, res.proof.old_peaks.len, res.proof.right_hashes.len },
+        ) catch return;
+        try self.keyTransReply(conn, header);
+
+        for (res.proof.old_peaks, 0..) |peak, idx| {
+            const phex = std.fmt.bytesToHex(peak, .lower);
+            var lb: [160]u8 = undefined;
+            const line = std.fmt.bufPrint(&lb, "CONSISTENCY-PEAK {d} {s}", .{ idx, &phex }) catch continue;
+            try self.keyTransReply(conn, line);
+        }
+
+        for (res.proof.right_hashes, 0..) |rh, idx| {
+            const rhex = std.fmt.bytesToHex(rh, .lower);
+            var lb: [160]u8 = undefined;
+            const line = std.fmt.bufPrint(&lb, "CONSISTENCY-RHS {d} {s}", .{ idx, &rhex }) catch continue;
+            try self.keyTransReply(conn, line);
+        }
+
+        var eb: [96]u8 = undefined;
+        const end = std.fmt.bufPrint(&eb, "CONSISTENCY-PROOF-END old_size={d} size={d}", .{ res.old_size, res.size }) catch return;
+        return self.keyTransReply(conn, end);
+    }
+
     if (std.ascii.eqlIgnoreCase(sub, "STORE")) {
+        if (!conn.session.isOper()) {
+            return self.failReply(conn, "KEYTRANS", "NOPRIVILEGES", "Operator privileges required to store signed peer heads");
+        }
         if (p.len < 7) return self.failReply(conn, "KEYTRANS", "NEED_MORE_PARAMS", "Usage: KEYTRANS STORE <node> <entries> <root-hex> <sig-hex> <pubkey-hex> <action> [key-id]");
         const node_id = std.fmt.parseInt(u64, p[1], 10) catch
             return self.failReply(conn, "KEYTRANS", "BAD_NODE", "Node id must be a decimal integer");
@@ -477,6 +533,9 @@ pub fn handleKeyTrans(self: anytype, conn: *ConnState, parsed: *const irc_line.L
         const head = key_transparency.parseSignedHead(node_id, entries, p[3], p[4], p[5], p[6], key_id) catch
             return self.failReply(conn, "KEYTRANS", "BAD_HEAD", "Signed head fields are not canonical");
         svc.storeKeyTransparencyHead(head) catch |err| {
+            if (err == error.KeyMismatch or err == error.BadHead) {
+                self.traceLog(.warn, .s2s, "KEYTRANS peer head equivocation or key substitution rejected");
+            }
             const code: []const u8 = switch (err) {
                 error.Disabled => "DISABLED",
                 error.Unavailable => "TEMPORARILY_UNAVAILABLE",
@@ -526,11 +585,13 @@ pub fn handleKeyTrans(self: anytype, conn: *ConnState, parsed: *const irc_line.L
         };
         if (stored) |head| {
             const root_hex = std.fmt.bytesToHex(head.root, .lower);
-            var b: [320]u8 = undefined;
+            const pk_hex = std.fmt.bytesToHex(head.public_key, .lower);
+            const sig_hex = std.fmt.bytesToHex(head.signature, .lower);
+            var b: [640]u8 = undefined;
             const body = std.fmt.bufPrint(
                 &b,
-                "PEER node={d} entries={d} root={s} action={s} key_id={s} scheme=signed-head",
-                .{ head.node_id, head.entries, &root_hex, head.action.wireName(), head.keyId() },
+                "PEER node={d} entries={d} root={s} action={s} key_id={s} pubkey={s} sig={s} scheme=signed-head",
+                .{ head.node_id, head.entries, &root_hex, head.action.wireName(), head.keyId(), &pk_hex, &sig_hex },
             ) catch return;
             return self.keyTransReply(conn, body);
         }
@@ -542,7 +603,7 @@ pub fn handleKeyTrans(self: anytype, conn: *ConnState, parsed: *const irc_line.L
         return self.keyTransReply(conn, body);
     }
 
-    return self.failReply(conn, "KEYTRANS", "INVALID_SUBCOMMAND", "Usage: KEYTRANS [STATUS|ROOT|PROOF <position>|EVENT <position>|DEVICE <account> <device-id>|CONSISTENCY <old-size>|STORE <node> <entries> <root-hex> <sig-hex> <pubkey-hex> <action> [key-id]|PEER <node>|REQUIRE <on|off>]");
+    return self.failReply(conn, "KEYTRANS", "INVALID_SUBCOMMAND", "Usage: KEYTRANS [STATUS|ROOT|PROOF <position>|EVENT <position>|DEVICE <account> <device-id>|CONSISTENCY <old-size>|CONSISTENCY-PROOF <old-size>|STORE <node> <entries> <root-hex> <sig-hex> <pubkey-hex> <action> [key-id]|PEER <node>|REQUIRE <on|off>]");
 }
 
 // ── WEBAUTHN: passkey (FIDO2) registration + passwordless login ──────────

@@ -23,11 +23,12 @@ pub const max_hash_len: usize = 48;
 const sealed_magic_v1: u8 = 1;
 const sealed_magic_v2: u8 = 2;
 const sealed_magic_v3: u8 = 3;
+const sealed_magic_v4: u8 = 4;
 /// Current sealed-ticket version. v3 added `ticket_age_add`. v4 seals the
-/// lifetime advertised at mint so a later config cannot extend it. Older
-/// tickets still open; they carry a null lifetime and are not resumed once
-/// the acceptor has a clock.
-const sealed_magic: u8 = 4;
+/// lifetime advertised at mint so a later config cannot extend it. v5 binds
+/// the negotiated ALPN protocol and SNI digest to prevent cross-protocol/vhost
+/// ticket replay.
+const sealed_magic: u8 = 5;
 const stored_magic = [_]u8{ 'O', 'T', 'S', '2' };
 const sealed_aad = "onyx tls13 session ticket v1";
 
@@ -53,6 +54,11 @@ pub const OpenedTicket = struct {
     /// Lifetime in seconds advertised when the ticket was minted (v4+). Null
     /// when the ticket cannot prove that window.
     ticket_lifetime: ?u32 = null,
+    /// True for v5+ tickets that seal ALPN and SNI host binding.
+    has_binding: bool = false,
+    alpn: []const u8 = &.{},
+    has_sni: bool = false,
+    sni_digest: [32]u8 = @splat(0),
 };
 
 pub const StoredSession = struct {
@@ -95,20 +101,34 @@ pub const ReplayGuard = struct {
         count: usize = 0,
         entries: [capacity][max_binder_len]u8 = @splat(@splat(0)),
         lens: [capacity]u8 = @splat(0),
+        expires_at: [capacity]u32 = @splat(0),
     };
 
     mutex: std.atomic.Mutex = .unlocked,
+    initialized: bool = false,
     entries: [capacity][max_binder_len]u8 = undefined,
     lens: [capacity]u8 = @splat(0),
+    expires_at: [capacity]u32 = @splat(0),
     next: usize = 0,
     wrapped: bool = false,
 
+    fn ensureInitialized(self: *ReplayGuard) void {
+        if (self.initialized) return;
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.entries));
+        self.initialized = true;
+    }
+
     /// Returns true when `binder` is fresh (and records it); false when it was
-    /// already seen (a replay) or is malformed.
+    /// already seen (a replay), is malformed, or the guard is saturated with
+    /// unexpired entries (fail-closed, non-evicting).
     pub fn checkAndRecord(self: *ReplayGuard, binder: []const u8) bool {
+        return self.checkAndRecordAt(binder, 0, 0);
+    }
+
+    pub fn checkAndRecordAt(self: *ReplayGuard, binder: []const u8, now_s: i64, ttl_s: u32) bool {
         lockSpin(&self.mutex);
         defer self.mutex.unlock();
-        return self.checkAndRecordLocked(binder);
+        return self.checkAndRecordLockedAt(binder, now_s, ttl_s);
     }
 
     /// Capture one synchronized logical ring image. Allocation happens before
@@ -119,55 +139,92 @@ pub const ReplayGuard = struct {
         snapshot.* = .{};
         lockSpin(&self.mutex);
         defer self.mutex.unlock();
-        snapshot.count = if (self.wrapped) capacity else self.next;
-        for (0..snapshot.count) |ordinal| {
-            const source = if (self.wrapped) (self.next + ordinal) % capacity else ordinal;
+        self.ensureInitialized();
+        var out_idx: usize = 0;
+        for (0..capacity) |offset| {
+            const source = (self.next + offset) % capacity;
             const len = self.lens[source];
-            snapshot.lens[ordinal] = len;
-            @memcpy(snapshot.entries[ordinal][0..len], self.entries[source][0..len]);
+            if (len == 0) continue;
+            snapshot.lens[out_idx] = len;
+            snapshot.expires_at[out_idx] = self.expires_at[source];
+            @memcpy(snapshot.entries[out_idx][0..len], self.entries[source][0..len]);
+            out_idx += 1;
         }
+        snapshot.count = out_idx;
         return snapshot;
     }
 
     /// Commit a previously validated snapshot without allocation or moving
-    /// this guard: TLS configs retain pointers to its stable address. The next
-    /// insert evicts the same oldest entry as it would on the source.
+    /// this guard: TLS configs retain pointers to its stable address.
     pub fn installSnapshot(self: *ReplayGuard, snapshot: *const Snapshot) void {
         std.debug.assert(snapshot.count <= capacity);
         lockSpin(&self.mutex);
         defer self.mutex.unlock();
         std.crypto.secureZero(u8, std.mem.asBytes(&self.entries));
+        self.initialized = true;
         @memset(&self.lens, 0);
+        @memset(&self.expires_at, 0);
         for (0..snapshot.count) |ordinal| {
             const len = snapshot.lens[ordinal];
             std.debug.assert(len == 16 or len == 32 or len == 48);
             self.lens[ordinal] = len;
+            self.expires_at[ordinal] = snapshot.expires_at[ordinal];
             @memcpy(self.entries[ordinal][0..len], snapshot.entries[ordinal][0..len]);
         }
         self.next = if (snapshot.count == capacity) 0 else snapshot.count;
         self.wrapped = snapshot.count == capacity;
     }
 
-    /// Locked implementation for the bounded ring lookup + insert.
-    fn checkAndRecordLocked(self: *ReplayGuard, binder: []const u8) bool {
+    fn ctEqlFixed48(a: *const [max_binder_len]u8, b: *const [max_binder_len]u8, a_len: u8, b_len: u8) bool {
+        var diff: u8 = a_len ^ b_len;
+        for (0..max_binder_len) |j| {
+            diff |= a[j] ^ b[j];
+        }
+        std.mem.doNotOptimizeAway(diff);
+        return diff == 0;
+    }
+
+    /// Locked non-evicting constant-time lookup + insert. Unexpired entries
+    /// are never evicted; when all `capacity` slots are occupied by unexpired
+    /// binders, fail closed (return false).
+    fn checkAndRecordLockedAt(self: *ReplayGuard, binder: []const u8, now_s: i64, ttl_s: u32) bool {
         if (binder.len == 0 or binder.len > max_binder_len) return false;
-        const limit = if (self.wrapped) capacity else self.next;
-        var i: usize = 0;
-        while (i < limit) : (i += 1) {
-            if (self.lens[i] == binder.len and
-                std.mem.eql(u8, self.entries[i][0..binder.len], binder))
-            {
-                return false;
+        self.ensureInitialized();
+        var padded: [max_binder_len]u8 = @splat(0);
+        @memcpy(padded[0..binder.len], binder);
+        defer std.crypto.secureZero(u8, &padded);
+        const binder_len_u8: u8 = @intCast(binder.len);
+
+        const now_u32: u32 = if (now_s <= 0) 0 else @intCast(@min(now_s, std.math.maxInt(u32)));
+        var matched: u8 = 0;
+        var free_slot: ?usize = null;
+        for (0..capacity) |step| {
+            const idx = (self.next + step) % capacity;
+            var slot_len = self.lens[idx];
+            if (now_u32 > 0 and slot_len != 0 and self.expires_at[idx] != 0 and now_u32 > self.expires_at[idx]) {
+                std.crypto.secureZero(u8, &self.entries[idx]);
+                self.lens[idx] = 0;
+                self.expires_at[idx] = 0;
+                slot_len = 0;
+            }
+            if (ctEqlFixed48(&self.entries[idx], &padded, slot_len, binder_len_u8)) {
+                matched |= 1;
+            }
+            if (free_slot == null and slot_len == 0) {
+                free_slot = idx;
             }
         }
-        std.crypto.secureZero(u8, &self.entries[self.next]);
-        @memcpy(self.entries[self.next][0..binder.len], binder);
-        self.lens[self.next] = @intCast(binder.len);
-        self.next += 1;
-        if (self.next == capacity) {
-            self.next = 0;
-            self.wrapped = true;
-        }
+        if (matched != 0) return false;
+        const slot = free_slot orelse return false;
+        std.crypto.secureZero(u8, &self.entries[slot]);
+        @memcpy(self.entries[slot][0..binder.len], binder);
+        self.lens[slot] = binder_len_u8;
+        self.expires_at[slot] = if (now_u32 > 0 and ttl_s > 0)
+            std.math.add(u32, now_u32, ttl_s) catch std.math.maxInt(u32)
+        else
+            0;
+        self.next = (slot + 1) % capacity;
+        if (self.next == 0) self.wrapped = true;
         return true;
     }
 };
@@ -196,11 +253,50 @@ pub fn sealTicket(
     ticket_age_add: u32,
     ticket_lifetime: u32,
 ) Error![]u8 {
+    return sealTicketBound(
+        allocator,
+        key,
+        aead_nonce,
+        suite,
+        psk,
+        ticket_nonce,
+        issued_unix_ms,
+        max_early_data_size,
+        ticket_age_add,
+        ticket_lifetime,
+        &.{},
+        null,
+    );
+}
+
+/// Seal a server-side v5 ticket blob bound to the negotiated ALPN and SNI digest.
+pub fn sealTicketBound(
+    allocator: Allocator,
+    key: TicketKey,
+    aead_nonce: [ChaCha20Poly1305.nonce_length]u8,
+    suite: u16,
+    psk: []const u8,
+    ticket_nonce: []const u8,
+    issued_unix_ms: i64,
+    max_early_data_size: u32,
+    ticket_age_add: u32,
+    ticket_lifetime: u32,
+    alpn: []const u8,
+    sni_digest: ?[32]u8,
+) Error![]u8 {
     if (psk.len > max_hash_len) return error.PskTooLarge;
     if (ticket_nonce.len > std.math.maxInt(u8)) return error.NonceTooLarge;
+    if (alpn.len > std.math.maxInt(u8)) return error.BadTicket;
 
-    var plain = try allocator.alloc(u8, 1 + 2 + 8 + 4 + 4 + 1 + ticket_nonce.len + 4 + 1 + psk.len);
-    defer allocator.free(plain);
+    const sni_extra: usize = if (sni_digest != null) 32 else 0;
+    var plain = try allocator.alloc(
+        u8,
+        1 + 2 + 8 + 4 + 4 + 1 + ticket_nonce.len + 4 + 1 + psk.len + 1 + alpn.len + 1 + sni_extra,
+    );
+    defer {
+        std.crypto.secureZero(u8, plain);
+        allocator.free(plain);
+    }
 
     var off: usize = 0;
     plain[off] = sealed_magic;
@@ -223,6 +319,19 @@ pub fn sealTicket(
     off += 1;
     @memcpy(plain[off..][0..psk.len], psk);
     off += psk.len;
+    plain[off] = @intCast(alpn.len);
+    off += 1;
+    @memcpy(plain[off..][0..alpn.len], alpn);
+    off += alpn.len;
+    if (sni_digest) |digest| {
+        plain[off] = 1;
+        off += 1;
+        @memcpy(plain[off..][0..32], &digest);
+        off += 32;
+    } else {
+        plain[off] = 0;
+        off += 1;
+    }
 
     var out = try allocator.alloc(u8, 1 + aead_nonce.len + plain.len + ChaCha20Poly1305.tag_length);
     errdefer allocator.free(out);
@@ -270,19 +379,23 @@ pub fn openTicket(
     ticket: []const u8,
 ) Error!OpenedTicketResult {
     if (ticket.len < 1 + ChaCha20Poly1305.nonce_length + ChaCha20Poly1305.tag_length) return error.BadTicket;
-    if (ticket[0] != sealed_magic and ticket[0] != sealed_magic_v3 and ticket[0] != sealed_magic_v2 and ticket[0] != sealed_magic_v1) return error.BadTicket;
+    if (ticket[0] != sealed_magic and ticket[0] != sealed_magic_v4 and ticket[0] != sealed_magic_v3 and ticket[0] != sealed_magic_v2 and ticket[0] != sealed_magic_v1) return error.BadTicket;
     const nonce = ticket[1..][0..ChaCha20Poly1305.nonce_length].*;
     const sealed = ticket[1 + ChaCha20Poly1305.nonce_length ..];
     const clen = sealed.len - ChaCha20Poly1305.tag_length;
     const tag = sealed[clen..][0..ChaCha20Poly1305.tag_length].*;
     var plain = try allocator.alloc(u8, clen);
-    errdefer allocator.free(plain);
+    errdefer {
+        std.crypto.secureZero(u8, plain);
+        allocator.free(plain);
+    }
     ChaCha20Poly1305.decrypt(plain, sealed[0..clen], tag, sealed_aad, nonce, key) catch return error.BadTicket;
 
     var off: usize = 0;
     if (plain.len - off < 1) return error.BadTicket;
     const version = plain[off];
-    if (version != sealed_magic and version != sealed_magic_v3 and version != sealed_magic_v2 and version != sealed_magic_v1) return error.BadTicket;
+    if (version != ticket[0]) return error.BadTicket;
+    if (version != sealed_magic and version != sealed_magic_v4 and version != sealed_magic_v3 and version != sealed_magic_v2 and version != sealed_magic_v1) return error.BadTicket;
     off += 1;
     if (plain.len - off < 2 + 8 + 1) return error.BadTicket;
     const suite = std.mem.readInt(u16, plain[off..][0..2], .big);
@@ -297,8 +410,8 @@ pub fn openTicket(
         off += 4;
         break :blk v;
     } else null;
-    // v4 seals the lifetime advertised at mint. Older tickets have no such field.
-    const ticket_lifetime: ?u32 = if (version >= sealed_magic) blk: {
+    // v4+ seals the lifetime advertised at mint. Older tickets have no such field.
+    const ticket_lifetime: ?u32 = if (version >= sealed_magic_v4) blk: {
         if (plain.len - off < 4) return error.BadTicket;
         const v = std.mem.readInt(u32, plain[off..][0..4], .big);
         off += 4;
@@ -322,8 +435,34 @@ pub fn openTicket(
     if (plain.len - off < 1) return error.BadTicket;
     const psk_len = plain[off];
     off += 1;
-    if (psk_len == 0 or psk_len > max_hash_len or plain.len - off != psk_len) return error.BadTicket;
+    if (psk_len == 0 or psk_len > max_hash_len or plain.len - off < psk_len) return error.BadTicket;
     const psk = plain[off .. off + psk_len];
+    off += psk_len;
+
+    var has_binding = false;
+    var alpn: []const u8 = &.{};
+    var has_sni = false;
+    var sni_digest: [32]u8 = @splat(0);
+    if (version >= sealed_magic) {
+        if (plain.len - off < 1) return error.BadTicket;
+        const alpn_len = plain[off];
+        off += 1;
+        if (plain.len - off < alpn_len + 1) return error.BadTicket;
+        alpn = plain[off .. off + alpn_len];
+        off += alpn_len;
+        const sni_flag = plain[off];
+        off += 1;
+        if (sni_flag == 1) {
+            if (plain.len - off != 32) return error.BadTicket;
+            @memcpy(&sni_digest, plain[off..][0..32]);
+            has_sni = true;
+        } else if (sni_flag == 0) {
+            if (plain.len - off != 0) return error.BadTicket;
+        } else return error.BadTicket;
+        has_binding = true;
+    } else if (plain.len - off != 0) {
+        return error.BadTicket;
+    }
 
     return .{
         .plain = plain,
@@ -335,6 +474,10 @@ pub fn openTicket(
             .max_early_data_size = max_early_data_size,
             .ticket_age_add = ticket_age_add,
             .ticket_lifetime = ticket_lifetime,
+            .has_binding = has_binding,
+            .alpn = alpn,
+            .has_sni = has_sni,
+            .sni_digest = sni_digest,
         },
     };
 }
@@ -465,7 +608,10 @@ pub fn sealLegacyV2(
     max_early_data_size: u32,
 ) ![]u8 {
     var plain = try allocator.alloc(u8, 1 + 2 + 8 + 1 + ticket_nonce.len + 4 + 1 + psk.len);
-    defer allocator.free(plain);
+    defer {
+        std.crypto.secureZero(u8, plain);
+        allocator.free(plain);
+    }
     var off: usize = 0;
     plain[off] = sealed_magic_v2;
     off += 1;
@@ -561,4 +707,39 @@ test "TLS record limit: OTS2 requires prior bound at every prefix and rejects OT
     std.mem.writeInt(u16, invalid[bound_offset..][0..2], 63, .big);
     try std.testing.expectError(error.BadSession, decodeStoredSession(invalid));
     try std.testing.expectError(error.BadSession, encodeStoredSession(a, .{ .peer_record_size_limit = 63, .suite = 0x1301, .ticket_lifetime = 1, .ticket_age_add = 0, .ticket = "x", .psk = "x" }));
+}
+
+test "security: ReplayGuard is non-evicting when full and expires only after TTL" {
+    var g = ReplayGuard{};
+    var i: usize = 0;
+    while (i < ReplayGuard.capacity) : (i += 1) {
+        var b: [32]u8 = @splat(0);
+        std.mem.writeInt(u64, b[0..8], @intCast(i + 1), .big);
+        try std.testing.expect(g.checkAndRecordAt(&b, 1000, 60));
+    }
+    var extra: [32]u8 = @splat(0xEE);
+    // Unexpired full guard fails closed rather than evicting earlier binders.
+    try std.testing.expect(!g.checkAndRecordAt(&extra, 1010, 60));
+    // Replaying entry 1 still fails closed even after filling the capacity.
+    var first: [32]u8 = @splat(0);
+    std.mem.writeInt(u64, first[0..8], 1, .big);
+    try std.testing.expect(!g.checkAndRecordAt(&first, 1010, 60));
+    // Once TTL elapses (> 1060), expired slots can be reclaimed.
+    try std.testing.expect(g.checkAndRecordAt(&extra, 1061, 60));
+}
+
+test "security: ReplayGuard mixed timed and untimed entries never make timed entries immortal" {
+    var g = ReplayGuard{};
+    var untimed: [32]u8 = @splat(0x11);
+    try std.testing.expect(g.checkAndRecord(&untimed));
+
+    var timed: [32]u8 = @splat(0x22);
+    try std.testing.expect(g.checkAndRecordAt(&timed, 1000, 10));
+
+    // Before expiry (inclusive <= 1010), timed replay is rejected.
+    try std.testing.expect(!g.checkAndRecordAt(&timed, 1010, 10));
+    // Once timed entry expires (now > 1010), it is evicted despite the untimed entry;
+    // the untimed entry remains non-expiring.
+    try std.testing.expect(!g.checkAndRecord(&untimed));
+    try std.testing.expect(g.checkAndRecordAt(&timed, 1011, 10));
 }

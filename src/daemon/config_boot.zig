@@ -402,6 +402,7 @@ pub fn mapToServerConfig(cfg: config_format.Config, base: server.Config) server.
     out.session_resume_composite_issuance = cfg.sessions.resume_composite_issuance;
     out.session_migrate_on_detach = cfg.sessions.migrate_on_detach;
     out.session_max_pending_migrations = cfg.sessions.max_pending_migrations;
+    out.session_local_token_ttl_seconds = cfg.sessions.local_token_ttl_seconds;
     out.multiline_max_bytes = @intCast(cfg.ircv3.multiline_max_bytes);
     out.multiline_max_lines = @intCast(cfg.ircv3.multiline_max_lines);
     out.multiline_ref_len = @intCast(cfg.ircv3.multiline_ref_len);
@@ -431,6 +432,7 @@ pub fn mapToServerConfig(cfg: config_format.Config, base: server.Config) server.
     if (cfg.mesh.trust_roots.len != 0) out.mesh_trust_roots = cfg.mesh.trust_roots;
     if (cfg.mesh.admission_roots.len != 0) out.mesh_admission_roots = cfg.mesh.admission_roots;
     out.mesh_admission_min_revocation_epoch = cfg.mesh.admission_min_revocation_epoch;
+    out.require_pq_auth = cfg.mesh.require_pq_auth;
     // Empty policy removes inherited grants too; historical denial verification
     // decides whether that candidate can be adopted transactionally.
     out.retired_session_group_fences = cfg.mesh.retired_session_group_fences;
@@ -1802,6 +1804,7 @@ test "config check GAP-A2 refuses a mesh peer without require_secured and keeps 
         \\irc = 6680
         \\[mesh]
         \\connect = ["peer.example:6900"]
+        \\require_secured = false
         \\
     ;
     var refused = try loadFromText(allocator, unsecured, .{ .port = 6680 }, .{});
@@ -1845,7 +1848,7 @@ test "config check GAP-A2 refuses a mesh peer without require_secured and keeps 
     var listening = try loadFromText(allocator, listen_only, .{ .port = 6680 }, .{});
     defer listening.deinit(allocator);
     try testing.expectEqual(@as(usize, 0), listening.parsed.mesh.connect.len);
-    try testing.expect(!listening.parsed.mesh.require_secured);
+    try testing.expect(listening.parsed.mesh.require_secured);
     try testing.expect(unsecuredMeshPeerError(
         listening.parsed.mesh.connect.len,
         listening.parsed.mesh.require_secured,
@@ -2731,6 +2734,7 @@ test "[sessions] registry and composite issuance project onto boot config" {
     try testing.expect(!defaults.config.session_resume_composite_issuance);
     try testing.expect(defaults.config.session_migrate_on_detach);
     try testing.expectEqual(@as(u32, 4096), defaults.config.session_max_pending_migrations);
+    try testing.expectEqual(@as(u64, 7 * 24 * 3600), defaults.config.session_local_token_ttl_seconds);
 
     // Explicit override projects through loadFromText -> mapToServerConfig.
     const text =
@@ -2744,6 +2748,7 @@ test "[sessions] registry and composite issuance project onto boot config" {
         \\resume_composite_issuance = true
         \\migrate_on_detach = false
         \\max_pending_migrations = 128
+        \\local_token_ttl_seconds = 1800
         \\
     ;
     var loaded = try loadFromText(allocator, text, base, .{});
@@ -2753,15 +2758,17 @@ test "[sessions] registry and composite issuance project onto boot config" {
     try testing.expect(loaded.config.session_resume_composite_issuance);
     try testing.expect(!loaded.config.session_migrate_on_detach);
     try testing.expectEqual(@as(u32, 128), loaded.config.session_max_pending_migrations);
+    try testing.expectEqual(@as(u64, 1800), loaded.config.session_local_token_ttl_seconds);
 
     var explicitly_off = try loadFromText(
         allocator,
-        "[node]\nid = 1\n[listen]\nirc = 6680\n[sessions]\nresume_composite_issuance = false\n",
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[sessions]\nresume_composite_issuance = false\nlocal_token_ttl_seconds = 0\n",
         base,
         .{},
     );
     defer explicitly_off.deinit(allocator);
     try testing.expect(!explicitly_off.config.session_resume_composite_issuance);
+    try testing.expectEqual(@as(u64, 0), explicitly_off.config.session_local_token_ttl_seconds);
 }
 
 test "tls section projects onto the boot tls config" {

@@ -52,6 +52,10 @@ const suite_fallback_scsv: u16 = 0x5600;
 /// lets a wrong-length body reach the constant-time comparison (decrypt_error)
 /// while a hostile multi-KiB declaration is refused up front.
 const max_finished_body_len: usize = 64;
+const max_pre_auth_recv_buf_bytes: usize = 96 * 1024;
+const max_pre_handshake_records: usize = 64;
+const max_client_flight_small_len: usize = 64 * 1024;
+const max_client_flight_cert_len: usize = 256 * 1024;
 
 /// Domain tag stamped into the first 4 bytes of the AEAD-sealed ticket_nonce of
 /// every TLS 1.2 ticket this server issues. Tickets are only ever minted for
@@ -226,6 +230,7 @@ pub const Server = struct {
     /// CertificateVerify) may be fragmented across records or coalesced into
     /// one record. Keep one bounded stream until each complete message is ready.
     client_handshake_reassembly: tls_handshake_reassembly.Reassembly = .{},
+    pre_handshake_records_seen: usize = 0,
     transcript: std.ArrayList(u8) = .empty,
 
     key_pair: ecdh_p256.KeyPair,
@@ -376,6 +381,7 @@ pub const Server = struct {
         const body = [_]u8{ @backingInt(tls_server.AlertLevel.fatal), @backingInt(desc) };
         switch (self.state) {
             .wait_resumed_client_ccs, .wait_resumed_client_finished => {
+                if (self.tx_offloaded) return null;
                 const suite = self.selected_suite orelse return null;
                 const rec = tls12.sealRecordAlloc(self.allocator, suite, &self.keys.server_write, self.hs_write_seq, .alert, &body) catch return null;
                 self.hs_write_seq += 1;
@@ -389,6 +395,7 @@ pub const Server = struct {
             .wait_client_finished,
             => return tls12.writePlainRecord(self.allocator, .alert, &body) catch null,
             .connected => {
+                if (self.tx_offloaded) return null;
                 const suite = self.selected_suite orelse return null;
                 const seq = tls12.reserveAppSeq(self.app_write_seq) catch return null;
                 const record = tls12.sealRecordAlloc(self.allocator, suite, &self.keys.server_write, seq, .alert, &body) catch return null;
@@ -455,6 +462,10 @@ pub const Server = struct {
         if (self.read_failed or self.app_write_active != null) return error.BadState;
         errdefer self.read_failed = true;
         if (self.state == .connected) return error.BadState;
+        if (self.state == .wait_client_hello) {
+            const total = std.math.add(usize, self.recv_buf.items.len, received.len) catch return error.BadHandshake;
+            if (total > max_pre_auth_recv_buf_bytes) return error.BadHandshake;
+        }
         try self.recv_buf.appendSlice(self.allocator, received);
         while (true) {
             // RFC 5246 Appendix E.1: "TLS servers ... MUST accept any value
@@ -479,8 +490,10 @@ pub const Server = struct {
             }
             switch (self.state) {
                 .wait_client_hello => {
+                    self.pre_handshake_records_seen += 1;
+                    if (self.pre_handshake_records_seen > max_pre_handshake_records) return error.BadHandshake;
                     if (rec.content_type != .handshake) return error.UnexpectedMessage;
-                    try self.client_hello_reassembly.append(self.allocator, rec.fragment);
+                    try self.client_hello_reassembly.appendCapped(self.allocator, rec.fragment, tls_handshake_reassembly.max_client_hello_len);
                     consumePrefix(&self.recv_buf, rec.wire_len);
                     const message_len = self.client_hello_reassembly.completeLen() orelse continue;
                     // RFC 5246 §7.4: the client must wait for the server flight;
@@ -567,6 +580,7 @@ pub const Server = struct {
                     self.app_write_seq = self.hs_write_seq;
                     self.state = .connected;
                     self.exporter_ready = self.ems_negotiated;
+                    return .need_more;
                 },
                 .connected => return error.BadState,
             }
@@ -612,7 +626,8 @@ pub const Server = struct {
     /// clients split a message across records or coalesce Certificate,
     /// ClientKeyExchange, and CertificateVerify in one record.
     fn feedClientHandshakeRecord(self: *Server, rec: tls12.Record) Error!void {
-        try self.client_handshake_reassembly.append(self.allocator, rec.fragment);
+        const cap: usize = if (self.state == .wait_client_certificate) max_client_flight_cert_len else max_client_flight_small_len;
+        try self.client_handshake_reassembly.appendCapped(self.allocator, rec.fragment, cap);
         consumePrefix(&self.recv_buf, rec.wire_len);
 
         while (self.client_handshake_reassembly.completeLen()) |message_len| {
@@ -1057,11 +1072,12 @@ pub const Server = struct {
                 0x000a => {
                     var g = Cursor.init(body);
                     const list = try g.take(try g.readU16());
+                    try g.expectEmpty();
+                    if (list.len < 2 or list.len % 2 != 0) return error.BadHandshake;
                     var groups = Cursor.init(list);
                     while (groups.remaining() != 0) {
                         if (try groups.readU16() == named_group_secp256r1) saw_p256 = true;
                     }
-                    try g.expectEmpty();
                 },
                 0x0010 => {
                     offered_alpn = true;
@@ -1123,9 +1139,11 @@ pub const Server = struct {
                     // broke every standards-compliant 1.2 client.
                     var sv = Cursor.init(body);
                     const list = try sv.take(try sv.readU8());
+                    try sv.expectEmpty();
+                    if (list.len < 2 or list.len % 2 != 0) return error.BadHandshake;
                     var v = Cursor.init(list);
                     var offers_12 = false;
-                    while (v.remaining() >= 2) {
+                    while (v.remaining() != 0) {
                         if (try v.readU16() == tls12.tls_version) offers_12 = true;
                     }
                     if (!offers_12) return error.ProtocolVersion;
@@ -1362,7 +1380,10 @@ pub const Server = struct {
         switch (activeCertificateAuth(self.config) orelse return error.NoSigningKey) {
             .ecdsa_p256 => {
                 const e = ecdsaSkeDigest(scheme, signed.items) orelse return error.NoCommonSignatureAlgorithms;
-                const sig = ecdsa_p256.signPrehashed(e, self.config.ecdsa_p256_signing_key.?, null) catch return error.BadState;
+                var noise: [ecdsa_p256.noise_length]u8 = undefined;
+                try osEntropy(&noise);
+                defer std.crypto.secureZero(u8, &noise);
+                const sig = ecdsa_p256.signPrehashed(e, self.config.ecdsa_p256_signing_key.?, noise) catch return error.BadState;
                 var der_buf: [ecdsa_p256.Signature.der_encoded_length_max]u8 = undefined;
                 const der = try ecdsa_p256.signatureToDer(sig, &der_buf);
                 try appendU16(self.allocator, &out, scheme);
@@ -1584,7 +1605,8 @@ pub const Server = struct {
         // 0-RTT, so there is no early-data window to refuse separately.)
         if (self.config.replay_guard) |g| {
             const tag = ticket[ticket.len - ChaCha20Poly1305.tag_length ..];
-            if (!g.checkAndRecord(tag)) return false;
+            const replay_ttl: u32 = @min(sealed_lifetime, 604_800);
+            if (!g.checkAndRecordAt(tag, self.config.now_unix_seconds, replay_ttl)) return false;
         }
 
         self.selected_suite = suite;
@@ -5046,4 +5068,27 @@ test "tls12 conformance: after markTxOffloaded no userspace seal reuses a kernel
     try std.testing.expectError(error.BadState, server.closeNotify());
     try std.testing.expectError(error.BadState, server.encrypt("x"));
     try std.testing.expectEqual(seq, server.app_write_seq);
+}
+
+test "tls12 security: pre-auth ClientHello rejects 1-byte-record amplification and >64 KiB bodies" {
+    const allocator = std.testing.allocator;
+    const fixture = try makeFixture(allocator);
+    defer fixture.deinit(allocator);
+    const chain = [_][]const u8{fixture.cert};
+    var s1 = try Server.init(allocator, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key });
+    defer s1.deinit();
+    const hdr = [_]u8{ 0x01, 0x00, 0x02, 0x00 };
+    var count: usize = 0;
+    while (count < max_pre_handshake_records) : (count += 1) {
+        const b: u8 = if (count < 4) hdr[count] else 0;
+        const one_byte_rec = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x01, b };
+        _ = try s1.feed(&one_byte_rec);
+    }
+    const overflow_rec = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x01, 0x00 };
+    try std.testing.expectError(error.BadHandshake, s1.feed(&overflow_rec));
+
+    var s2 = try Server.init(allocator, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key });
+    defer s2.deinit();
+    const big_header = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x01, 0x00, 0x00 };
+    try std.testing.expectError(error.BadHandshake, s2.feed(&big_header));
 }

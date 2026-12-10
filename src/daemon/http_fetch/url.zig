@@ -57,6 +57,9 @@ pub fn parseUrl(url: []const u8) Error!Url {
     for (authority) |c| {
         if (c <= 0x20 or c == 0x7f) return error.BadUrl;
     }
+    for (path) |c| {
+        if (c <= 0x20 or c == 0x7f) return error.BadUrl;
+    }
     return .{ .tls = tls, .host = host, .port = port, .path = path };
 }
 

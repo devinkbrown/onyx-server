@@ -625,6 +625,23 @@ fn unescapeTagValue(raw: []const u8, out: []u8) ?[]const u8 {
     return out[0..len];
 }
 
+pub const LoginThrottleHook = struct {
+    ptr: *anyopaque,
+    lockedFn: *const fn (ptr: *anyopaque, session: *const ClientSession, account: []const u8) bool,
+    recordFailureFn: *const fn (ptr: *anyopaque, session: *const ClientSession, account: []const u8) void,
+    recordSuccessFn: *const fn (ptr: *anyopaque, session: *const ClientSession, account: []const u8) void,
+
+    pub fn locked(self: LoginThrottleHook, session: *const ClientSession, account: []const u8) bool {
+        return self.lockedFn(self.ptr, session, account);
+    }
+    pub fn recordFailure(self: LoginThrottleHook, session: *const ClientSession, account: []const u8) void {
+        self.recordFailureFn(self.ptr, session, account);
+    }
+    pub fn recordSuccess(self: LoginThrottleHook, session: *const ClientSession, account: []const u8) void {
+        self.recordSuccessFn(self.ptr, session, account);
+    }
+};
+
 /// Authoritative registration flags for local dispatch; `Client.registration`
 /// is a compatibility mirror kept in sync for component-facing state.
 pub const RegistrationState = struct {
@@ -746,6 +763,8 @@ pub const ClientSession = struct {
     /// Set by the live server when account services are attached. Dispatch
     /// calls it after a non-guest SASL success. Password checks stay silent.
     login_audit: ?LoginAuditHook = null,
+    /// Set by the live server to enforce login rate-limiting on SASL AUTHENTICATE.
+    login_throttle: ?LoginThrottleHook = null,
 
     /// Real peer host/IP captured at accept (never shown to other users once a
     /// cloak/vhost is set). `host_store` is the *visible* host: the auto-cloak of
@@ -1864,6 +1883,13 @@ fn handleAuthenticate(ctx: DispatchCtx) DispatchError!void {
                 ctx.session.auth_factor = .none;
                 ctx.session.sasl_issue_session_token = false;
                 ctx.session.sasl_pending = sasl.Mechanism.parse(payload);
+                if (ctx.session.sasl_pending) |mech| {
+                    if (ctx.session.login_throttle) |throttle| {
+                        if (sasl.mechanismIsKnowledgeFactor(mech) and throttle.locked(ctx.session, "")) {
+                            return saslFail(ctx, "SASL authentication failed");
+                        }
+                    }
+                }
                 ctx.session.sasl_router = router;
                 ctx.session.client.registration.sasl = .authenticating;
                 try ctx.replies.message(null, "AUTHENTICATE", &.{challenge}, null);
@@ -1882,9 +1908,25 @@ fn handleAuthenticate(ctx: DispatchCtx) DispatchError!void {
     // Phase 2+ — feed the response chunk into the in-progress exchange. The
     // router owns "*" abort, base64 decoding, and multi-step SCRAM challenges.
     var out_buf: [sasl_mechrouter.MAX_B64_MESSAGE]u8 = undefined;
+    defer std.crypto.secureZero(u8, &out_buf);
     const outcome = ctx.session.sasl_router.?.receive(payload, &out_buf);
     switch (outcome) {
         .continue_ => |challenge| {
+            // Check per-account lockout as soon as client-first / initial step reveals target account.
+            if (ctx.session.sasl_pending) |mech| if (sasl.mechanismIsKnowledgeFactor(mech)) {
+                const raw_acct = if (ctx.session.sasl_router) |*r| r.attemptedAccount() else "";
+                if (raw_acct.len > 0 and raw_acct.len <= MAX_ACCOUNT_BYTES) {
+                    var acct_buf: [MAX_ACCOUNT_BYTES]u8 = undefined;
+                    const acct = std.ascii.lowerString(acct_buf[0..raw_acct.len], raw_acct);
+                    if (ctx.session.login_throttle) |throttle| {
+                        if (throttle.locked(ctx.session, acct)) {
+                            ctx.session.sasl_router = null;
+                            ctx.session.sasl_pending = null;
+                            return saslFail(ctx, "SASL authentication failed");
+                        }
+                    }
+                }
+            };
             // SCRAM emits a server-first challenge; await the client-final line.
             // A literal "+" / empty slice means "send empty and keep waiting".
             const reply = if (challenge.len == 0) "+" else challenge;
@@ -1892,12 +1934,24 @@ fn handleAuthenticate(ctx: DispatchCtx) DispatchError!void {
             return;
         },
         .fail => |failure| {
+            const pending = ctx.session.sasl_pending;
+            var acct_buf: [MAX_ACCOUNT_BYTES]u8 = undefined;
+            const raw_acct = if (ctx.session.sasl_router) |*r| r.attemptedAccount() else "";
+            const acct: []const u8 = if (raw_acct.len > 0 and raw_acct.len <= MAX_ACCOUNT_BYTES)
+                std.ascii.lowerString(acct_buf[0..raw_acct.len], raw_acct)
+            else
+                "";
             ctx.session.sasl_router = null;
             ctx.session.sasl_pending = null;
             return switch (failure) {
                 .aborted => saslAbort(ctx),
                 .too_long => saslTooLong(ctx),
-                else => saslFail(ctx, "SASL authentication failed"),
+                else => blk: {
+                    if (pending) |mech| if (sasl.mechanismIsKnowledgeFactor(mech)) {
+                        if (ctx.session.login_throttle) |throttle| throttle.recordFailure(ctx.session, acct);
+                    };
+                    break :blk saslFail(ctx, "SASL authentication failed");
+                },
             };
         },
         .success => |result| {
@@ -1944,23 +1998,40 @@ fn handleAuthenticate(ctx: DispatchCtx) DispatchError!void {
                 // OAUTHBEARER token from the IdP — neither consults account
                 // status). Same failure surface as a bad credential, so suspended
                 // vs forbidden vs bad-cred are indistinguishable (no enumeration).
+                if (!result.guest) {
+                    if (mechanism) |mech| {
+                        if (sasl.mechanismIsKnowledgeFactor(mech)) {
+                            if (ctx.session.login_throttle) |throttle| {
+                                if (throttle.locked(ctx.session, account)) {
+                                    return saslFail(ctx, "SASL authentication failed");
+                                }
+                            }
+                        }
+                    }
+                }
                 if (ctx.session.sasl_account_gate) |gate| {
-                    if (gate.blocked(account)) return saslFail(ctx, "SASL authentication failed");
+                    if (gate.blocked(account)) {
+                        if (mechanism) |mech| if (sasl.mechanismIsKnowledgeFactor(mech)) {
+                            if (ctx.session.login_throttle) |throttle| throttle.recordFailure(ctx.session, account);
+                        };
+                        return saslFail(ctx, "SASL authentication failed");
+                    }
                 }
                 if (mechanism == .oauthbearer and !ctx.session.sasl_oauth_auto_provision) {
                     const gate = ctx.session.sasl_account_known orelse return saslFail(ctx, "SASL authentication failed");
                     if (!gate.known(account)) return saslFail(ctx, "SASL authentication failed");
                 }
                 // TOTP second factor: a knowledge-factor SASL success (PLAIN/
-                // SCRAM) for a 2FA-active account is refused here — SASL carries
-                // no second factor, so the user must complete 2FA via IDENTIFY.
-                // EXTERNAL/OAUTHBEARER (other factors) and SESSION-TOKEN (a prior-
-                // auth continuation, revoked on a 2FA change) are not gated.
+                // SCRAM) for a 2FA-active account is refused without leaking
+                // whether the primary password/proof matched — SASL carries no
+                // second factor, so the user must complete 2FA via IDENTIFY.
                 if (mechanism) |mech| {
                     if (sasl.mechanismIsKnowledgeFactor(mech)) {
                         if (ctx.session.sasl_totp_gate) |gate| {
-                            if (gate.active(account))
-                                return saslFail(ctx, "Two-factor authentication required: log in with IDENTIFY <account> <password> <code>");
+                            if (gate.active(account)) {
+                                if (ctx.session.login_throttle) |throttle| throttle.recordFailure(ctx.session, account);
+                                return saslFail(ctx, "SASL authentication failed");
+                            }
                         }
                     }
                 }
@@ -1970,8 +2041,18 @@ fn handleAuthenticate(ctx: DispatchCtx) DispatchError!void {
                 // client-first and now invalidates this proof.
                 if (result.scram_credential) |fingerprint| {
                     if (ctx.session.sasl_scram_gate) |gate| {
-                        if (!gate.matches(account, fingerprint)) return saslFail(ctx, "SASL authentication failed");
+                        if (!gate.matches(account, fingerprint)) {
+                            if (mechanism) |mech| if (sasl.mechanismIsKnowledgeFactor(mech)) {
+                                if (ctx.session.login_throttle) |throttle| throttle.recordFailure(ctx.session, account);
+                            };
+                            return saslFail(ctx, "SASL authentication failed");
+                        }
                     }
+                }
+                if (!result.guest) {
+                    if (mechanism) |mech| if (sasl.mechanismIsKnowledgeFactor(mech)) {
+                        if (ctx.session.login_throttle) |throttle| throttle.recordSuccess(ctx.session, account);
+                    };
                 }
                 ctx.session.loginAs(account);
                 if (result.scram_credential) |fingerprint| ctx.session.sasl_scram_fingerprint = fingerprint;

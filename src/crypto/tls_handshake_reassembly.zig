@@ -6,6 +6,7 @@
 const std = @import("std");
 
 pub const max_message_len: usize = 1024 * 1024;
+pub const max_client_hello_len: usize = 64 * 1024;
 
 pub const Reassembly = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -17,11 +18,16 @@ pub const Reassembly = struct {
     /// Append one record fragment. Declared lengths are rejected as soon as the
     /// four-byte handshake header is available, before buffering the full body.
     pub fn append(self: *Reassembly, allocator: std.mem.Allocator, fragment: []const u8) (std.mem.Allocator.Error || error{BadHandshake})!void {
+        return self.appendCapped(allocator, fragment, max_message_len);
+    }
+
+    pub fn appendCapped(self: *Reassembly, allocator: std.mem.Allocator, fragment: []const u8, cap: usize) (std.mem.Allocator.Error || error{BadHandshake})!void {
         if (fragment.len == 0) return error.BadHandshake;
+        const effective_cap = @min(cap, max_message_len);
         const total = std.math.add(usize, self.bytes.items.len, fragment.len) catch return error.BadHandshake;
-        if (total > max_message_len) return error.BadHandshake;
+        if (total > effective_cap) return error.BadHandshake;
         try self.bytes.appendSlice(allocator, fragment);
-        if (self.bytes.items.len >= 4 and declaredMessageLen(self.bytes.items) > max_message_len) return error.BadHandshake;
+        if (self.bytes.items.len >= 4 and declaredMessageLen(self.bytes.items) > effective_cap) return error.BadHandshake;
     }
 
     /// Return the complete message length when all declared bytes are present.

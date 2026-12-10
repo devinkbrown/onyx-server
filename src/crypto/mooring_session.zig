@@ -23,6 +23,7 @@ const std = @import("std");
 
 const hs = @import("mooring_handshake.zig");
 const sign = @import("sign.zig");
+const pq_sign = @import("pq_sign.zig");
 const xwing = @import("xwing.zig");
 const node_short_id = @import("node_short_id.zig");
 
@@ -61,6 +62,21 @@ pub const Session = struct {
         };
     }
 
+    pub fn initInitiatorWithPq(
+        allocator: std.mem.Allocator,
+        local_node: *const sign.KeyPair,
+        local_pq_node: *const pq_sign.KeyPair,
+        local_prekey: SignedPrekey,
+        local_prekey_secret: *const xwing.SecretKey,
+        responder_prekey: SignedPrekey,
+        cfg: Config,
+    ) Session {
+        return .{
+            .allocator = allocator,
+            .inner = .{ .initiator = hs.Initiator.initWithPq(allocator, local_node, local_pq_node, local_prekey, local_prekey_secret, responder_prekey, cfg) },
+        };
+    }
+
     pub fn initResponder(
         allocator: std.mem.Allocator,
         local_node: *const sign.KeyPair,
@@ -72,6 +88,27 @@ pub const Session = struct {
             .allocator = allocator,
             .inner = .{ .responder = hs.Responder.init(allocator, local_node, local_prekey, local_prekey_secret, cfg) },
         };
+    }
+
+    pub fn initResponderWithPq(
+        allocator: std.mem.Allocator,
+        local_node: *const sign.KeyPair,
+        local_pq_node: *const pq_sign.KeyPair,
+        local_prekey: SignedPrekey,
+        local_prekey_secret: *const xwing.SecretKey,
+        cfg: Config,
+    ) Session {
+        return .{
+            .allocator = allocator,
+            .inner = .{ .responder = hs.Responder.initWithPq(allocator, local_node, local_pq_node, local_prekey, local_prekey_secret, cfg) },
+        };
+    }
+
+    pub fn setLocalPqKey(self: *Session, local_pq_node: *const pq_sign.KeyPair) void {
+        switch (self.inner) {
+            .initiator => |*i| i.setPqKey(local_pq_node),
+            .responder => |*r| r.setPqKey(local_pq_node),
+        }
     }
 
     pub fn deinit(self: *Session) void {
@@ -118,6 +155,13 @@ pub const Session = struct {
 
     pub fn isEstablished(self: *const Session) bool {
         return self.done;
+    }
+
+    pub fn setNowMs(self: *Session, now_ms: u64) void {
+        switch (self.inner) {
+            .initiator => |*i| i.cfg.now_ms = now_ms,
+            .responder => |*r| r.cfg.now_ms = now_ms,
+        }
     }
 
     /// The authenticated 20-byte canonical peer identity (null before establish).

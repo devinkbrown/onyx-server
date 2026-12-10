@@ -1692,6 +1692,98 @@ test "UPGRADE successor rejects noncanonical TLS ticket wrapper and disabled aut
     }
 }
 
+test "UPGRADE Linux adopts TLS replay guard across restart and aborts atomically on corrupt checkpoint" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    defer server_mod.current_reactor = null;
+    const native_windows_tls_replay = @import("../helix/native_windows_tls_replay.zig");
+
+    var source = Server.init(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .tls_enable_resumption = true,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer source.deinit();
+
+    const tag16: [16]u8 = @splat(0x21);
+    const timed_binder32: [32]u8 = @splat(0x43);
+    try std.testing.expect(source.tls_replay_guard.checkAndRecord(&tag16));
+    try std.testing.expect(source.tls_replay_guard.checkAndRecordAt(&timed_binder32, 4900, 100));
+
+    var blobs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (blobs.items) |owned| allocator.free(owned);
+        blobs.deinit(allocator);
+    }
+    var pieces: std.ArrayList(helix_live.StatePiece) = .empty;
+    defer pieces.deinit(allocator);
+    try appendCurrentMandatoryUpgradeStateForTest(&source, &pieces, &blobs);
+
+    var successor = Server.init(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .tls_enable_resumption = true,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer successor.deinit();
+    const boot_ticket: tls_resumption.TicketKey = @splat(0x7A);
+    successor.tls_ticket_key = boot_ticket;
+    const pre_existing: [16]u8 = @splat(0x88);
+    try std.testing.expect(successor.tls_replay_guard.checkAndRecord(&pre_existing));
+
+    // Verify missing, duplicate, and corrupt tls_replay checkpoints abort atomically.
+    var replay_index: ?usize = null;
+    for (pieces.items, 0..) |piece, idx| {
+        if (piece.kind == .mesh_checkpoint and native_windows_tls_replay.isCheckpoint(piece.bytes)) {
+            replay_index = idx;
+            break;
+        }
+    }
+    try std.testing.expect(replay_index != null);
+    const valid_replay = pieces.items[replay_index.?];
+
+    // Corrupt
+    const corrupt_copy = try allocator.dupe(u8, valid_replay.bytes);
+    defer allocator.free(corrupt_copy);
+    corrupt_copy[corrupt_copy.len - 1] ^= 0xff;
+    pieces.items[replay_index.?].bytes = corrupt_copy;
+    const corrupt_fd = try rejectUpgradePiecesForTest(&successor, pieces.items, "onyx-test-linux-replay-corrupt");
+    server_mod.current_reactor = null;
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(corrupt_fd, posix.F.GETFD, 0)));
+    try std.testing.expectEqualSlices(u8, &boot_ticket, &successor.tls_ticket_key);
+    try std.testing.expect(!successor.tls_replay_guard.checkAndRecord(&pre_existing));
+
+    // Missing
+    pieces.items[replay_index.?] = valid_replay;
+    const removed = pieces.orderedRemove(replay_index.?);
+    const missing_fd = try rejectUpgradePiecesForTest(&successor, pieces.items, "onyx-test-linux-replay-missing");
+    server_mod.current_reactor = null;
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(missing_fd, posix.F.GETFD, 0)));
+    try pieces.insert(allocator, replay_index.?, removed);
+
+    // Duplicate
+    try pieces.append(allocator, valid_replay);
+    const dup_fd = try rejectUpgradePiecesForTest(&successor, pieces.items, "onyx-test-linux-replay-dup");
+    server_mod.current_reactor = null;
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(dup_fd, posix.F.GETFD, 0)));
+    _ = pieces.pop();
+
+    // Clean adopt transfers consumed entries and replaces boot guard.
+    const adopt_fd = try adoptUpgradePiecesForTest(&successor, pieces.items, "onyx-test-linux-replay-ok");
+    server_mod.current_reactor = null;
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(adopt_fd, posix.F.GETFD, 0)));
+    try std.testing.expect(!successor.tls_replay_guard.checkAndRecord(&tag16));
+    try std.testing.expect(!successor.tls_replay_guard.checkAndRecordAt(&timed_binder32, 5000, 100));
+    // Prior unrelated boot guard entry was replaced cleanly; fresh binder works after expiry.
+    try std.testing.expect(successor.tls_replay_guard.checkAndRecord(&pre_existing));
+    try std.testing.expect(successor.tls_replay_guard.checkAndRecordAt(&timed_binder32, 5001, 100));
+}
+
 test "UPGRADE unmanaged mesh re-dial hint allocation failure is fatal to continuity" {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
@@ -4878,7 +4970,8 @@ test "TOTP enrollment lifecycle: ENROLL -> CONFIRM persists, lazy-reload, DISABL
 
         const id = try addTestLocalClient(server, "kain", "kain"); // logged in to account "kain"
         const conn = server.connFor(id).?;
-        conn.is_tls = true; // ENROLL requires a secure link (the secret crosses it)
+        conn.is_tls = true; // ENROLL/DISABLE require a secure link
+        conn.session.auth_factor = .password;
 
         const totp = struct {
             fn call(s: *Server, c: *ConnState, sub: []const u8, arg: ?[]const u8) !void {
@@ -4959,7 +5052,7 @@ test "TOTP enforcement: IDENTIFY + SASL gated for a 2FA account; tokens revoked 
         const id = try addTestLocalClient(server, "guest", null);
         const conn = server.connFor(id).?;
 
-        // IDENTIFY without a code → refused; conn stays logged out.
+        // IDENTIFY without a code → refused uniformly without revealing 2FA password oracle; conn stays logged out.
         conn.send_len = 0;
         var lv = irc_line.LineView{ .raw = "", .command = "IDENTIFY" };
         lv.params[0] = "kain";
@@ -4967,7 +5060,7 @@ test "TOTP enforcement: IDENTIFY + SASL gated for a 2FA account; tokens revoked 
         lv.param_count = 2;
         try server.handleIdentify(conn, &lv);
         try std.testing.expect(conn.session.account() == null);
-        try expectContains(conn.send_buf[0..conn.send_len], "TOTP_REQUIRED");
+        try expectContains(conn.send_buf[0..conn.send_len], "Invalid account, password, or authentication code");
 
         // IDENTIFY with the correct code → logged in.
         const now_s = @divFloor(platform.realtimeMillis(), 1000);
@@ -14353,4 +14446,106 @@ test "METADATA of a nick left by a shared-account rename is not inherited" {
     server.moveNickMetadata("Guest1", "Kain", true);
     try std.testing.expectError(error.KEY_NOT_SET, server.metadata.get("Guest1", "secretnote"));
     try std.testing.expectEqualStrings("k.png", (try server.metadata.get("Kain", "avatar")).value);
+}
+
+test "Auth security: DROP requires TOTP, SETPASS throttles wrong passwords, and multi-IP SASL locks account" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer server_mod.current_reactor = null;
+    const ct = @import("../../crypto/totp.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "auth-security-step2.wal");
+    defer store.deinit();
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount("alice", "correcthorse", &scratch);
+    const secret_b32 = "MZXW6YTBOI======";
+    try services.totpSecretPut("alice", secret_b32);
+    const raw = try ct.decodeBase32(std.testing.allocator, secret_b32);
+    defer std.testing.allocator.free(raw);
+
+    const server = totpAtomicServerForTest(&services) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer std.testing.allocator.destroy(server);
+    defer server.deinit();
+    server.config.sasl_enabled = true;
+
+    const cid = try addTestLocalClient(server, "alice", "alice");
+    const conn = server.connFor(cid).?;
+    conn.is_tls = true;
+    conn.session.auth_factor = .password;
+
+    // DROP without TOTP fails and preserves account.
+    var drop_lv = irc_line.LineView{ .raw = "", .command = "DROP" };
+    drop_lv.params[0] = "alice";
+    drop_lv.params[1] = "correcthorse";
+    drop_lv.param_count = 2;
+    try server.handleDrop(conn, &drop_lv);
+    try std.testing.expect(services.accountIsRegistered("alice"));
+
+    // DROP with valid TOTP succeeds.
+    const val = try ct.totp(raw, Server.totpUnixSeconds(), 30, 0, 6, .sha1);
+    var codebuf: [6]u8 = undefined;
+    _ = std.fmt.bufPrint(&codebuf, "{d:0>6}", .{val}) catch unreachable;
+    drop_lv.params[2] = &codebuf;
+    drop_lv.param_count = 3;
+    try server.handleDrop(conn, &drop_lv);
+    try std.testing.expect(!services.accountIsRegistered("alice"));
+
+    // Re-register bob for SETPASS throttling + distributed IRCX PLAIN lockout test.
+    _ = try services.registerAccount("bob", "correcthorse", &scratch);
+    const bob_id = try addTestLocalClient(server, "bob", "bob");
+    const bob_conn = server.connFor(bob_id).?;
+    bob_conn.is_tls = true;
+    bob_conn.peer_addr = .{ .ipv4 = .{ 198, 51, 100, 1 } };
+    bob_conn.session.auth_factor = .password;
+
+    var sp_lv = irc_line.LineView{ .raw = "", .command = "SETPASS" };
+    sp_lv.params[0] = "wrongpass";
+    sp_lv.params[1] = "newpassword99";
+    sp_lv.param_count = 2;
+    var i: usize = 0;
+    while (i < 12) : (i += 1) {
+        bob_conn.send_len = 0;
+        try server.handleSetpass(bob_conn, &sp_lv);
+    }
+    // Locked account refuses even the right current password.
+    sp_lv.params[0] = "correcthorse";
+    bob_conn.send_len = 0;
+    try server.handleSetpass(bob_conn, &sp_lv);
+    try expectContains(bob_conn.send_buf[0..bob_conn.send_len], "Too many failed login attempts");
+
+    // Distributed IRCX AUTH PLAIN across distinct IPs must lock target account "carol".
+    _ = try services.registerAccount("carol", "correcthorse", &scratch);
+    const b64_plain = "\x00carol\x00wrong";
+    var encoded_buf: [64]u8 = undefined;
+    const encoded = std.base64.standard.Encoder.encode(&encoded_buf, b64_plain);
+    var ip_octet: u8 = 10;
+    while (ip_octet < 30) : (ip_octet += 1) {
+        var nick_buf: [16]u8 = undefined;
+        const nick = std.fmt.bufPrint(&nick_buf, "atk{d}", .{ip_octet}) catch unreachable;
+        const atk_id = try addTestLocalClient(server, nick, null);
+        const atk = server.connFor(atk_id).?;
+        atk.is_tls = true;
+        atk.session.password_sasl_allowed = true;
+        atk.session.sasl_server_nonce = "nonce-1";
+        atk.session.sasl_plain = .{ .ptr = &services, .verifyFn = struct {
+            fn v(_: *anyopaque, _: sasl.PlainCredentials) bool {
+                return false;
+            }
+        }.v };
+        atk.peer_addr = .{ .ipv4 = .{ 198, 51, 100, ip_octet } };
+        var auth_lv = irc_line.LineView{ .raw = "", .command = "AUTH" };
+        auth_lv.params[0] = "PLAIN";
+        auth_lv.params[1] = "I";
+        auth_lv.params[2] = encoded;
+        auth_lv.param_count = 3;
+        try @import("ircx_cmd.zig").handleIrcxAuth(server, atk_id, atk, &auth_lv);
+        if (server.loginLockedFor(atk, "carol") != null) break;
+    }
+    var probe = ConnState.init(-1);
+    probe.peer_addr = .{ .ipv4 = .{ 203, 0, 113, 99 } };
+    try std.testing.expect(server.loginLockedFor(&probe, "carol") != null);
 }

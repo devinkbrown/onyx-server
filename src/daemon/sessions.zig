@@ -4917,6 +4917,101 @@ pub const SessionStore = struct {
         return 0;
     }
 
+    /// True when `ttl_ms != 0` and `(now_ms - signon_ms) > ttl_ms`.
+    pub fn isSessionExpired(signon_ms: i64, now_ms: i64, ttl_ms: u64) bool {
+        if (ttl_ms == 0 or now_ms <= signon_ms) return false;
+        return @as(u64, @intCast(now_ms - signon_ms)) > ttl_ms;
+    }
+
+    /// Prune expired detached session rows (`!attached` and not drop-reserved),
+    /// securely zeroizing tokens and snapshots before freeing memory. Live
+    /// attached rows are never disconnected or evicted.
+    pub fn pruneExpiredDetached(self: *SessionStore, now_ms: i64, ttl_ms: u64) usize {
+        if (ttl_ms == 0) return 0;
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+
+        var pruned: usize = 0;
+        while (true) {
+            var empty_accounts: [64][]const u8 = undefined;
+            var empty_count: usize = 0;
+            var need_more_empty_drops = false;
+
+            var it = self.accounts.iterator();
+            while (it.next()) |entry| {
+                const account = entry.key_ptr.*;
+                const list = entry.value_ptr;
+                var idx: usize = 0;
+                while (idx < list.items.items.len) {
+                    const row = list.items.items[idx];
+                    if (!row.attached and
+                        isSessionExpired(row.signon_ms, now_ms, ttl_ms) and
+                        !self.sessionOrTokenGroupHasDropReservationLocked(row))
+                    {
+                        self.removeDirtyRowLocked(&list.items.items[idx]);
+                        self.removeTokenRowLocked(account, list.items.items[idx], false);
+                        self.removeAttachmentIndexLocked(list.items.items[idx]);
+                        freeSessionOwned(self.allocator, &list.items.items[idx]);
+                        _ = list.items.swapRemove(idx);
+                        pruned += 1;
+                    } else {
+                        idx += 1;
+                    }
+                }
+                if (list.items.items.len == 0) {
+                    if (empty_count < empty_accounts.len) {
+                        empty_accounts[empty_count] = account;
+                        empty_count += 1;
+                    } else {
+                        need_more_empty_drops = true;
+                    }
+                }
+            }
+
+            for (empty_accounts[0..empty_count]) |account| {
+                if (self.accounts.getEntry(account)) |entry| {
+                    if (entry.value_ptr.items.items.len == 0) self.dropAccount(entry);
+                }
+            }
+            if (!need_more_empty_drops) break;
+        }
+        return pruned;
+    }
+
+    /// True if `token` has at least one matching row under `account` and every
+    /// matching row is expired under `(now_ms, ttl_ms)`.
+    pub fn tokenExpiredForAccount(self: *const SessionStore, account: []const u8, token: Token, now_ms: i64, ttl_ms: u64) bool {
+        if (ttl_ms == 0) return false;
+        @constCast(&self.lock).lockShared();
+        defer @constCast(&self.lock).unlockShared();
+
+        const list = self.accounts.getPtr(account) orelse return false;
+        var matched = false;
+        for (list.items.items) |row| {
+            if (!std.crypto.timing_safe.eql(Token, row.token, token)) continue;
+            matched = true;
+            if (!isSessionExpired(row.signon_ms, now_ms, ttl_ms)) return false;
+        }
+        return matched;
+    }
+
+    /// True if `(token, attachment_id)` has a matching row under `account` whose
+    /// lifetime has expired under `(now_ms, ttl_ms)`.
+    pub fn attachmentExpiredForAccount(self: *const SessionStore, account: []const u8, token: Token, attachment_id: AttachmentId, now_ms: i64, ttl_ms: u64) bool {
+        if (ttl_ms == 0 or attachment_id.isZero()) return false;
+        @constCast(&self.lock).lockShared();
+        defer @constCast(&self.lock).unlockShared();
+
+        const list = self.accounts.getPtr(account) orelse return false;
+        var matched = false;
+        for (list.items.items) |row| {
+            if (!sessionMatchesAttachment(row, token, attachment_id)) continue;
+            matched = true;
+            if (!isSessionExpired(row.signon_ms, now_ms, ttl_ms)) return false;
+        }
+        return matched;
+    }
+
     /// Copy a snapshot of the session list for `account` into caller-owned
     /// storage (empty if none). The returned slice borrows `out`, not the store;
     /// every store-owned snapshot/journal pointer is stripped.
@@ -10750,4 +10845,52 @@ test "folded account bootstrap new fold allocation cuts preserve admission" {
     };
     var fallback = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
     try testing.checkAllAllocationFailures(fallback.allocator(), Exercise.run, .{});
+    try testing.expect(!SessionStore.isSessionExpired(1000, 1500, 0));
+}
+
+test "SessionStore local session expiration and pruneExpiredDetached" {
+    var s = SessionStore.init(testing.allocator);
+    defer s.deinit();
+
+    // Attach rows: live expired (spared), detached expired with snapshot (pruned + wiped),
+    // detached reserved (spared), and detached fresh (spared).
+    _ = try s.attachWithAttachment("alice", 1, tok(1), aid(1), 100);
+    _ = try s.attachWithAttachment("alice", 2, tok(2), aid(2), 100);
+    _ = s.markDetachedWithSnapshot("alice", 2, "secret-detached-snapshot");
+    _ = try s.attachWithAttachment("bob", 3, tok(3), aid(3), 100);
+    _ = s.markDetachedWithSnapshot("bob", 3, "reserved-snapshot");
+    try testing.expectEqual(ReserveDropResult.reserved, s.reserveDrop("bob", .{
+        .client = 3,
+        .token = tok(3),
+        .signon_ms = 100,
+        .attachment_id = aid(3),
+    }, 99));
+    _ = try s.attachWithAttachment("carol", 4, tok(4), aid(4), 900);
+    _ = s.markDetached("carol", 4);
+
+    // At now=1000 with ttl=500: signon=100 is expired (900 > 500), signon=900 is fresh (100 <= 500).
+    try testing.expect(s.tokenExpiredForAccount("alice", tok(2), 1000, 500));
+    try testing.expect(s.attachmentExpiredForAccount("alice", tok(2), aid(2), 1000, 500));
+    try testing.expect(!s.tokenExpiredForAccount("carol", tok(4), 1000, 500));
+    try testing.expect(!s.tokenExpiredForAccount("missing", tok(9), 1000, 500));
+
+    const pruned = s.pruneExpiredDetached(1000, 500);
+    try testing.expectEqual(@as(usize, 1), pruned);
+    try testing.expect(s.findTokenSessionInAccount("alice", tok(2)) == null); // pruned
+    try testing.expect(s.findTokenSessionInAccount("alice", tok(1)) != null); // live spared
+    try testing.expect(s.findTokenSessionInAccount("bob", tok(3)) != null); // drop-reserved spared
+    try testing.expect(s.findTokenSessionInAccount("carol", tok(4)) != null); // fresh spared
+
+    // Removing the only detached account after freeing its reservation drops the empty account.
+    _ = s.commitDropReservation("bob", .{
+        .client = 3,
+        .token = tok(3),
+        .signon_ms = 100,
+        .attachment_id = aid(3),
+    }, 99);
+    _ = try s.attachWithAttachment("dave", 5, tok(5), aid(5), 50);
+    _ = s.markDetached("dave", 5);
+    try testing.expectEqual(@as(usize, 1), s.pruneExpiredDetached(1000, 500));
+    try testing.expect(!s.accounts.contains("dave"));
+    try expectTokenIndexCoherent(&s);
 }

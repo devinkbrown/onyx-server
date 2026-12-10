@@ -20,6 +20,9 @@ const Phase = enum {
     active,
 };
 
+/// Maximum wrong TOTP confirmation codes before pending enrollment is cancelled.
+pub const max_pending_confirm_attempts: u8 = 5;
+
 /// An enrollment record owned by `TotpStore`.
 const Enrollment = struct {
     /// Lifecycle phase: pending awaits confirmation, active is login-ready.
@@ -31,6 +34,8 @@ const Enrollment = struct {
     secret_b32: []const u8,
     /// Highest accepted time-step counter, or null before first acceptance.
     last_step: ?i64,
+    /// Count of failed confirmation attempts while pending.
+    pending_attempts: u8 = 0,
 
     fn deinit(self: *Enrollment, allocator: std.mem.Allocator) void {
         std.crypto.secureZero(u8, @constCast(self.secret));
@@ -83,6 +88,7 @@ pub const TotpStore = struct {
         store: *TotpStore,
         entry: ?std.StringHashMap(Enrollment).Entry,
         outcome: VerifyOutcome,
+        confirmed_step: ?i64 = null,
 
         pub fn secretB32(self: *const PolicyChange) []const u8 {
             std.debug.assert(self.outcome == .ok);
@@ -94,6 +100,7 @@ pub const TotpStore = struct {
             std.debug.assert(self.outcome == .ok);
             std.debug.assert(self.entry.?.value_ptr.phase == .pending);
             self.entry.?.value_ptr.phase = .active;
+            if (self.confirmed_step) |step| self.entry.?.value_ptr.last_step = step;
         }
 
         /// No-fail removal after the durable policy and token authority commit.
@@ -117,12 +124,24 @@ pub const TotpStore = struct {
     /// the lock even on a rejected code, so every path must deinit the guard.
     pub fn stageConfirmation(self: *TotpStore, account: []const u8, code: []const u8, now: i64) PolicyChange {
         self.lock.lockExclusive();
-        const entry = self.findEntry(account);
-        const outcome: VerifyOutcome = if (entry) |e|
-            if (e.value_ptr.phase != .pending) .not_enrolled else if (self.matchStep(e.value_ptr.secret, code, now) == null) .bad_code else .ok
-        else
-            .not_enrolled;
-        return .{ .store = self, .entry = entry, .outcome = outcome };
+        var entry = self.findEntry(account);
+        var confirmed_step: ?i64 = null;
+        const outcome: VerifyOutcome = if (entry) |e| blk: {
+            if (e.value_ptr.phase != .pending) break :blk .not_enrolled;
+            confirmed_step = self.matchStep(e.value_ptr.secret, code, now) orelse {
+                e.value_ptr.pending_attempts +|= 1;
+                if (e.value_ptr.pending_attempts >= max_pending_confirm_attempts) {
+                    const owned_key = e.key_ptr.*;
+                    e.value_ptr.deinit(self.allocator);
+                    self.entries.removeByPtr(e.key_ptr);
+                    self.allocator.free(owned_key);
+                    entry = null;
+                }
+                break :blk .bad_code;
+            };
+            break :blk .ok;
+        } else .not_enrolled;
+        return .{ .store = self, .entry = entry, .outcome = outcome, .confirmed_step = confirmed_step };
     }
 
     pub fn stageRemoval(self: *TotpStore, account: []const u8) PolicyChange {
@@ -559,7 +578,7 @@ test "the replay counter tracks the user's clock without locking out the next st
     var buf: [6]u8 = undefined;
     try store.enroll("ivan", secret_b32);
     const t0: i64 = 2000000010; // step 66666667
-    _ = try store.confirm("ivan", try codeFor(&buf, secret, t0), t0);
+    _ = try store.confirm("ivan", try codeFor(&buf, secret, t0 - 30), t0 - 30);
 
     // Login at t0 with t0's code.
     try testing.expectEqual(VerifyOutcome.ok, try store.verify("ivan", try codeFor(&buf, secret, t0), t0));
@@ -567,4 +586,35 @@ test "the replay counter tracks the user's clock without locking out the next st
     // high-water-mark lockout of a step the user legitimately reaches next).
     const t1 = t0 + 30;
     try testing.expectEqual(VerifyOutcome.ok, try store.verify("ivan", try codeFor(&buf, secret, t1), t1));
+}
+
+test "TotpStore security: enrollment code cannot be replayed in the same 30s window" {
+    var store = TotpStore.init(testing.allocator, .{});
+    defer store.deinit();
+    const secret_b32 = "MZXW6YTBOI======";
+    const secret = try crypto_totp.decodeBase32(testing.allocator, secret_b32);
+    defer testing.allocator.free(secret);
+
+    try store.enroll("alice", secret_b32);
+    var buf: [6]u8 = undefined;
+    const enroll_code = try codeFor(&buf, secret, 900);
+
+    try testing.expectEqual(VerifyOutcome.ok, try store.confirm("alice", enroll_code, 900));
+    try testing.expectEqual(VerifyOutcome.bad_code, try store.verify("alice", enroll_code, 905));
+
+    const next_code = try codeFor(&buf, secret, 930);
+    try testing.expectEqual(VerifyOutcome.ok, try store.verify("alice", next_code, 930));
+}
+
+test "TotpStore security: 5 failed confirm attempts cancel pending enrollment" {
+    var store = TotpStore.init(testing.allocator, .{});
+    defer store.deinit();
+    try store.enroll("bob", "MZXW6YTBOI======");
+    for (0..4) |_| {
+        try testing.expectEqual(VerifyOutcome.bad_code, try store.confirm("bob", "000000", 900));
+        try testing.expect(store.isPending("bob"));
+    }
+    try testing.expectEqual(VerifyOutcome.bad_code, try store.confirm("bob", "000000", 900));
+    try testing.expect(!store.isPending("bob"));
+    try testing.expectEqual(VerifyOutcome.not_enrolled, try store.confirm("bob", "000000", 900));
 }

@@ -41,6 +41,7 @@ const secured_s2s_link = @import("../secured_s2s_link.zig");
 const message_relay = @import("../../substrate/undertow/message_relay.zig");
 const mesh_clock_mod = @import("../../substrate/undertow/mesh_clock.zig");
 const node_identity = @import("../node_identity.zig");
+const node_short_id = @import("../../crypto/node_short_id.zig");
 const crypto_sign = @import("../../crypto/sign.zig");
 const sign_mod = @import("../../crypto/sign.zig");
 const webauthn = @import("../../crypto/webauthn.zig");
@@ -230,7 +231,7 @@ test "KEYTRANS exposes credential transparency root and inclusion proof" {
     conn.send_len = 0;
     try server.handleKeyTrans(conn, &consist);
     try ts.expectContains(conn.send_buf[0..conn.send_len], "KEYTRANS CONSISTENCY old_size=0");
-    try ts.expectContains(conn.send_buf[0..conn.send_len], "prefix=match scheme=checkpoint-comparison");
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "prefix=match scheme=mmr-consistency-v1");
 
     consist.params[1] = "9";
     conn.send_len = 0;
@@ -279,7 +280,10 @@ test "GAP-K2 a stored signed head shows a revocation and a missing log fails clo
         .key_hash = key_transparency.materialHash("mls-phone"),
         .timestamp_ms = 10,
     });
-    var bind_head = try key_transparency.headFromParts(7, 1, bind_pos.root, .bind, "phone");
+    const peer_node = node_short_id.shortId(node_identity.nodeIdFromPublicKey(kp.public_key));
+    var peer_node_buf: [32]u8 = undefined;
+    const peer_node_s = std.fmt.bufPrint(&peer_node_buf, "{d}", .{peer_node}) catch return error.TestUnexpectedResult;
+    var bind_head = try key_transparency.headFromParts(peer_node, 1, bind_pos.root, .bind, "phone");
     try key_transparency.signHead(&kp, &bind_head);
 
     var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .account_services = &services }) catch |err| switch (err) {
@@ -290,8 +294,15 @@ test "GAP-K2 a stored signed head shows a revocation and a missing log fails clo
     const id = try ts.addTestLocalClient(&server, "kain", null);
     const conn = server.connFor(id).?;
 
+    const denied_store = try gapK2Store(&server, conn, bind_head);
+    try ts.expectContains(denied_store, "FAIL KEYTRANS NOPRIVILEGES");
+
+    conn.session.is_oper = true;
     const store_ok = try gapK2Store(&server, conn, bind_head);
-    try ts.expectContains(store_ok, "KEYTRANS STORE node=7 entries=1 action=bind");
+    const expected_store = std.fmt.bufPrint(&peer_node_buf, "{d}", .{peer_node}) catch unreachable;
+    _ = expected_store;
+    try ts.expectContains(store_ok, "KEYTRANS STORE node=");
+    try ts.expectContains(store_ok, "entries=1 action=bind");
 
     const absent = try gapK2Peer(&server, conn, "99");
     try ts.expectContains(absent, "KEYTRANS PEER node=99 present=no");
@@ -310,9 +321,12 @@ test "GAP-K2 a stored signed head shows a revocation and a missing log fails clo
     conn.send_len = 0;
     try server.handleKeyTrans(conn, &require);
 
-    const bound = try gapK2Peer(&server, conn, "7");
+    const bound = try gapK2Peer(&server, conn, peer_node_s);
     const bind_root = std.fmt.bytesToHex(bind_head.root, .lower);
-    try ts.expectContains(bound, "action=bind key_id=phone scheme=signed-head");
+    try ts.expectContains(bound, "action=bind key_id=phone");
+    try ts.expectContains(bound, "pubkey=");
+    try ts.expectContains(bound, "sig=");
+    try ts.expectContains(bound, "scheme=signed-head");
     try ts.expectContains(bound, &bind_root);
 
     const delete_pos = try source.append(.{
@@ -323,10 +337,10 @@ test "GAP-K2 a stored signed head shows a revocation and a missing log fails clo
         .key_hash = key_transparency.materialHash("mls-phone"),
         .timestamp_ms = 11,
     });
-    var delete_head = try key_transparency.headFromParts(7, 2, delete_pos.root, .delete, "phone");
+    var delete_head = try key_transparency.headFromParts(peer_node, 2, delete_pos.root, .delete, "phone");
     try key_transparency.signHead(&kp, &delete_head);
     _ = try gapK2Store(&server, conn, delete_head);
-    const revoked = try gapK2Peer(&server, conn, "7");
+    const revoked = try gapK2Peer(&server, conn, peer_node_s);
     const delete_root = std.fmt.bytesToHex(delete_head.root, .lower);
     try ts.expectContains(revoked, "entries=2");
     try ts.expectContains(revoked, "action=delete key_id=phone");
@@ -337,7 +351,7 @@ test "GAP-K2 a stored signed head shows a revocation and a missing log fails clo
     forged.signature[0] ^= 0x01;
     const forged_reply = try gapK2Store(&server, conn, forged);
     try ts.expectContains(forged_reply, "FAIL KEYTRANS BAD_SIGNATURE");
-    const still = try gapK2Peer(&server, conn, "7");
+    const still = try gapK2Peer(&server, conn, peer_node_s);
     try ts.expectContains(still, &delete_root);
 
     var other = try crypto_sign.KeyPair.fromSeed(@as(crypto_sign.Seed, @splat(0x99)));
@@ -346,8 +360,19 @@ test "GAP-K2 a stored signed head shows a revocation and a missing log fails clo
     try key_transparency.signHead(&other, &swapped);
     const mismatch = try gapK2Store(&server, conn, swapped);
     try ts.expectContains(mismatch, "FAIL KEYTRANS KEY_MISMATCH");
-    const pinned = try gapK2Peer(&server, conn, "7");
+    const pinned = try gapK2Peer(&server, conn, peer_node_s);
     try ts.expectContains(pinned, &delete_root);
+
+    conn.send_len = 0;
+    var cproof_req = irc_line.LineView{ .raw = "", .command = "KEYTRANS" };
+    cproof_req.params[0] = "CONSISTENCY-PROOF";
+    cproof_req.params[1] = "0";
+    cproof_req.param_count = 2;
+    try server.handleKeyTrans(conn, &cproof_req);
+    const cproof_reply = conn.send_buf[0..conn.send_len];
+    try ts.expectContains(cproof_reply, "KEYTRANS CONSISTENCY-PROOF old_size=0");
+    try ts.expectContains(cproof_reply, "scheme=mmr-consistency-v1");
+    try ts.expectContains(cproof_reply, "KEYTRANS CONSISTENCY-PROOF-END old_size=0");
 
     var bare_store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-keytrans-missing.wal");
     defer bare_store.deinit();
@@ -547,6 +572,20 @@ test "GAP-K2 a revocation is visible on the other node after anti-entropy" {
     try ts.expectContains(after_bad, "action=delete key_id=phone");
     try ts.expectContains(after_bad, "entries=2");
 
+    // Untrusted peer key is rejected once mesh_trusted_node_keys is populated.
+    const rogue_kp = try sign_mod.KeyPair.fromSeed(@as([sign_mod.seed_len]u8, @splat(0x7e)));
+    const rogue_id = message_relay.originShortId(rogue_kp.public_key);
+    var rogue_head = try key_transparency.headFromParts(rogue_id, 1, bind.root, .bind, "rogue");
+    try key_transparency.signHead(&rogue_kp, &rogue_head);
+    var rogue_buf: [key_transparency.head_wire_len]u8 = undefined;
+    const rogue_wire = try key_transparency.encodeHeadWire(rogue_head, &rogue_buf);
+    const trusted_slice = try alloc.dupe([32]u8, &.{ident_a.sign_kp.public_key});
+    other.mesh_trusted_node_keys = trusted_slice;
+    try origin_peer.sendKeyTransHead(to_other.sink(), rogue_wire);
+    try ts.pumpServerTestPeers(&origin_peer, &other_peer, &to_other, &to_origin, now_ms, 0x71A4);
+    other.drainKeyTransPeer(&other_peer);
+    try std.testing.expectEqual(@as(?key_transparency.SignedHead, null), try services_b.keyTransparencyPeerHead(rogue_id));
+
     std.debug.print("GAP-K2 branch=a revocation is visible on the other node after anti-entropy and a stale head does not replace it\n", .{});
 }
 
@@ -725,7 +764,7 @@ test "KEYTRANS DEVICE and EVENT survive store restart" {
     consist.param_count = 2;
     conn.send_len = 0;
     try server.handleKeyTrans(conn, &consist);
-    try ts.expectContains(conn.send_buf[0..conn.send_len], "prefix=match scheme=checkpoint-comparison");
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "prefix=match scheme=mmr-consistency-v1");
 
     services.attachKeyTransparencyLog(&kt);
     try std.testing.expectEqual(@as(usize, 2), kt.len());

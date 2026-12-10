@@ -57,6 +57,7 @@ pub const StoreError = error{
     ReadOnlyStore,
     InvalidTablePlan,
     TableWorkExceeded,
+    DecryptionFailed,
 };
 
 /// Narrow fault-injection seam shared by ordinary and prepared writes. Kept on
@@ -92,6 +93,10 @@ pub const Config = struct {
     max_wal_bytes: usize = default_max_wal_len,
     /// Bounded recent-mutation changefeed ring size (entries).
     changefeed_capacity: usize = default_changefeed_capacity,
+    /// Optional 32-byte ChaCha20-Poly1305 storage encryption key (parsed from
+    /// `[storage].encryption_key`, 64 hex chars). When null, values are stored
+    /// unencrypted (and encrypted records fail closed).
+    encryption_key: ?[32]u8 = null,
 
     /// Overlay `[storage]` keys from a parsed TOML document onto `cfg`. Missing
     /// keys leave the current value untouched. Pure: no I/O, never fails.

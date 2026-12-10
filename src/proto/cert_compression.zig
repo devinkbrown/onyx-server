@@ -116,6 +116,7 @@ pub fn inflateZlib(allocator: Allocator, compressed: []const u8, declared_len: u
     };
     errdefer allocator.free(decoded);
     if (decoded.len != declared_len) return error.CertBomb;
+    if (in.seek != in.end) return error.DecompressFailed;
     return decoded;
 }
 

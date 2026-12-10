@@ -157,10 +157,11 @@ pub fn handleRequest(
     // --- Request line ---------------------------------------------------
     const head_end = std.mem.indexOf(u8, request_bytes, "\r\n\r\n") orelse
         return writeSimple(out, "400 Bad Request", "bad request\n", null);
-    const line_end = std.mem.indexOfScalar(u8, request_bytes, '\n') orelse
+    const line_end = std.mem.indexOf(u8, request_bytes[0 .. head_end + 2], "\r\n") orelse
         return writeSimple(out, "400 Bad Request", "bad request\n", null);
-    var line = request_bytes[0..line_end];
-    if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+    const line = request_bytes[0..line_end];
+    if (std.mem.indexOfAny(u8, line, "\r\n") != null)
+        return writeSimple(out, "400 Bad Request", "bad request\n", null);
 
     const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse
         return writeSimple(out, "400 Bad Request", "bad request\n", null);
@@ -169,6 +170,9 @@ pub fn handleRequest(
     const sp2 = std.mem.indexOfScalar(u8, after, ' ') orelse
         return writeSimple(out, "400 Bad Request", "bad request\n", null);
     const target = after[0..sp2];
+    const version = after[sp2 + 1 ..];
+    if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0"))
+        return writeSimple(out, "400 Bad Request", "bad request\n", null);
 
     // --- Route (POST /api/webhooks/<id>/<token>) ------------------------
     const parsed_target = webhook.parseTarget(target) orelse
@@ -183,10 +187,13 @@ pub fn handleRequest(
     // single-threaded accept loop: a body-bearing request with no length header
     // otherwise pins the one-connection-at-a-time serveConn loop for the whole
     // RCVTIMEO window. A buffering reverse proxy always supplies Content-Length.
-    const headers = request_bytes[0..head_end];
+    const header_lines = if (line_end + 2 <= head_end) request_bytes[line_end + 2 .. head_end] else "";
     const body = request_bytes[head_end + 4 ..];
-    const declared = contentLength(headers) orelse
-        return writeSimple(out, "411 Length Required", "length required\n", null);
+    const declared = switch (parseDeclaredLength(header_lines)) {
+        .ok => |n| n,
+        .length_required => return writeSimple(out, "411 Length Required", "length required\n", null),
+        .bad_request => return writeSimple(out, "400 Bad Request", "bad request\n", null),
+    };
     if (declared > cfg.max_body)
         return writeSimple(out, "413 Payload Too Large", "payload too large\n", null);
     // Honour exactly the declared body length (a client may pipeline; we never
@@ -223,18 +230,57 @@ pub fn handleRequest(
     return resp;
 }
 
-/// Parse a `Content-Length` header value from the header block (case-insensitive
-/// key). Returns null if absent or unparseable.
-fn contentLength(headers: []const u8) ?usize {
-    var it = std.mem.splitSequence(u8, headers, "\r\n");
+const DeclaredLengthResult = union(enum) {
+    ok: usize,
+    length_required,
+    bad_request,
+};
+
+/// Parse HTTP headers strictly against request-smuggling vectors:
+/// reject `Transfer-Encoding`, duplicate `Content-Length`, whitespace before `:`,
+/// and non-digit / signed `Content-Length` values.
+fn isHttpTchar(c: u8) bool {
+    return switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+        else => false,
+    };
+}
+
+fn parseDeclaredLength(header_lines: []const u8) DeclaredLengthResult {
+    var it = std.mem.splitSequence(u8, header_lines, "\r\n");
+    var declared: ?usize = null;
     while (it.next()) |h| {
-        const colon = std.mem.indexOfScalar(u8, h, ':') orelse continue;
-        const key = std.mem.trim(u8, h[0..colon], " ");
-        if (!std.ascii.eqlIgnoreCase(key, "content-length")) continue;
+        if (h.len == 0) continue;
+        if (std.mem.indexOfAny(u8, h, "\r\n") != null) return .bad_request;
+        const colon = std.mem.indexOfScalar(u8, h, ':') orelse return .bad_request;
+        const name = h[0..colon];
+        if (name.len == 0) return .bad_request;
+        for (name) |c| {
+            if (!isHttpTchar(c)) return .bad_request;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) return .bad_request;
+        if (!std.ascii.eqlIgnoreCase(name, "content-length")) continue;
+        if (declared != null) return .bad_request;
         const val = std.mem.trim(u8, h[colon + 1 ..], " \t");
-        return std.fmt.parseInt(usize, val, 10) catch null;
+        if (val.len == 0) return .bad_request;
+        for (val) |c| {
+            if (!std.ascii.isDigit(c)) return .bad_request;
+        }
+        declared = std.fmt.parseInt(usize, val, 10) catch return .bad_request;
     }
-    return null;
+    return if (declared) |n| .{ .ok = n } else .length_required;
+}
+
+fn contentLength(headers: []const u8) ?usize {
+    const first_crlf = std.mem.indexOf(u8, headers, "\r\n") orelse headers.len;
+    const header_lines = if (std.mem.indexOfScalar(u8, headers[0..first_crlf], ':') == null and first_crlf + 2 <= headers.len)
+        headers[first_crlf + 2 ..]
+    else
+        headers;
+    return switch (parseDeclaredLength(header_lines)) {
+        .ok => |n| n,
+        else => null,
+    };
 }
 
 /// A small fixed-body response (all non-204 outcomes). When `retry_after` is
@@ -1068,7 +1114,7 @@ test "handleRequest 411 rejects an unparseable Content-Length on a POST body" {
         .{ creds.id, creds.token },
     ) catch unreachable;
     const resp = try handleRequest(&store, rec.sink(), .{}, testing.allocator, req, 0, &out);
-    try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 411 Length Required\r\n"));
+    try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request\r\n"));
     try testing.expect(rec.got == null);
 }
 
@@ -1643,4 +1689,36 @@ test "companion runtime webhook gated retained worker preserves backlog and exac
     // pause epoch respawns it. The borrowed sink has published the one post.
     try std.testing.expectEqual(@as(usize, 1), gate.view.inspect().spawned);
     try std.testing.expectEqual(@as(u32, 1), counted.count.load(.acquire));
+}
+
+test "webhook_http security: rejects request-smuggling headers strictly" {
+    var store = webhook.WebhookStore.init();
+    const creds = seed(&store);
+    var rec = RecordingSink{};
+    var out: [4096]u8 = undefined;
+    var reqbuf: [512]u8 = undefined;
+
+    const specs = [_][]const u8{
+        "Transfer-Encoding: chunked\r\nContent-Length: 2",
+        "Content-Length: 2\r\nContent-Length: 2",
+        "Content-Length: +2",
+        "Content-Length : 2",
+    };
+    for (specs) |hdrs| {
+        const req = std.fmt.bufPrint(&reqbuf, "POST /api/webhooks/{s}/{s} HTTP/1.1\r\nHost: localhost\r\n{s}\r\n\r\n{{}}", .{ creds.id, creds.token, hdrs }) catch unreachable;
+        const resp = try handleRequest(&store, rec.sink(), .{}, std.testing.allocator, req, 1000, &out);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request\r\n"));
+    }
+
+    // Bare-LF smuggling, non-tchar header names, and invalid HTTP versions fail closed.
+    const bad_reqs = [_][]const u8{
+        "POST /api/webhooks/1/tok HTTP/1.1\r\nHost: localhost\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /api/webhooks/1/tok HTTP/1.1\r\nBad Header: 1\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /api/webhooks/1/tok HTTP/2.0\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /api/webhooks/1/tok\nHTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+    };
+    for (bad_reqs) |bad_req| {
+        const resp = try handleRequest(&store, rec.sink(), .{}, std.testing.allocator, bad_req, 1000, &out);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request\r\n"));
+    }
 }

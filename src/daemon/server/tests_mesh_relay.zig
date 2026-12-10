@@ -845,6 +845,7 @@ test "squit lookup finds secured peer entries" {
         secured.out = .empty;
         secured.rec_inbuf = .empty;
         secured.digest_sync = null;
+        secured.ephemeral_kem = null;
 
         const peer_id = try server.rx().clients.alloc(ConnState.init(-1));
         const peer = server.rx().clients.get(peer_id).?;
@@ -891,6 +892,7 @@ test "squit lookup finds reactor-zero peer from another shard" {
         secured.out = .empty;
         secured.rec_inbuf = .empty;
         secured.digest_sync = null;
+        secured.ephemeral_kem = null;
 
         const peer_id = try server.reactors[0].clients.alloc(ConnState.init(-1));
         const peer = server.reactors[0].clients.get(peer_id).?;

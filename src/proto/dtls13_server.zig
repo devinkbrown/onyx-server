@@ -526,18 +526,22 @@ pub const Terminator = struct {
 
     /// Find-or-allocate a session slot for `addr`, evicting the stalest on a
     /// full table (bounds half-open handshakes).
-    fn acquire(self: *Terminator, addr: TransportAddress, now_ms: i64) *Session {
+    fn acquire(self: *Terminator, addr: TransportAddress, now_ms: i64) ?*Session {
         if (self.find(addr)) |s| return s;
         var free: ?*Session = null;
-        var stalest: *Session = &self.sessions[0];
+        var stalest_half: ?*Session = null;
         for (self.sessions) |*s| {
             if (!s.active) {
                 free = s;
                 break;
             }
-            if (s.last_activity_ms < stalest.last_activity_ms) stalest = s;
+            if (s.state != .established) {
+                if (stalest_half == null or s.last_activity_ms < stalest_half.?.last_activity_ms) {
+                    stalest_half = s;
+                }
+            }
         }
-        const slot = free orelse stalest;
+        const slot = free orelse stalest_half orelse return null;
         // Evicting a live slot for a different peer: drop that peer's stale
         // fingerprint binding so a reused address never inherits it.
         if (slot.active and !slot.addr.eql(addr)) self.verify_bindings.clear(slot.addr);
@@ -550,7 +554,9 @@ pub const Terminator = struct {
 
     // -- cookie ------------------------------------------------------------
 
-    fn cookieMac(self: *const Terminator, addr: TransportAddress, flags: u8, ch1_hash: [hash_len]u8) [32]u8 {
+    const cookie_bucket_ms: i64 = 30_000;
+
+    fn cookieMac(self: *const Terminator, addr: TransportAddress, flags: u8, ch1_hash: [hash_len]u8, bucket: i64) [32]u8 {
         var mac: [HmacSha256.mac_length]u8 = undefined;
         var h = HmacSha256.init(&self.cookie_secret);
         h.update(&[_]u8{addr.ip_len}); // length-delimit v4/v6 addresses
@@ -558,6 +564,9 @@ pub const Terminator = struct {
         var port_be: [2]u8 = undefined;
         std.mem.writeInt(u16, &port_be, addr.port, .big);
         h.update(&port_be);
+        var bucket_be: [8]u8 = undefined;
+        std.mem.writeInt(i64, &bucket_be, bucket, .big);
+        h.update(&bucket_be);
         h.update(&[_]u8{flags});
         h.update(&ch1_hash);
         h.final(&mac);
@@ -655,7 +664,7 @@ pub const Terminator = struct {
             // advertised it in supported_groups (else we cannot serve it).
             const need_group_selection = ch.key_share_point == null;
             if (need_group_selection and !ch.offers_secp256r1_group) return null;
-            return self.emitHelloRetryRequest(addr, message_seq, body, ch.legacy_session_id, need_group_selection, out);
+            return self.emitHelloRetryRequest(addr, message_seq, body, ch.legacy_session_id, need_group_selection, now_ms, out);
         }
 
         // CH2 with a cookie: verify it (return-routability + transcript binding).
@@ -663,13 +672,19 @@ pub const Terminator = struct {
         if (ch.cookie.len != cookie_len) return null;
         const flags: u8 = ch.cookie[0];
         const ch1_hash: [hash_len]u8 = ch.cookie[1 .. 1 + hash_len].*;
-        const expected = self.cookieMac(addr, flags, ch1_hash);
-        if (!std.crypto.timing_safe.eql([32]u8, expected, ch.cookie[1 + hash_len .. cookie_len].*)) return null;
+        const bucket = @divFloor(now_ms, cookie_bucket_ms);
+        const expected = self.cookieMac(addr, flags, ch1_hash, bucket);
+        const expected_prev = self.cookieMac(addr, flags, ch1_hash, bucket - 1);
+        const got_mac = ch.cookie[1 + hash_len .. cookie_len].*;
+        if (!std.crypto.timing_safe.eql([32]u8, expected, got_mac) and
+            !std.crypto.timing_safe.eql([32]u8, expected_prev, got_mac)) return null;
         // After an HRR the client MUST present a secp256r1 key_share.
         const key_point = ch.key_share_point orelse return null;
 
         // Retransmitted CH2 for an in-flight session: resend the cached flight.
+        // Never reset an already-established session from an unauthenticated CH.
         if (self.find(addr)) |existing| {
+            if (existing.state == .established) return null;
             if (existing.flight_len != 0 and std.mem.eql(u8, &existing.client_random, &ch.random)) {
                 existing.last_activity_ms = now_ms;
                 if (out.len < existing.flight_len) return null;
@@ -688,6 +703,7 @@ pub const Terminator = struct {
         ch_body: []const u8,
         legacy_session_id: []const u8,
         need_group_selection: bool,
+        now_ms: i64,
         out: []u8,
     ) ?usize {
         // Hash(ClientHello1) over the DTLS-form single-fragment message.
@@ -699,7 +715,7 @@ pub const Terminator = struct {
         var cookie: [cookie_len]u8 = undefined;
         cookie[0] = flags;
         @memcpy(cookie[1 .. 1 + hash_len], &ch1_hash);
-        const mac = self.cookieMac(addr, flags, ch1_hash);
+        const mac = self.cookieMac(addr, flags, ch1_hash, @divFloor(now_ms, cookie_bucket_ms));
         @memcpy(cookie[1 + hash_len .. cookie_len], &mac);
 
         var hrr_buf: [256]u8 = undefined;
@@ -820,7 +836,10 @@ pub const Terminator = struct {
             const transcript_cert = ts.peek();
             var content_buf: [160]u8 = undefined;
             const content = msg13.certificateVerifyContent(&content_buf, &transcript_cert) catch return null;
-            const sig = ecdsa_p256.sign(content, self.cert_key) catch return null;
+            var hedge_noise: [ecdsa_p256.noise_length]u8 = undefined;
+            self.csprng.random().bytes(&hedge_noise);
+            defer std.crypto.secureZero(u8, &hedge_noise);
+            const sig = ecdsa_p256.signHedged(content, self.cert_key, hedge_noise) catch return null;
             var sig_der_buf: [ecdsa_p256.Signature.der_encoded_length_max]u8 = undefined;
             const sig_der = ecdsa_p256.signatureToDer(sig, &sig_der_buf) catch return null;
             var cv_buf: [160]u8 = undefined;
@@ -851,7 +870,7 @@ pub const Terminator = struct {
         defer c_fin_key.wipe();
 
         // --- commit to a session slot (fail-fast BEFORE this point) ---
-        const s = self.acquire(addr, now_ms);
+        const s = self.acquire(addr, now_ms) orelse return null;
         s.reset();
         s.active = true;
         s.addr = addr;
@@ -2313,4 +2332,22 @@ test "active media dispatch packet DTLS13 real supported ingress denial and same
     try owner.testOnlyPacketPath(addr, material, false, 12, false);
     try owner.testOnlyPacketPath(addr, material, true, 12, false);
     try owner.testOnlyEncryptedEgressPaths(&peer, material, 34, false);
+}
+
+test "dtls13 security: acquire prefers evicting half-open slots over established sessions" {
+    var setup = try makeTerminator(0xe9);
+    defer setup.deinit();
+
+    const a0 = try TransportAddress.fromBytes(&.{ 127, 0, 0, 10 }, 4000);
+    for (setup.term.sessions, 0..) |*s, idx| {
+        s.reset();
+        s.active = true;
+        s.addr = try TransportAddress.fromBytes(&.{ 127, 0, 0, 10 }, @intCast(4000 + idx));
+        s.state = if (idx == 0) .established else .expect_client_finish;
+        s.last_activity_ms = if (idx == 0) 10 else @as(i64, @intCast(100 + idx));
+    }
+    const intruder = try TransportAddress.fromBytes(&.{ 127, 0, 0, 99 }, 5000);
+    const chosen = setup.term.acquire(intruder, 999) orelse return error.TestUnexpectedResult;
+    try testing.expect(chosen != &setup.term.sessions[0]);
+    try testing.expect(setup.term.find(a0).?.state == .established);
 }

@@ -170,8 +170,10 @@ pub fn vapidJwt(
 
     // Deterministic ECDSA (RFC 6979 path) — reproducible, no entropy needed.
     const sig = ecdsa.sign(signing_input, key_pair) catch unreachable;
-    const sig_raw: [ecdsa.raw_signature_length]u8 = sig.toBytes();
+    var sig_raw: [ecdsa.raw_signature_length]u8 = sig.toBytes();
+    defer secureZero(&sig_raw);
     var sig_b64: [b64url.Encoder.calcSize(ecdsa.raw_signature_length)]u8 = undefined;
+    defer secureZero(&sig_b64);
     _ = b64url.Encoder.encode(&sig_b64, &sig_raw);
 
     return std.mem.join(allocator, ".", &.{ signing_input, &sig_b64 });

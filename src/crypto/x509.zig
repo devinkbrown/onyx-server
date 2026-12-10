@@ -776,11 +776,19 @@ fn scanExtensionsForSct(parent: DerReader, ext_tlv: Tlv) Error!?[]const u8 {
     try explicit.expectEmpty();
 
     var extensions = try explicit.child(seq_tlv);
+    var seen_oids: [64][]const u8 = undefined;
+    var seen_count: usize = 0;
     while (extensions.hasRemaining()) {
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
         try validateOid(oid_tlv.value);
+        for (seen_oids[0..seen_count]) |prev_oid| {
+            if (std.mem.eql(u8, prev_oid, oid_tlv.value)) return error.InvalidCertificate;
+        }
+        if (seen_count >= seen_oids.len) return error.Oversize;
+        seen_oids[seen_count] = oid_tlv.value;
+        seen_count += 1;
         const critical = try readExtensionCriticalField(&one);
         const value = try one.readExpected(Tag.octet_string);
         try one.expectEmpty();
@@ -967,10 +975,11 @@ fn parseInto(comptime CertType: type, cert: *CertType, der: []const u8) Error!vo
     cert.signature_algorithm_oid = try parseAlgorithmOid(body, sig_alg);
 
     const signature = try body.readExpected(Tag.bit_string);
+    if (signature.value.len == 0 or signature.value[0] != 0) return error.InvalidBitString;
     _ = try parseBitString(signature);
     try body.expectEmpty();
 
-    try parseTbs(CertType, cert, body, tbs);
+    try parseTbs(CertType, cert, body, tbs, sig_alg.raw);
     if (cert.tbs_der.len == 0 or cert.spki_der.len == 0 or
         cert.signature_algorithm_oid.len == 0)
     {
@@ -978,7 +987,7 @@ fn parseInto(comptime CertType: type, cert: *CertType, der: []const u8) Error!vo
     }
 }
 
-fn parseTbs(comptime CertType: type, cert: *CertType, parent: DerReader, tbs: Tlv) Error!void {
+fn parseTbs(comptime CertType: type, cert: *CertType, parent: DerReader, tbs: Tlv, outer_sig_alg_raw: []const u8) Error!void {
     var tbs_reader = try parent.child(tbs);
 
     if (tbs_reader.hasRemaining() and try tbs_reader.peekTag() == Tag.context_0_constructed) {
@@ -989,7 +998,8 @@ fn parseTbs(comptime CertType: type, cert: *CertType, parent: DerReader, tbs: Tl
     try validatePositiveInteger(serial.value);
     cert.serial_der = serial.value;
 
-    _ = try tbs_reader.readExpected(Tag.sequence); // TBSCertificate.signature
+    const tbs_sig_alg = try tbs_reader.readExpected(Tag.sequence); // TBSCertificate.signature
+    if (!std.mem.eql(u8, tbs_sig_alg.raw, outer_sig_alg_raw)) return error.InvalidCertificate;
     const issuer = try tbs_reader.readExpected(Tag.sequence); // issuer
     cert.issuer_der = issuer.raw;
 
@@ -1066,11 +1076,19 @@ fn parseExtensions(comptime CertType: type, cert: *CertType, parent: DerReader, 
     try explicit.expectEmpty();
 
     var extensions = try explicit.child(seq_tlv);
+    var seen_oids: [64][]const u8 = undefined;
+    var seen_count: usize = 0;
     while (extensions.hasRemaining()) {
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
         try validateOid(oid_tlv.value);
+        for (seen_oids[0..seen_count]) |prev_oid| {
+            if (std.mem.eql(u8, prev_oid, oid_tlv.value)) return error.InvalidCertificate;
+        }
+        if (seen_count >= seen_oids.len) return error.Oversize;
+        seen_oids[seen_count] = oid_tlv.value;
+        seen_count += 1;
 
         const critical = try readExtensionCriticalField(&one);
 
@@ -1271,6 +1289,11 @@ fn parseKeyUsage(comptime CertType: type, cert: *CertType, parent: DerReader, va
     if (bits.value.len < 1) return error.InvalidBitString;
     const unused = bits.value[0];
     if (unused > 7) return error.InvalidBitString;
+    if (bits.value.len == 1 and unused != 0) return error.InvalidBitString;
+    if (bits.value.len > 1 and unused > 0) {
+        const mask: u8 = (@as(u8, 1) << @intCast(unused)) - 1;
+        if ((bits.value[bits.value.len - 1] & mask) != 0) return error.InvalidBitString;
+    }
     cert.key_usage_present = true;
     if (bits.value.len >= 2) {
         cert.key_usage_digital_signature = (bits.value[1] & 0x80) != 0;
@@ -2071,11 +2094,19 @@ fn scanExtensionsFor(parent: DerReader, ext_tlv: Tlv, oid: []const u8) Error!?[]
     try explicit.expectEmpty();
 
     var extensions = try explicit.child(seq_tlv);
+    var seen_oids: [64][]const u8 = undefined;
+    var seen_count: usize = 0;
     while (extensions.hasRemaining()) {
         const one_tlv = try extensions.readExpected(Tag.sequence);
         var one = try extensions.child(one_tlv);
         const oid_tlv = try one.readExpected(Tag.oid);
         try validateOid(oid_tlv.value);
+        for (seen_oids[0..seen_count]) |prev_oid| {
+            if (std.mem.eql(u8, prev_oid, oid_tlv.value)) return error.InvalidCertificate;
+        }
+        if (seen_count >= seen_oids.len) return error.Oversize;
+        seen_oids[seen_count] = oid_tlv.value;
+        seen_count += 1;
         const critical = try readExtensionCriticalField(&one);
         const value = try one.readExpected(Tag.octet_string);
         try one.expectEmpty();
@@ -2318,4 +2349,39 @@ test "exploit: NameConstraints iPAddress and non-zero minimum set unsupported fo
     try std.testing.expect(min_cert.name_constraints_present);
     try std.testing.expect(min_cert.nc_unsupported_name_form);
     try std.testing.expectEqual(@as(usize, 1), min_cert.nc_permitted_dns_count);
+}
+
+test "x509 security: rejects duplicate extension OIDs and non-zero unused KeyUsage bits" {
+    const a = std.testing.allocator;
+    var bad_cert = std.mem.zeroes(Certificate);
+
+    // Non-zero unused bits in KeyUsage BIT STRING: unused=1, trailing byte=0x01 (masked bit is 1).
+    const bad_ku = [_]u8{ 0x03, 0x02, 0x01, 0x01 };
+    try std.testing.expectError(
+        error.InvalidBitString,
+        parseKeyUsage(Certificate, &bad_cert, DerReader.init(&bad_ku), &bad_ku),
+    );
+
+    // Duplicate BasicConstraints extension OID inside [3] EXPLICIT SEQUENCE OF Extension.
+    var ext1_inner: std.ArrayList(u8) = .empty;
+    defer ext1_inner.deinit(a);
+    try cdpTestTlv(a, &ext1_inner, Tag.oid, &Oid.basic_constraints);
+    try cdpTestTlv(a, &ext1_inner, Tag.octet_string, &.{ 0x30, 0x00 });
+    var seq_body: std.ArrayList(u8) = .empty;
+    defer seq_body.deinit(a);
+    try cdpTestTlv(a, &seq_body, Tag.sequence, ext1_inner.items);
+    try cdpTestTlv(a, &seq_body, Tag.sequence, ext1_inner.items);
+    var outer_seq: std.ArrayList(u8) = .empty;
+    defer outer_seq.deinit(a);
+    try cdpTestTlv(a, &outer_seq, Tag.sequence, seq_body.items);
+    var explicit_ext: std.ArrayList(u8) = .empty;
+    defer explicit_ext.deinit(a);
+    try cdpTestTlv(a, &explicit_ext, 0xa3, outer_seq.items);
+
+    var r = DerReader.init(explicit_ext.items);
+    const ext_tlv = try r.readExpected(0xa3);
+    try std.testing.expectError(
+        error.InvalidCertificate,
+        parseExtensions(Certificate, &bad_cert, r, ext_tlv),
+    );
 }

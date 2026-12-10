@@ -455,7 +455,10 @@ pub const EmailVerifyResult = enum {
     expired,
     no_pending,
     bad_token,
+    locked,
 };
+
+pub const default_verify_max_attempts: u32 = 5;
 
 pub const ReplayWard = struct {
     match: []const u8,
@@ -1949,7 +1952,17 @@ pub const Services = struct {
             .bind => .bind,
             .delete => .delete,
         };
-        return key_transparency.headFromParts(node_id, log.len(), log.root(), action, last.keyId());
+        const raw_key_id = last.keyId();
+        var hashed_key_id: [64]u8 = undefined;
+        const head_key_id: []const u8 = if (raw_key_id.len <= key_transparency.head_key_max)
+            raw_key_id
+        else blk: {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(raw_key_id, &digest, .{});
+            hashed_key_id = std.fmt.bytesToHex(digest, .lower);
+            break :blk &hashed_key_id;
+        };
+        return key_transparency.headFromParts(node_id, log.len(), log.root(), action, head_key_id);
     }
 
     pub fn keyTransparencyPeerHead(self: *Services, node_id: u64) error{ Disabled, Unavailable }!?key_transparency.SignedHead {
@@ -2061,6 +2074,56 @@ pub const Services = struct {
             .root = log.root(),
             .observation = row.observation,
             .event = row.event,
+        };
+    }
+
+    pub const KeyTransparencyConsistencyProofResult = struct {
+        old_size: usize,
+        size: usize,
+        old_root: key_transparency.Hash,
+        root: key_transparency.Hash,
+        proof: mmr.ConsistencyProof,
+        allocator: std.mem.Allocator,
+
+        pub fn deinit(self: *KeyTransparencyConsistencyProofResult) void {
+            self.proof.deinit(self.allocator);
+            self.* = undefined;
+        }
+    };
+
+    pub fn keyTransparencyConsistencyProof(
+        self: *Services,
+        old_size: usize,
+    ) (key_transparency.ConsistencyError || error{Disabled})!KeyTransparencyConsistencyProofResult {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+
+        const log = self.key_transparency orelse return error.Disabled;
+        if (log.unusable) return error.Unavailable;
+        if (old_size > log.len()) return error.SizeAhead;
+        const old_root = if (old_size == 0)
+            mmr.MerkleMountainRange.init(undefined).root()
+        else blk: {
+            const loaded = key_transparency_store.loadCheckpoint(self.store, old_size) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Unavailable => return error.Unavailable,
+                else => return error.Corrupt,
+            };
+            const row = loaded orelse return error.UnknownCheckpoint;
+            break :blk row.root;
+        };
+        var proof = try log.consistencyProof(old_size);
+        errdefer proof.deinit(log.tree.allocator);
+        if (!mmr.verifyConsistency(old_size, old_root, log.len(), log.root(), proof)) {
+            return error.Corrupt;
+        }
+        return .{
+            .old_size = old_size,
+            .size = log.len(),
+            .old_root = old_root,
+            .root = log.root(),
+            .proof = proof,
+            .allocator = log.tree.allocator,
         };
     }
 
@@ -2936,7 +2999,7 @@ pub const Services = struct {
         var key_buf: [verify_key_max]u8 = undefined;
         const key = verifyKey(&key_buf, record.name.asSlice()) orelse return error.BufferTooSmall;
         var value_buf: [verify_value_max]u8 = undefined;
-        const value = try encodeVerify(record.name.asSlice(), record.email.asSlice(), token, issued_ms, &value_buf);
+        const value = try encodeVerify(record.name.asSlice(), record.email.asSlice(), token, issued_ms, 0, &value_buf);
         try self.store.family(.props).put(key, value);
     }
 
@@ -2977,7 +3040,21 @@ pub const Services = struct {
             try self.store.family(.props).delete(verify_key_text);
             return .expired;
         }
-        if (!tokenMatches(pending.token, token)) return .bad_token;
+        if (pending.attempts >= default_verify_max_attempts) {
+            try self.store.family(.props).delete(verify_key_text);
+            return .locked;
+        }
+        if (!tokenMatches(pending.token, token)) {
+            const next_attempts = pending.attempts +| 1;
+            if (next_attempts >= default_verify_max_attempts) {
+                try self.store.family(.props).delete(verify_key_text);
+                return .locked;
+            }
+            var updated_buf: [verify_value_max]u8 = undefined;
+            const updated = try encodeVerify(pending.account, pending.email, pending.token, pending.issued_ms, next_attempts, &updated_buf);
+            try self.store.family(.props).put(verify_key_text, updated);
+            return .bad_token;
+        }
 
         var record = try self.loadAccount(key.asSlice());
         record.email = try validateEmail(pending.email);
@@ -5557,7 +5634,7 @@ const certfp_list_value_max = 16 * 64 + 15;
 const forbidden_account_key_prefix = "acctforbid:";
 const forbidden_account_key_max = forbidden_account_key_prefix.len + account_max;
 const verify_key_max = verify_prefix.len + account_max;
-const verify_value_max = verify_version.len + 1 + account_max + 1 + email_max + 1 + 128 + 1 + 20;
+const verify_value_max = verify_version.len + 1 + account_max + 1 + email_max + 1 + 128 + 1 + 20 + 1 + 10;
 const default_verify_ttl_ms: u64 = 15 * 60 * 1000;
 const ward_key_max = ward_prefix.len + 16 + 1 + 256;
 const ward_value_max = ward_version.len + 1 + 16 + 1 + 256 + 1 + 16 + 1 + 16 + 1 + 20 + 1 + 20 + 1 + 64 + 1 + 512;
@@ -5858,11 +5935,12 @@ const PendingVerify = struct {
     email: []const u8,
     token: []const u8,
     issued_ms: u64,
+    attempts: u32 = 0,
 };
 
-fn encodeVerify(account: []const u8, email: []const u8, token: []const u8, issued_ms: u64, out: []u8) ServiceError![]const u8 {
+fn encodeVerify(account: []const u8, email: []const u8, token: []const u8, issued_ms: u64, attempts: u32, out: []u8) ServiceError![]const u8 {
     if (hasCtlOrSep(token) or token.len == 0 or token.len > 128) return error.InvalidValue;
-    return std.fmt.bufPrint(out, "{s}|{s}|{s}|{s}|{d}", .{ verify_version, account, email, token, issued_ms }) catch error.BufferTooSmall;
+    return std.fmt.bufPrint(out, "{s}|{s}|{s}|{s}|{d}|{d}", .{ verify_version, account, email, token, issued_ms, attempts }) catch error.BufferTooSmall;
 }
 
 fn decodeVerify(value: []const u8) ServiceError!PendingVerify {
@@ -5872,6 +5950,10 @@ fn decodeVerify(value: []const u8) ServiceError!PendingVerify {
     const email = it.next() orelse return error.InvalidRecord;
     const token = it.next() orelse return error.InvalidRecord;
     const issued_text = it.next() orelse return error.InvalidRecord;
+    const attempts: u32 = if (it.next()) |att_text|
+        std.fmt.parseInt(u32, att_text, 10) catch return error.InvalidRecord
+    else
+        0;
     if (it.next() != null) return error.InvalidRecord;
     _ = try accountKey(account);
     _ = try validateEmail(email);
@@ -5881,6 +5963,7 @@ fn decodeVerify(value: []const u8) ServiceError!PendingVerify {
         .email = email,
         .token = token,
         .issued_ms = std.fmt.parseInt(u64, issued_text, 10) catch return error.InvalidRecord,
+        .attempts = attempts,
     };
 }
 
@@ -12316,5 +12399,36 @@ test "channel AKICK atomic ambiguous IO retains live rules and resolves only on 
             const rows = try services.channelAkickList("#onyx", "alice", &entries);
             try std.testing.expectEqual(@as(usize, if (case.candidate_replays) 2 else 1), rows.len);
         }
+    }
+}
+
+test "confirmAccountEmail locks and purges durable challenge after 5 failed attempts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: [record_max]u8 = undefined;
+
+    {
+        var store = try openTestStore(tmp, "verify-lockout.wal");
+        defer store.deinit();
+        var services = Services.init(&store, null);
+        _ = try services.registerAccount("alice", "correct horse battery staple", &scratch);
+        try services.setAccountEmailPending("alice", "alice@example.test", "secret-tok", 100, &scratch);
+
+        var i: usize = 0;
+        while (i < 4) : (i += 1) {
+            try std.testing.expectEqual(EmailVerifyResult.bad_token, try services.confirmAccountEmail("alice", "wrong-tok", 101 + i, &scratch));
+        }
+    }
+
+    // Reopen across restart: attempts=4 persisted, so the 5th bad attempt locks and purges.
+    {
+        var store = try openTestStore(tmp, "verify-lockout.wal");
+        defer store.deinit();
+        var services = Services.init(&store, null);
+        try std.testing.expectEqual(EmailVerifyResult.locked, try services.confirmAccountEmail("alice", "wrong-tok", 106, &scratch));
+        // Even supplying the real token afterwards returns .no_pending (challenge purged).
+        try std.testing.expectEqual(EmailVerifyResult.no_pending, try services.confirmAccountEmail("alice", "secret-tok", 107, &scratch));
+        const info = try services.accountInfo("alice");
+        try std.testing.expect(!info.account_info.email_verified);
     }
 }

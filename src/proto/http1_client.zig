@@ -39,6 +39,21 @@ pub const Response = struct {
 ///   Content-Length: N (only when body non-empty) / blank line / body.
 /// `Host` is always emitted first; callers supply Content-Type, Accept, etc.
 /// via `headers`. Returns the written slice.
+fn hasUnsafeTokenChar(s: []const u8) bool {
+    if (s.len == 0) return true;
+    for (s) |c| {
+        if (c <= 0x20 or c == 0x7f) return true;
+    }
+    return false;
+}
+
+fn hasCtlChar(s: []const u8) bool {
+    for (s) |c| {
+        if ((c < 0x20 and c != '\t') or c == 0x7f) return true;
+    }
+    return false;
+}
+
 pub fn buildRequest(
     out: []u8,
     method: []const u8,
@@ -47,6 +62,12 @@ pub fn buildRequest(
     headers: []const Header,
     body: []const u8,
 ) ![]const u8 {
+    if (hasUnsafeTokenChar(method) or hasUnsafeTokenChar(host) or hasUnsafeTokenChar(path)) {
+        return Error.Malformed;
+    }
+    for (headers) |h| {
+        if (hasUnsafeTokenChar(h.name) or hasCtlChar(h.value)) return Error.Malformed;
+    }
     var w = Writer{ .buf = out };
     try w.write(method);
     try w.write(" ");
@@ -452,4 +473,14 @@ test "parseResponse truncated and malformed errors" {
     var many = "HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\nContent-Length: 0\r\n\r\n".*;
     var one: [1]Header = undefined;
     try std.testing.expectError(Error.TooManyHeaders, parseResponse(&many, &one));
+}
+
+test "buildRequest rejects CRLF, NUL, and whitespace header/request-line injection" {
+    var out: [512]u8 = undefined;
+    try std.testing.expectError(Error.Malformed, buildRequest(&out, "GET HTTP/1.1\r\nX: y", "example.test", "/", &.{}, ""));
+    try std.testing.expectError(Error.Malformed, buildRequest(&out, "GET", "example.test\r\nEvil: 1", "/", &.{}, ""));
+    try std.testing.expectError(Error.Malformed, buildRequest(&out, "GET", "example.test", "/foo HTTP/1.1", &.{}, ""));
+    try std.testing.expectError(Error.Malformed, buildRequest(&out, "GET", "example.test", "/\x00", &.{}, ""));
+    try std.testing.expectError(Error.Malformed, buildRequest(&out, "GET", "example.test", "/", &.{.{ .name = "Bad Name", .value = "1" }}, ""));
+    try std.testing.expectError(Error.Malformed, buildRequest(&out, "GET", "example.test", "/", &.{.{ .name = "X-Test", .value = "a\r\nEvil: b" }}, ""));
 }

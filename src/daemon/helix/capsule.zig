@@ -118,12 +118,12 @@ pub const CapsuleKind = enum(u8) {
             .ws_session,
             .pending_migration,
             .session_tombstone,
+            .history,
+            .send_queue,
             => true,
             .channels,
-            .send_queue,
             .monitor_list,
             .silence_list,
-            .history,
             .webhook_store,
             .handoff_manifest,
             .native_service,
@@ -791,6 +791,7 @@ test "wipeSecretPayloads zeroes secret-bearing payloads and leaves plain ones" {
     try std.testing.expect(CapsuleKind.pending_migration.carriesSecrets());
     try std.testing.expect(CapsuleKind.session_tombstone.carriesSecrets());
     try std.testing.expect(CapsuleKind.ws_session.carriesSecrets());
+    try std.testing.expect(CapsuleKind.history.carriesSecrets());
     try std.testing.expect(!CapsuleKind.channels.carriesSecrets());
 
     // Wipe proof on caller-owned STACK buffers (no free ⇒ no `undefined` poison

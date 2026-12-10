@@ -9,16 +9,21 @@
 //! layer owns when observations are emitted; this module owns stable hashing,
 //! the versioned event codec, retained immutable bodies, and proof verification.
 //!
-//! Until durable PROP state exists, this log is not current device or identity
-//! state, not an E2EE binding oracle, and not a cryptographic consistency
-//! proof. A DEVICE/EVENT result is the latest observation on this node. A
-//! CONSISTENCY result is a durable checkpoint comparison (`scheme=
-//! checkpoint-comparison`). Inclusion proofs show a leaf was recorded here;
-//! they do not assert that a key is honest, live, or operator-endorsed.
+//! Until durable PROP state exists, this log is observational history
+//! recorded by this node (not current device/identity state or an offline
+//! operator-endorsement oracle). A DEVICE/EVENT result is the latest observation
+//! on this node. A CONSISTENCY or CONSISTENCY-PROOF result returns cryptographic
+//! Merkle Mountain Range prefix verification (`scheme=mmr-consistency-v1`,
+//! `old_peaks` + `right_hashes`) checked against a durable checkpoint and
+//! independently verifiable via `mmr.verifyConsistency`. Inclusion proofs show
+//! a leaf was recorded here; they do not assert honesty without client/witness
+//! verification.
 
 const std = @import("std");
 const mmr = @import("../substrate/merkle_mountain_range.zig");
 const crypto_sign = @import("../crypto/sign.zig");
+const node_identity = @import("node_identity.zig");
+const node_short_id = @import("../crypto/node_short_id.zig");
 
 const Blake3 = std.crypto.hash.Blake3;
 
@@ -144,7 +149,8 @@ pub fn headFromParts(node_id: u64, entries: u64, root: Hash, action: HeadAction,
     return head;
 }
 
-pub fn encodeHeadBody(head: SignedHead, out: []u8) error{BufferTooSmall}![]const u8 {
+pub fn encodeHeadBody(head: SignedHead, out: []u8) error{ BufferTooSmall, BadHead }![]const u8 {
+    if (head.key_id_len > head_key_max) return error.BadHead;
     const need = head_domain.len + 1 + 8 + 8 + 32 + 1 + 1 + @as(usize, head.key_id_len);
     if (out.len < need) return error.BufferTooSmall;
     var i: usize = 0;
@@ -177,6 +183,8 @@ pub fn signHead(kp: *const crypto_sign.KeyPair, head: *SignedHead) !void {
 }
 
 pub fn verifyHead(head: SignedHead) bool {
+    if (head.key_id_len > head_key_max) return false;
+    if (head.node_id != node_short_id.shortId(node_identity.nodeIdFromPublicKey(head.public_key))) return false;
     var buf: [160]u8 = undefined;
     const msg = encodeHeadBody(head, &buf) catch return false;
     return crypto_sign.verify(msg, head.signature, head.public_key) catch false;
@@ -289,6 +297,7 @@ test "GAP-K2 a signed head round-trips and a stale head does not hide a revocati
     defer log.deinit();
     var kp = try crypto_sign.KeyPair.fromSeed(@as(crypto_sign.Seed, @splat(0x42)));
     defer kp.deinit();
+    const node_id = node_short_id.shortId(node_identity.nodeIdFromPublicKey(kp.public_key));
     const bind = try log.append(.{
         .account = "alice",
         .kind = .e2ee_device,
@@ -297,12 +306,12 @@ test "GAP-K2 a signed head round-trips and a stale head does not hide a revocati
         .key_hash = materialHash("mls-phone"),
         .timestamp_ms = 10,
     });
-    var bind_head = try headFromParts(7, 1, bind.root, .bind, "phone");
+    var bind_head = try headFromParts(node_id, 1, bind.root, .bind, "phone");
     try signHead(&kp, &bind_head);
     var wire: [head_wire_len]u8 = undefined;
     const encoded = try encodeHeadWire(bind_head, &wire);
     const decoded = try decodeHeadWire(encoded);
-    try std.testing.expectEqual(@as(u64, 7), decoded.node_id);
+    try std.testing.expectEqual(node_id, decoded.node_id);
     try std.testing.expectEqual(@as(u64, 1), decoded.entries);
     try log.storePeerHead(decoded);
 
@@ -314,11 +323,11 @@ test "GAP-K2 a signed head round-trips and a stale head does not hide a revocati
         .key_hash = materialHash("mls-phone"),
         .timestamp_ms = 11,
     });
-    var delete_head = try headFromParts(7, 2, deleted.root, .delete, "phone");
+    var delete_head = try headFromParts(node_id, 2, deleted.root, .delete, "phone");
     try signHead(&kp, &delete_head);
     try log.storePeerHead(delete_head);
     try std.testing.expectError(error.StaleHead, log.storePeerHead(bind_head));
-    const kept = log.peerHead(7).?;
+    const kept = log.peerHead(node_id).?;
     try std.testing.expectEqual(@as(u64, 2), kept.entries);
     try std.testing.expectEqual(HeadAction.delete, kept.action);
 
@@ -540,14 +549,16 @@ pub const KeyTransparencyLog = struct {
         self.* = undefined;
     }
 
+    pub const max_peer_heads: usize = 4096;
+
     /// Remember one peer's signed head. The first key for a node id sticks;
     /// a later head must verify under that same key.
     pub fn storePeerHead(self: *KeyTransparencyLog, head: SignedHead) (error{ BadSignature, KeyMismatch, BadHead, StaleHead } || std.mem.Allocator.Error)!void {
         if (self.unusable) return error.BadHead;
-        if (!verifyHead(head)) return error.BadSignature;
         for (self.peer_heads.items) |*slot| {
             if (slot.node_id != head.node_id) continue;
-            if (!std.mem.eql(u8, &slot.public_key, &head.public_key)) return error.KeyMismatch;
+            if (!std.crypto.timing_safe.eql([32]u8, slot.public_key, head.public_key)) return error.KeyMismatch;
+            if (!verifyHead(head)) return error.BadSignature;
             // Anti-entropy redelivers older heads. A revocation (higher entry
             // count) must stay visible; an equal count with a different root
             // is equivocation and is refused.
@@ -564,6 +575,8 @@ pub const KeyTransparencyLog = struct {
             slot.* = head;
             return;
         }
+        if (!verifyHead(head)) return error.BadSignature;
+        if (self.peer_heads.items.len >= max_peer_heads) return error.BadHead;
         try self.peer_heads.append(self.mem(), head);
     }
 
@@ -719,12 +732,19 @@ pub const KeyTransparencyLog = struct {
         };
     }
 
-    /// Exact durable-checkpoint comparison for `old_size`. Size 0 is the
-    /// empty prefix. Any other size requires the caller-supplied frozen
-    /// checkpoint (exact `kt1:c:<size>` lookup). Missing is
-    /// `UnknownCheckpoint`; a checkpoint whose last leaf is not this log's
-    /// event at `old_size-1` is `Corrupt`. This never allocates a prefix
-    /// copy and is not a compact MMR consistency proof.
+    /// Compute a compact MMR consistency proof (`mmr-consistency-v1`, `old_peaks`
+    /// + `right_hashes`) for `old_size` against the current log. Missing durable
+    /// checkpoint in `compareCheckpoint` is `UnknownCheckpoint`; a checkpoint whose
+    /// last leaf or MMR prefix does not verify is `Corrupt`.
+    pub fn consistencyProof(self: *const KeyTransparencyLog, old_size: usize) ConsistencyError!mmr.ConsistencyProof {
+        if (self.unusable) return error.Unavailable;
+        if (old_size > self.tree.len()) return error.SizeAhead;
+        return self.tree.consistencyProof(old_size) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Corrupt,
+        };
+    }
+
     pub fn compareCheckpoint(
         self: *const KeyTransparencyLog,
         old_size: usize,
@@ -744,8 +764,17 @@ pub const KeyTransparencyLog = struct {
         const ckpt = frozen orelse return error.UnknownCheckpoint;
         const last = self.events.items[old_size - 1];
         if (!std.mem.eql(u8, &last.leaf, &ckpt.last_leaf)) return error.Corrupt;
-        if (old_size == self.tree.len() and !std.mem.eql(u8, &ckpt.root, &self.tree.root())) {
-            return error.Corrupt;
+        if (old_size == self.tree.len()) {
+            if (!std.mem.eql(u8, &ckpt.root, &self.tree.root())) return error.Corrupt;
+        } else {
+            var cproof = self.tree.consistencyProof(old_size) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.Corrupt,
+            };
+            defer cproof.deinit(self.tree.allocator);
+            if (!mmr.verifyConsistency(old_size, ckpt.root, self.tree.len(), self.tree.root(), cproof)) {
+                return error.Corrupt;
+            }
         }
         return .{
             .old_size = old_size,
@@ -894,7 +923,7 @@ pub fn validateAccount(account: []const u8) error{InvalidAccount}!void {
 pub fn validateKeyId(key_id: []const u8) error{InvalidKeyId}!void {
     if (key_id.len == 0 or key_id.len > max_key_id_len) return error.InvalidKeyId;
     for (key_id) |byte| {
-        if (byte < 0x20 or byte == 0x7f or byte == 0x1f) return error.InvalidKeyId;
+        if (byte <= 0x20 or byte == 0x7f) return error.InvalidKeyId;
     }
 }
 
@@ -1591,4 +1620,84 @@ test "KEYTRANS append allocation failure is atomic" {
         }
     };
     try std.testing.checkAllAllocationFailures(allocator, Sweep.run, .{});
+}
+
+test "KEYTRANS security: enforces node-id binding, MMR consistency on old roots, and whitespace-free key_id" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidKeyId, validateKeyId("cred A"));
+
+    var log = KeyTransparencyLog.init(allocator);
+    defer log.deinit();
+
+    var kp = try crypto_sign.KeyPair.fromSeed(@as(crypto_sign.Seed, @splat(0x51)));
+    defer kp.deinit();
+
+    const ev1 = try log.append(.{
+        .account = "alice",
+        .kind = .e2ee_device,
+        .action = .bind,
+        .key_id = "dev1",
+        .key_hash = materialHash("dev1-key"),
+        .timestamp_ms = 1,
+    });
+    _ = try log.append(.{
+        .account = "alice",
+        .kind = .e2ee_device,
+        .action = .bind,
+        .key_id = "dev2",
+        .key_hash = materialHash("dev2-key"),
+        .timestamp_ms = 2,
+    });
+
+    // Wrong root at old_size=1 < len=2 must fail consistency verification.
+    var tampered_root = ev1.root;
+    tampered_root[0] ^= 0xff;
+    try std.testing.expectError(error.Corrupt, log.compareCheckpoint(1, .{
+        .root = tampered_root,
+        .last_leaf = ev1.leaf,
+    }));
+
+    // SignedHead claiming a node_id that does not match its public key must fail verification.
+    var spoofed = try headFromParts(12345, 1, ev1.root, .bind, "dev1");
+    try signHead(&kp, &spoofed);
+    try std.testing.expect(!verifyHead(spoofed));
+    try std.testing.expectError(error.BadSignature, log.storePeerHead(spoofed));
+}
+
+test "KEYTRANS independent client verifies multi-step MMR consistency proofs and detects history rewrite" {
+    const allocator = std.testing.allocator;
+    var honest = KeyTransparencyLog.init(allocator);
+    defer honest.deinit();
+
+    // Append 5 credential events across multiple MMR peak shapes.
+    const r1 = (try honest.append(.{ .account = "alice", .kind = .e2ee_device, .action = .bind, .key_id = "k1", .key_hash = materialHash("k1"), .timestamp_ms = 10 })).root;
+    const r3 = blk: {
+        _ = try honest.append(.{ .account = "alice", .kind = .e2ee_device, .action = .bind, .key_id = "k2", .key_hash = materialHash("k2"), .timestamp_ms = 20 });
+        break :blk (try honest.append(.{ .account = "alice", .kind = .e2ee_device, .action = .bind, .key_id = "k3", .key_hash = materialHash("k3"), .timestamp_ms = 30 })).root;
+    };
+    _ = try honest.append(.{ .account = "alice", .kind = .e2ee_device, .action = .delete, .key_id = "k1", .key_hash = materialHash("k1"), .timestamp_ms = 40 });
+    const r5 = (try honest.append(.{ .account = "alice", .kind = .e2ee_device, .action = .bind, .key_id = "k5", .key_hash = materialHash("k5"), .timestamp_ms = 50 })).root;
+
+    // Client verifies consistency from size 1 -> 5 and 3 -> 5.
+    var p1_5 = try honest.consistencyProof(1);
+    defer p1_5.deinit(allocator);
+    try std.testing.expect(mmr.verifyConsistency(1, r1, 5, r5, p1_5));
+
+    var p3_5 = try honest.consistencyProof(3);
+    defer p3_5.deinit(allocator);
+    try std.testing.expect(mmr.verifyConsistency(3, r3, 5, r5, p3_5));
+
+    // Malicious server rewriting historical leaf k2 -> k2-evil produces an inconsistent new root.
+    var equivocating = KeyTransparencyLog.init(allocator);
+    defer equivocating.deinit();
+    _ = try equivocating.append(.{ .account = "alice", .kind = .e2ee_device, .action = .bind, .key_id = "k1", .key_hash = materialHash("k1"), .timestamp_ms = 10 });
+    _ = try equivocating.append(.{ .account = "alice", .kind = .e2ee_device, .action = .bind, .key_id = "k2", .key_hash = materialHash("k2-evil"), .timestamp_ms = 20 });
+    _ = try equivocating.append(.{ .account = "alice", .kind = .e2ee_device, .action = .bind, .key_id = "k3", .key_hash = materialHash("k3"), .timestamp_ms = 30 });
+    _ = try equivocating.append(.{ .account = "alice", .kind = .e2ee_device, .action = .delete, .key_id = "k1", .key_hash = materialHash("k1"), .timestamp_ms = 40 });
+    const evil_r5 = (try equivocating.append(.{ .account = "alice", .kind = .e2ee_device, .action = .bind, .key_id = "k5", .key_hash = materialHash("k5"), .timestamp_ms = 50 })).root;
+
+    var evil_proof = try equivocating.consistencyProof(3);
+    defer evil_proof.deinit(allocator);
+    // Client holds genuine r3; equivocating server cannot forge a consistency proof from r3 -> evil_r5.
+    try std.testing.expect(!mmr.verifyConsistency(3, r3, 5, evil_r5, evil_proof));
 }

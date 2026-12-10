@@ -58,6 +58,9 @@ const std = @import("std");
 /// carried unchanged into the RFC).
 pub const version_draft13: u16 = 0xfe0d;
 
+/// Fail-closed ceiling on a single ECHConfig byte length.
+pub const max_ech_config_len: usize = 4096;
+
 pub const Error = error{
     /// A length field ran past the end of the buffer, or a fixed field was
     /// missing. Any structural defect maps here — the parser never reads OOB.
@@ -225,6 +228,7 @@ pub const List = struct {
 /// `entry.version == version_draft13`.
 pub fn parse(entry: RawEntry) Error!Config {
     if (entry.version != version_draft13) return error.Malformed;
+    if (entry.raw.len > max_ech_config_len) return error.Malformed;
     var r = Reader{ .b = entry.contents };
 
     const config_id = try r.readU8();
