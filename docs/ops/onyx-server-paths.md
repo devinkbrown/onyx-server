@@ -4,7 +4,7 @@
 
 This is the canonical current-topology document. It was refreshed from the
 running processes, `/proc/<pid>/exe`, executable hashes, and loopback metrics
-on **2026-12-06**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
+on **2026-12-10**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
 ircx.us supervises it with systemd. Re-run the commands below after any
 deployment; release notes preserve the exact historical inputs and are not
 substitutes for this table.
@@ -21,7 +21,36 @@ substitutes for this table.
 | **WebTransport** | UDP `:4433` | UDP `:4433` |
 | **Operational log** | `/home/kain/onyx-server-run/onyx-server.log` (`0600`) | journal for `onyx-server.service` |
 
-## Verified fleet baseline (2026-12-06, 0.13.0)
+## Verified fleet baseline (2026-12-10, 0.13.0+6c294c199489)
+
+Both nodes run `0.13.0+6c294c199489` from commit `6c294c199489`. The static
+`ReleaseSafe` (`x86_64-linux-musl`, `-Dcpu=baseline`) build with Zig `0.17.0`
+is `22,759,400` bytes (reproducible across two isolated clean builds); its
+SHA-256 matches the running executable on each node:
+`80f0bc01ace29ac42198a2565b4a299a435c81bbdd28bb93c9c08dc9e398ffc2`.
+
+The full Debug suite passed `12,381` cases with `313` configured skips
+(`12,694` executed), alongside passing `ReleaseSafe` `test-tls-verbose`
+(`1,247` passed), `ReleaseSafe` `test-mesh-verbose` (`1,108` passed),
+`test-exploit` (`179` passed), and `ct-check` in both `ReleaseFast` and
+`ReleaseSafe`. Both live configs were unchanged and passed the candidate
+`--check-config`.
+
+Because `0.13.0+6c294c199489` enforces Linux `HXRG` (`tls_replay`) checkpoint
+presence fail-closed when `enable_resumption = true` (which `0.13.0+3e6fe793a583`
+did not emit), both nodes upgraded sequentially via cold restart rather than
+Helix: `ircx.us` restarted first (PID `664416`, issuer epoch `14`) and
+`eshmaki.me` restarted second (PID `38509`, issuer epoch `16`). Both nodes run
+`kTLS TX+RX offload ACTIVE (txrx)` and report one secured mesh link, one peer
+up, and zero partitions (`tools/mesh_health_smoke.py` and verified-TLS
+`tools/mesh_chat_smoke.py` both passed).
+
+Both hosts retain `onyx-server.0.13.0-3e6fe793` (`23,133,672` bytes, SHA-256
+`21ecfddad5c378d193c462c84dbbb0a9503d2af700b4e6a573f3f05d76aa3873`) as the
+previous rollback image. Details are in the
+[0.13.0+6c294c19 security release record](../audit/release-0.13.0-security-2026-12-10.md).
+
+## Prior fleet baseline (2026-12-06, 0.13.0+3e6fe793a583)
 
 Both nodes run `0.13.0+3e6fe793a583` from commit `3e6fe793a583`. The
 ReleaseSafe build with Zig `0.17.0` is 23,133,672 bytes; its SHA-256 matches

@@ -70,8 +70,8 @@ After toolkit changes:
 
 Metrics: `:9130/metrics` — `links_active` = established Mooring; `tcp_active` = TCP only.  
 Health: `MESH_SSH_PEER=trev@ircx.us python3 tools/mesh_health_smoke.py http://127.0.0.1:9130/metrics`  
-As verified on 2026-12-06, both nodes run `0.13.0+3e6fe793a583` with artifact SHA-256
-`21ecfddad5c378d193c462c84dbbb0a9503d2af700b4e6a573f3f05d76aa3873` and report
+As verified on 2026-12-10, both nodes run `0.13.0+6c294c199489` with artifact SHA-256
+`80f0bc01ace29ac42198a2565b4a299a435c81bbdd28bb93c9c08dc9e398ffc2` and report
 `links_active=1`, `peers_up=1`, and `partitioned=0`. The source manifest is
 `0.13.0` (`build.zig.zon`) and this image is deployed with `[tls] ktls="txrx"`
 on both nodes. Details and refresh commands:
