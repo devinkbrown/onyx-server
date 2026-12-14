@@ -11,6 +11,85 @@ A source-only line is dated when the manifest changes and says so.
 
 ---
 
+## 0.13.0+a26c4f920ded — Neon security audit, multi-hop ROUTE, and Mooring PQ trust-root pinning (2026-12-14)
+
+- **Mooring PQ hybrid trust-root pinning:**
+  - Added `[mesh].pq_trust_roots` (`BLAKE3("onyx-mooring-hybrid-root-v1\0" || ed25519_pk || mldsa65_pk)`
+    32-byte digests accepted as 64-char hex, standard base64, or with an optional
+    `hybrid:` prefix) alongside `hybrid_pq_root=hybrid:<64-hex>` boot logging.
+  - When `[mesh].require_pq_auth = true` and classical pins (`[mesh].trust_roots`
+    or `[mesh].admission_roots`) are configured, startup, config validation, and
+    `SecuredLink` now fail closed unless `[mesh].pq_trust_roots` is populated,
+    preventing rogue ML-DSA-65 substitution under a compromised Ed25519 key.
+  - `SecuredLink.resumeOuter` rejects carried classical-only S2S links when PQ
+    auth or PQ pinning is required, and live Helix `UPGRADE` enforces
+    order-/encoding-independent `ChangedMeshPqTrustRoots` checks (refusing hot
+    carry when pinned PQ roots change).
+- **Multi-hop topology routing:** added allocation-free BFS `computeRoutes` in
+  Undertow `partition_detector` and wired live multi-hop `ROUTE`,
+  `ROUTE <nick>`, and `ROUTE <#channel>`.
+- **Account, authentication, & storage hardening:**
+  - `DROP` now rejects `SUSPENDED`/`FORBIDDEN` accounts, checks
+    `preparedWritesPoisoned()`, and atomically deletes all secondary credentials
+    (login audit, TOTP, recovery codes, verify keys, SCRAM, session tokens,
+    certfps, WebAuthn). `scramCredentialMatches` and `validateSessionToken`
+    fail closed when `.accounts/<name>` is absent, while custom/static SASL
+    with `account_services` stays compatible.
+  - Added strong step-up enforcement on `CERTADD` and `WEBAUTHN REGISTER` /
+    `REGISTER-FINISH`, restricted 1-arg `SETPASS` to `.external` +
+    `sessionCertVerifiedFor`, verified passwords before checking TOTP TLS policy
+    in `ACCOUNT SET`, and checked `accountAuthBlocked` across login/recovery paths.
+  - Enforced private POSIX (`0o700`/`0o600`) custody and `secureZero` in
+    `backup_set`, and fail-closed `InvalidMeshTrustRoot` /
+    `InvalidMeshAdmissionRoot` validation at daemon startup.
+- **Protocol, mesh, media, & CLI hardening:**
+  - Enforced `ClonePolicy` / `+d` on `CREATE` and auto-clone `JOIN`, `MODE +k`
+    key redaction in Event Spine and `CHATHISTORY`, concealment checks before
+    `chanBadwordGate` and `PROP` `.member`, `+x` auditorium filtering across
+    `WHO`/`WHOX`/`EVENT MEMBER`/`PROP`, `256`-entry `ACCESS` preservation on
+    `RENAME`, `CHANSTATS` hidden-channel suppression, `WEBHOOK DELETE` silent
+    denial, and `AUDIT PROOF` ID length bounds across plain and JSON paths.
+  - Hardened TLS 1.2 ALPN binding / replay guards, Mooring M1 size bounds, QUIC
+    Helix `replay_floor` preservation for evicted low packet numbers, off-lock
+    `CONNECT` async DNS dial handling, EBR domain registration, read-only
+    `World.localNickCount`, atomic `outbound_webhook_*` metrics, media
+    signaling (`+m`, hidden `stream_id`, recorder caps/cleanup), and Armor
+    CLI / Python smoke checks.
+- **Verification & deployment:** `test-mesh-verbose` passed `1,124` (`19` skip,
+  `0` fail, `0` leak); `ReleaseSafe` `test-tls-verbose` passed `1,250` (`19` skip,
+  `0` fail, `0` leak); `test-exploit` (`159/179` + `88/88` live unsandboxed) and
+  `test-cli` (`95/95`) passed; `ct-check` passed in `ReleaseFast` and
+  `ReleaseSafe`. Deployed `0.13.0+a26c4f920ded` (reproducible static
+  `ReleaseSafe`, SHA-256 `29eddbcf3f0a…`) to both nodes by zero-drop Helix
+  (`ircx.us` PID `664416`, `eshmaki.me` PID `38509` with ACME schedule carried);
+  see the [release record](docs/audit/release-0.13.0-neon-audit-2026-12-14.md).
+
+## 0.13.0+6c294c199489 — Armor TLS/DTLS hardening, Mooring PQ auth, and Helix replay persistence (2026-12-10)
+
+- **TreeKEM & Double Ratchet:** removed deterministic root-derived rekey
+  envelopes, enforced roster/tree-hash/commit validation, staged ratchet
+  transitions until AEAD authentication, capped `max_skip`, added ISO/IEC
+  7816-4 constant-time block padding, and securely zeroized key material.
+- **Mooring & Node Identity:** added per-link ephemeral X-Wing prekeys for full
+  forward secrecy, backward-compatible hybrid Ed25519 + ML-DSA-65 node
+  authentication (`[mesh].require_pq_auth`), M1 replay/skew checks, and
+  handshake secret wiping.
+- **Armor TLS/DTLS & Constant-Time Crypto:** constant-time Montgomery/CRT RSA
+  operations, kTLS TX/`close_notify` guards, cross-SNI/ALPN resumption binding,
+  Linux/Windows Helix `HXRG` `tls_replay_guard` persistence, CRL/OCSP/DTLS
+  cookie validation, and DRBG OS-entropy hardening.
+- **Key Transparency, Auth, & Storage:** MMR consistency proof verification,
+  origin authorization on peer heads, TOTP/TLS step-up on sensitive account
+  commands, SASL lockouts, bounded `[sessions].local_token_ttl_seconds`,
+  OroStore/Helix XChaCha20-Poly1305 AEAD-at-rest, and HTTP/TOML parser hardening.
+- **Verification & deployment:** `zig build test` executed `12,694` (`12,381`
+  pass, `313` skip, `0` fail); `ReleaseSafe` TLS (`1,247`) and mesh (`1,108`)
+  suites, `test-exploit` (`179/179`), `test-config` (`590/594`), and `ct-check`
+  (`ReleaseFast`/`ReleaseSafe`) passed. Deployed `0.13.0+6c294c199489` (static
+  `ReleaseSafe`, SHA-256 `80f0bc01ace2…`) sequentially via cold restart (`ircx.us`
+  first, `eshmaki.me` second); see the
+  [release record](docs/audit/release-0.13.0-security-2026-12-10.md).
+
 ## 0.13.0 — Mesh character metadata, durable room properties, and longer history (2026-12-06)
 
 - **Mesh character metadata:** public metadata-2 keys now cross the mesh in the
