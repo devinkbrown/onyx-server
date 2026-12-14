@@ -4,6 +4,7 @@ The [accepted production deployment](../ops/onyx-server-paths.md#current-fleet)
 links to the dated record for the running fleet. See the
 [testing guide](../guide/testing.md) for how to collect verification evidence.
 
+- [0.13.0 Neon audit and PQ trust-root release, December 14](release-0.13.0-neon-audit-2026-12-14.md)
 - [0.13.0 security release, December 10](release-0.13.0-security-2026-12-10.md)
 - [0.13.0 release, December 6](release-0.13.0-2026-12-06.md)
 - [0.12.0 release, December 1](release-0.12.0-2026-12-01.md)
