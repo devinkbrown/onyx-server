@@ -166,6 +166,7 @@ or invalid hex (`src/daemon/node_identity.zig`). From that seed:
 | X-Wing KEM keypair | KEM seed is BLAKE3 over `"MZ-KEM"` and the Ed25519 seed; X-Wing keypair is deterministic from that seed. | `src/daemon/node_identity.zig` |
 | Canonical node id | first 20 bytes of BLAKE3(Ed25519 public key). | `src/daemon/node_identity.zig` |
 | Realm id | BLAKE3(realm string), 32 bytes. | `src/daemon/node_identity.zig` |
+| Hybrid PQ root digest | `BLAKE3("onyx-mooring-hybrid-root-v1\0" \|\| ed25519_pk \|\| mldsa65_pk)`, 32 bytes (`hybridRootDigest` / `decodeHybridRootDigest`). | `src/daemon/node_identity.zig`, `src/crypto/mooring_handshake.zig` |
 | Signed prekey | `SignedPrekey.create` over local signing key, KEM keypair, realm, prekey id, time window, usage, bands, and features. | `src/daemon/node_identity.zig` |
 
 The 20-byte node id is canonical identity. `node_short_id.shortId` derives a
@@ -179,7 +180,9 @@ handle (`src/crypto/mooring_session.zig`).
 
 At boot, a configured `node.secret_key` enables PQ-secured S2S by deriving this
 identity; without it, S2S stays plaintext for compatibility
-(`src/main.zig`).
+(`src/main.zig`). When a node identity is active at boot, `src/main.zig` logs
+`hybrid_pq_root=hybrid:<64-hex>` so operators can copy the exact pin string for
+`[mesh].pq_trust_roots`.
 
 ## Mooring PQ-hybrid S2S handshake
 
@@ -214,10 +217,22 @@ signature (`src/crypto/mooring_handshake.zig`).
 
 `secured_s2s_link` adds a TOFU preamble around the AKE: the responder announces
 its signed prekey, the initiator verifies signature and validity, optionally
-pins the expected remote node id, and then starts IK
+pins the expected remote node id and `[mesh].pq_trust_roots`, and then starts IK
 (`src/daemon/secured_s2s_link.zig`). Live prekeys are freshly built with a
 24-hour TTL and a five-minute backdate for clock skew
 (`src/daemon/server.zig`).
+
+`[mesh].pq_trust_roots` (array of strings, default `[]`) pins 32-byte hybrid root
+digests `BLAKE3("onyx-mooring-hybrid-root-v1\0" || ed25519_pk || mldsa65_pk)`,
+accepted as 64-character hex, standard base64, or with an optional `"hybrid:"`
+prefix (`node_identity.decodeHybridRootDigest`). Configured roots are validated
+non-duplicate and fail-closed at parse/server startup and during peer handshake
+(`mooring_handshake` / `SecuredLink`). When `[mesh].require_pq_auth` is `true`
+and classical identity pins (`[mesh].trust_roots` or `[mesh].admission_roots`)
+are configured, `[mesh].pq_trust_roots` is required non-empty
+(`error.MissingMeshPqTrustRoots` / `error.PqTrustRootsRequired`), preventing
+classical-Ed25519-only trust roots from allowing an attacker to substitute a
+rogue ML-DSA-65 key inside `SignedPrekey`.
 
 ### M1
 
@@ -321,17 +336,28 @@ Armor is the pure-Zig crypto and TLS surface in `src/crypto` and
 `src/proto/tls_*`; the daemon wires it directly for client TLS, ACME HTTPS, and
 secured S2S.
 
+Onyx Server owns the shared source. To build standalone ArmorTLS, use
+[`packaging/export-armor.py`](../../packaging/export-armor.py) with a pinned
+ArmorTLS checkout for the standalone build files and module entry point. The
+archive copies the shared sources from a committed Onyx revision and records
+both commits in `ONYX_SOURCE`.
+
+```sh
+python3 packaging/export-armor.py /path/to/ArmorTLS armor-tls.tar \
+  --source-ref "$ONYX_REV" --template-ref "$ARMOR_REV"
+```
+
 The same substrate backs a standalone `armor` toolkit executable
 (`src/cli/armor_main.zig`) built as its own artifact by `build.zig`
-(`build.zig`). It exposes openssl-parity
+(`build.zig`). It exposes 16 live openssl-parity
 verbs — `x509`, `genpkey`, `pkey`, `req`, `dgst`, `verify`, `rand`, `ciphers`,
-`asn1parse`, `ocsp`, `crl`, `s_client` — with deterministic scriptable exit codes (`0` ok, `1` failed,
+`asn1parse`, `ocsp` (including `-fetch`), `crl`, `s_client`, `s_server`, `enc`,
+`ech-gen`, and `dc` — with deterministic scriptable exit codes (`0` ok, `1` failed,
 `2` usage, `3` not implemented), and never shells out to OpenSSL: each verb
 routes through the Zig crypto modules above (`src/cli/root.zig`,
-`src/cli/armor_main.zig`). `ocsp` and `crl` implement offline inspection/verification. `s_client` parses
-options and initializes the socketless client but its CLI network path returns
-`NotImplemented` (exit `3`) without opening a socket; in-memory handshake tests
-do not implement that transport. `s_server` and `enc` are also explicit stubs. See the [Armor CLI reference](../reference/armor-cli.md)
+`src/cli/armor_main.zig`). `stub_cmds.stubs` in `src/cli/stub_cmds.zig` is now
+empty, with exit `3` reserved for future unimplemented verbs. See the
+[Armor CLI reference](../reference/armor-cli.md)
 for supported flags, verification limits and examples. The CLI has its own test
 step, `zig build test-cli` (`build.zig`).
 
@@ -345,7 +371,7 @@ step, `zig build test-cli` (`build.zig`).
 | Key exchange | TLS 1.3 accepts X25519, secp256r1, and X25519MLKEM768 shares; if no usable share exists but a supported group was advertised, it sends HelloRetryRequest before failing. Selection, and the group an HRR requests, prefers X25519MLKEM768, then X25519, then secp256r1, so a client that sends both hybrid and X25519 shares (Chrome, Firefox) gets the post-quantum hybrid. The QUIC handshake uses the same order. | `src/crypto/tls_server.zig`, `src/proto/quic_handshake.zig` | `src/crypto/tls_server.zig` |
 | HelloRetryRequest hardening | Only one HRR is ever issued (`hrr_sent` guard). The second ClientHello is pinned to the HRR commitments (RFC 8446 §4.1.2/§4.1.4): the cipher suite must equal the `hrr_suite` stamped when the HRR was sent, the `key_share` must supply exactly the requested `hrr_group` (shares for any other group are dropped, and no remaining share is fatal), and a peer that keeps `early_data` after HRR is rejected — 0-RTT is not permitted after a retry. | `src/crypto/tls_server.zig` |
 | 0-RTT early data | Opt-in via `[tls] early_data_max_size` (default 0 = off); wired through `TlsConn`. Acceptance requires a non-zero current and sealed limit, a binder not seen before, a configured clock, and sealed issue time, age-add, and lifetime. The reported age must fit `early_data_age_skew_ms` (default 10 s; a `tls_server.Config` field, not a TOML key, so operators cannot change it). Missing freshness evidence refuses early data before consuming a replay slot; eligible tickets may still resume at 1-RTT under the separate lifetime policy. Freshness alone does not prevent replay across nodes. HRR forecloses early data entirely. | `src/crypto/tls_server.zig` (`handleClientHello`, `tryAcceptPsk`, `ticketAgeWithinWindow`), `src/crypto/tls_resumption.zig`, `src/daemon/config_format.zig`, `src/main.zig` |
-| ECH (Encrypted Client Hello) | draft-ietf-tls-esni. When ECH keys are configured, a `ClientHelloOuter` we cannot open latches `ech_offered`; on ECH-not-accepted the engine can return a configured `ECHConfigList` (`Config.ech_retry_config_list`) as `retry_configs` in EncryptedExtensions so the client can refresh its config, but ONLY in response to an offered-and-unaccepted ECH — a plain non-ECH client never draws an unsolicited `retry_configs` (the wire stays byte-identical). The daemon never sets `ech_retry_config_list`, so the live listener sends no `retry_configs` today; wiring it is planned. ECH acceptance is signaled only on the ServerHello of a single-round handshake. | `src/crypto/tls_server.zig` |
+| ECH (Encrypted Client Hello) | draft-ietf-tls-esni. When `[[tls.ech_keys]]` keys are configured, a `ClientHelloOuter` we cannot open latches `ech_offered`; on ECH-not-accepted the engine returns the merged configured `ECHConfigList` (`Config.ech_retry_config_list`, wired from `tls_ech_retry_config_list` on startup in `src/main.zig` and live-updated on `REHASH` in `src/daemon/server.zig`) as `retry_configs` in EncryptedExtensions so the client can refresh its config, ONLY in response to an offered-and-unaccepted ECH — a plain non-ECH client never draws an unsolicited `retry_configs` (the wire stays byte-identical). ECH acceptance is signaled only on the ServerHello of a single-round handshake. | `src/crypto/tls_server.zig`, `src/main.zig`, `src/daemon/server.zig` |
 | TLS 1.3 PQ hybrid | X25519MLKEM768 client share is `ml-kem_ek || x25519_pk`; the server encapsulates ML-KEM-768, does X25519 ECDH, emits `ml-kem_ct || x25519_pk`, and feeds the raw concatenation `mlkem_ss || x25519_ss` to the TLS key schedule. | `src/crypto/tls_server.zig` |
 | CertificateVerify | Server signs `CertificateVerify` with the active Ed25519, ECDSA-P256, RSA-PSS, or delegated-credential key. | `src/crypto/tls_server.zig` |
 | Hardened TLS 1.2 | Optional fallback is TLS 1.2 only, secp256r1 ECDHE, ECDSA-P256/RSA authentication, null compression, and AEAD suites; RSA key exchange, CBC/RC4/export/NULL suites, TLS 1.0/1.1, compression, and renegotiation are outside policy. | `src/crypto/tls12_server.zig`, `src/crypto/tls.zig` |

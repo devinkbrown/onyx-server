@@ -36,6 +36,7 @@ const tracelog = @import("../substrate/trace.zig");
 const userip = @import("../proto/userip.zig");
 const warden = @import("warden.zig");
 const wildcard_limit = @import("../proto/wildcard_limit.zig");
+const world_model = @import("world.zig");
 
 /// UNREJECT uses the same mapped-v4 identity as the accepted peer path. Keep
 /// existing literal parsing first; only the conventional dotted mapped spelling
@@ -273,11 +274,15 @@ pub fn handleStats(self: anytype, conn: anytype, parsed: anytype) !void {
         'p', 'P' => {
             // Online operators (public exception). One RPL_STATSDEBUG line per
             // currently-connected oper, mirroring the `l` slot iteration.
+            // Honor +H (hide_oper) and +i (invisible) for non-oper viewers.
+            const viewer_oper = conn.session.isOper();
             for (self.reactors) |*reactor| {
                 for (reactor.clients.slots.items) |*slot| {
                     if (!slot.occupied) continue;
                     const c = &slot.value;
                     if (c.closing or !c.session.registered() or !c.session.isOper()) continue;
+                    if (!viewer_oper and c != conn and
+                        (c.session.umodes.contains(.hide_oper) or c.session.umodes.contains(.invisible))) continue;
                     try self.replyNumeric(conn, .RPL_STATSDEBUG, &.{"p"}, c.session.displayName());
                 }
             }
@@ -487,13 +492,23 @@ pub fn handleShun(self: anytype, conn: anytype, parsed: anytype, adding: bool) !
     }
     if (p.len >= 3) reason = p[2];
     const now = self.nowMs();
+    const expires_ms: i64 = if (secs > 0) blk: {
+        const delta = std.math.mul(i64, secs, 1000) catch {
+            try self.noticeTo(conn, "SHUN: duration out of range");
+            return;
+        };
+        break :blk std.math.add(i64, now, delta) catch {
+            try self.noticeTo(conn, "SHUN: duration out of range");
+            return;
+        };
+    } else 0;
     const undo_before = self.moderationSnapshot(moderation_undo.FactKey.ofShun(mask));
     self.shuns.add(.{
         .mask = mask,
         .reason = reason,
         .set_by = conn.session.displayName(),
         .created_ms = now,
-        .expires_ms = if (secs > 0) now + secs * 1000 else 0,
+        .expires_ms = expires_ms,
     }) catch {
         try self.noticeTo(conn, "SHUN: could not add (limit or invalid mask)");
         return;
@@ -523,18 +538,21 @@ pub fn handleGlobal(self: anytype, id: anytype, conn: anytype, parsed: anytype) 
         return;
     };
     var sent: u32 = 0;
-    var it = self.rx().clients.iterator();
-    while (it.next()) |entry| {
-        const c = entry.value;
-        if (!c.session.registered()) continue;
-        // Build this recipient's facets for audience matching.
-        var hm_buf: [Server.client_prefix_bytes]u8 = undefined;
-        const hm = self.clientPrefixOf(c, &hm_buf);
-        var chans: [64][]const u8 = undefined;
-        const nchans = self.world.channelsOf(self.worldIdOf(entry.id), &chans);
-        if (!req.inAudience(hm, chans[0..nchans])) continue;
-        self.deliver(entry.id, line) catch {};
-        sent += 1;
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |entry| {
+            const c = entry.value;
+            if (!c.session.registered()) continue;
+            if (c.s2s != null or c.s2s_secured != null) continue;
+            // Build this recipient's facets for audience matching.
+            var hm_buf: [Server.client_prefix_bytes]u8 = undefined;
+            const hm = self.clientPrefixOf(c, &hm_buf);
+            var chans: [64][]const u8 = undefined;
+            const nchans = self.world.channelsOf(self.worldIdOf(entry.id), &chans);
+            if (!req.inAudience(hm, chans[0..nchans])) continue;
+            self.deliver(entry.id, line) catch {};
+            sent += 1;
+        }
     }
     var nb: [96]u8 = undefined;
     const note = std.fmt.bufPrint(&nb, "GLOBAL sent to {d} user(s)", .{sent}) catch return;
@@ -751,11 +769,14 @@ pub fn handleTrace(self: anytype, conn: anytype) !void {
     var scratch: [Server.reply_scratch_bytes]u8 = undefined;
     var sink = self.connLineSink(conn);
     const ctx = trace.ReplyContext{ .server_name = self.serverName(), .requester = conn.session.displayName() };
-    var it = self.rx().clients.iterator();
-    while (it.next()) |e| {
-        if (!e.value.session.registered()) continue;
-        const entry = trace.TraceEntry{ .user = .{ .class = "users", .nick = e.value.session.displayName(), .ip = Server.fallback_host, .connected_seconds = 0, .idle_seconds = 0 } };
-        trace.emitTrace(ctx, &.{entry}, &scratch, &sink) catch {};
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |e| {
+            if (!e.value.session.registered()) continue;
+            if (e.value.s2s != null or e.value.s2s_secured != null) continue;
+            const entry = trace.TraceEntry{ .user = .{ .class = "users", .nick = e.value.session.displayName(), .ip = e.value.session.realHost(), .connected_seconds = 0, .idle_seconds = 0 } };
+            trace.emitTrace(ctx, &.{entry}, &scratch, &sink) catch {};
+        }
     }
     trace.emitTrace(ctx, &.{trace.TraceEntry{ .end = self.serverName() }}, &scratch, &sink) catch {};
 }
@@ -813,23 +834,25 @@ pub fn handleEtrace(self: anytype, conn: anytype) !void {
     const Server = @TypeOf(self.*);
     // Operator gate enforced by the registry (access=.oper).
     var buf: [Server.reply_scratch_bytes]u8 = undefined;
-    var it = self.rx().clients.iterator();
-    while (it.next()) |e| {
-        const c = e.value;
-        if (!c.session.registered()) continue;
-        if (c.s2s != null or c.s2s_secured != null) continue;
-        const acct = c.session.account() orelse "0";
-        const line = std.fmt.bufPrint(&buf, ":{s} 709 {s} users User {s} {s} {s} {s} {s} :{s}\r\n", .{
-            protocol_inventory.currentServerName(),
-            conn.session.displayName(),
-            c.session.displayName(),
-            c.session.username(),
-            c.session.host(),
-            c.session.realHost(),
-            acct,
-            c.session.realname(),
-        }) catch continue;
-        self.appendConnLine(conn, line) catch {};
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |e| {
+            const c = e.value;
+            if (!c.session.registered()) continue;
+            if (c.s2s != null or c.s2s_secured != null) continue;
+            const acct = c.session.account() orelse "0";
+            const line = std.fmt.bufPrint(&buf, ":{s} 709 {s} users User {s} {s} {s} {s} {s} :{s}\r\n", .{
+                protocol_inventory.currentServerName(),
+                conn.session.displayName(),
+                c.session.displayName(),
+                c.session.username(),
+                c.session.host(),
+                c.session.realHost(),
+                acct,
+                c.session.realname(),
+            }) catch continue;
+            self.appendConnLine(conn, line) catch {};
+        }
     }
     const endl = std.fmt.bufPrint(&buf, ":{s} 262 {s} {s} :End of ETRACE\r\n", .{ self.serverName(), conn.session.displayName(), protocol_inventory.currentServerName() }) catch return;
     try self.appendConnLine(conn, endl);
@@ -848,7 +871,7 @@ pub fn handleConnectCmd(self: anytype, conn: anytype, parsed: anytype) !void {
         try self.noticeTo(conn, "CONNECT: illegal port number");
         return;
     };
-    if (self.rx().clients.len() >= self.config.max_clients) {
+    if (self.reactors[0].clients.len() >= self.config.max_clients) {
         try self.noticeTo(conn, "CONNECT refused: connection table full");
         return;
     }
@@ -959,13 +982,25 @@ pub fn handleTestmask(self: anytype, conn: anytype, parsed: anytype) !void {
     }
     const mask = parsed.paramSlice()[0];
     var matched: u64 = 0;
-    var it = self.rx().clients.iterator();
-    while (it.next()) |entry| {
-        const c = entry.value;
-        if (!c.session.registered()) continue;
-        var hm_buf: [320]u8 = undefined;
-        const hostmask = std.fmt.bufPrint(&hm_buf, "{s}!{s}@{s}", .{ c.session.displayName(), c.session.username(), Server.fallback_host }) catch continue;
-        if (warden.globMatch(mask, hostmask)) matched += 1;
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |entry| {
+            const c = entry.value;
+            if (!c.session.registered()) continue;
+            if (c.s2s != null or c.s2s_secured != null) continue;
+            var hm_buf: [320]u8 = undefined;
+            const visible_host = if (c.session.host().len != 0) c.session.host() else Server.fallback_host;
+            const hostmask = std.fmt.bufPrint(&hm_buf, "{s}!{s}@{s}", .{ c.session.displayName(), c.session.username(), visible_host }) catch continue;
+            if (warden.globMatch(mask, hostmask)) {
+                matched += 1;
+                continue;
+            }
+            const real_host = c.session.realHost();
+            if (real_host.len != 0 and !std.mem.eql(u8, real_host, visible_host)) {
+                const real_mask = std.fmt.bufPrint(&hm_buf, "{s}!{s}@{s}", .{ c.session.displayName(), c.session.username(), real_host }) catch continue;
+                if (warden.globMatch(mask, real_mask)) matched += 1;
+            }
+        }
     }
     var cnt_buf: [24]u8 = undefined;
     const cnt = std.fmt.bufPrint(&cnt_buf, "{d}", .{matched}) catch "0";
@@ -1618,36 +1653,38 @@ pub fn handleMesh(self: anytype, conn: anytype, parsed: anytype) !void {
 
     var peers: std.ArrayList(mesh_report.PeerLink) = .empty;
     defer peers.deinit(self.allocator);
-    var it = self.rx().clients.iterator();
-    while (it.next()) |entry| {
-        const c = entry.value;
-        // Reflect both plaintext and secured S2S links as mesh peers.
-        var name: []const u8 = "";
-        var established = false;
-        if (c.s2s) |link| {
-            name = link.remoteName();
-            established = link.established();
-        } else if (c.s2s_secured) |link| {
-            name = link.remoteName();
-            established = link.established();
-        } else continue;
-        if (name.len == 0) continue;
-        self.notePeerSendBacklog(name, self.sendBacklogOf(c));
-        var peer = mesh_report.PeerLink{
-            .name = name,
-            .state = if (established) .established else .handshaking,
-            .hops = 1,
-        };
-        // Enrich with live link health (rtt, bytes, time-in-state) when known.
-        if (self.peer_health.get(name)) |h| {
-            const now: u64 = @intCast(@max(@as(i64, 0), self.nowMs()));
-            peer.rtt_ms = h.snapshotRtt();
-            peer.bytes_in = h.bytes_in;
-            peer.bytes_out = h.bytes_out;
-            const now_unix = @divTrunc(platform.realtimeMillis(), 1000);
-            peer.since_unix = now_unix - @as(i64, @intCast(h.since(now) / 1000));
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |entry| {
+            const c = entry.value;
+            // Reflect both plaintext and secured S2S links as mesh peers.
+            var name: []const u8 = "";
+            var established = false;
+            if (c.s2s) |link| {
+                name = link.remoteName();
+                established = link.established();
+            } else if (c.s2s_secured) |link| {
+                name = link.remoteName();
+                established = link.established();
+            } else continue;
+            if (name.len == 0) continue;
+            self.notePeerSendBacklog(name, self.sendBacklogOf(c));
+            var peer = mesh_report.PeerLink{
+                .name = name,
+                .state = if (established) .established else .handshaking,
+                .hops = 1,
+            };
+            // Enrich with live link health (rtt, bytes, time-in-state) when known.
+            if (self.peer_health.get(name)) |h| {
+                const now: u64 = @intCast(@max(@as(i64, 0), self.nowMs()));
+                peer.rtt_ms = h.snapshotRtt();
+                peer.bytes_in = h.bytes_in;
+                peer.bytes_out = h.bytes_out;
+                const now_unix = @divTrunc(platform.realtimeMillis(), 1000);
+                peer.since_unix = now_unix - @as(i64, @intCast(h.since(now) / 1000));
+            }
+            try peers.append(self.allocator, peer);
         }
-        try peers.append(self.allocator, peer);
     }
 
     var established_peers: u32 = 0;
@@ -1665,7 +1702,7 @@ pub fn handleMesh(self: anytype, conn: anytype, parsed: anytype) !void {
     var mesh_partitioned = false;
     if (self.config.node_identity) |ident| {
         const local_id = ident.shortId();
-        var topo: [partition_detector.max_nodes]partition_detector.TopoNode = undefined;
+        var topo: [partition_detector.max_nodes * 4]partition_detector.TopoNode = undefined;
         const tn = self.assembleMeshTopology(local_id, &topo);
         const stats = partition_detector.analyze(local_id, topo[0..tn]);
         reachable_nodes = @intCast(stats.reachable);
@@ -1706,20 +1743,224 @@ pub fn handleMesh(self: anytype, conn: anytype, parsed: anytype) !void {
     try self.noticeTo(conn, summary);
 }
 
-pub fn handleRoute(self: anytype, conn: anytype) !void {
-    var names: std.ArrayList([]const u8) = .empty;
-    defer names.deinit(self.allocator);
-    try self.collectPeerNames(&names);
-    var routes: std.ArrayList(route_report.RouteEntry) = .empty;
-    defer routes.deinit(self.allocator);
-    try routes.append(self.allocator, .{ .dest = protocol_inventory.currentServerName(), .next_hop = "", .distance = 0, .reachable = true });
-    for (names.items) |name| {
-        try routes.append(self.allocator, .{ .dest = name, .next_hop = name, .distance = 1, .reachable = true });
+fn resolveRouteNodeName(
+    self: anytype,
+    alloc: std.mem.Allocator,
+    node_id: u64,
+    local_id: ?u64,
+    local_name: []const u8,
+) ![]const u8 {
+    if (local_id) |lid| {
+        if (node_id == lid) return local_name;
     }
-    const snap = route_report.RouteSnapshot{ .local_node = protocol_inventory.currentServerName(), .routes = routes.items };
-    var body = std.Io.Writer.Allocating.init(self.allocator);
-    defer body.deinit();
-    route_report.renderRoutes(snap, &body.writer) catch {};
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |entry| {
+            const c = entry.value;
+            if (!c.isActiveMeshPeer()) continue;
+            if (c.s2s) |l| {
+                if (!l.established()) continue;
+                if (l.remoteNodeId()) |rid| {
+                    if (rid == node_id and l.remoteName().len != 0) return l.remoteName();
+                }
+            } else if (c.s2s_secured) |l| {
+                if (!l.established()) continue;
+                if (l.peerShortId()) |rid| {
+                    if (rid == node_id and l.remoteName().len != 0) return l.remoteName();
+                }
+            }
+        }
+    }
+    for (self.reactors) |*reactor| {
+        var it2 = reactor.clients.iterator();
+        while (it2.next()) |entry| {
+            const c = entry.value;
+            if (!c.isActiveMeshPeer()) continue;
+            if (c.s2s) |l| {
+                if (!l.established()) continue;
+                if (l.nodeName(node_id)) |name| {
+                    if (name.len != 0) return name;
+                }
+            } else if (c.s2s_secured) |l| {
+                if (!l.established()) continue;
+                if (l.nodeName(node_id)) |name| {
+                    if (name.len != 0) return name;
+                }
+            }
+        }
+    }
+    return std.fmt.allocPrint(alloc, "node:{x:0>16}", .{node_id});
+}
+
+fn containsRouteDest(routes: []const route_report.RouteEntry, name: []const u8) bool {
+    for (routes) |r| {
+        if (std.mem.eql(u8, r.dest, name)) return true;
+    }
+    return false;
+}
+
+fn containsStringSlice(items: []const []const u8, target: []const u8) bool {
+    for (items) |item| {
+        if (std.mem.eql(u8, item, target)) return true;
+    }
+    return false;
+}
+
+fn directPeerLabel(c: anytype) []const u8 {
+    if (c.s2s) |l| {
+        if (l.established()) return l.remoteName();
+    } else if (c.s2s_secured) |l| {
+        if (l.established()) return l.remoteName();
+    }
+    return "";
+}
+
+pub fn handleRoute(self: anytype, conn: anytype, parsed: anytype) !void {
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const local_name = protocol_inventory.currentServerName();
+    const local_id: ?u64 = if (self.config.node_identity) |ident| ident.shortId() else null;
+
+    var routes: std.ArrayList(route_report.RouteEntry) = .empty;
+    if (local_id) |lid| {
+        var topo: [partition_detector.max_nodes * 4]partition_detector.TopoNode = undefined;
+        const tn = self.assembleMeshTopology(lid, &topo);
+        var known_ids: [partition_detector.max_nodes]partition_detector.NodeId = undefined;
+        const kn = self.partition_seen.ids(&known_ids);
+        var computed: [partition_detector.max_nodes]partition_detector.ComputedRoute = undefined;
+        const cn = partition_detector.computeRoutes(lid, topo[0..tn], known_ids[0..kn], &computed);
+        for (computed[0..cn]) |cr| {
+            const dest_name = try resolveRouteNodeName(self, alloc, cr.dest, lid, local_name);
+            const hop_name: []const u8 = if (cr.next_hop) |hid|
+                try resolveRouteNodeName(self, alloc, hid, lid, local_name)
+            else
+                "";
+            try routes.append(alloc, .{
+                .dest = dest_name,
+                .next_hop = hop_name,
+                .distance = cr.distance,
+                .reachable = cr.reachable,
+            });
+        }
+    } else {
+        try routes.append(alloc, .{ .dest = local_name, .next_hop = "", .distance = 0, .reachable = true });
+    }
+
+    var direct_names: std.ArrayList([]const u8) = .empty;
+    defer direct_names.deinit(self.allocator);
+    try self.collectPeerNames(&direct_names);
+    for (direct_names.items) |name| {
+        if (!containsRouteDest(routes.items, name)) {
+            try routes.append(alloc, .{ .dest = name, .next_hop = name, .distance = 1, .reachable = true });
+        }
+    }
+
+    var body = std.Io.Writer.Allocating.init(alloc);
+    if (parsed.param_count == 0) {
+        const snap = route_report.RouteSnapshot{ .local_node = local_name, .routes = routes.items };
+        route_report.renderRoutes(snap, &body.writer) catch {};
+        try self.noticeBody(conn, body.writer.buffered());
+        return;
+    }
+
+    const target = parsed.paramSlice()[0];
+    if (world_model.isChannelName(target)) {
+        var nodes: std.ArrayList([]const u8) = .empty;
+        if (self.world.memberCount(target) > 0) {
+            try nodes.append(alloc, local_name);
+        }
+        for (self.reactors) |*reactor| {
+            var it = reactor.clients.iterator();
+            while (it.next()) |entry| {
+                const c = entry.value;
+                if (!c.isActiveMeshPeer()) continue;
+                const peer_name = directPeerLabel(c);
+                const members = if (c.s2s) |l| blk: {
+                    if (!l.established()) continue;
+                    break :blk l.channelMembers(target);
+                } else if (c.s2s_secured) |l| blk: {
+                    if (!l.established()) continue;
+                    break :blk l.channelMembers(target);
+                } else continue;
+                for (members) |m| {
+                    const node_name = if (local_id != null)
+                        try resolveRouteNodeName(self, alloc, m.node, local_id, local_name)
+                    else blk: {
+                        const direct = if (c.s2s) |l| l.nodeName(m.node) else if (c.s2s_secured) |l| l.nodeName(m.node) else null;
+                        if (direct) |dn| {
+                            if (dn.len != 0) break :blk dn;
+                        }
+                        break :blk if (peer_name.len != 0) peer_name else try std.fmt.allocPrint(alloc, "node:{x:0>16}", .{m.node});
+                    };
+                    if (!containsStringSlice(nodes.items, node_name)) {
+                        try nodes.append(alloc, node_name);
+                    }
+                }
+            }
+        }
+        route_report.renderChannelRoute(.{ .channel = target, .nodes = nodes.items }, &body.writer) catch {};
+        try self.noticeBody(conn, body.writer.buffered());
+        return;
+    }
+
+    if (self.world.findNick(target)) |wid| {
+        const tid = self.clientIdOfWorld(wid);
+        if (self.connFor(tid)) |tconn| {
+            if (tconn.s2s == null and tconn.s2s_secured == null) {
+                route_report.renderNickRoute(
+                    .{ .nick = target, .node = local_name },
+                    route_report.RouteEntry{ .dest = local_name, .next_hop = "", .distance = 0, .reachable = true },
+                    &body.writer,
+                ) catch {};
+                try self.noticeBody(conn, body.writer.buffered());
+                return;
+            }
+        }
+    }
+
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |entry| {
+            const c = entry.value;
+            if (!c.isActiveMeshPeer()) continue;
+            const peer_name = directPeerLabel(c);
+            const found = if (c.s2s) |l| blk: {
+                if (!l.established()) continue;
+                break :blk l.findRemoteMember(target);
+            } else if (c.s2s_secured) |l| blk: {
+                if (!l.established()) continue;
+                break :blk l.findRemoteMember(target);
+            } else continue;
+            if (found) |member| {
+                const home_name = if (local_id != null)
+                    try resolveRouteNodeName(self, alloc, member.node, local_id, local_name)
+                else blk: {
+                    const direct = if (c.s2s) |l| l.nodeName(member.node) else if (c.s2s_secured) |l| l.nodeName(member.node) else null;
+                    if (direct) |dn| {
+                        if (dn.len != 0) break :blk dn;
+                    }
+                    break :blk if (peer_name.len != 0) peer_name else try std.fmt.allocPrint(alloc, "node:{x:0>16}", .{member.node});
+                };
+                var matched: ?route_report.RouteEntry = null;
+                for (routes.items) |r| {
+                    if (std.mem.eql(u8, r.dest, home_name)) {
+                        matched = r;
+                        break;
+                    }
+                }
+                if (matched == null and peer_name.len != 0) {
+                    matched = .{ .dest = home_name, .next_hop = peer_name, .distance = 1, .reachable = true };
+                }
+                route_report.renderNickRoute(.{ .nick = target, .node = home_name }, matched, &body.writer) catch {};
+                try self.noticeBody(conn, body.writer.buffered());
+                return;
+            }
+        }
+    }
+
+    route_report.renderNickRoute(.{ .nick = target, .node = "" }, null, &body.writer) catch {};
     try self.noticeBody(conn, body.writer.buffered());
 }
 
@@ -1837,4 +2078,115 @@ test "DEBUG flight recorder dump never emits a canary bearer token" {
     for (fake.notices.items) |n| {
         try testing.expect(std.mem.indexOf(u8, n, canary) == null);
     }
+}
+
+test "ROUTE classifies IRCX %# and %& channels via world_model.isChannelName" {
+    const testing = std.testing;
+    const FakeMember = struct { node: u64 };
+    const FakeLink = struct {
+        pub fn established(_: @This()) bool {
+            return false;
+        }
+        pub fn remoteName(_: @This()) []const u8 {
+            return "";
+        }
+        pub fn channelMembers(_: @This(), _: []const u8) []const FakeMember {
+            return &.{};
+        }
+        pub fn findRemoteMember(_: @This(), _: []const u8) ?FakeMember {
+            return null;
+        }
+        pub fn nodeName(_: @This(), _: u64) ?[]const u8 {
+            return null;
+        }
+        pub fn remoteNodeId(_: @This()) ?u64 {
+            return null;
+        }
+        pub fn peerShortId(_: @This()) ?u64 {
+            return null;
+        }
+    };
+    const FakeConn = struct {
+        s2s: ?FakeLink = null,
+        s2s_secured: ?FakeLink = null,
+        pub fn isActiveMeshPeer(_: @This()) bool {
+            return false;
+        }
+    };
+    const FakeReactor = struct {
+        clients: struct {
+            pub fn iterator(_: *const @This()) struct {
+                pub fn next(_: *@This()) ?struct { value: *const FakeConn } {
+                    return null;
+                }
+            } {
+                return .{};
+            }
+        } = .{},
+    };
+    const FakeServer = struct {
+        allocator: std.mem.Allocator,
+        config: struct {
+            node_identity: ?struct {
+                pub fn shortId(_: @This()) u64 {
+                    return 0;
+                }
+            } = null,
+        } = .{},
+        world: struct {
+            pub fn memberCount(_: @This(), target: []const u8) usize {
+                return if (std.mem.eql(u8, target, "%#utf8")) 1 else 0;
+            }
+            pub fn findNick(_: @This(), _: []const u8) ?u64 {
+                return null;
+            }
+        } = .{},
+        reactors: [0]FakeReactor = .{},
+        partition_seen: struct {
+            pub fn ids(_: @This(), _: []partition_detector.NodeId) usize {
+                return 0;
+            }
+        } = .{},
+        bodies: std.ArrayList([]u8) = .empty,
+
+        pub fn assembleMeshTopology(_: *@This(), _: u64, _: []partition_detector.TopoNode) usize {
+            return 0;
+        }
+        pub fn collectPeerNames(_: *@This(), _: *std.ArrayList([]const u8)) !void {}
+        pub fn clientIdOfWorld(_: *@This(), wid: u64) u64 {
+            return wid;
+        }
+        pub fn connFor(_: *@This(), _: u64) ?*const FakeConn {
+            return null;
+        }
+        pub fn noticeBody(self: *@This(), _: anytype, text: []const u8) !void {
+            try self.bodies.append(self.allocator, try self.allocator.dupe(u8, text));
+        }
+        pub fn deinit(self: *@This()) void {
+            for (self.bodies.items) |b| self.allocator.free(b);
+            self.bodies.deinit(self.allocator);
+        }
+    };
+    const FakeParsed = struct {
+        params: []const []const u8,
+        param_count: usize,
+        pub fn paramSlice(self: @This()) []const []const u8 {
+            return self.params;
+        }
+    };
+
+    var srv = FakeServer{ .allocator = testing.allocator };
+    defer srv.deinit();
+
+    const p1 = [_][]const u8{"%#utf8"};
+    try handleRoute(&srv, @as(u8, 0), FakeParsed{ .params = &p1, .param_count = 1 });
+    const p2 = [_][]const u8{"%&local"};
+    try handleRoute(&srv, @as(u8, 0), FakeParsed{ .params = &p2, .param_count = 1 });
+    const p3 = [_][]const u8{"alice"};
+    try handleRoute(&srv, @as(u8, 0), FakeParsed{ .params = &p3, .param_count = 1 });
+
+    try testing.expectEqual(@as(usize, 3), srv.bodies.items.len);
+    try testing.expect(std.mem.indexOf(u8, srv.bodies.items[0], "ROUTE %#utf8 spans 1 node:") != null);
+    try testing.expectEqualStrings("ROUTE %&local: no members\n", srv.bodies.items[1]);
+    try testing.expectEqualStrings("ROUTE alice: not found\n", srv.bodies.items[2]);
 }

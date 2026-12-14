@@ -822,6 +822,10 @@ pub fn handleAccessCheck(self: anytype, id: client_model.ClientId, conn: anytype
         try self.replyNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
         return;
     }
+    if (!self.accessCanManage(id, conn, channel, null)) {
+        try self.replyNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{channel}, "You're not channel operator");
+        return;
+    }
 
     var prefix_buf: client_identity_limits.PrefixBuffer = undefined;
     var norm_buf: [512]u8 = undefined;
@@ -829,10 +833,18 @@ pub fn handleAccessCheck(self: anytype, id: client_model.ClientId, conn: anytype
     var cloak_ctx: ?cloak_match.Context = null;
 
     if (std.mem.indexOfAny(u8, query, "!@") == null) {
+        const audit_read = conn.session.hasPriv(.audit_read);
         if (self.world.findNick(query)) |wid| {
-            if (self.connFor(self.clientIdOfWorld(wid))) |tconn| {
-                subject_mask = self.clientPrefixOf(tconn, &prefix_buf);
-                cloak_ctx = self.cloakMatchContext(tconn);
+            const on_channel = self.world.isMember(channel, wid);
+            if (audit_read or on_channel) {
+                if (self.connFor(self.clientIdOfWorld(wid))) |tconn| {
+                    subject_mask = self.clientPrefixOf(tconn, &prefix_buf);
+                    // Opaque cloak derivation across arbitrary epochs is strictly
+                    // restricted to .audit_read auditors (matching ACCESS EXPLAIN).
+                    if (audit_read) cloak_ctx = self.cloakMatchContext(tconn);
+                } else {
+                    subject_mask = hostmask.normalize(&norm_buf, query) catch query;
+                }
             } else {
                 subject_mask = hostmask.normalize(&norm_buf, query) catch query;
             }
@@ -1256,6 +1268,9 @@ test "ircx_access_advisor: concealed channel fails closed with ERR_NOSUCHCHANNEL
         pub fn findNick(_: *const @This(), _: []const u8) ?u64 {
             return null;
         }
+        pub fn isMember(_: *const @This(), _: []const u8, _: u64) bool {
+            return false;
+        }
     };
     const MockServer = struct {
         world: MockWorld = .{},
@@ -1308,4 +1323,116 @@ test "ircx_access_advisor: concealed channel fails closed with ERR_NOSUCHCHANNEL
     try handleAccessCheck(&srv, client_model.ClientId.invalid, &conn, &.{ "#hidden", "CHECK", "bob" });
     try std.testing.expectEqualStrings("ERR_NOSUCHCHANNEL", conn.last_numeric);
     try std.testing.expectEqual(@as(usize, 0), conn.notices_len);
+}
+
+test "ircx_access_advisor: CHECK enforces accessCanManage and gates nick lookup + cloakMatchContext" {
+    const MockConn = struct {
+        session: struct {
+            audit_read: bool = false,
+            pub fn hasUmode(_: *const @This(), _: anytype) bool {
+                return false;
+            }
+            pub fn hasPriv(self: *const @This(), priv: anytype) bool {
+                return priv == .audit_read and self.audit_read;
+            }
+        } = .{},
+        last_numeric: []const u8 = "",
+        notices_len: usize = 0,
+        notices: [512]u8 = undefined,
+        fn reset(self: *@This()) void {
+            self.last_numeric = "";
+            self.notices_len = 0;
+        }
+        fn noticeSlice(self: *const @This()) []const u8 {
+            return self.notices[0..self.notices_len];
+        }
+    };
+    const MockAccess = struct {
+        now_seconds: u64 = 1000,
+        pub fn list(_: *const @This(), _: []const u8, out: []ircx_access_store.EntryView) ircx_access_store.AccessError![]const ircx_access_store.EntryView {
+            return out[0..0];
+        }
+    };
+    const MockWorld = struct {
+        target_member: bool = false,
+        pub fn findNick(_: *const @This(), nick: []const u8) ?u64 {
+            return if (std.ascii.eqlIgnoreCase(nick, "victim")) 7 else null;
+        }
+        pub fn isMember(self: *const @This(), _: []const u8, wid: u64) bool {
+            return wid == 7 and self.target_member;
+        }
+    };
+    const MockServer = struct {
+        world: MockWorld = .{},
+        access: MockAccess = .{},
+        target: MockConn = .{},
+        can_manage: bool = false,
+        cloak_ctx_calls: usize = 0,
+
+        pub fn connFor(self: *@This(), _: client_model.ClientId) ?*MockConn {
+            return &self.target;
+        }
+        pub fn clientIdOfWorld(_: *@This(), _: u64) client_model.ClientId {
+            return .{ .shard = 0, .slot = 7, .gen = 1 };
+        }
+        pub fn clientPrefixOf(_: *@This(), _: *const MockConn, _: *client_identity_limits.PrefixBuffer) []const u8 {
+            return "victim!realuser@real.host";
+        }
+        pub fn cloakMatchContext(self: *@This(), _: *const MockConn) ?cloak_match.Context {
+            self.cloak_ctx_calls += 1;
+            return null;
+        }
+        pub fn channelConcealedOrMissing(_: *const @This(), _: client_model.ClientId, _: []const u8, _: bool) bool {
+            return false;
+        }
+        pub fn replyNumeric(_: *@This(), conn: *MockConn, code: anytype, _: []const []const u8, _: []const u8) !void {
+            conn.last_numeric = @tagName(code);
+        }
+        pub fn noticeTo(_: *@This(), conn: *MockConn, text: []const u8) !void {
+            const n = @min(text.len, conn.notices.len - conn.notices_len);
+            @memcpy(conn.notices[conn.notices_len .. conn.notices_len + n], text[0..n]);
+            conn.notices_len += n;
+        }
+        pub fn accessCanManage(self: *@This(), _: client_model.ClientId, _: *MockConn, _: []const u8, _: ?ircx_access_store.Level) bool {
+            return self.can_manage;
+        }
+        pub fn accessNowSeconds(_: *const @This()) u64 {
+            return 1000;
+        }
+    };
+
+    var srv = MockServer{};
+    var conn = MockConn{};
+    const id = client_model.ClientId{ .shard = 0, .slot = 1, .gen = 1 };
+
+    // Non-manager must be refused with ERR_CHANOPRIVSNEEDED.
+    try handleAccessCheck(&srv, id, &conn, &.{ "#probe", "CHECK", "victim" });
+    try std.testing.expectEqualStrings("ERR_CHANOPRIVSNEEDED", conn.last_numeric);
+    try std.testing.expectEqual(@as(usize, 0), conn.notices_len);
+    try std.testing.expectEqual(@as(usize, 0), srv.cloak_ctx_calls);
+
+    // Non-oper channel manager checking a non-member nick must not resolve
+    // their live prefix or derive opaque cloak context.
+    srv.can_manage = true;
+    conn.reset();
+    try handleAccessCheck(&srv, id, &conn, &.{ "#probe", "CHECK", "victim" });
+    try std.testing.expectEqualStrings("", conn.last_numeric);
+    try std.testing.expect(std.mem.indexOf(u8, conn.noticeSlice(), "real.host") == null);
+    try std.testing.expectEqual(@as(usize, 0), srv.cloak_ctx_calls);
+
+    // Non-oper channel manager checking an in-channel member sees visible
+    // prefix but still cannot invoke cloakMatchContext.
+    srv.world.target_member = true;
+    conn.reset();
+    try handleAccessCheck(&srv, id, &conn, &.{ "#probe", "CHECK", "victim" });
+    try std.testing.expect(std.mem.indexOf(u8, conn.noticeSlice(), "victim!realuser@real.host") != null);
+    try std.testing.expectEqual(@as(usize, 0), srv.cloak_ctx_calls);
+
+    // Auditor (.audit_read) may resolve off-channel nicks and cloak context.
+    srv.world.target_member = false;
+    conn.session.audit_read = true;
+    conn.reset();
+    try handleAccessCheck(&srv, id, &conn, &.{ "#probe", "CHECK", "victim" });
+    try std.testing.expect(std.mem.indexOf(u8, conn.noticeSlice(), "victim!realuser@real.host") != null);
+    try std.testing.expectEqual(@as(usize, 1), srv.cloak_ctx_calls);
 }

@@ -322,6 +322,21 @@ pub fn joinOneWith(
                 };
                 join_target = clone_target.name;
                 if (clone_target.create) clone_parent = channel;
+                // Re-validate channel policies against the redirected clone target.
+                if (self.saccess.matchChannel(join_target)) |entry| {
+                    try queueNumeric(conn, .ERR_UNAVAILRESOURCE, &.{join_target}, serverAccessReason(entry, "Channel blocked by SACCESS"));
+                    return;
+                }
+                if (self.chan_resv.match(join_target, self.nowMs())) |resv| {
+                    if (!conn.session.isOper()) {
+                        try queueNumeric(conn, .ERR_UNAVAILRESOURCE, &.{join_target}, resv.reason);
+                        return;
+                    }
+                }
+                if (try self.akickDenied(conn, join_target, null, false)) return;
+                if (!clone_target.create and self.world.channelExists(join_target) and !self.world.isMember(join_target, wid)) {
+                    if (try joinDenied(self, conn, id, join_target, key, false)) return;
+                }
             } else {
                 // +l full: redirect to +f forward target if set, else hard 471.
                 if (try forwardTarget(self, conn, channel, depth, &fwd_buf)) |target| {
@@ -353,6 +368,12 @@ pub fn joinOneWith(
     };
     // A newly-created incarnation discards old orphaned rules at commit.
     const joined_access = if (creating) null else matched_access;
+    if (joined_access) |entry| {
+        if (entry.level == .deny and !active_override) {
+            try queueNumeric(conn, .ERR_BANNEDFROMCHAN, &.{join_target}, "Cannot join channel (ACCESS DENY)");
+            return;
+        }
+    }
 
     // Arm the exact PRE-state after every denial and before the first World
     // mutation. If the JOIN transaction fails before finalization, retrying
@@ -378,7 +399,12 @@ pub fn joinOneWith(
     };
 
     if (clone_parent) |parent| {
-        var prepared_clone = (self.world.prepareCloneTemplate(parent, join_target) catch |err| {
+        const clone_policy = world_model.World.ClonePolicy{
+            .copy_key = true,
+            .copy_lists = true,
+            .copy_oper_modes = conn.session.isOper(),
+        };
+        var prepared_clone = (self.world.prepareCloneTemplateWith(parent, join_target, clone_policy) catch |err| {
             if (reversible_arm) |armed| self.rollbackReversibleLocalChannelProjection(armed);
             return err;
         }) orelse {
@@ -720,13 +746,17 @@ pub fn partOne(self: anytype, id: client_model.ClientId, conn: *ConnState, chann
     }
     if (!nick_survives) {
         // Only the rendered identity's public 1 -> 0 transition belongs in
-        // shared event-playback history.
-        var part_ev_buf: [600]u8 = undefined;
-        const part_body = if (reason) |r|
-            (std.fmt.bufPrint(&part_ev_buf, "{s} :{s}", .{ channel, r }) catch channel)
-        else
-            channel;
-        self.recordHistoryEvent(channel, conn, "PART", part_body);
+        // shared event-playback history. Skip regular audience departures in
+        // +x auditorium channels so CHATHISTORY cannot leak hidden attendees.
+        const hide_auditorium_history = self.world.channelHasExtFlag(channel, .auditorium) and !auditorium.shouldRelayJoinPart(parter_rank);
+        if (!hide_auditorium_history) {
+            var part_ev_buf: [600]u8 = undefined;
+            const part_body = if (reason) |r|
+                (std.fmt.bufPrint(&part_ev_buf, "{s} :{s}", .{ channel, r }) catch channel)
+            else
+                channel;
+            self.recordHistoryEvent(channel, conn, "PART", part_body);
+        }
         self.publishMemberEvent("PART", channel, parted_nick, reason) catch {};
     }
     // Standing OBSERVE feed: fire the part action (previously never emitted).
@@ -782,28 +812,21 @@ pub fn handleNames(self: anytype, conn: *ConnState, parsed: *const irc_line.Line
         // channel for NAMES even when no local member has materialized a
         // World row yet. Remote +s still hides the roster fail-closed from
         // non-opers; +p/+h state materializes World during mode convergence.
-        if (self.rosterRefused(channel)) {
-            try self.failReply(conn, "NAMES", "MEMBERSHIP_SEALED", "Channel roster is sealed");
-            return;
-        }
         if (self.globalMemberCount(channel, 0) == 0 or
             (!conn.session.isOper() and self.remoteChannelSecret(channel)))
         {
             try queueNumeric(conn, .RPL_ENDOFNAMES, &.{channel}, "End of /NAMES list");
             return;
         }
+        if (self.rosterRefused(channel)) {
+            try self.failReply(conn, "NAMES", "MEMBERSHIP_SEALED", "Channel roster is sealed");
+            return;
+        }
         try self.sendNames(conn, channel);
         return;
     }
-    // A sealed room has no clear member list, including for members and opers.
-    // An empty 366 would look like an empty channel, so the command fails.
-    if (self.rosterRefused(channel)) {
-        try self.failReply(conn, "NAMES", "MEMBERSHIP_SEALED", "Channel roster is sealed");
-        return;
-    }
-    // A secret (+s), private (+p), or hidden (+h) channel's roster is
-    // visible only to its members and opers. A non-member gets a bare
-    // RPL_ENDOFNAMES, never the member list. WHOIS uses the same gate.
+    // Check concealment BEFORE sealed-roster refusal so probing a concealed
+    // (+s/+p/+h) sealed channel never leaks existence via MEMBERSHIP_SEALED.
     if (!conn.session.isOper() and
         (self.world.channelHasFlag(channel, .secret) or self.world.isPrivate(channel) or self.world.isHidden(channel)))
     {
@@ -813,6 +836,12 @@ pub fn handleNames(self: anytype, conn: *ConnState, parsed: *const irc_line.Line
             try queueNumeric(conn, .RPL_ENDOFNAMES, &.{channel}, "End of /NAMES list");
             return;
         }
+    }
+    // A sealed room has no clear member list, including for members and opers.
+    // An empty 366 would look like an empty channel, so the command fails.
+    if (self.rosterRefused(channel)) {
+        try self.failReply(conn, "NAMES", "MEMBERSHIP_SEALED", "Channel roster is sealed");
+        return;
     }
     try self.sendNames(conn, channel);
 }
@@ -1422,11 +1451,15 @@ pub fn handleMode(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
     try line.append(targets.written());
     try line.append("\r\n");
     try self.broadcastChannel(channel, line.written(), null);
+    // Redact +k channel keys to `*` before publishing to Event Spine or
+    // recording in CHATHISTORY so secrets never leak to logs or late joiners.
+    var redacted_targets_buf: [default_reply_bytes / 2]u8 = undefined;
+    const event_targets = redactModeKeyTargets(applied.written(), targets.written(), &redacted_targets_buf);
     // CHANNEL MODE event carries the applied mode delta + params so subscribers
     // see WHAT changed (e.g. "CHANNEL MODE #c +nt-l", "CHANNEL MODE #c +o nick"),
     // not just that a mode changed.
     var mode_detail_buf: [default_reply_bytes]u8 = undefined;
-    if (std.fmt.bufPrint(&mode_detail_buf, "{s}{s}", .{ applied.written(), targets.written() })) |mode_detail| {
+    if (std.fmt.bufPrint(&mode_detail_buf, "{s}{s}", .{ applied.written(), event_targets })) |mode_detail| {
         try self.publishChannelEventDetail("MODE", channel, mode_detail);
     } else |_| {
         try self.publishChannelEvent("MODE", channel);
@@ -1434,9 +1467,31 @@ pub fn handleMode(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
     // draft/event-playback: record the channel mode change as a MODE event
     // (`:setter MODE #chan <applied> <params>`) for event-playback replay.
     var mode_ev_buf: [default_reply_bytes]u8 = undefined;
-    if (std.fmt.bufPrint(&mode_ev_buf, "{s} {s}{s}", .{ channel, applied.written(), targets.written() })) |mbody| {
+    if (std.fmt.bufPrint(&mode_ev_buf, "{s} {s}{s}", .{ channel, applied.written(), event_targets })) |mbody| {
         self.recordHistoryEvent(channel, conn, "MODE", mbody);
     } else |_| {}
+}
+
+fn redactModeKeyTargets(applied_modes: []const u8, targets: []const u8, out: []u8) []const u8 {
+    var b = Buf{ .storage = out };
+    var tok_it = std.mem.tokenizeScalar(u8, targets, ' ');
+    var adding = true;
+    for (applied_modes) |ch| {
+        switch (ch) {
+            '+' => adding = true,
+            '-' => adding = false,
+            'Q', 'q', 'o', 'v', 'b', 'e', 'I', 'Z', 'f', 'j', 'l', 'k' => {
+                if (ch == 'l' and !adding) continue;
+                if (ch == 'f' and !adding) continue;
+                if (ch == 'j' and !adding) continue;
+                const tok = tok_it.next() orelse break;
+                b.appendByte(' ') catch break;
+                b.append(if (ch == 'k' and adding) "*" else tok) catch break;
+            },
+            else => {},
+        }
+    }
+    return b.written();
 }
 
 /// MODE <nick> [modes] — user modes. A client may only view/change its own
@@ -1721,4 +1776,13 @@ pub fn handleKick(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
         self.world.part(args.channel, target) catch {};
     }
     if (!self.world.channelExists(args.channel)) self.publishChannelEvent("DESTROY", args.channel) catch {};
+}
+
+test "redactModeKeyTargets masks +k secret while preserving other mode arguments" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(" *", redactModeKeyTargets("+k", " s3cret", &buf));
+    try std.testing.expectEqualStrings(" * 42", redactModeKeyTargets("+kl", " s3cret 42", &buf));
+    try std.testing.expectEqualStrings(" Alice * Bob", redactModeKeyTargets("+okv", " Alice s3cret Bob", &buf));
+    try std.testing.expectEqualStrings(" *", redactModeKeyTargets("-k", " *", &buf));
+    try std.testing.expectEqualStrings(" 10 *", redactModeKeyTargets("+l-l+k", " 10 s3cret", &buf));
 }

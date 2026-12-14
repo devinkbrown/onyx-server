@@ -17,17 +17,10 @@ Read: `AGENTS.md`, `docs/RUNBOOK.md`, `docs/ops/mesh-metrics-deploy-checklist.md
 
 ## Live topology
 
-| Role | SSH / host | Runtime | Service manager |
-|------|------------|---------|-----------------|
-| Local | eshmaki.me | `/home/kain/onyx-server-run` | OpenRC `/etc/init.d/onyx-server` |
-| Peer | `trev@ircx.us` | `/home/trev/onyx-server-run` | systemd `onyx-server.service` |
-
-Read `docs/ops/onyx-server-paths.md` for the dated image receipt, actual working
-directories, runtime overrides and rollback boundary. Inspect local OpenRC
-configuration and peer `systemctl cat onyx-server.service` before acting. The
-packaged defaults need host-specific paths, user, limits and file-sharing modes;
-validate the effective sandbox with TLS loading as well as `--check-config`.
-Historical unit names and source versions do not identify the running image.
+Read the [current fleet record](../../../docs/ops/onyx-server-paths.md#current-fleet)
+for the running image, supervisors, working directories, overrides, and rollback
+boundary. Inspect each effective service definition before acting. Validate its
+paths, user, limits, file-sharing modes, TLS loading, and `--check-config`.
 
 ## Mandatory order (do not reorder)
 1. **One verified release commit** — clean worktree/build provenance; full gates + critical ReleaseSafe as required; artifact revision matches commit.
@@ -37,9 +30,8 @@ Historical unit names and source versions do not identify the running image.
 5. **Restart strategy**
    - Prefer **Helix USR2** when the release notes / image token allow seamless reload.
    - Otherwise cold-restart through the node's actual service manager **one node at a time**.
-6. **Mesh verify** — both units active; expected binary;  
-   `MESH_SSH_PEER=trev@ircx.us python3 tools/mesh_health_smoke.py http://127.0.0.1:9130/metrics`  
-   Expect `links_active>=1`, `partitioned=0`. Journal: `mesh S2S established`.
+6. **Mesh verify** — both units active with the expected binary. Run the
+   [mesh acceptance checklist](../../../docs/ops/mesh-metrics-deploy-checklist.md).
 7. **Live acceptance** — multi-client when authorized: session token, cross-node participation, exact event delivery, resume after reconnect. Hard restart implies TCP drop — prove token recovery.
 8. **Docs** from deployed truth.
 9. **GitHub push last** — never push a failed deploy state.

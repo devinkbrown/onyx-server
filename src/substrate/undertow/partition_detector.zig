@@ -419,15 +419,11 @@ pub fn analyze(local: NodeId, topo: []const TopoNode) Stats {
         if (t.uplink) |up| n = appendUnique(&ids, n, up);
     }
 
-    var edges: [max_nodes]Edge = undefined;
+    var edges: [max_nodes * 4]Edge = undefined;
     var en: usize = 0;
     for (topo) |t| {
         if (t.uplink) |up| {
-            if (up == t.node_id) continue;
-            if (en < edges.len) {
-                edges[en] = .{ .a = t.node_id, .b = up };
-                en += 1;
-            }
+            en = appendUniqueEdge(&edges, en, t.node_id, up);
         }
     }
 
@@ -450,12 +446,146 @@ pub fn analyze(local: NodeId, topo: []const TopoNode) Stats {
     };
 }
 
+/// Shortest-path route entry from `local` to `dest` over the mesh graph.
+pub const ComputedRoute = struct {
+    dest: NodeId,
+    next_hop: ?NodeId,
+    distance: u32,
+    reachable: bool,
+};
+
+/// Compute shortest paths (BFS hop count and immediate next hop) from `local`
+/// to every node in `topo` and `known_ids`. Equal-distance paths break ties in
+/// ascending `NodeId` order for deterministic results. Output is sorted with
+/// reachable routes before unreachable ones, then ascending `(distance, dest)`.
+/// Allocation-free; returns the count written to `out`.
+pub fn computeRoutes(
+    local: NodeId,
+    topo: []const TopoNode,
+    known_ids: []const NodeId,
+    out: []ComputedRoute,
+) usize {
+    var ids: [max_nodes]NodeId = undefined;
+    ids[0] = local;
+    var n: usize = 1;
+    for (topo) |t| {
+        n = appendUnique(&ids, n, t.node_id);
+        if (t.uplink) |up| n = appendUnique(&ids, n, up);
+    }
+    for (known_ids) |id| {
+        n = appendUnique(&ids, n, id);
+    }
+
+    var edges: [max_nodes * 4]Edge = undefined;
+    var en: usize = 0;
+    for (topo) |t| {
+        if (t.uplink) |up| {
+            en = appendUniqueEdge(&edges, en, t.node_id, up);
+        }
+    }
+
+    var live: [max_nodes]Liveness = undefined;
+    for (0..n) |i| live[i] = .alive;
+
+    var det = Detector.init();
+    det.update(ids[0..n], live[0..n], edges[0..en]) catch {
+        const count = @min(n, out.len);
+        for (0..count) |i| {
+            out[i] = .{
+                .dest = ids[i],
+                .next_hop = null,
+                .distance = 0,
+                .reachable = i == 0,
+            };
+        }
+        return count;
+    };
+
+    var visited = @as([max_nodes]bool, @splat(false));
+    var dist = @as([max_nodes]u32, @splat(0));
+    var first_hop: [max_nodes]?NodeId = @splat(null);
+    var queue: [max_nodes]u16 = undefined;
+    var head: usize = 0;
+    var tail: usize = 0;
+
+    visited[0] = true;
+    queue[tail] = 0;
+    tail += 1;
+
+    while (head < tail) {
+        const u = queue[head];
+        head += 1;
+        // Sort neighbor indices by NodeId ascending so diamond ties pick the
+        // lowest intermediate next-hop deterministically.
+        var nbs: [max_nodes]u16 = undefined;
+        const nb_len = det.adj_len[u];
+        @memcpy(nbs[0..nb_len], det.adj[u][0..nb_len]);
+        std.mem.sort(u16, nbs[0..nb_len], &det, struct {
+            fn lessThan(d: *const Detector, a: u16, b: u16) bool {
+                return d.nodes[a] < d.nodes[b];
+            }
+        }.lessThan);
+        for (nbs[0..nb_len]) |v| {
+            if (visited[v]) continue;
+            visited[v] = true;
+            dist[v] = dist[u] + 1;
+            first_hop[v] = if (u == 0) det.nodes[v] else first_hop[u];
+            queue[tail] = v;
+            tail += 1;
+        }
+    }
+
+    var all: [max_nodes]ComputedRoute = undefined;
+    for (0..n) |i| {
+        if (visited[i]) {
+            all[i] = .{
+                .dest = det.nodes[i],
+                .next_hop = first_hop[i],
+                .distance = dist[i],
+                .reachable = true,
+            };
+        } else {
+            all[i] = .{
+                .dest = det.nodes[i],
+                .next_hop = null,
+                .distance = 0,
+                .reachable = false,
+            };
+        }
+    }
+    std.mem.sort(ComputedRoute, all[0..n], {}, struct {
+        fn lessThan(_: void, a: ComputedRoute, b: ComputedRoute) bool {
+            if (a.reachable != b.reachable) return a.reachable;
+            if (a.distance != b.distance) return a.distance < b.distance;
+            return a.dest < b.dest;
+        }
+    }.lessThan);
+
+    const written = @min(n, out.len);
+    @memcpy(out[0..written], all[0..written]);
+    return written;
+}
+
 fn appendUnique(buf: []NodeId, len: usize, id: NodeId) usize {
     for (buf[0..len]) |existing| {
         if (existing == id) return len;
     }
     if (len < buf.len) {
         buf[len] = id;
+        return len + 1;
+    }
+    return len;
+}
+
+fn appendUniqueEdge(buf: []Edge, len: usize, a: NodeId, b: NodeId) usize {
+    if (a == b) return len;
+    const lo = @min(a, b);
+    const hi = @max(a, b);
+    for (buf[0..len]) |existing| {
+        if (existing.a == lo and existing.b == hi) return len;
+    }
+    if (len < buf.len) {
+        buf[len] = .{ .a = lo, .b = hi };
         return len + 1;
     }
     return len;
@@ -853,4 +983,137 @@ test "input validation rejects bad views" {
     const dup = [_]NodeId{ 5, 5 };
     const live2 = [_]Liveness{ .alive, .alive };
     try testing.expectError(Error.DuplicateNode, d.setNodes(&dup, &live2));
+}
+
+test "computeRoutes: local-only and linear multi-hop A-B-C-D" {
+    var out: [max_nodes]ComputedRoute = undefined;
+    const n0 = computeRoutes(1, &.{}, &.{}, &out);
+    try testing.expectEqual(@as(usize, 1), n0);
+    try testing.expectEqual(ComputedRoute{ .dest = 1, .next_hop = null, .distance = 0, .reachable = true }, out[0]);
+
+    const topo = [_]TopoNode{
+        .{ .node_id = 2, .uplink = 1 },
+        .{ .node_id = 3, .uplink = 2 },
+        .{ .node_id = 4, .uplink = 3 },
+    };
+    const n = computeRoutes(1, &topo, &.{}, &out);
+    try testing.expectEqual(@as(usize, 4), n);
+    try testing.expectEqual(ComputedRoute{ .dest = 1, .next_hop = null, .distance = 0, .reachable = true }, out[0]);
+    try testing.expectEqual(ComputedRoute{ .dest = 2, .next_hop = 2, .distance = 1, .reachable = true }, out[1]);
+    try testing.expectEqual(ComputedRoute{ .dest = 3, .next_hop = 2, .distance = 2, .reachable = true }, out[2]);
+    try testing.expectEqual(ComputedRoute{ .dest = 4, .next_hop = 2, .distance = 3, .reachable = true }, out[3]);
+}
+
+test "computeRoutes: diamond shortest path picks lowest next-hop deterministically" {
+    // 1 connected to 20 and 10 (listed in reverse order); both reach 30 at dist 2.
+    const topo = [_]TopoNode{
+        .{ .node_id = 20, .uplink = 1 },
+        .{ .node_id = 10, .uplink = 1 },
+        .{ .node_id = 30, .uplink = 20 },
+        .{ .node_id = 30, .uplink = 10 },
+    };
+    var out: [max_nodes]ComputedRoute = undefined;
+    const n = computeRoutes(1, &topo, &.{}, &out);
+    try testing.expectEqual(@as(usize, 4), n);
+    try testing.expectEqual(@as(NodeId, 30), out[3].dest);
+    try testing.expectEqual(@as(?NodeId, 10), out[3].next_hop);
+    try testing.expectEqual(@as(u32, 2), out[3].distance);
+    try testing.expect(out[3].reachable);
+}
+
+test "computeRoutes: partitioned known_ids are emitted as unreachable" {
+    const topo = [_]TopoNode{
+        .{ .node_id = 2, .uplink = 1 },
+        .{ .node_id = 9, .uplink = 8 },
+    };
+    const known = [_]NodeId{ 1, 2, 7, 8, 9 };
+    var out: [max_nodes]ComputedRoute = undefined;
+    const n = computeRoutes(1, &topo, &known, &out);
+    try testing.expectEqual(@as(usize, 5), n);
+    // 1 (dist 0), 2 (dist 1), then unreachable {7, 8, 9} sorted ascending.
+    try testing.expect(out[0].reachable and out[0].dest == 1);
+    try testing.expect(out[1].reachable and out[1].dest == 2 and out[1].distance == 1);
+    try testing.expect(!out[2].reachable and out[2].dest == 7 and out[2].next_hop == null);
+    try testing.expect(!out[3].reachable and out[3].dest == 8 and out[3].next_hop == null);
+    try testing.expect(!out[4].reachable and out[4].dest == 9 and out[4].next_hop == null);
+}
+
+test "computeRoutes: duplicate topo entries and self-loops do not corrupt distances" {
+    const topo = [_]TopoNode{
+        .{ .node_id = 1, .uplink = 1 },
+        .{ .node_id = 2, .uplink = 1 },
+        .{ .node_id = 2, .uplink = 1 },
+        .{ .node_id = 3, .uplink = 2 },
+        .{ .node_id = 3, .uplink = 3 },
+    };
+    var out: [max_nodes]ComputedRoute = undefined;
+    const n = computeRoutes(1, &topo, &.{ 1, 2, 3 }, &out);
+    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expectEqual(ComputedRoute{ .dest = 1, .next_hop = null, .distance = 0, .reachable = true }, out[0]);
+    try testing.expectEqual(ComputedRoute{ .dest = 2, .next_hop = 2, .distance = 1, .reachable = true }, out[1]);
+    try testing.expectEqual(ComputedRoute{ .dest = 3, .next_hop = 2, .distance = 2, .reachable = true }, out[2]);
+}
+
+test "analyze and computeRoutes: >256 topology entries on a 20-node dense mesh report 0 partitioned nodes" {
+    // 20-node complete mesh reported redundantly from every peer (19 * 20 = 380
+    // directed entries > 256). Order the entries so that nodes 19 and 20 only
+    // receive edges AFTER index 256 — previously the 256-edge cap truncated
+    // them and falsely reported a partition.
+    var topo: [512]TopoNode = undefined;
+    var count: usize = 0;
+
+    // First emit all directed pairs among nodes 1..18 (18 * 17 = 306 > 256
+    // entries, many undirected duplicates).
+    for (1..19) |a| {
+        for (1..19) |b| {
+            if (a == b) continue;
+            topo[count] = .{ .node_id = @intCast(a), .uplink = @intCast(b) };
+            count += 1;
+        }
+    }
+    try testing.expect(count > 256);
+
+    // Now emit edges connecting nodes 19 and 20 to local (1) and every peer.
+    for ([_]NodeId{ 19, 20 }) |late| {
+        for (1..21) |other| {
+            const o: NodeId = @intCast(other);
+            if (o == late) continue;
+            topo[count] = .{ .node_id = late, .uplink = o };
+            count += 1;
+        }
+    }
+
+    const stats = analyze(1, topo[0..count]);
+    try testing.expectEqual(@as(usize, 20), stats.known);
+    try testing.expectEqual(@as(usize, 20), stats.reachable);
+    try testing.expectEqual(@as(usize, 0), stats.partitioned);
+    try testing.expectEqual(@as(usize, 1), stats.components);
+    try testing.expect(!stats.is_partitioned);
+
+    var routes: [max_nodes]ComputedRoute = undefined;
+    const rn = computeRoutes(1, topo[0..count], &.{}, &routes);
+    try testing.expectEqual(@as(usize, 20), rn);
+    try testing.expectEqual(ComputedRoute{ .dest = 1, .next_hop = null, .distance = 0, .reachable = true }, routes[0]);
+    for (routes[1..rn]) |r| {
+        try testing.expect(r.reachable);
+        try testing.expectEqual(@as(u32, 1), r.distance);
+        try testing.expectEqual(@as(?NodeId, r.dest), r.next_hop);
+    }
+
+    // Also verify a 25-node complete mesh with >256 DISTINCT undirected edges
+    // (25 * 24 / 2 = 300 distinct edges, 600 directed entries).
+    var dense: [600]TopoNode = undefined;
+    var dn: usize = 0;
+    for (1..26) |a| {
+        for (1..26) |b| {
+            if (a == b) continue;
+            dense[dn] = .{ .node_id = @intCast(a), .uplink = @intCast(b) };
+            dn += 1;
+        }
+    }
+    const dense_stats = analyze(1, dense[0..dn]);
+    try testing.expectEqual(@as(usize, 25), dense_stats.known);
+    try testing.expectEqual(@as(usize, 25), dense_stats.reachable);
+    try testing.expectEqual(@as(usize, 0), dense_stats.partitioned);
+    try testing.expect(!dense_stats.is_partitioned);
 }

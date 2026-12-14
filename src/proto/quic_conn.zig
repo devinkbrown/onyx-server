@@ -1994,21 +1994,6 @@ pub const Conn = struct {
             self.dcid = dec.header.scid;
         }
 
-        // The client adopts the server's chosen Source Connection ID as its
-        // Destination Connection ID from the server's first packet (RFC 9000
-        // §7.2). Until then it used the random Initial DCID it invented; the
-        // server's real SCID is what 1-RTT short headers must address.
-        if (self.role == .client and !self.server_cid_learned) {
-            // The handshake authenticates this SCID against the server's
-            // `initial_source_connection_id` transport parameter (RFC 9000 §7.3).
-            switch (self.handshake) {
-                .client => |*c| c.setServerInitialScid(dec.header.scid.slice()) catch return error.HandshakeFailed,
-                .server => unreachable,
-            }
-            self.dcid = dec.header.scid;
-            self.server_cid_learned = true;
-        }
-
         var cursor = dec.consumed;
         // Initial packets carry a Token (varint length + token bytes) before the
         // Length field (RFC 9000 §17.2.2). Handshake packets do not.
@@ -2028,7 +2013,11 @@ pub const Conn = struct {
         const packet_end = pn_offset + length;
         if (packet_end > input.len) return error.MalformedPacket;
 
-        try self.openAndIntake(level, input[0..packet_end], pn_offset, now);
+        // Pass the server Initial SCID down so the client only latches `dcid`,
+        // `server_initial_scid`, and `server_cid_learned` AFTER `openAndIntake`
+        // authenticates the server Initial packet (RFC 9000 §7.2).
+        const peer_scid: ?ConnectionId = if (level == .initial) dec.header.scid else null;
+        try self.openAndIntake(level, input[0..packet_end], pn_offset, peer_scid, now);
         return packet_end;
     }
 
@@ -2043,7 +2032,7 @@ pub const Conn = struct {
         self.recv_is_1rtt = true;
         self.recv_1rtt_ok = false;
         defer self.recv_is_1rtt = false;
-        try self.openAndIntake(.application, input, pn_offset, now);
+        try self.openAndIntake(.application, input, pn_offset, null, now);
         if (!self.recv_1rtt_ok) self.recv_open_failed = true;
         return input.len;
     }
@@ -2070,6 +2059,7 @@ pub const Conn = struct {
         PnDecodeCtx.current = .{ .largest = self.engine.space(.application).largest_received };
         const opened = quic_protect.openPacketSuite(plaintext, buf, pn_offset, keys, PnDecodeCtx.decode) catch return packet_end;
         const pn = PnDecodeCtx.last_full;
+        if (self.engine.space(.application).isDuplicate(pn)) return packet_end;
         const payload = plaintext[0..opened.plaintext_len];
 
         // RFC 9000 §12.4 / §17.2.3: ACK, CRYPTO, HANDSHAKE_DONE, NEW_TOKEN,
@@ -2085,7 +2075,7 @@ pub const Conn = struct {
                 }
             }
         }
-        try self.intakeFrames(.application, pn, payload, now);
+        try self.intakeFrames(.application, pn, payload, null, now);
         return packet_end;
     }
 
@@ -2102,7 +2092,7 @@ pub const Conn = struct {
     /// Open `packet` (a single QUIC packet slice) at `level`, decode its frames,
     /// and run them through the engine + handshake. Buffers the packet if the
     /// level's keys are not yet installed.
-    fn openAndIntake(self: *Conn, level: EncryptionLevel, packet: []const u8, pn_offset: usize, now: u64) Error!void {
+    fn openAndIntake(self: *Conn, level: EncryptionLevel, packet: []const u8, pn_offset: usize, peer_scid: ?ConnectionId, now: u64) Error!void {
         const keys = self.keysFor(level) orelse {
             // Keys not installed yet — buffer for replay after the next install
             // (handshake reordering, RFC 9000 §5.7). Initial keys that were
@@ -2143,7 +2133,11 @@ pub const Conn = struct {
         };
 
         const pn = PnDecodeCtx.last_full;
-        try self.intakeFrames(level, pn, plaintext[0..opened.plaintext_len], now);
+        if (self.engine.space(level).isDuplicate(pn)) {
+            if (self.recv_is_1rtt) self.recv_1rtt_ok = true;
+            return;
+        }
+        try self.intakeFrames(level, pn, plaintext[0..opened.plaintext_len], peer_scid, now);
     }
 
     /// Open a 1-RTT (short-header) packet with key-update awareness (RFC 9001
@@ -2198,8 +2192,12 @@ pub const Conn = struct {
                 self.key_update.aead_failures +|= 1;
                 return;
             };
+            if (self.engine.space(.application).isDuplicate(full_pn)) {
+                if (self.recv_is_1rtt) self.recv_1rtt_ok = true;
+                return;
+            }
             self.noteCurrentPhasePn(full_pn);
-            try self.intakeFrames(.application, full_pn, plaintext, now);
+            try self.intakeFrames(.application, full_pn, plaintext, null, now);
             return;
         }
 
@@ -2214,7 +2212,11 @@ pub const Conn = struct {
         if (!looks_like_update) {
             // Reordered previous-generation packet (§6.4): retained keys, window.
             if (self.openWithPrev(plaintext, ciphertext, aad, full_pn, now)) {
-                try self.intakeFrames(.application, full_pn, plaintext, now);
+                if (self.engine.space(.application).isDuplicate(full_pn)) {
+                    if (self.recv_is_1rtt) self.recv_1rtt_ok = true;
+                    return;
+                }
+                try self.intakeFrames(.application, full_pn, plaintext, null, now);
             }
             return;
         }
@@ -2227,13 +2229,21 @@ pub const Conn = struct {
             // to exceed our current-phase high-water mark). Otherwise drop it and
             // count the failure toward the integrity limit (§6.6).
             if (self.openWithPrev(plaintext, ciphertext, aad, full_pn, now)) {
-                try self.intakeFrames(.application, full_pn, plaintext, now);
+                if (self.engine.space(.application).isDuplicate(full_pn)) {
+                    if (self.recv_is_1rtt) self.recv_1rtt_ok = true;
+                    return;
+                }
+                try self.intakeFrames(.application, full_pn, plaintext, null, now);
             } else {
                 self.key_update.aead_failures +|= 1;
             }
             return;
         };
 
+        if (self.engine.space(.application).isDuplicate(full_pn)) {
+            if (self.recv_is_1rtt) self.recv_1rtt_ok = true;
+            return;
+        }
         // Anti-DoS rate limit (§6.6): refuse to COMMIT peer updates faster than
         // once per retention interval (≈3·PTO). The packet authenticated, so we
         // deliver its frames using the next-generation keys, but we do NOT rotate
@@ -2244,7 +2254,7 @@ pub const Conn = struct {
         if (!too_soon) {
             self.commitPeerUpdate(incoming_phase, full_pn, now);
         }
-        try self.intakeFrames(.application, full_pn, plaintext, now);
+        try self.intakeFrames(.application, full_pn, plaintext, null, now);
     }
 
     /// Record the highest packet number accepted in the current key phase, used
@@ -2332,7 +2342,11 @@ pub const Conn = struct {
         self.key_update.packets_sent_epoch = 0;
     }
 
-    fn intakeFrames(self: *Conn, level: EncryptionLevel, pn: u64, payload: []const u8, now: u64) Error!void {
+    fn intakeFrames(self: *Conn, level: EncryptionLevel, pn: u64, payload: []const u8, peer_scid: ?ConnectionId, now: u64) Error!void {
+        if (self.engine.space(level).isDuplicate(pn)) {
+            if (self.recv_is_1rtt) self.recv_1rtt_ok = true;
+            return;
+        }
         if (self.recv_is_1rtt) {
             self.recv_1rtt_ok = true;
             // RFC 9001 §4.9.3: once 1-RTT keys are in use by the peer on the
@@ -2354,6 +2368,7 @@ pub const Conn = struct {
             connDbg("engine.intake FAILED lvl={s} pn={d}: {s}", .{ @tagName(level), pn, @errorName(e) });
             return error.MalformedPacket;
         };
+        if (result.duplicate) return;
 
         self.last_recv_ns = now;
 
@@ -2423,9 +2438,22 @@ pub const Conn = struct {
             // isClosing(); a CONNECTION_CLOSE is a normal teardown signal.
         }
 
-        // The handshake may have just installed new keys; replay any buffered
-        // packets that are now decryptable.
+        // The handshake may have just installed new keys; latch the server's
+        // Initial SCID on the client now that the server Initial packet has
+        // been authenticated and accepted (RFC 9000 §7.2), BEFORE replaying
+        // any buffered Handshake packet whose EncryptedExtensions verifies
+        // `initial_source_connection_id` (RFC 9000 §7.3).
         self.syncKeys();
+        if (self.role == .client and level == .initial and !self.server_cid_learned) {
+            if (peer_scid) |scid| {
+                switch (self.handshake) {
+                    .client => |*c| c.setServerInitialScid(scid.slice()) catch return error.HandshakeFailed,
+                    .server => unreachable,
+                }
+                self.dcid = scid;
+                self.server_cid_learned = true;
+            }
+        }
         try self.replayBuffered(now);
     }
 
@@ -2491,7 +2519,7 @@ pub const Conn = struct {
                 continue;
             }
             const pn_offset = self.pnOffsetForBuffered(b.level, b.bytes) catch continue;
-            try self.openAndIntake(b.level, b.bytes, pn_offset, now);
+            try self.openAndIntake(b.level, b.bytes, pn_offset, null, now);
         }
     }
 
@@ -5527,4 +5555,115 @@ test "quic conn client honours a Stateless Reset carrying the advertised token a
     var out: std.ArrayList(OutDatagram) = .empty;
     defer out.deinit(alloc);
     try testing.expectEqual(@as(usize, 0), try client.sendDatagrams(&out));
+}
+
+test "quic security: replayed 1-RTT DATAGRAM delivers once and spoofed-source replay does not start path validation" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    var now: u64 = 6_000_000;
+
+    // Establish baseline validated path addr_a.
+    const sid0 = try lb.client.openStream();
+    try lb.client.sendStream(sid0, "baseline-a", true);
+    _ = try pumpFrom(alloc, &lb.client, &lb.server, addr_a, now);
+    try testing.expect(lb.server.currentPath().eql(addr_a));
+    try testing.expect(!lb.server.isValidatingPath());
+
+    // Client sends one 1-RTT DATAGRAM; capture the raw UDP datagram(s).
+    now += 1000;
+    try lb.client.sendDatagram("once-only-payload");
+    var captured = try collectAt(alloc, &lb.client, now);
+    defer {
+        for (captured.items) |d| alloc.free(d.bytes);
+        captured.deinit(alloc);
+    }
+    try testing.expect(captured.items.len >= 1);
+
+    // First delivery from addr_a delivers the payload exactly once.
+    for (captured.items) |d| try lb.server.recvDatagramFrom(d.bytes, addr_a, now);
+    const first = lb.server.recvDatagramPayload() orelse return error.TestUnexpectedResult;
+    defer alloc.free(first);
+    try testing.expectEqualSlices(u8, "once-only-payload", first);
+    try testing.expect(lb.server.recvDatagramPayload() == null);
+
+    // Replay the exact captured 1-RTT packet from addr_a: must NOT re-deliver.
+    now += 1000;
+    for (captured.items) |d| try lb.server.recvDatagramFrom(d.bytes, addr_a, now);
+    try testing.expect(lb.server.recvDatagramPayload() == null);
+
+    // Replay the exact captured 1-RTT packet from a spoofed off-path address:
+    // must NOT re-deliver AND must NOT trigger path validation.
+    now += 1000;
+    for (captured.items) |d| try lb.server.recvDatagramFrom(d.bytes, addr_spoof, now);
+    try testing.expect(lb.server.recvDatagramPayload() == null);
+    try testing.expect(!lb.server.isValidatingPath());
+    try testing.expect(lb.server.currentPath().eql(addr_a));
+}
+
+test "quic security: forged unauthenticated Initial header before real server Initial does not break handshake" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+
+    // Client sends its Initial flight to server.
+    _ = try pump(alloc, &lb.client, &lb.server);
+    try testing.expect(!lb.client.server_cid_learned);
+
+    // Craft a forged unauthenticated Initial packet carrying a bogus server
+    // SCID and garbage payload/AEAD tag, and deliver it to the client BEFORE
+    // the real server Initial arrives.
+    const bogus_scid = [_]u8{ 0xde, 0xad, 0xbe, 0xef };
+    var forged_initial: [96]u8 = @splat(0xaa);
+    var pos = try quic_packet.encodeLongHeader(&forged_initial, .{
+        .packet_type = .initial,
+        .version = quic_version_1,
+        .dcid = lb.client.scid,
+        .scid = try ConnectionId.init(&bogus_scid),
+        .packet_number_len = try quic_packet.PacketNumberLength.fromByteLen(2),
+    });
+    forged_initial[pos] = 0; // token len = 0
+    pos += 1;
+    const fake_len: u8 = 32;
+    forged_initial[pos] = fake_len; // 1-byte varint Length = 32
+    pos += 1;
+    const total_forged_initial = pos + fake_len;
+    try lb.client.recvDatagram(forged_initial[0..total_forged_initial]);
+
+    // Forged unauthenticated Initial must NOT latch server CID state.
+    try testing.expect(!lb.client.server_cid_learned);
+    try testing.expectEqualSlices(u8, &test_initial_dcid, lb.client.dcid.slice());
+
+    // Also test a forged unauthenticated Handshake header with another bogus
+    // SCID before the real server Initial arrives.
+    const bogus_hs_scid = [_]u8{ 0xba, 0xad, 0xf0, 0x0d };
+    var forged_hs: [96]u8 = @splat(0xbb);
+    var hpos = try quic_packet.encodeLongHeader(&forged_hs, .{
+        .packet_type = .handshake,
+        .version = quic_version_1,
+        .dcid = lb.client.scid,
+        .scid = try ConnectionId.init(&bogus_hs_scid),
+        .packet_number_len = try quic_packet.PacketNumberLength.fromByteLen(2),
+    });
+    forged_hs[hpos] = fake_len;
+    hpos += 1;
+    try lb.client.recvDatagram(forged_hs[0 .. hpos + fake_len]);
+    try testing.expect(!lb.client.server_cid_learned);
+    try testing.expectEqualSlices(u8, &test_initial_dcid, lb.client.dcid.slice());
+
+    // Now complete the real handshake; it must succeed cleanly and learn the
+    // authentic server SCID.
+    try driveHandshake(alloc, lb);
+    try testing.expect(lb.client.isEstablished() and lb.server.isEstablished());
+    try testing.expect(lb.client.server_cid_learned);
+    try testing.expectEqualSlices(u8, &test_server_cid, lb.client.dcid.slice());
+
+    const sid = try lb.client.openStream();
+    try lb.client.sendStream(sid, "post-forged-initial-ok", true);
+    _ = try pump(alloc, &lb.client, &lb.server);
+    var buf: [64]u8 = undefined;
+    const n = lb.server.readStream(sid, &buf);
+    try testing.expectEqualSlices(u8, "post-forged-initial-ok", buf[0..n]);
 }

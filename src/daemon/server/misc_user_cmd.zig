@@ -932,6 +932,10 @@ pub fn handleRecoveryCodes(self: anytype, conn: *ConnState, parsed: *const irc_l
         if (!conn.is_tls) return self.failReply(conn, "RECOVERYCODES", "INSECURE_TRANSPORT", "Recovery code login requires TLS");
         const account = p[1];
         if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
+        if (svc.accountAuthBlocked(account)) {
+            self.loginRecordFailure(conn, account);
+            return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Invalid or already-used recovery code");
+        }
         var code_buf: [64]u8 = undefined;
         defer std.crypto.secureZero(u8, &code_buf);
         var code_len: usize = 0;
@@ -951,6 +955,7 @@ pub fn handleRecoveryCodes(self: anytype, conn: *ConnState, parsed: *const irc_l
         };
         self.loginRecordSuccess(conn, account);
         self.finishLoginWithFactor(conn, account, .recovery) catch |err| switch (err) {
+            error.AccountBlocked => return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Invalid or already-used recovery code"),
             error.StorePoisoned => return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery"),
             error.GuestPresenceUnavailable => return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "Could not retire the previous guest route"),
             else => return err,

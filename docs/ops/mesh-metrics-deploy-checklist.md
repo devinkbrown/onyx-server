@@ -102,7 +102,9 @@ which is already closing still holds diverted output. The maintenance timer now
 finishes that close. `owner=attached` that persists for longer than the
 kernel's 60s TCP user timeout is a bug to report, along with the detail line.
 
-For a supplementary CA/hostname-verified cross-node chat smoke:
+## Cross-node chat smoke
+
+Check bidirectional chat in `#root` over CA-verified TLS on both endpoints.
 
 ```sh
 MESH_SMOKE_A=eshmaki.me:6697 MESH_SMOKE_A_TLS=1 \
@@ -110,7 +112,9 @@ MESH_SMOKE_A=eshmaki.me:6697 MESH_SMOKE_A_TLS=1 \
   python3 tools/mesh_chat_smoke.py
 ```
 
-Chat smoke supplements exact-event/session acceptance; retain the bounded receipt
-and clean up only the accounts/channels created by that fixture. The latest
-accepted release's scope and rollback results are in the
-[release record](../audit/release-0.10.0-2026-11-06.md).
+The probe uses guests when credentials are absent. For an authenticated check,
+supply `MESH_SMOKE_SASL_USER` and `MESH_SMOKE_SASL_PASS` for a fixture account
+and set `MESH_SMOKE_REQUIRE_SASL=1`. Use steps 6 and 7 to verify session recovery
+and exact delivery. Keep the test results and clean up only the accounts and
+channels created for the test. See the [accepted production deployment](onyx-server-paths.md#current-fleet)
+for the latest recorded results.

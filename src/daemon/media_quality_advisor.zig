@@ -42,11 +42,14 @@ pub const SoundcheckReport = struct {
 /// Evaluate microphone gain, ambient SNR, and network path readiness prior to
 /// joining a call (V01/C04). Zero heap allocation; bounded deterministic checks.
 pub fn evaluateSoundcheck(input: SoundcheckInput) SoundcheckReport {
-    const snr_db: i16 = input.peak_dbfs - input.noise_floor_dbfs;
-    if (input.peak_dbfs > -3) {
+    const peak_dbfs: i16 = std.math.clamp(input.peak_dbfs, -120, 20);
+    const noise_floor_dbfs: i16 = std.math.clamp(input.noise_floor_dbfs, -120, 20);
+    const snr_i32: i32 = @as(i32, peak_dbfs) - @as(i32, noise_floor_dbfs);
+    const snr_db: i16 = @intCast(std.math.clamp(snr_i32, std.math.minInt(i16), std.math.maxInt(i16)));
+    if (peak_dbfs > -3) {
         return .{ .grade = .poor, .snr_db = snr_db, .advice = "clipping" };
     }
-    if (input.peak_dbfs < -45) {
+    if (peak_dbfs < -45) {
         return .{ .grade = .poor, .snr_db = snr_db, .advice = "too_quiet" };
     }
     if (input.loss_pct >= 8) {
@@ -337,6 +340,20 @@ test "media_quality_advisor grades soundcheck inputs and detects clipping/loss" 
     const noisy = evaluateSoundcheck(.{ .peak_dbfs = -20, .noise_floor_dbfs = -30 });
     try testing.expectEqual(Grade.fair, noisy.grade);
     try testing.expectEqualStrings("noisy_mic", noisy.advice);
+
+    // Extreme i16 dBFS values must clamp safely without signed overflow panic.
+    const hi_overflow = evaluateSoundcheck(.{ .peak_dbfs = std.math.maxInt(i16), .noise_floor_dbfs = -1 });
+    try testing.expectEqual(Grade.poor, hi_overflow.grade);
+    try testing.expectEqualStrings("clipping", hi_overflow.advice);
+    try testing.expectEqual(@as(i16, 21), hi_overflow.snr_db);
+
+    const lo_overflow = evaluateSoundcheck(.{ .peak_dbfs = std.math.minInt(i16), .noise_floor_dbfs = 1 });
+    try testing.expectEqual(Grade.poor, lo_overflow.grade);
+    try testing.expectEqualStrings("too_quiet", lo_overflow.advice);
+    try testing.expectEqual(@as(i16, -121), lo_overflow.snr_db);
+
+    const full_span = evaluateSoundcheck(.{ .peak_dbfs = std.math.maxInt(i16), .noise_floor_dbfs = std.math.minInt(i16) });
+    try testing.expectEqual(@as(i16, 140), full_span.snr_db);
 }
 
 test "media_quality_advisor combines ABR suppression into participant health" {

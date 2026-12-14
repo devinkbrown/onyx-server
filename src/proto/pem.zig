@@ -140,17 +140,19 @@ pub fn encode(out: []u8, label: []const u8, der: []const u8) Error![]const u8 {
     writeStr(out, &idx, begin_suffix);
     writeStr(out, &idx, "\n");
 
-    // Encode the full body into the tail of the buffer, then re-emit with wraps.
-    const b64_len = std.base64.standard.Encoder.calcSize(der.len);
-    var scratch_buf: [4 * ((1 << 16) / 3 + 1)]u8 = undefined;
-    if (b64_len > scratch_buf.len) return Error.NoSpaceLeft;
-    const b64 = std.base64.standard.Encoder.encode(scratch_buf[0..b64_len], der);
+    // Stream 48 DER bytes -> 64 base64 chars per line so arbitrarily large
+    // DER inputs encode without a fixed stack cap, and wipe the scratch line
+    // buffer so private keys leave no stack residue.
+    const der_chunk_width = (wrap_width / 4) * 3; // 48
+    var line_buf: [wrap_width]u8 = undefined;
+    defer std.crypto.secureZero(u8, &line_buf);
 
     var off: usize = 0;
-    while (off < b64.len) {
-        const remaining = b64.len - off;
-        const take = if (remaining < wrap_width) remaining else wrap_width;
-        writeStr(out, &idx, b64[off .. off + take]);
+    while (off < der.len) {
+        const take = @min(der.len - off, der_chunk_width);
+        const line_len = std.base64.standard.Encoder.calcSize(take);
+        const line = std.base64.standard.Encoder.encode(line_buf[0..line_len], der[off .. off + take]);
+        writeStr(out, &idx, line);
         writeStr(out, &idx, "\n");
         off += take;
     }
@@ -317,4 +319,22 @@ test "encode then decodeFirst round-trips with an arbitrary label" {
     // Assert
     try std.testing.expectEqualStrings("RSA PRIVATE KEY", block.label);
     try std.testing.expectEqualSlices(u8, &der, block.der);
+}
+
+test "encode and decode round-trip >65 KiB DER payloads without a fixed scratch cap" {
+    const gpa = std.testing.allocator;
+    const der_len: usize = 70 * 1024 + 1;
+    const der = try gpa.alloc(u8, der_len);
+    defer gpa.free(der);
+    for (der, 0..) |*b, i| b.* = @truncate(i *% 37 +% 13);
+
+    const pem_buf = try gpa.alloc(u8, encodedLen("X509 CRL", der.len));
+    defer gpa.free(pem_buf);
+    const encoded = try encode(pem_buf, "X509 CRL", der);
+    try std.testing.expectEqual(pem_buf.len, encoded.len);
+
+    const decoded_buf = try gpa.alloc(u8, encoded.len);
+    defer gpa.free(decoded_buf);
+    const decoded = try decode(encoded, "X509 CRL", decoded_buf);
+    try std.testing.expectEqualSlices(u8, der, decoded);
 }

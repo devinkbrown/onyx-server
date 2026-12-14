@@ -86,7 +86,10 @@ pub fn emit(gpa: Allocator, count: usize, encoding: Encoding, out: *Writer) !voi
 pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
     if (opts.out_path) |path| {
         var body = Writer.Allocating.init(gpa);
-        defer body.deinit();
+        defer {
+            std.crypto.secureZero(u8, body.writer.buffer);
+            body.deinit();
+        }
         try emit(gpa, opts.count, opts.encoding, &body.writer);
         try common.writePublicFile(io, std.Io.Dir.cwd(), path, body.written());
     } else {
@@ -137,4 +140,24 @@ test "armorcli rand arg validation" {
     const opts = try parseArgs(&.{ "-hex", "16" });
     try testing.expectEqual(@as(usize, 16), opts.count);
     try testing.expectEqual(Encoding.hex, opts.encoding);
+}
+
+test "armorcli rand -out writes random output to file and cleans up buffered memory" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/rand.hex", .{tmp.sub_path});
+    defer gpa.free(out_path);
+
+    var aw = Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try run(gpa, io, try parseArgs(&.{ "-hex", "-out", out_path, "16" }), &aw.writer);
+    try testing.expectEqual(@as(usize, 0), aw.written().len);
+
+    const saved = try tmp.dir.readFileAlloc(io, "rand.hex", gpa, .limited(128));
+    defer gpa.free(saved);
+    try testing.expectEqual(@as(usize, 33), saved.len);
+    for (saved[0..32]) |c| try testing.expect(std.ascii.isHex(c));
+    try testing.expectEqual(@as(u8, '\n'), saved[32]);
 }

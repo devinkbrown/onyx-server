@@ -18,18 +18,9 @@ Both nodes simultaneously:
 - Journal: `mesh S2S established (secured) peer=<other>`
 
 ## Commands
-```sh
-# Local metrics
-curl -sS http://127.0.0.1:9130/metrics | grep -E 'onyx_s2s_(tcp_active|links_active)'
 
-# Both nodes via SSH peer
-MESH_SSH_PEER=trev@ircx.us python3 tools/mesh_health_smoke.py http://127.0.0.1:9130/metrics
-
-# Cross-node PRIVMSG (guest auto if SASL unset; force SASL with MESH_SMOKE_REQUIRE_SASL=1)
-MESH_SMOKE_B=ircx.us:6697 MESH_SMOKE_INSECURE_TLS=0 python3 tools/mesh_chat_smoke.py
-# With credentials:
-# export MESH_SMOKE_SASL_USER=… MESH_SMOKE_SASL_PASS=…
-```
+Use the [mesh acceptance checklist](../../../docs/ops/mesh-metrics-deploy-checklist.md)
+for both-node metrics and the verified-TLS chat probe.
 
 ## Diagnose
 | Symptom | Likely cause | Next |
@@ -41,16 +32,9 @@ MESH_SMOKE_B=ircx.us:6697 MESH_SMOKE_INSECURE_TLS=0 python3 tools/mesh_chat_smok
 
 ## Deploy slice for mesh-touching binaries
 
-Use the authorized release workflow and canonical `docs/ops/onyx-server-paths.md`
-receipt. Local service control is OpenRC; the peer uses systemd. These steps
-supplement the full gates and artifact provenance required by that workflow.
-
-1. `zig build -Doptimize=safe`
-2. `strings zig-out/bin/onyx-server | grep -E 'onyx_s2s_tcp_active|mesh S2S established'`
-3. Stage → `--check-config` per node → install → Helix or hard-restart **one node at a time**
-4. Wait AKE (metrics may show links=0 for a few seconds)
-5. mesh_health_smoke both ways
-6. Optional mesh_chat_smoke
+Use `onyx-server-release-deploy` and the [current fleet record](../../../docs/ops/onyx-server-paths.md#current-fleet).
+After each node returns, wait for the secured handshake and run the checklist
+before proceeding.
 
 ## Do not
 - Treat `tcp_active` as "mesh is up" without `links_active`

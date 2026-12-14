@@ -226,8 +226,8 @@ pub const RestoreCandidate = struct {
     /// No allocations. The caller owns the full graph publication lock and
     /// aborts every old prepared handle and projects World/attachments separately
     /// before exposing the restored cut. No old handle may survive this swap.
-    /// Expiry observation floor is returned in head; Store.winner does not yet
-    /// consume it. This swap alone is not the clock-rollback integration.
+    /// `head.expiry_floor_ms` is carried in `RestoreCandidate.head` and passed
+    /// into `Store.winnerWithExpiryFloor` by `Authority.winner`.
     pub fn swapInto(self: *RestoreCandidate, destination: *presence.Store) void {
         std.mem.swap(presence.Store, &self.store, destination);
     }

@@ -134,22 +134,30 @@ pub fn parse(der: []const u8) Error!CertificateRevocationList {
     return parsed;
 }
 
-/// Return true when `serial_der` exactly matches a revoked `userCertificate`
-/// serial number. `serial_der` is the DER INTEGER *contents* (value bytes,
-/// including any DER sign-padding 0x00) of the leaf certificate's serial — i.e.
-/// exactly `x509.Certificate.serial_der`. The comparison is a raw byte compare
-/// against each revoked entry's serial, which is well-defined because both
-/// sides are canonical DER INTEGER encodings of the same magnitude.
+/// Strip leading zero sign-padding bytes from an unsigned serial magnitude,
+/// preserving a single `0x00` byte for serial value zero.
+fn stripLeadingZeros(serial: []const u8) []const u8 {
+    var s = serial;
+    while (s.len > 1 and s[0] == 0x00) s = s[1..];
+    return s;
+}
+
+/// Return true when `serial_der` matches a revoked `userCertificate` serial
+/// number by unsigned magnitude (leading `0x00` sign-padding bytes trimmed on
+/// both sides so raw hex serials like `80`, DER-padded `0080`, and zero-padded
+/// `0005` all match consistently with `ocsp.serialsEqual`).
 ///
 /// A `false` result means "not listed in THIS CRL"; it is only a revocation
 /// verdict once the CRL has been authenticated (`verifyCrlSignature`) and is
 /// current (`crlIsCurrent`).
 pub fn isSerialRevoked(parsed: CertificateRevocationList, serial_der: []const u8) bool {
+    if (serial_der.len == 0) return false;
+    const want = stripLeadingZeros(serial_der);
     var serials = parsed.revokedSerials();
     while (true) {
         const revoked = serials.next() catch return false;
         const candidate = revoked orelse return false;
-        if (std.mem.eql(u8, candidate, serial_der)) return true;
+        if (std.mem.eql(u8, stripLeadingZeros(candidate), want)) return true;
     }
 }
 
@@ -696,7 +704,11 @@ test "crl verifyCrlSignature accepts an ECDSA P-256 issuer and rejects a wrong k
 test "crl isSerialRevoked matches revoked serials and misses others" {
     const parsed = try parse(&MinimalCrlWithRevoked);
     try std.testing.expect(isSerialRevoked(parsed, &[_]u8{0x05}));
+    try std.testing.expect(isSerialRevoked(parsed, &[_]u8{ 0x00, 0x05 }));
     try std.testing.expect(isSerialRevoked(parsed, &[_]u8{ 0x00, 0x80 }));
+    try std.testing.expect(isSerialRevoked(parsed, &[_]u8{0x80}));
+    try std.testing.expect(isSerialRevoked(parsed, &[_]u8{ 0x00, 0x00, 0x80 }));
+    try std.testing.expect(!isSerialRevoked(parsed, &.{}));
     try std.testing.expect(!isSerialRevoked(parsed, &[_]u8{0x06}));
     try std.testing.expect(!isSerialRevoked(parsed, &[_]u8{ 0x01, 0x02 }));
 
@@ -725,22 +737,42 @@ test "crl crlIsCurrent enforces the thisUpdate..nextUpdate window" {
 /// Test-only mint: a CertificateList signed by `kp` (Ed25519). Used by
 /// substrate KATs and by `armor crl` CLI tests. Not a production builder.
 pub fn testSignedCrl(allocator: std.mem.Allocator, kp: std.crypto.sign.Ed25519.KeyPair) ![]u8 {
+    return testSignedCrlWithIssuerAndSerials(allocator, kp, &.{}, &.{&[_]u8{0x05}});
+}
+
+/// Test-only mint: a CertificateList signed by `kp` (Ed25519) with a caller-
+/// supplied DER issuer Name (`issuer_der`, or empty SEQUENCE when `&.{}`) and
+/// revoked serial list. Not a production builder.
+pub fn testSignedCrlWithIssuerAndSerials(
+    allocator: std.mem.Allocator,
+    kp: std.crypto.sign.Ed25519.KeyPair,
+    issuer_der: []const u8,
+    revoked_serials: []const []const u8,
+) ![]u8 {
     var tbs_body: std.ArrayList(u8) = .empty;
     defer tbs_body.deinit(allocator);
     try appendDerTlv(allocator, &tbs_body, x509.Tag.integer, &[_]u8{1});
     try appendAlgId(allocator, &tbs_body, &oid_ed25519, false);
-    try appendDerSeq(allocator, &tbs_body, "");
+    if (issuer_der.len == 0) {
+        try appendDerSeq(allocator, &tbs_body, "");
+    } else {
+        try tbs_body.appendSlice(allocator, issuer_der);
+    }
     try appendDerTlv(allocator, &tbs_body, x509.Tag.utc_time, "260101000000Z");
     try appendDerTlv(allocator, &tbs_body, x509.Tag.utc_time, "270101000000Z");
 
-    var revoked_entry: std.ArrayList(u8) = .empty;
-    defer revoked_entry.deinit(allocator);
-    try appendDerTlv(allocator, &revoked_entry, x509.Tag.integer, &[_]u8{0x05});
-    try appendDerTlv(allocator, &revoked_entry, x509.Tag.utc_time, "260102000000Z");
-    var revoked_list: std.ArrayList(u8) = .empty;
-    defer revoked_list.deinit(allocator);
-    try appendDerSeq(allocator, &revoked_list, revoked_entry.items);
-    try appendDerSeq(allocator, &tbs_body, revoked_list.items);
+    if (revoked_serials.len != 0) {
+        var revoked_list: std.ArrayList(u8) = .empty;
+        defer revoked_list.deinit(allocator);
+        for (revoked_serials) |serial| {
+            var revoked_entry: std.ArrayList(u8) = .empty;
+            defer revoked_entry.deinit(allocator);
+            try appendDerTlv(allocator, &revoked_entry, x509.Tag.integer, serial);
+            try appendDerTlv(allocator, &revoked_entry, x509.Tag.utc_time, "260102000000Z");
+            try appendDerSeq(allocator, &revoked_list, revoked_entry.items);
+        }
+        try appendDerSeq(allocator, &tbs_body, revoked_list.items);
+    }
 
     var tbs: std.ArrayList(u8) = .empty;
     defer tbs.deinit(allocator);

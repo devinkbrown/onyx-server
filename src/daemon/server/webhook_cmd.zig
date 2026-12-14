@@ -173,7 +173,16 @@ fn webhookDelete(self: anytype, id: client_model.ClientId, conn: *ConnState, par
         try self.noticeTo(conn, "WEBHOOK: no such webhook id");
         return;
     };
-    if (!webhookChannelOpGate(self, id, conn, channel)) return;
+    // Check op/oper authority silently so unauthorized callers cannot discover
+    // which concealed channel owns a webhook id via 442/482 channel numerics.
+    const authorized = conn.session.isOper() or blk: {
+        const mm = self.world.memberModes(channel, worldIdFromClient(id)) orelse break :blk false;
+        break :blk mm.isOperator();
+    };
+    if (!authorized) {
+        try self.noticeTo(conn, "WEBHOOK: no such webhook id");
+        return;
+    }
     _ = self.webhook_store.remove(wid);
     self.persistWebhooks();
     try self.noticeTo(conn, "WEBHOOK: deleted");
@@ -441,39 +450,168 @@ pub fn handleBotGrant(self: anytype, conn: *ConnState, parsed: *const irc_line.L
     try self.noticeTo(conn, "BOTGRANT: added");
 }
 
+/// Bounded background worker for outbound webhook HTTP POSTs so DNS, TLS
+/// trust-store loading, and network retries never stall `world.lockWrite()` or
+/// any reactor thread in live operation. Lazily spawned on first live enqueue
+/// and joined cleanly during `LinuxServer.deinit()`.
+pub const OutboundWebhookWorker = struct {
+    pub const queue_capacity = 64;
+    pub const max_body_len = 1024;
+
+    const Job = struct {
+        url: [outbound_webhook_url_max]u8 = @splat(0),
+        url_len: u16 = 0,
+        secret: [outbound_webhook_secret_max]u8 = @splat(0),
+        secret_len: u16 = 0,
+        body: [max_body_len]u8 = @splat(0),
+        body_len: u16 = 0,
+
+        fn wipe(self: *Job) void {
+            std.crypto.secureZero(u8, self.secret[0..self.secret_len]);
+            self.secret_len = 0;
+            self.url_len = 0;
+            self.body_len = 0;
+        }
+    };
+
+    mu: std.atomic.Mutex = .unlocked,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    jobs: [queue_capacity]Job = @splat(.{}),
+    head: usize = 0,
+    count: usize = 0,
+
+    pub fn deinit(self: *OutboundWebhookWorker) void {
+        self.stop_flag.store(true, .release);
+        const maybe_thread = blk: {
+            server_mod.lockSpin(&self.mu);
+            defer self.mu.unlock();
+            const t = self.thread;
+            self.thread = null;
+            break :blk t;
+        };
+        if (maybe_thread) |t| t.join();
+        server_mod.lockSpin(&self.mu);
+        defer self.mu.unlock();
+        while (self.count > 0) {
+            self.jobs[self.head].wipe();
+            self.head = (self.head + 1) % queue_capacity;
+            self.count -= 1;
+        }
+    }
+
+    pub fn enqueue(self: *OutboundWebhookWorker, server: *server_mod.LinuxServer, sub: OutboundWebhook, body: []const u8) bool {
+        if (sub.url.len == 0 or sub.url.len > outbound_webhook_url_max) return false;
+        if (sub.secret.len > outbound_webhook_secret_max or body.len > max_body_len) return false;
+        server_mod.lockSpin(&self.mu);
+        defer self.mu.unlock();
+        if (self.stop_flag.load(.acquire)) return false;
+        if (self.count >= queue_capacity) return false;
+        if (self.thread == null) {
+            self.thread = std.Thread.spawn(.{}, run, .{ self, server }) catch return false;
+        }
+        const tail = (self.head + self.count) % queue_capacity;
+        var job = Job{
+            .url_len = @intCast(sub.url.len),
+            .secret_len = @intCast(sub.secret.len),
+            .body_len = @intCast(body.len),
+        };
+        @memcpy(job.url[0..sub.url.len], sub.url);
+        @memcpy(job.secret[0..sub.secret.len], sub.secret);
+        @memcpy(job.body[0..body.len], body);
+        self.jobs[tail] = job;
+        self.count += 1;
+        return true;
+    }
+
+    fn takeJob(self: *OutboundWebhookWorker) ?Job {
+        server_mod.lockSpin(&self.mu);
+        defer self.mu.unlock();
+        if (self.count == 0) return null;
+        const job = self.jobs[self.head];
+        self.jobs[self.head].wipe();
+        self.head = (self.head + 1) % queue_capacity;
+        self.count -= 1;
+        return job;
+    }
+
+    fn run(self: *OutboundWebhookWorker, server: *server_mod.LinuxServer) void {
+        var cached_trust: ?outbound_trust.Store = null;
+        defer if (cached_trust) |*store| store.deinit();
+        while (!self.stop_flag.load(.acquire)) {
+            var job = self.takeJob() orelse {
+                server_mod.os_runtime.sleepMillis(10);
+                continue;
+            };
+            defer job.wipe();
+            if (self.stop_flag.load(.acquire)) break;
+            const sub = OutboundWebhook{
+                .url = job.url[0..job.url_len],
+                .secret = job.secret[0..job.secret_len],
+                .mask = .{},
+            };
+            postOutboundWebhookWithTrust(server, sub, job.body[0..job.body_len], &cached_trust);
+        }
+    }
+};
+
 /// Push one admitted oper event to every subscription whose mask includes
-/// `category`. Each delivery signs the body and retries up to the cap.
+/// `category`. In live threaded operation, deliveries enqueue onto the bounded
+/// async worker so DNS/TLS/HTTP never blocks `world.lockWrite()` or reactors.
 pub fn deliverOutboundWebhooks(self: anytype, category: event_spine.EventCategory, severity: event_spine.EventSeverity, message: []const u8) void {
     var body_buf: [1024]u8 = undefined;
     const body = formatOutboundBody(&body_buf, category, severity, self.serverName(), message) orelse {
-        self.outbound_webhook_dropped += 1;
+        _ = self.outbound_webhook_dropped.fetchAdd(1, .monotonic);
         return;
     };
+    const use_async = self.shutdown != null or self.outbound_webhook_force_async;
     for (self.outbound_webhooks) |slot| {
         const sub = slot orelse continue;
         if (!sub.mask.contains(category)) continue;
-        postOutboundWebhook(self, sub, body);
+        if (use_async) {
+            if (!self.outbound_webhook_worker.enqueue(self, sub, body)) {
+                _ = self.outbound_webhook_dropped.fetchAdd(1, .monotonic);
+            }
+        } else {
+            postOutboundWebhook(self, sub, body);
+        }
     }
 }
 
 pub fn postOutboundWebhook(self: anytype, sub: OutboundWebhook, body: []const u8) void {
+    postOutboundWebhookWithTrust(self, sub, body, null);
+}
+
+fn postOutboundWebhookWithTrust(self: anytype, sub: OutboundWebhook, body: []const u8, cached_trust: ?*?outbound_trust.Store) void {
     const parsed = http_fetch.parseUrl(sub.url) catch {
-        self.outbound_webhook_dropped += 1;
+        _ = self.outbound_webhook_dropped.fetchAdd(1, .monotonic);
         return;
     };
     const addr = resolveOutboundWebhookAddress(self, parsed.host, parsed.port) catch {
-        self.outbound_webhook_dropped += 1;
+        _ = self.outbound_webhook_dropped.fetchAdd(1, .monotonic);
         return;
     };
     const test_anchors = outboundTrustOverrideForTest(self);
-    var trust: ?outbound_trust.Store = if (parsed.tls and test_anchors == null)
-        loadOutboundTrust(self) catch {
-            self.outbound_webhook_dropped += 1;
-            return;
+    var local_trust: ?outbound_trust.Store = null;
+    defer if (local_trust) |*store| store.deinit();
+    var trust_ptr: ?*const outbound_trust.Store = null;
+    if (parsed.tls and test_anchors == null) {
+        if (cached_trust) |cache| {
+            if (cache.* == null) {
+                cache.* = loadOutboundTrust(self) catch {
+                    _ = self.outbound_webhook_dropped.fetchAdd(1, .monotonic);
+                    return;
+                };
+            }
+            trust_ptr = &cache.*.?;
+        } else {
+            local_trust = loadOutboundTrust(self) catch {
+                _ = self.outbound_webhook_dropped.fetchAdd(1, .monotonic);
+                return;
+            };
+            trust_ptr = &local_trust.?;
         }
-    else
-        null;
-    defer if (trust) |*store| store.deinit();
+    }
     var sig_buf: [71]u8 = undefined;
     const signature = outboundSignature(sub.secret, body, &sig_buf);
     var opts = http_fetch.Options{
@@ -481,9 +619,9 @@ pub fn postOutboundWebhook(self: anytype, sub: OutboundWebhook, body: []const u8
         .recv_timeout_ms = 400,
         .max_response_bytes = 4096,
     };
-    opts.trust_anchors = if (test_anchors) |anchors| anchors else if (trust) |*store| store.anchors() else &.{};
-    opts.disallowed_certs = if (trust) |*store| store.disallowed() else &.{};
-    opts.windows_chain_policy = builtin.os.tag == .windows and trust != null;
+    opts.trust_anchors = if (test_anchors) |anchors| anchors else if (trust_ptr) |store| store.anchors() else &.{};
+    opts.disallowed_certs = if (trust_ptr) |store| store.disallowed() else &.{};
+    opts.windows_chain_policy = builtin.os.tag == .windows and trust_ptr != null;
     var selected_addr = addr;
     var tried_aaaa = false;
     const hostname = outboundHostIsHostname(parsed.host, parsed.port);
@@ -491,7 +629,7 @@ pub fn postOutboundWebhook(self: anytype, sub: OutboundWebhook, body: []const u8
     while (attempt < outbound_webhook_attempt_cap) : (attempt += 1) {
         var connected = false;
         opts.connect_established = &connected;
-        self.outbound_webhook_attempts += 1;
+        _ = self.outbound_webhook_attempts.fetchAdd(1, .monotonic);
         const resp = postOutboundAtAddress(self, parsed, body, signature, selected_addr, opts) catch |err| {
             if (!tried_aaaa and shouldWindowsPinnedAAAAFallback(selected_addr, hostname, connected, err)) {
                 selected_addr = resolveOutboundWebhookAAAAAddress(self, parsed.host, parsed.port) catch break;
@@ -505,11 +643,11 @@ pub fn postOutboundWebhook(self: anytype, sub: OutboundWebhook, body: []const u8
         };
         defer self.allocator.free(resp);
         if (httpStatus2xx(resp)) {
-            self.outbound_webhook_delivered += 1;
+            _ = self.outbound_webhook_delivered.fetchAdd(1, .monotonic);
             return;
         }
     }
-    self.outbound_webhook_dropped += 1;
+    _ = self.outbound_webhook_dropped.fetchAdd(1, .monotonic);
 }
 
 pub fn resolveOutboundWebhookAddress(self: anytype, host: []const u8, port: u16) !std.Io.net.IpAddress {

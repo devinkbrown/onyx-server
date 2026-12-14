@@ -205,12 +205,75 @@ const OriginState = struct {
     }
 };
 
+pub const MessagePreparation = union(enum) {
+    ready: PreparedInsert,
+    checked: Admission,
+};
+
+/// The owner must hold the guard's mutation lock through commit or discard.
+/// Capacity reservations may change backing storage. Checkpointed facts only
+/// change on commit, which cannot allocate or fail.
+pub const PreparedInsert = struct {
+    guard: *Guard,
+    entry: Entry,
+    target: ?union(enum) {
+        new: struct { key: PublicKey, state: OriginState },
+        existing: struct { state: *OriginState, index: usize },
+    },
+
+    pub fn relayId(self: *const PreparedInsert) RelayId {
+        return self.entry.relay_id;
+    }
+
+    pub fn commit(self: *PreparedInsert) void {
+        const owner = self.guard;
+        switch (self.target orelse unreachable) {
+            .new => |origin| {
+                owner.origins.putAssumeCapacityNoClobber(origin.key, origin.state);
+                owner.checkpoint_body_len +|= origin_prefix_len + checkpoint_entry_len;
+            },
+            .existing => |origin| {
+                const entries = &origin.state.entries;
+                if (entries.items.len == owner.config.window_size) {
+                    advanceWatermark(origin.state, entries.items[0].hlc);
+                    const index = origin.index - 1;
+                    std.mem.copyForwards(Entry, entries.items[0..index], entries.items[1..origin.index]);
+                    entries.items[index] = self.entry;
+                } else {
+                    insertAssumeCapacity(entries, origin.index, self.entry);
+                    owner.checkpoint_body_len +|= checkpoint_entry_len;
+                }
+            },
+        }
+        self.target = null;
+    }
+
+    pub fn deinit(self: *PreparedInsert) void {
+        if (self.target) |*target| switch (target.*) {
+            .new => |*origin| origin.state.deinit(self.guard.allocator),
+            .existing => {},
+        };
+        self.target = null;
+    }
+};
+
+const InsertPreparation = union(enum) {
+    ready: PreparedInsert,
+    duplicate,
+    equivocation,
+    retired,
+    origin_capacity,
+};
+
+const Capacity = enum { configured, checkpoint };
+
 pub const Guard = struct {
     /// Intentionally lock-free: the daemon owner must serialize `admit`,
     /// checkpoint replacement, and deinit under its global/world write lane.
     allocator: std.mem.Allocator,
     config: Config,
     origins: std.AutoHashMapUnmanaged(PublicKey, OriginState) = .empty,
+    checkpoint_body_len: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, config: Config) InitError!Guard {
         if (!config.valid()) return error.InvalidConfig;
@@ -228,18 +291,61 @@ pub const Guard = struct {
     /// failure; every rejection is a decision and leaves retained facts intact.
     /// All fallible reservations complete before the first state mutation.
     pub fn admit(self: *Guard, pubkey: PublicKey, hlc: u64, relay_id: RelayId) std.mem.Allocator.Error!Decision {
-        if (self.origins.getPtr(pubkey)) |origin| {
-            return self.admitKnown(origin, hlc, relay_id);
-        }
-        if (self.origins.count() >= self.config.max_origins) return .origin_capacity;
+        var result = try self.prepareInsert(pubkey, .{ .hlc = hlc, .relay_id = relay_id }, .configured);
+        return switch (result) {
+            .ready => |*plan| blk: {
+                plan.commit();
+                break :blk .accepted;
+            },
+            .duplicate => .duplicate,
+            .equivocation => .equivocation,
+            .retired => blk: {
+                advanceWatermark(self.origins.getPtr(pubkey).?, hlc);
+                break :blk .retired;
+            },
+            .origin_capacity => .origin_capacity,
+        };
+    }
 
-        var staged = OriginState{};
-        errdefer staged.deinit(self.allocator);
-        try staged.entries.ensureTotalCapacity(self.allocator, 1);
-        staged.entries.appendAssumeCapacity(.{ .hlc = hlc, .relay_id = relay_id });
+    fn prepareInsert(self: *Guard, pubkey: PublicKey, entry: Entry, capacity: Capacity) std.mem.Allocator.Error!InsertPreparation {
+        if (self.origins.getPtr(pubkey)) |origin| {
+            if (origin.retired_through_hlc) |watermark| {
+                if (entry.hlc <= watermark) return .retired;
+            }
+            const index = lowerBound(origin.entries.items, entry.hlc);
+            if (index < origin.entries.items.len and origin.entries.items[index].hlc == entry.hlc) {
+                return if (std.mem.eql(u8, &origin.entries.items[index].relay_id, &entry.relay_id))
+                    .duplicate
+                else
+                    .equivocation;
+            }
+            if (origin.entries.items.len == self.config.window_size) {
+                if (index == 0) return .retired;
+            } else {
+                if (capacity == .checkpoint and self.checkpoint_body_len > max_checkpoint_body_len - checkpoint_entry_len)
+                    return .origin_capacity;
+                try origin.entries.ensureUnusedCapacity(self.allocator, 1);
+            }
+            return .{ .ready = .{
+                .guard = self,
+                .entry = entry,
+                .target = .{ .existing = .{ .state = origin, .index = index } },
+            } };
+        }
+
+        if (self.origins.count() >= self.config.max_origins) return .origin_capacity;
+        if (capacity == .checkpoint and self.checkpoint_body_len > max_checkpoint_body_len - origin_prefix_len - checkpoint_entry_len)
+            return .origin_capacity;
+
+        var origin = OriginState{};
+        errdefer origin.deinit(self.allocator);
+        try origin.entries.append(self.allocator, entry);
         try self.origins.ensureUnusedCapacity(self.allocator, 1);
-        self.origins.putAssumeCapacityNoClobber(pubkey, staged);
-        return .accepted;
+        return .{ .ready = .{
+            .guard = self,
+            .entry = entry,
+            .target = .{ .new = .{ .key = pubkey, .state = origin } },
+        } };
     }
 
     /// Allocation-free greatest-W / watermark lookup. Never mutates.
@@ -289,19 +395,54 @@ pub const Guard = struct {
         self: *Guard,
         msg: message_relay_v2.RelayMessage,
     ) std.mem.Allocator.Error!Admission {
-        const relay_id = switch (try message_relay_v2.verifyAndRelayId(self.allocator, msg)) {
+        var result = try self.prepareSignedInsert(self.allocator, msg, .configured);
+        return switch (result) {
+            .ready => |*plan| blk: {
+                plan.commit();
+                break :blk .{ .accepted = plan.relayId() };
+            },
+            .checked => |admission| blk: {
+                if (admission == .retired) {
+                    const pubkey: PublicKey = msg.origin_pubkey[0..@sizeOf(PublicKey)].*;
+                    advanceWatermark(self.origins.getPtr(pubkey).?, msg.hlc);
+                }
+                break :blk admission;
+            },
+        };
+    }
+
+    /// Verify once and reserve an insertion for a larger transaction. Any
+    /// checked outcome leaves the guard unchanged, including a too-old event
+    /// that direct admission would retire through its watermark. The staged
+    /// transaction also keeps its resulting checkpoint within the RVG2 limit.
+    pub fn prepareMessage(
+        self: *Guard,
+        verification_allocator: std.mem.Allocator,
+        msg: message_relay_v2.RelayMessage,
+    ) std.mem.Allocator.Error!MessagePreparation {
+        if (self.checkpoint_body_len > max_checkpoint_body_len) return .{ .checked = .origin_capacity };
+        return self.prepareSignedInsert(verification_allocator, msg, .checkpoint);
+    }
+
+    fn prepareSignedInsert(
+        self: *Guard,
+        verification_allocator: std.mem.Allocator,
+        msg: message_relay_v2.RelayMessage,
+        capacity: Capacity,
+    ) std.mem.Allocator.Error!MessagePreparation {
+        const relay_id = switch (try message_relay_v2.verifyAndRelayId(verification_allocator, msg)) {
             .verified => |id| id,
-            .origin_mismatch => return .origin_mismatch,
-            .bad_signature => return .bad_signature,
-            .invalid_semantic => return .invalid_semantic,
+            .origin_mismatch => return .{ .checked = .origin_mismatch },
+            .bad_signature => return .{ .checked = .bad_signature },
+            .invalid_semantic => return .{ .checked = .invalid_semantic },
         };
         const pubkey: PublicKey = msg.origin_pubkey[0..@sizeOf(PublicKey)].*;
-        return switch (try self.admit(pubkey, msg.hlc, relay_id)) {
-            .accepted => .{ .accepted = relay_id },
-            .duplicate => .{ .duplicate = relay_id },
-            .equivocation => .equivocation,
-            .retired => .retired,
-            .origin_capacity => .origin_capacity,
+        return switch (try self.prepareInsert(pubkey, .{ .hlc = msg.hlc, .relay_id = relay_id }, capacity)) {
+            .ready => |plan| .{ .ready = plan },
+            .duplicate => .{ .checked = .{ .duplicate = relay_id } },
+            .equivocation => .{ .checked = .equivocation },
+            .retired => .{ .checked = .retired },
+            .origin_capacity => .{ .checked = .origin_capacity },
         };
     }
 
@@ -352,6 +493,7 @@ pub const Guard = struct {
             if (body_len > hard_max_checkpoint_bytes) return error.CheckpointTooLarge;
             ordered[index] = .{ .pubkey = entry.key_ptr.*, .state = entry.value_ptr };
         }
+        std.debug.assert(body_len == self.checkpoint_body_len);
         std.mem.sort(OrderedOrigin, ordered, {}, struct {
             fn less(_: void, a: OrderedOrigin, b: OrderedOrigin) bool {
                 return std.mem.lessThan(u8, &a.pubkey, &b.pubkey);
@@ -484,6 +626,7 @@ pub const Guard = struct {
         }
         if (pos < prefix_len) return error.TrailingBytes;
         if (pos > prefix_len) return error.Truncated;
+        restored.checkpoint_body_len = body_len;
         return restored;
     }
 
@@ -496,48 +639,13 @@ pub const Guard = struct {
         replacement = previous;
         replacement.deinit();
     }
-
-    fn admitKnown(self: *Guard, origin: *OriginState, hlc: u64, relay_id: RelayId) std.mem.Allocator.Error!Decision {
-        if (origin.retired_through_hlc) |watermark| {
-            if (hlc <= watermark) return .retired;
-        }
-
-        const index = lowerBound(origin.entries.items, hlc);
-        if (index < origin.entries.items.len and origin.entries.items[index].hlc == hlc) {
-            return if (std.mem.eql(u8, &origin.entries.items[index].relay_id, &relay_id))
-                .duplicate
-            else
-                .equivocation;
-        }
-
-        if (origin.entries.items.len < self.config.window_size) {
-            try origin.entries.ensureUnusedCapacity(self.allocator, 1);
-            insertAssumeCapacity(&origin.entries, index, .{ .hlc = hlc, .relay_id = relay_id });
-            return .accepted;
-        }
-
-        if (index == 0) {
-            advanceWatermark(origin, hlc);
-            return .retired;
-        }
-
-        // No fallible operation follows. Advance the durable rejection boundary
-        // before removing the oldest retained event.
-        advanceWatermark(origin, origin.entries.items[0].hlc);
-        const items = origin.entries.items;
-        std.mem.copyForwards(Entry, items[0 .. items.len - 1], items[1..]);
-        const insert_at = index - 1;
-        var cursor = items.len - 1;
-        while (cursor > insert_at) : (cursor -= 1) items[cursor] = items[cursor - 1];
-        items[insert_at] = .{ .hlc = hlc, .relay_id = relay_id };
-        return .accepted;
-    }
 };
 
 const magic = [_]u8{ 'R', 'V', 'G', '2' };
 const checkpoint_version: u8 = 1;
 const checkpoint_header_len: usize = 19;
 const checksum_len: usize = std.crypto.hash.Blake3.digest_length;
+const max_checkpoint_body_len = hard_max_checkpoint_bytes - checkpoint_header_len - checksum_len;
 const origin_prefix_len: usize = @sizeOf(PublicKey) + 1 + 8 + 2;
 const checkpoint_entry_len: usize = 8 + @sizeOf(RelayId);
 const checkpoint_checksum_domain = "onyx-relay-v2-replay-checkpoint-v1";
@@ -746,6 +854,107 @@ test "relay v2 replay message admission is failure-atomic across every allocatio
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Sweep.run, .{msg});
+}
+
+test "relay v2 replay guard signed preparation preserves canonical bytes until commit" {
+    var key_pair = try sign.KeyPair.fromSeed(@as([sign.seed_len]u8, @splat(0x94)));
+    defer key_pair.deinit();
+    const key = key_pair.public_key;
+    const other = testKey(0x95);
+    var public_key: [message_relay_v2.pubkey_len]u8 = undefined;
+    var signature: [message_relay_v2.sig_len]u8 = undefined;
+    const between = try testSignedMessage(&key_pair, 25, "out-of-order retained event", &public_key, &signature);
+
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var guard = try Guard.init(failing.allocator(), .{ .window_size = 3, .max_origins = 2 });
+    defer guard.deinit();
+    try testing.expectEqual(Decision.accepted, try guard.admit(key, 10, testId(1)));
+    try testing.expectEqual(Decision.accepted, try guard.admit(key, 20, testId(2)));
+    try testing.expectEqual(Decision.accepted, try guard.admit(key, 30, testId(3)));
+    try testing.expectEqual(Decision.accepted, try guard.admit(other, 40, testId(4)));
+    const before = try guard.encodeCheckpoint(testing.allocator);
+    defer testing.allocator.free(before);
+
+    failing.fail_index = failing.alloc_index;
+    var aborted = try guard.prepareMessage(testing.allocator, between);
+    try testing.expect(aborted == .ready);
+    aborted.ready.deinit();
+    const after_abort = try guard.encodeCheckpoint(testing.allocator);
+    defer testing.allocator.free(after_abort);
+    try testing.expectEqualSlices(u8, before, after_abort);
+
+    var retry = try guard.prepareMessage(testing.allocator, between);
+    try testing.expect(retry == .ready);
+    defer retry.ready.deinit();
+    const before_commit = try guard.encodeCheckpoint(testing.allocator);
+    defer testing.allocator.free(before_commit);
+    try testing.expectEqualSlices(u8, before, before_commit);
+    retry.ready.commit();
+    try testing.expect(!failing.has_induced_failure);
+    try expectOrigin(&guard, key, 10, &.{ 20, 25, 30 });
+    try expectOrigin(&guard, other, null, &.{40});
+    const duplicate = try guard.prepareMessage(testing.allocator, between);
+    try testing.expect(duplicate == .checked and duplicate.checked == .duplicate);
+    try testing.expectEqual(retry.ready.relayId(), duplicate.checked.duplicate);
+
+    const after_commit = try guard.encodeCheckpoint(testing.allocator);
+    defer testing.allocator.free(after_commit);
+    try testing.expectEqual(before.len, after_commit.len);
+    var old_public_key: [message_relay_v2.pubkey_len]u8 = undefined;
+    var old_signature: [message_relay_v2.sig_len]u8 = undefined;
+    const too_old = try testSignedMessage(&key_pair, 15, "below the retained window", &old_public_key, &old_signature);
+    const retired = try guard.prepareMessage(testing.allocator, too_old);
+    try testing.expect(retired == .checked and retired.checked == .retired);
+    const after_rejected = try guard.encodeCheckpoint(testing.allocator);
+    defer testing.allocator.free(after_rejected);
+    try testing.expectEqualSlices(u8, after_commit, after_rejected);
+    failing.fail_index = std.math.maxInt(usize);
+    try expectAdmission(.retired, try guard.admitMessage(too_old));
+    try expectOrigin(&guard, key, 15, &.{ 20, 25, 30 });
+}
+
+test "relay v2 replay guard staged admission limits checkpoint growth without narrowing direct callers" {
+    var key_pair = try sign.KeyPair.fromSeed(@as([sign.seed_len]u8, @splat(0x97)));
+    defer key_pair.deinit();
+    const partial = key_pair.public_key;
+    var public_key: [message_relay_v2.pubkey_len]u8 = undefined;
+    var signature: [message_relay_v2.sig_len]u8 = undefined;
+    const message = try testSignedMessage(&key_pair, 2, "grow a partial window", &public_key, &signature);
+
+    var guard = try Guard.init(testing.allocator, .{ .window_size = 2, .max_origins = 3 });
+    defer guard.deinit();
+    const full = testKey(0x96);
+    const new_origin = testKey(0x98);
+    try testing.expectEqual(Decision.accepted, try guard.admit(full, 1, testId(1)));
+    try testing.expectEqual(Decision.accepted, try guard.admit(full, 2, testId(2)));
+    try testing.expectEqual(Decision.accepted, try guard.admit(partial, 1, testId(1)));
+    const actual_body_len = guard.checkpoint_body_len;
+    guard.checkpoint_body_len = max_checkpoint_body_len;
+    const rejected = try guard.prepareMessage(testing.allocator, message);
+    try testing.expect(rejected == .checked and rejected.checked == .origin_capacity);
+    const insert_new = try guard.prepareInsert(new_origin, .{ .hlc = 1, .relay_id = testId(1) }, .checkpoint);
+    try testing.expect(insert_new == .origin_capacity);
+    var replacement = try guard.prepareInsert(full, .{ .hlc = 3, .relay_id = testId(3) }, .checkpoint);
+    try testing.expect(replacement == .ready);
+    defer replacement.ready.deinit();
+    replacement.ready.commit();
+    try testing.expectEqual(max_checkpoint_body_len, guard.checkpoint_body_len);
+    try expectAdmission(.accepted, try guard.admitMessage(message));
+    try testing.expectEqual(Decision.accepted, try guard.admit(new_origin, 1, testId(1)));
+    const growth = origin_prefix_len + 2 * checkpoint_entry_len;
+    try testing.expectEqual(max_checkpoint_body_len + growth, guard.checkpoint_body_len);
+    const oversized = try guard.prepareMessage(testing.allocator, message);
+    try testing.expect(oversized == .checked and oversized.checked == .origin_capacity);
+    guard.checkpoint_body_len = actual_body_len + growth;
+
+    const bytes = try guard.encodeCheckpoint(testing.allocator);
+    defer testing.allocator.free(bytes);
+    var restored = try Guard.decodeCheckpoint(testing.allocator, guard.config, bytes);
+    defer restored.deinit();
+    try testing.expectEqual(actual_body_len + growth, restored.checkpoint_body_len);
+    try expectOrigin(&restored, full, 1, &.{ 2, 3 });
+    try expectOrigin(&restored, partial, null, &.{ 1, 2 });
+    try expectOrigin(&restored, new_origin, null, &.{1});
 }
 
 test "relay v2 replay guard isolates full origin keys and detects duplicates and equivocation" {

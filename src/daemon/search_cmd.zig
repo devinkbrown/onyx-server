@@ -83,13 +83,23 @@ pub fn handle(self: anytype, world_id: anytype, conn: anytype, line: []const u8)
         return;
     }
 
-    // Visibility: a channel target requires membership (no leaking non-member
-    // channel history); a non-channel target resolves to the requester's DM
-    // history with that peer via the shared history key.
+    // Visibility: a channel target requires membership, history-policy
+    // authorization, and (for gated bots) an active `.history` grant; a
+    // non-channel target resolves to the requester's DM history with that peer.
     if (world_model.isChannelName(target)) {
         if (!self.world.isMember(target, world_id)) {
             try self.failReply(conn, "SEARCH", "INVALID_TARGET", "You must be a member of the channel");
             return;
+        }
+        if (!self.historyPolicyAllows(target, true, conn.session.isOper())) {
+            try self.failReply(conn, "SEARCH", "ACCESS_DENIED", "Cannot access channel history");
+            return;
+        }
+        if (conn.session.account()) |account| {
+            if (self.accountIsGatedBot(account) and !self.bot_grants.allows(account, .history, target, self.grantNowU64())) {
+                try self.failReply(conn, "SEARCH", "ACCESS_DENIED", "Bot lacks history grant for channel");
+                return;
+            }
         }
     }
     conn.last_search_ms = now;
@@ -209,4 +219,121 @@ fn gatherRemote(
         }
     }
     return n;
+}
+
+test "search_cmd: enforces historyPolicyAllows and gated-bot history grants" {
+    const MockConn = struct {
+        session: struct {
+            oper: bool = false,
+            acct: ?[]const u8 = null,
+            pub fn hasCap(_: *const @This(), _: anytype) bool {
+                return true;
+            }
+            pub fn isOper(self: *const @This()) bool {
+                return self.oper;
+            }
+            pub fn account(self: *const @This()) ?[]const u8 {
+                return self.acct;
+            }
+        } = .{},
+        last_search_ms: i64 = 0,
+        last_fail_code: []const u8 = "",
+        replays: usize = 0,
+    };
+    const MockServer = struct {
+        const Self = @This();
+        allocator: std.mem.Allocator,
+        world: struct {
+            member: bool = true,
+            pub fn isMember(self: *const @This(), _: []const u8, _: u64) bool {
+                return self.member;
+            }
+        } = .{},
+        history_policy_allows: bool = true,
+        gated_bot: bool = false,
+        bot_grants: struct {
+            allow_history: bool = false,
+            pub fn allows(self: *const @This(), _: []const u8, kind: anytype, _: []const u8, _: u64) bool {
+                return kind == .history and self.allow_history;
+            }
+        } = .{},
+        search_index: struct {
+            pub fn find(_: *const @This(), _: []const u8) []const []const u8 {
+                return &.{};
+            }
+        } = .{},
+        history: struct {
+            pub fn latest(_: *const @This(), _: []const u8, _: usize, out: []lotus.Message) ![]const lotus.Message {
+                return out[0..0];
+            }
+        } = .{},
+        mesh_search_peers: struct {
+            items: []const *Self = &.{},
+        } = .{},
+
+        pub fn nowMs(_: *const @This()) i64 {
+            return 10_000;
+        }
+        pub fn grantNowU64(_: *const @This()) u64 {
+            return 10_000;
+        }
+        pub fn historyPolicyAllows(self: *const @This(), _: []const u8, _: bool, is_oper: bool) bool {
+            return self.history_policy_allows or is_oper;
+        }
+        pub fn accountIsGatedBot(self: *const @This(), _: []const u8) bool {
+            return self.gated_bot;
+        }
+        pub fn historyKeyForTarget(_: *const @This(), _: *MockConn, target: []const u8, _: []u8) []const u8 {
+            return target;
+        }
+        pub fn historyMessageVisibleTo(_: anytype, _: lotus.Message) bool {
+            return true;
+        }
+        pub fn dispatchMeshSearchQuery(_: *const @This(), _: *MockConn, _: []const u8, _: []const []const u8, _: []const lotus.Message) bool {
+            return false;
+        }
+        pub fn renderHistoryReplayOwned(self: *const @This(), _: *MockConn, _: []const u8, _: []const u8, _: []const lotus.Message, _: anytype) ![]u8 {
+            return self.allocator.dupe(u8, "BATCH");
+        }
+        pub fn appendHistoryReplay(conn: *MockConn, _: []const u8) !void {
+            conn.replays += 1;
+        }
+        pub fn poisonOwnedDelivery(_: *const @This(), _: *MockConn) void {}
+        pub fn failReply(_: *const @This(), conn: *MockConn, _: []const u8, code: []const u8, _: []const u8) !void {
+            conn.last_fail_code = code;
+        }
+    };
+
+    var srv = MockServer{ .allocator = std.testing.allocator };
+    var conn = MockConn{};
+
+    // history-policy=opers denies non-oper member.
+    srv.history_policy_allows = false;
+    try handle(&srv, @as(u64, 1), &conn, "SEARCH #ops :secret");
+    try std.testing.expectEqualStrings("ACCESS_DENIED", conn.last_fail_code);
+    try std.testing.expectEqual(@as(usize, 0), conn.replays);
+    try std.testing.expectEqual(@as(i64, 0), conn.last_search_ms);
+
+    // Oper is allowed when history-policy=opers.
+    conn.session.oper = true;
+    conn.last_fail_code = "";
+    try handle(&srv, @as(u64, 1), &conn, "SEARCH #ops :secret");
+    try std.testing.expectEqualStrings("", conn.last_fail_code);
+    try std.testing.expectEqual(@as(usize, 1), conn.replays);
+
+    // Gated bot without .history grant is denied.
+    srv.history_policy_allows = true;
+    srv.gated_bot = true;
+    srv.bot_grants.allow_history = false;
+    conn = .{ .session = .{ .oper = false, .acct = "helperbot" } };
+    try handle(&srv, @as(u64, 1), &conn, "SEARCH #room :hello");
+    try std.testing.expectEqualStrings("ACCESS_DENIED", conn.last_fail_code);
+    try std.testing.expectEqual(@as(usize, 0), conn.replays);
+
+    // Gated bot with .history grant succeeds.
+    srv.bot_grants.allow_history = true;
+    conn.last_fail_code = "";
+    try handle(&srv, @as(u64, 1), &conn, "SEARCH #room :hello");
+    try std.testing.expectEqualStrings("", conn.last_fail_code);
+    try std.testing.expectEqual(@as(usize, 1), conn.replays);
 }

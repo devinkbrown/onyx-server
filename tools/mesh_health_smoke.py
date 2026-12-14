@@ -34,6 +34,7 @@ import shlex
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 GAUGES = (
@@ -52,12 +53,19 @@ DIAGNOSTIC_EVENTS = ("tls_error", "recv_error", "send_error")
 DIAGNOSTIC_METRIC = "onyx_connection_diagnostics_by_registration_total"
 
 DEFAULT_REMOTE_METRICS = "http://127.0.0.1:9130/metrics"
+MAX_HTTP_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
 
 
-def fetch_http(url: str, timeout: float = 5.0) -> str:
+def fetch_http(url: str, timeout: float = 5.0, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"unsupported metrics URL (expected http/https): {url!r}")
     req = urllib.request.Request(url, headers={"User-Agent": "onyx-mesh-health-smoke/1"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", "replace")
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"metrics response exceeds {max_bytes} bytes")
+        return data.decode("utf-8", "replace")
 
 
 def fetch_ssh(peer: str, metrics_url: str, timeout: float = 15.0) -> str:
@@ -73,6 +81,7 @@ def fetch_ssh(peer: str, metrics_url: str, timeout: float = 15.0) -> str:
         "-o",
         "ConnectTimeout=8",
         *extra,
+        "--",
         peer,
         remote_cmd,
     ]
@@ -96,10 +105,12 @@ def fetch_ssh(peer: str, metrics_url: str, timeout: float = 15.0) -> str:
 
 def parse_gauges(text: str) -> dict[str, float]:
     out: dict[str, float] = {}
+    lines = text.splitlines()
     for name in (*GAUGES, *POLICY_GAUGES):
         # An advertised malformed sample is not an older binary lacking the
         # metric. Count every matching row before validating scalar syntax.
-        rows = re.findall(rf"^[ \t]*{re.escape(name)}(?=[ \t{{]|$)[^\n]*$", text, re.M)
+        prefix = re.compile(rf"^[ \t]*{re.escape(name)}(?=[ \t{{]|$)")
+        rows = [line for line in lines if prefix.match(line)]
         if rows:
             match = re.fullmatch(rf"[ \t]*{re.escape(name)}[ \t]+([^\s]+)[ \t]*", rows[0])
             try:
@@ -112,7 +123,7 @@ def parse_gauges(text: str) -> dict[str, float]:
 def check_gauges(label: str, g: dict[str, float]) -> tuple[bool, str]:
     if any(not math.isfinite(value) or value < 0 for value in g.values()):
         return False, f"{label}: invalid nonnegative finite metric value"
-    if "onyx_s2s_links_active" not in g:
+    if "onyx_s2s_links_active" not in g and "onyx_s2s_tcp_active" not in g:
         # Older binary without Mooring-established gauge semantics still has peers_up.
         if g.get("onyx_mesh_peers_up", 0) >= 1 and g.get("onyx_mesh_partitioned", 1) == 0:
             return True, f"{label}: peers_up={g.get('onyx_mesh_peers_up')} (legacy metrics OK)"
@@ -127,14 +138,12 @@ def check_gauges(label: str, g: dict[str, float]) -> tuple[bool, str]:
         bits += f" tcp_active={tcp}"
     if part != 0:
         return False, f"{label}: partitioned — {bits}"
-    if links < 1 and peers < 1:
-        return False, f"{label}: no established mesh peer — {bits}"
-    if links < 1 and peers >= 1 and tcp is not None:
-        # New metrics: peers_up without Mooring links_active is a real skew.
+    if peers < 1:
+        reason = "secured link without live mesh membership" if links >= 1 else "no established mesh peer"
+        return False, f"{label}: {reason} — {bits}"
+    if tcp is not None and links < 1:
         return False, f"{label}: peers_up without Mooring links_active — {bits}"
-    if tcp is not None and links >= 1 and peers < 1:
-        return False, f"{label}: secured link without live mesh membership — {bits}"
-    if tcp is not None and links >= 1 and tcp < 1:
+    if tcp is not None and tcp < 1:
         return False, f"{label}: secured link without a TCP slot — {bits}"
     # Older binaries only had links_active tied to TCP accept; peers_up is the
     # health truth there when links_active is present but tcp_active is absent.

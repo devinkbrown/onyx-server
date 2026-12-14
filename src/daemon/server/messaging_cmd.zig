@@ -92,6 +92,7 @@ pub fn handleTagmsg(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         try queueNumeric(conn, .ERR_UNKNOWNCOMMAND, &.{"TAGMSG"}, "Unknown command");
         return;
     }
+    if (senderSilenced(self, conn)) return;
     if (parsed.param_count < 1 or parsed.paramSlice()[0].len == 0) return;
     const raw_tags = parsed.tags_raw orelse return; // nothing to relay
     var tag_buf: [irc_line.max_client_tags_raw_len]u8 = undefined;
@@ -129,6 +130,14 @@ pub fn handleTagmsg(self: anytype, id: client_model.ClientId, conn: *ConnState, 
     if (world_model.isChannelName(target)) {
         if (self.channelConcealedOrMissing(id, target, overrideActive(conn))) {
             try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{target}, "No such channel");
+            return;
+        }
+        if (self.botChannelSpeakDenied(conn, target)) {
+            try queueNumeric(conn, .ERR_CANNOTSENDTOCHAN, &.{target}, "Cannot send to channel (bot grant)");
+            return;
+        }
+        if (!self.messageSatisfiesEncryptionPolicy(target, tags, "", true)) {
+            try self.messageFailReply(conn, "TAGMSG", "E2EE_REQUIRED", target, "Channel requires encrypted messages");
             return;
         }
         if (try self.channelSpeechGate(id, conn, target, target, "", false, 0, false) != .allow) return;
@@ -194,12 +203,12 @@ pub fn handleTagmsg(self: anytype, id: client_model.ClientId, conn: *ConnState, 
             const mconn = self.connFor(mid) orelse continue;
             var visible_tags_buf: [irc_line.max_client_tags_raw_len]u8 = undefined;
             if (clientTagsForSession(&mconn.session, tags, &visible_tags_buf).len == 0) continue;
-            try self.deliverTaggedMode(
+            self.deliverTaggedMode(
                 mid,
                 ctags,
                 msg,
                 if (accepted_v2) |accepted| accepted.deliveryMode() else .ordinary,
-            );
+            ) catch continue;
         }
         if (accepted_v2 == null) self.recordHistoryTagmsgAt(target, conn, message_id, tags, event_time_ms);
         // Channel TAGMSG is a first-class mesh event. Relay the sanitized
@@ -469,6 +478,7 @@ pub fn handleTagmsg(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         };
     }
     const recipient_account = rconn.session.account();
+    if (!try dmRecipientAllowed(self, id, conn, recipient_id, rconn, target, "TAGMSG", "", false)) return;
     var dm_key_buf: [320]u8 = undefined;
     const store_target = dmHistoryKey(
         conn.session.displayName(),
@@ -619,6 +629,18 @@ pub fn handleActivity(self: anytype, id: client_model.ClientId, conn: *ConnState
     return channel_util_cmd.handleActivity(self, id, conn, parsed);
 }
 
+fn activityRecipientVisible(self: anytype, channel: []const u8, sender_id: client_model.ClientId, recipient_id: client_model.ClientId) bool {
+    if (!self.world.channelHasExtFlag(channel, .auditorium)) return true;
+    const rconn = self.connFor(recipient_id) orelse return false;
+    if (rconn.session.isOper()) return true;
+    const swid = worldIdFromClient(sender_id);
+    const rwid = worldIdFromClient(recipient_id);
+    if (swid.eql(rwid)) return true;
+    const sender_rank = auditoriumRank(self.world.memberModes(channel, swid) orelse world_model.MemberModes.empty());
+    const viewer_rank = auditoriumRank(self.world.memberModes(channel, rwid) orelse world_model.MemberModes.empty());
+    return auditorium.visibleTo(viewer_rank, sender_rank);
+}
+
 /// Push a typing ActivityEvent to a channel's activity-stream subscribers
 /// (server-relayed as `:<typer> ACTIVITY <#chan> typing <state>`), skipping
 /// the typer. Best-effort; an unknown typing value is dropped.
@@ -632,6 +654,8 @@ pub fn pushTypingActivity(self: anytype, id: client_model.ClientId, conn: *ConnS
     for (subs) |sid| {
         const cid = clientIdFromMonitor(sid);
         if (cid.eql(id)) continue;
+        if (!self.world.isMember(channel, worldIdFromClient(cid))) continue;
+        if (!activityRecipientVisible(self, channel, id, cid)) continue;
         self.deliver(cid, line) catch continue;
     }
 }
@@ -658,6 +682,8 @@ pub fn pushReactionActivity(self: anytype, id: client_model.ClientId, conn: *Con
     for (subs) |sid| {
         const cid = clientIdFromMonitor(sid);
         if (cid.eql(id)) continue;
+        if (!self.world.isMember(channel, worldIdFromClient(cid))) continue;
+        if (!activityRecipientVisible(self, channel, id, cid)) continue;
         self.deliver(cid, line) catch continue;
     }
 }
@@ -679,6 +705,8 @@ pub fn pushPresenceActivity(self: anytype, id: client_model.ClientId, conn: *Con
         for (subs) |sid| {
             const cid = clientIdFromMonitor(sid);
             if (cid.eql(id)) continue;
+            if (!self.world.isMember(chan, worldIdFromClient(cid))) continue;
+            if (!activityRecipientVisible(self, chan, id, cid)) continue;
             self.deliver(cid, line) catch continue;
         }
     }
@@ -785,10 +813,16 @@ pub fn handleMessage(
             unique_targets[unique_count] = target;
             unique_count += 1;
         }
-        if (self.botChannelSpeakDenied(conn, target)) {
+        const bare_target = stripStatusMsgPrefix(target);
+        if (world_model.isChannelName(bare_target) and self.channelConcealedOrMissing(id, bare_target, overrideActive(conn))) {
+            if (!is_notice) try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{target}, "No such channel");
+            continue;
+        }
+        if (self.botChannelSpeakDenied(conn, bare_target)) {
             if (!is_notice) try queueNumeric(conn, .ERR_CANNOTSENDTOCHAN, &.{target}, "Cannot send to channel (bot grant)");
             continue;
         }
+        if (!try chanBadwordGate(self, id, conn, command, bare_target, text, is_notice)) continue;
         try messageOne(self, id, conn, command, target, text, parsed.tags_raw);
     }
 }
@@ -874,12 +908,36 @@ pub fn messageContentGates(
         }
     }
     // Per-channel bad-word filter (svc_chanbadwords): channel-op-managed list,
-    // channel targets only. Channel operators and server opers are exempt.
-    if (target.len != 0 and (target[0] == '#' or target[0] == '&' or target[0] == '%') and !conn.session.isOper()) {
-        const exempt = if (self.world.memberModes(target, worldIdFromClient(id))) |mm| mm.isOperator() else false;
+    // channel targets only (after stripping any leading STATUSMSG prefix).
+    // Comma-separated targets are also checked per-target in handleMessage.
+    if (std.mem.indexOfScalar(u8, target, ',') == null) {
+        if (!try chanBadwordGate(self, id, conn, command, stripStatusMsgPrefix(target), text, is_notice)) return false;
+    }
+    return true;
+}
+
+fn stripStatusMsgPrefix(target: []const u8) []const u8 {
+    if (target.len >= 2 and statusPrefixRank(target[0]) > 0 and world_model.isChannelName(target[1..])) {
+        return target[1..];
+    }
+    return target;
+}
+
+fn chanBadwordGate(
+    self: anytype,
+    id: client_model.ClientId,
+    conn: *ConnState,
+    command: []const u8,
+    chan: []const u8,
+    text: []const u8,
+    is_notice: bool,
+) !bool {
+    if (chan.len != 0 and world_model.isChannelName(chan) and !conn.session.isOper()) {
+        if (self.channelConcealedOrMissing(id, chan, overrideActive(conn))) return true;
+        const exempt = if (self.world.memberModes(chan, worldIdFromClient(id))) |mm| mm.isOperator() else false;
         if (!exempt) {
             if (self.account_services) |svc| {
-                if (svc.chanBadwordMatches(target, text)) {
+                if (svc.chanBadwordMatches(chan, text)) {
                     if (!is_notice) try self.failReply(conn, command, "ONYX_FILTERED", "Message blocked by the channel word filter");
                     return false;
                 }
@@ -981,6 +1039,15 @@ pub fn deliverMultiline(
     if (senderSilenced(self, conn)) return;
     const cmd = command.token();
     const is_notice = command == .notice;
+    const bare_target = stripStatusMsgPrefix(target);
+    if (world_model.isChannelName(bare_target) and self.channelConcealedOrMissing(id, bare_target, overrideActive(conn))) {
+        if (!is_notice) try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{target}, "No such channel");
+        return;
+    }
+    if (self.botChannelSpeakDenied(conn, bare_target)) {
+        if (!is_notice) try queueNumeric(conn, .ERR_CANNOTSENDTOCHAN, &.{target}, "Cannot send to channel (bot grant)");
+        return;
+    }
     if (!try messageContentGates(self, id, conn, cmd, target, value, is_notice)) return;
 
     const budget = (try ordinaryMessageTextBudget(conn, cmd, target)) orelse {
@@ -1626,91 +1693,9 @@ pub fn messageOneLong(
     };
     const recipient_id = clientIdFromWorld(recipient);
     const recipient_conn = self.connFor(recipient_id);
-    // +R regonly-pm: the recipient rejects PMs/notices from unauthenticated
-    // senders. Logged-in senders and opers always pass.
-    if (conn.session.account() == null and !conn.session.isOper()) {
-        if (recipient_conn) |rconn| {
-            if (rconn.session.umodes.contains(.regonly_pm)) {
-                if (!is_notice) try queueNumeric(conn, .ERR_NEEDREGGEDNICK, &.{target}, "Cannot message this user (+R: identify to a registered account)");
-                return;
-            }
-        }
-    }
-    if (!is_notice and isBlockableCtcp(text)) {
-        if (recipient_conn) |rconn| {
-            if (rconn.session.umodes.contains(.no_ctcp)) {
-                try self.messageFailReply(conn, command, "CTCP_BLOCKED", target, "Cannot message this user (+C: no CTCP)");
-                return;
-            }
-        }
-    }
     if (recipient_conn) |rconn| {
-        const self_msg = recipient_id.eql(id);
-        const sender_account = conn.session.account();
-        const same_account = if (sender_account) |sa|
-            if (rconn.session.account()) |ra| std.mem.eql(u8, sa, ra) else false
-        else
-            false;
-        const sender_nick = conn.session.displayName();
-        // +Z is stricter than ACCEPT: a cleartext sender stays blocked.
-        if (rconn.session.umodes.contains(.tls_only_pm)) {
-            const bypass = self_msg or conn.is_tls or conn.session.isOper() or same_account;
-            if (!bypass) {
-                if (!is_notice) try queueNumeric(conn, .ERR_CANTSENDTOUSER, &.{target}, "is in +Z mode (TLS required)");
-                return;
-            }
-        }
-        // +G accepts a shared channel, ACCEPT, the same account, an oper, or self.
-        // NOTICE is dropped with no numeric and no notice to the recipient.
-        if (rconn.session.umodes.contains(.common_chan)) {
-            const accepted = self.accepts.contains(target, sender_nick) catch false;
-            const shares = self.clientsShareChannel(worldIdFromClient(id), worldIdFromClient(recipient_id));
-            const bypass = self_msg or accepted or conn.session.isOper() or same_account or shares;
-            if (!bypass) {
-                if (!is_notice) try queueNumeric(conn, .ERR_CANTSENDTOUSER, &.{target}, "is in +G mode (share a channel or ACCEPT)");
-                return;
-            }
-        }
-    }
-    // +g callerid: a recipient in +g mode only receives DMs from senders on
-    // its ACCEPT list. Unaccepted senders are dropped: the sender gets 716
-    // (ERR_CANTSENDTOUSER) and the recipient is notified once with 718
-    // (RPL_UMODEGMSG). Opers and same-account siblings bypass the gate, and a
-    // client can always message its own nick.
-    if (recipient_conn) |rconn| {
-        if (rconn.session.umodes.contains(.callerid)) {
-            const sender_nick = conn.session.displayName();
-            const self_msg = recipient_id.eql(id);
-            const accepted = self.accepts.contains(target, sender_nick) catch false;
-            const sender_account = conn.session.account();
-            const same_account = if (sender_account) |sa|
-                if (rconn.session.account()) |ra| std.mem.eql(u8, sa, ra) else false
-            else
-                false;
-            const bypass = self_msg or accepted or conn.session.isOper() or same_account;
-            if (!bypass) {
-                if (!is_notice) {
-                    try queueNumeric(conn, .ERR_CANTSENDTOUSER, &.{target}, "is in +g mode (must be accepted)");
-                    try queueNumeric(conn, .RPL_TARGNOTIFY, &.{target}, "has been informed that you messaged them");
-                }
-                // 718 carries the sender's nick and user@host as distinct
-                // tokens (the RPL_UMODEGMSG numeric layout) so the
-                // recipient's client can populate an accept-prompt. A client
-                // parsing by position would otherwise read a literal "G".
-                var umask_buf: [256]u8 = undefined;
-                const sender_uh = std.fmt.bufPrint(&umask_buf, "{s}@{s}", .{ conn.session.username(), hostOf(conn) }) catch sender_nick;
-                try queueNumeric(rconn, .RPL_UMODEGMSG, &.{ sender_nick, sender_uh }, "is messaging you, and you have umode +g set. Use ACCEPT to allow");
-                // 718 is queued onto the recipient's connection (not the one
-                // being processed), so its send buffer must be armed explicitly
-                // or the bytes never reach the socket this reactor cycle.
-                try self.armSendIfNeeded(rconn);
-                return;
-            }
-        }
-    }
-    // SILENCE: if the recipient has silenced a mask matching the sender, drop
-    // the message silently (no error to the sender — ircu/charybdis behavior).
-    {
+        if (!try dmRecipientAllowed(self, id, conn, recipient_id, rconn, target, command, text, is_notice)) return;
+    } else {
         var smask_buf: ClientPrefixBuffer = undefined;
         const sender_mask = clientPrefix(conn, &smask_buf);
         if (self.silence.isSilenced(target, sender_mask)) return;
@@ -2204,6 +2189,77 @@ pub fn sendMaskList(
         }
     }
     try queueNumeric(conn, end_code, &.{channel}, end_text);
+}
+
+/// Shared DM recipient policy gate (+R, +C, +Z, +G, +g callerid with cross-shard
+/// safe 718 delivery, and SILENCE) used by PRIVMSG/NOTICE, TAGMSG, and EDIT.
+pub fn dmRecipientAllowed(
+    self: anytype,
+    id: client_model.ClientId,
+    conn: *ConnState,
+    recipient_id: client_model.ClientId,
+    rconn: *ConnState,
+    target: []const u8,
+    command: []const u8,
+    text: []const u8,
+    is_notice: bool,
+) !bool {
+    if (conn.session.account() == null and !conn.session.isOper()) {
+        if (rconn.session.umodes.contains(.regonly_pm)) {
+            if (!is_notice) try queueNumeric(conn, .ERR_NEEDREGGEDNICK, &.{target}, "Cannot message this user (+R: identify to a registered account)");
+            return false;
+        }
+    }
+    if (!is_notice and text.len != 0 and isBlockableCtcp(text)) {
+        if (rconn.session.umodes.contains(.no_ctcp)) {
+            try self.messageFailReply(conn, command, "CTCP_BLOCKED", target, "Cannot message this user (+C: no CTCP)");
+            return false;
+        }
+    }
+    const self_msg = recipient_id.eql(id);
+    const sender_account = conn.session.account();
+    const same_account = if (sender_account) |sa|
+        if (rconn.session.account()) |ra| std.mem.eql(u8, sa, ra) else false
+    else
+        false;
+    const sender_nick = conn.session.displayName();
+    if (rconn.session.umodes.contains(.tls_only_pm)) {
+        const bypass = self_msg or conn.is_tls or conn.session.isOper() or same_account;
+        if (!bypass) {
+            if (!is_notice) try queueNumeric(conn, .ERR_CANTSENDTOUSER, &.{target}, "is in +Z mode (TLS required)");
+            return false;
+        }
+    }
+    if (rconn.session.umodes.contains(.common_chan)) {
+        const accepted = self.accepts.contains(target, sender_nick) catch false;
+        const shares = self.clientsShareChannel(worldIdFromClient(id), worldIdFromClient(recipient_id));
+        const bypass = self_msg or accepted or conn.session.isOper() or same_account or shares;
+        if (!bypass) {
+            if (!is_notice) try queueNumeric(conn, .ERR_CANTSENDTOUSER, &.{target}, "is in +G mode (share a channel or ACCEPT)");
+            return false;
+        }
+    }
+    if (rconn.session.umodes.contains(.callerid)) {
+        const accepted = self.accepts.contains(target, sender_nick) catch false;
+        const bypass = self_msg or accepted or conn.session.isOper() or same_account;
+        if (!bypass) {
+            if (!is_notice) {
+                try queueNumeric(conn, .ERR_CANTSENDTOUSER, &.{target}, "is in +g mode (must be accepted)");
+                try queueNumeric(conn, .RPL_TARGNOTIFY, &.{target}, "has been informed that you messaged them");
+            }
+            var umask_buf: [256]u8 = undefined;
+            const sender_uh = std.fmt.bufPrint(&umask_buf, "{s}@{s}", .{ conn.session.username(), hostOf(conn) }) catch sender_nick;
+            var line_buf: [default_reply_bytes]u8 = undefined;
+            if (server_mod.formatNumericLine(&line_buf, rconn.session.displayName(), .RPL_UMODEGMSG, &.{ sender_nick, sender_uh }, "is messaging you, and you have umode +g set. Use ACCEPT to allow")) |line| {
+                self.deliver(recipient_id, line) catch {};
+            } else |_| {}
+            return false;
+        }
+    }
+    var smask_buf: ClientPrefixBuffer = undefined;
+    const sender_mask = clientPrefix(conn, &smask_buf);
+    if (self.silence.isSilenced(target, sender_mask)) return false;
+    return true;
 }
 
 /// Map a member's channel-status modes to an auditorium visibility rank.

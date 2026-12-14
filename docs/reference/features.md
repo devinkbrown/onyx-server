@@ -1,8 +1,8 @@
 # Feature and interface index
 
-This is the source-backed entry point for the **0.12.0** feature surface, reconciled
-on **2026-12-01**. It links canonical detailed references instead of maintaining a
-second implementation manual. The [0.12.0 release record](../audit/release-0.12.0-2026-12-01.md)
+This is the source-backed entry point for the **0.13.0** feature surface, reconciled
+on **2026-12-13**. It links canonical detailed references instead of maintaining a
+second implementation manual. The [0.13.0 security release record](../audit/release-0.13.0-security-2026-12-10.md)
 separately records the latest accepted Linux fleet deployment. Source availability, configured
 enablement, client support and live acceptance are distinct claims.
 
@@ -23,7 +23,7 @@ IRC commands, host modes and the Armor executable are different interfaces.
 | Record with consent | Opt-in bounded packet journals, asynchronous write/rotation/manifest, room consent policy, retention and quotas. Active/retired recording custody can block Helix. No movie transcoding promise. | [MEDIA](commands/media.md), [config](config.md#media); `media_record.zig`, live recorder ownership. |
 | Automate and integrate | Incoming WEBHOOK, outbound OUTHOOK, scoped BOTGRANT/BOTCMD, deferred messages/modes, opt-in UNFURL, appeals/challenges/holds/quarantine. Some source flags lack TOML projection and remain off by default. | [Automation/policy](commands/automation-policy.md), [WEBHOOK](commands/accounts-services.md#webhook), [fantasy weather/news](commands/fantasy-bot.md). |
 | Deliver browser notifications | Account-scoped Web Push subscription management, VAPID and encrypted payloads for offline DMs. Requires configured outbound delivery and account store. | [Web Push](web-push.md), `[webpush]`; `daemon/webpush.zig`, `crypto/webpush.zig`. |
-| Inspect keys, certificates and TLS from a host | Armor CLI includes certificate/key/CSR/digest/random/chain/OCSP/CRL tools and offline verification. Its `s_client` CLI network path remains unsupported; the TLS library has separate socketless-client consumers. | [Armor CLI](armor-cli.md), [crypto architecture](../architecture/crypto.md); `src/cli/armor_main.zig`. |
+| Inspect keys, certificates and TLS from a host | Armor CLI provides 16 live verbs including certificate/key/CSR/digest/random/chain/OCSP (`-fetch`)/CRL tools, offline verification, standalone `s_client`/`s_server`, authenticated `enc` file encryption, `ech-gen`, and RFC 9345 `dc`. | [Armor CLI](armor-cli.md), [crypto architecture](../architecture/crypto.md); `src/cli/armor_main.zig`. |
 | Extend the daemon | Compile-time validated modules with per-server lifecycle/reload and gated hooks; bounded OroWasm control-plane interpreter and effective grant/budget introspection. | [Module system](../architecture/MODULE-SYSTEM.md), [OroWasm](../architecture/04-upgrade-wasm.md#orowasm-host-and-dispatch); module/runtime and WASM host sources. |
 | Upgrade and run reliably | Guarded compatible Helix adoption, fail-closed mandatory state, TERM/INT stop fencing, validated OpenRC/systemd kits, one-node-at-a-time cold rollback when required. | [Upgrade](../architecture/04-upgrade-wasm.md), [runbook](../RUNBOOK.md), [services](../guide/service-management.md). |
 | Observe and maintain data | Metrics, status/channel JSON, stats, backups, tracing, embedded WAL/snapshots, account and moderation persistence. Public feed permissions depend on the deployment's explicit umask/path policy. | [Observability](../architecture/observability-stats.md), [config](config.md), [runtime paths](../ops/onyx-server-paths.md). |
@@ -78,7 +78,7 @@ are not automatically operator-settable TOML options.
 | Secured mesh and guest presence | `[mesh]`, `[mesh.routing]`, `[mesh.gossip]`, `[mesh.ripple]`, `[mesh.link]`, `[guest_presence]` | [Config](config.md#mesh) |
 | Admission and resource limits | `[limits]`, `[class.<name>]`, `[io]`, `[reputation]`, `[dnsbl]`, `[cloak]` | [Config](config.md#limits) |
 | Accounts, sessions and messaging | `[accounts]`, `[sasl]`, `[sessions]`, `[bouncer]`, `[ircv3]`, `[history.search]`, `[webauthn]`, `[e2ee]`, `[filter]`, `[mail]` | [Config](config.md#accounts) |
-| Operator/module policy | `[oper]`, `[oper.ocg2]`, `[[opers]]`, `[[oper_groups]]`, `[wasm]` | [Config](config.md#oper) |
+| Operator/module policy | `[oper]`, `[oper.ocg2]`, `[[opers]]`, `[[oper_groups]]`, `[wasm]`, `[community_reporting]` | [Config](config.md#oper) |
 | Media and social features | `[media]`, `[media.sfu]`, `[media.pins]`, `[media.reactions]`, `[weather]`, `[news]`, `[geo]`, `[geoip]`, `[webpush]`, `[webhook]` | [Config](config.md#media) |
 | Persistence and observability | `[storage]`, `[stats]`, `[backup]`, `[metrics]`, `[logging]`, `[trace]` | [Config](config.md#storage) |
 
@@ -108,5 +108,5 @@ Follow [development](../development.md), [testing](../guide/testing.md),
 cached filters accelerate iteration; only complete source-bound full-suite
 receipts establish a ship gate. External interoperability checks and native
 platform acceptance have separate scopes. The production revision and test-only
-revision need not be the same; the [release record](../audit/release-0.12.0-2026-12-01.md)
+revision need not be the same; the [release record](../audit/release-0.13.0-security-2026-12-10.md)
 records both rather than implying that every later documentation commit was deployed.

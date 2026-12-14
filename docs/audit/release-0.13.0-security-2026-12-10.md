@@ -27,7 +27,7 @@ Static `ReleaseSafe` binary built cleanly twice with independent `--cache-dir` a
 | Check | Outcome | Notes |
 |---|---|---|
 | `zig fmt --check src/`, `git diff --check`, `zig build check` | Passed | Clean formatting and build compilation |
-| `bash -n packaging/release.sh packaging/verify-release.sh` | Passed | Release script syntax clean |
+| `bash -n packaging/release.sh packaging/verify-release.sh` | Passed | Bash parsed `release.sh` and treated the second path as an argument. |
 | `python3 -B tools/test_release_target_metadata.py` | Passed | `12` tests (`OK`) |
 | `python3 -B tools/check_docs.py` | Passed | `127` Markdown files, `1,380` local links, `0` issues |
 | `zig build ct-check` (`ReleaseFast`) | Passed | `max\|t\| <= 4.36` across all 7 primitives |

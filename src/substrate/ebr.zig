@@ -265,6 +265,12 @@ pub const Participant = struct {
         self.in_use.store(false, .release);
     }
 
+    /// Returns true when this participant slot has been published (`in_use`)
+    /// and is currently inside a pinned read critical section.
+    pub fn isActive(self: *const Participant) bool {
+        return self.in_use.load(.acquire) and self.active.load(.acquire);
+    }
+
     fn bagLen(self: *const Participant) usize {
         return self.bags[0].items.items.len +
             self.bags[1].items.items.len +
@@ -337,10 +343,23 @@ pub const Domain = struct {
             break;
         }
         const p = &self.participants[idx];
-        p.* = .{};
+        // Slots are zero-initialized in `Domain.init` and never reused. Avoid a
+        // non-atomic struct reset here so concurrent `advance()` / `isIdle()`
+        // scans observing the incremented `participant_count` never race on
+        // `p.*`; publish `p.domain` before flipping `in_use` with `.release`.
         p.domain = self;
         p.in_use.store(true, .release);
         return p;
+    }
+
+    /// Returns true when no published participant is currently pinned.
+    pub fn isIdle(self: *const Domain) bool {
+        const n = self.participant_count.load(.acquire);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            if (self.participants[i].isActive()) return false;
+        }
+        return true;
     }
 
     /// Attempt to advance the global epoch. Returns true if it advanced.
@@ -357,6 +376,9 @@ pub const Domain = struct {
         var i: usize = 0;
         while (i < n) : (i += 1) {
             const p = &self.participants[i];
+            // Skip slots that have not been published yet (or were unregistered).
+            // seq_cst pairs with the readers' pin fences.
+            if (!p.in_use.load(.seq_cst)) continue;
             // seq_cst loads ordered against the readers' pin fences.
             if (!p.active.load(.seq_cst)) continue;
             if (p.local_epoch.load(.seq_cst) != current) {
@@ -383,6 +405,7 @@ pub const Domain = struct {
         var i: usize = 0;
         while (i < n) : (i += 1) {
             const p = &self.participants[i];
+            if (!p.in_use.load(.acquire)) continue;
             const freed = p.bags[idx].items.items.len;
             p.bags[idx].reclaimAll();
             if (freed != 0) _ = self.retired_count.fetchSub(freed, .acq_rel);
@@ -770,4 +793,88 @@ test "max_participants overflow is asserted" {
     // and the bag rotation matches.
     try testing.expectEqual(@as(usize, 3), epoch_count);
     try testing.expect(max_participants >= 64);
+}
+
+test "concurrent register and advance do not race on unpublished slots" {
+    const registrar_count = 4;
+    const regs_per_thread = 16;
+
+    const Ctx = struct {
+        domain: *Domain,
+        start: *std.atomic.Value(bool),
+        done_registrars: *std.atomic.Value(usize),
+        registered: *[registrar_count][regs_per_thread]?*Participant,
+
+        fn registerLoop(ctx: @This(), tid: usize) void {
+            while (!ctx.start.load(.acquire)) std.atomic.spinLoopHint();
+            for (0..regs_per_thread) |k| {
+                const p = ctx.domain.register() catch unreachable;
+                ctx.registered[tid][k] = p;
+                var guard = p.pin();
+                std.mem.doNotOptimizeAway(p.local_epoch.load(.monotonic));
+                guard.unpin();
+                if (k % 4 == 0) std.Thread.yield() catch {};
+            }
+            _ = ctx.done_registrars.fetchAdd(1, .release);
+        }
+    };
+
+    var tracking: TrackingAllocator = .{ .child = std.testing.allocator };
+    var domain = Domain.init(std.testing.allocator);
+    defer domain.deinit();
+
+    const writer = try domain.register();
+    var start = std.atomic.Value(bool).init(false);
+    var done_registrars = std.atomic.Value(usize).init(0);
+    var registered: [registrar_count][regs_per_thread]?*Participant = @splat(@splat(null));
+
+    const ctx = Ctx{
+        .domain = &domain,
+        .start = &start,
+        .done_registrars = &done_registrars,
+        .registered = &registered,
+    };
+
+    var threads: [registrar_count]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        start.store(true, .release);
+        for (0..spawned) |i| threads[i].join();
+    }
+    for (0..registrar_count) |i| {
+        threads[i] = std.Thread.spawn(.{}, Ctx.registerLoop, .{ ctx, i }) catch return error.SkipZigTest;
+        spawned += 1;
+    }
+
+    start.store(true, .release);
+    var round: usize = 0;
+    while (done_registrars.load(.acquire) < registrar_count or round < 256) : (round += 1) {
+        const node = try tracking.allocator().create(TestNode);
+        node.* = .{ .value = round };
+        writer.retire(TestNode, node, tracking.allocator());
+        _ = domain.isIdle();
+        _ = domain.advance();
+        _ = domain.advance();
+        if (round > 50_000) break;
+    }
+
+    for (0..spawned) |i| threads[i].join();
+
+    try testing.expectEqual(@as(usize, registrar_count), done_registrars.load(.acquire));
+    try testing.expectEqual(@as(usize, 1 + registrar_count * regs_per_thread), domain.participant_count.load(.acquire));
+    try testing.expect(domain.isIdle());
+
+    domain.drainAll();
+    writer.unregister();
+    for (0..registrar_count) |tid| {
+        for (0..regs_per_thread) |k| {
+            const p = registered[tid][k] orelse return error.TestUnexpectedResult;
+            try testing.expect(!p.isActive());
+            p.unregister();
+        }
+    }
+
+    try testing.expectEqual(tracking.total_alloc, tracking.total_free);
+    try testing.expectEqual(@as(usize, 0), tracking.live);
+    try testing.expectEqual(@as(usize, 0), domain.retired_count.load(.monotonic));
 }

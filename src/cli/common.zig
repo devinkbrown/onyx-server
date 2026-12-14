@@ -111,19 +111,45 @@ pub fn oidName(oid: []const u8) []const u8 {
 /// a malformed/overlong arc renders as `<bad-oid>` rather than trapping).
 pub fn writeOidDotted(w: *Writer, oid: []const u8) Writer.Error!void {
     if (oid.len == 0) return w.writeAll("<bad-oid>");
-    try w.print("{d}.{d}", .{ oid[0] / 40, oid[0] % 40 });
+
+    // X.690 §8.19.4: decode the first subidentifier as a base-128 VLQ
+    // (rejecting non-minimal leading 0x80) and split < 80 vs >= 80.
+    var i: usize = 0;
+    var first: u64 = 0;
+    var in_arc = false;
+    while (i < oid.len) {
+        const b = oid[i];
+        i += 1;
+        if (!in_arc and b == 0x80) return w.writeAll("<bad-oid>");
+        if (first > (std.math.maxInt(u64) >> 7)) return w.writeAll("<bad-oid>");
+        first = (first << 7) | (b & 0x7f);
+        in_arc = true;
+        if (b & 0x80 == 0) {
+            in_arc = false;
+            break;
+        }
+    }
+    if (in_arc) return w.writeAll("<bad-oid>");
+    if (first < 80) {
+        try w.print("{d}.{d}", .{ first / 40, first % 40 });
+    } else {
+        try w.print("2.{d}", .{first - 80});
+    }
+
     var arc: u64 = 0;
-    var i: usize = 1;
     while (i < oid.len) : (i += 1) {
         const b = oid[i];
+        if (!in_arc and b == 0x80) return w.writeAll(".<bad-oid>");
         if (arc > (std.math.maxInt(u64) >> 7)) return w.writeAll(".<bad-oid>");
         arc = (arc << 7) | (b & 0x7f);
+        in_arc = true;
         if (b & 0x80 == 0) {
             try w.print(".{d}", .{arc});
             arc = 0;
+            in_arc = false;
         }
     }
-    if (arc != 0) try w.writeAll(".<bad-oid>"); // trailing continuation byte
+    if (in_arc) try w.writeAll(".<bad-oid>"); // trailing continuation byte
 }
 
 /// Owner-only (0o600) permissions for private-key files, umask-monotonic.
@@ -245,6 +271,27 @@ test "armorcli oid helpers render known and unknown OIDs" {
     aw.clearRetainingCapacity();
     try writeOidDotted(&aw.writer, &.{ 0x2a, 0x86 });
     try testing.expect(std.mem.endsWith(u8, aw.written(), "<bad-oid>"));
+
+    // Root arc 2 with second subidentifier >= 40 (X.690 §8.19.4) and trailing 0x80.
+    aw.clearRetainingCapacity();
+    try writeOidDotted(&aw.writer, &.{0x78});
+    try testing.expectEqualStrings("2.40", aw.written());
+
+    aw.clearRetainingCapacity();
+    try writeOidDotted(&aw.writer, &.{ 0x88, 0x37 });
+    try testing.expectEqualStrings("2.999", aw.written());
+
+    aw.clearRetainingCapacity();
+    try writeOidDotted(&aw.writer, &.{ 0x2a, 0x80 });
+    try testing.expect(std.mem.endsWith(u8, aw.written(), "<bad-oid>"));
+
+    aw.clearRetainingCapacity();
+    try writeOidDotted(&aw.writer, &.{ 0x2a, 0x81, 0x80 });
+    try testing.expect(std.mem.endsWith(u8, aw.written(), "<bad-oid>"));
+
+    aw.clearRetainingCapacity();
+    try writeOidDotted(&aw.writer, &.{ 0x80, 0x01 });
+    try testing.expectEqualStrings("<bad-oid>", aw.written());
 }
 
 test "armorcli parseHexSerial accepts 0x, colon, and bare hex" {

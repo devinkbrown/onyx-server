@@ -4120,11 +4120,11 @@ test "webhook: CREATE/LIST/DELETE gate on channel operator status" {
     var del_buf: [64]u8 = undefined;
     const del_line_txt = std.fmt.bufPrint(&del_buf, "WEBHOOK DELETE {s}", .{entries[0].id}) catch unreachable;
 
-    // A non-op cannot DELETE (482; binding survives).
+    // A non-op cannot DELETE (generic missing-id error prevents webhook id / channel enumeration; binding survives).
     var del_line = try irc_line.parseLine(del_line_txt);
     peon_conn.send_len = 0;
     try server.handleWebhook(peon_id, peon_conn, &del_line);
-    try expectContains(peon_conn.send_buf[0..peon_conn.send_len], " 482 ");
+    try expectContains(peon_conn.send_buf[0..peon_conn.send_len], "WEBHOOK: no such webhook id");
     try std.testing.expectEqual(@as(usize, 1), server.webhook_store.len());
 
     // The op deletes it.
@@ -5214,9 +5214,13 @@ test "SETPASS cert recovery: 1-arg reset only on a cert-verified connection" {
         try expectContains(conn.send_buf[0..conn.send_len], "RESET_NOT_AUTHORIZED");
         _ = services.identifyAccount("kain", "old-password-123") catch return error.TestUnexpectedResult;
 
-        // With the bound cert presented → the reset succeeds; the new password works
-        // and the old one no longer does.
+        // Bound cert presented on a non-EXTERNAL session is still refused;
+        // once authenticated via SASL EXTERNAL (.external) the reset succeeds.
         conn.session.tls_certfp = fp;
+        conn.send_len = 0;
+        try server.handleSetpass(conn, &lv);
+        try expectContains(conn.send_buf[0..conn.send_len], "RESET_NOT_AUTHORIZED");
+        conn.session.auth_factor = .external;
         conn.send_len = 0;
         try server.handleSetpass(conn, &lv);
         try expectContains(conn.send_buf[0..conn.send_len], "verified by client certificate");

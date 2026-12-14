@@ -203,15 +203,16 @@ armor crl -in revoked.crl -inform DER -verify -CAfile ca.pem
 ```
 
 The implemented operation set is `x509`, `genpkey`, `pkey`, `req`, `dgst`,
-`verify`, `rand`, `ciphers`, `asn1parse`, `ocsp`, and `crl`; OCSP/CRL are offline
-inspection/verification tools. `s_client` accepts options and has in-memory
-handshake tests, but its CLI live transport returns `NotImplemented` (exit `3`)
-without opening a socket. `s_server` and `enc` are also explicit stubs. Do not
-use `s_client -connect` as evidence of listener reachability or verification.
-Run `armor <cmd> --help` for
-per-command options. Exit codes are scriptable: `0` ok, `1` operation failed,
-`2` usage error, `3` not implemented (`src/cli/armor_main.zig`). Focused
-coverage runs under `zig build test-cli`.
+`verify`, `rand`, `ciphers`, `asn1parse`, `ocsp` (including `-fetch`), `crl`
+(offline inspection/verification), `s_client`, `s_server`, `enc`, `ech-gen`, and
+`dc`. `s_client` completes live TLS 1.3 TCP handshakes with `-CAfile`/OCSP/ECH/DC
+verification and stdin/stdout relay; `s_server` provides a standalone TLS 1.3 echo
+server for offline rehearsal; `enc` provides Argon2id + AEAD file encryption;
+`ech-gen` generates `[[tls.ech_keys]]` material; and `dc` mints/validates RFC
+9345 delegated credentials (`stub_cmds.stubs` is empty, with exit `3` reserved for
+future unimplemented verbs). Run `armor <cmd> --help` for per-command options.
+Exit codes are scriptable: `0` ok, `1` operation failed, `2` usage error, `3` not
+implemented (`src/cli/armor_main.zig`). Focused coverage runs under `zig build test-cli`.
 
 ## STS
 

@@ -252,46 +252,99 @@ pub fn authenticate(
 ) !void {
     if (anchors.len == 0) return error.NoMatchingIssuer;
     const now = opts.at_epoch orelse common.wallClockSeconds();
-    const issuer_spki = findVerifyingIssuer(anchors, parsed, now) orelse return error.BadSignature;
+    const serial: ?[]u8 = if (opts.serial) |hex| try common.parseHexSerial(gpa, hex) else null;
+    defer if (serial) |s| gpa.free(s);
 
-    if (opts.serial) |hex| {
-        const serial = try common.parseHexSerial(gpa, hex);
-        defer gpa.free(serial);
-        if (!ocsp.isStapleServable(der, issuer_spki, serial, now, 0)) {
-            return stapleFailure(parsed, serial);
-        }
-        try out.writeAll("serial ");
-        try common.writeHex(out, serial);
-        try out.writeAll(": staple servable\n");
-        return;
-    }
-    try assertAllGoodAndCurrent(&parsed, now);
-    try out.writeAll("Response verifies: OK\n");
-}
-
-fn findVerifyingIssuer(anchors: []const []const u8, parsed: ocsp.Parsed, now: i64) ?[]const u8 {
+    var verified_any = false;
+    var last_err: anyerror = error.BadSignature;
     for (anchors) |anchor| {
         const cert = x509.parse(anchor) catch continue;
-        if (ocsp.verifyResponseSignatureWithChain(parsed, cert.spki_der, now)) return cert.spki_der;
+        if (!ocsp.verifyResponseSignatureWithChain(parsed, cert.spki_der, now)) continue;
+        verified_any = true;
+
+        if (serial) |s| {
+            const identity: ocsp.CertIdInput = .{
+                .issuer_name_der = cert.subject_der,
+                .issuer_key_bytes = cert.subject_public_key,
+                .serial_der = s,
+            };
+            if (ocsp.isStapleServableForCertId(der, cert.spki_der, identity, now, 0)) {
+                try out.writeAll("serial ");
+                try common.writeHex(out, s);
+                try out.writeAll(": staple servable\n");
+                return;
+            }
+            last_err = stapleFailureForCertId(parsed, identity);
+        } else {
+            assertAllGoodAndCurrentForIssuer(&parsed, cert, now) catch |err| {
+                last_err = err;
+                continue;
+            };
+            try out.writeAll("Response verifies: OK\n");
+            return;
+        }
     }
-    return null;
+    return if (verified_any) last_err else error.BadSignature;
 }
 
-fn stapleFailure(parsed: ocsp.Parsed, serial: []const u8) anyerror {
-    const status = ocsp.statusForSerial(parsed, serial) orelse return error.UnknownStatus;
-    return switch (status) {
+fn stapleFailureForCertId(parsed: ocsp.Parsed, identity: ocsp.CertIdInput) anyerror {
+    const single = ocsp.singleForCertId(parsed, identity) orelse return error.UnknownStatus;
+    return switch (single.cert_status) {
         .revoked => error.Revoked,
         .unknown => error.UnknownStatus,
         .good => error.Stale,
     };
 }
 
-fn assertAllGoodAndCurrent(parsed: *const ocsp.Parsed, now: i64) !void {
+const oid_sha1 = [_]u8{ 0x2B, 0x0E, 0x03, 0x02, 0x1A };
+const oid_sha256 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01 };
+const oid_sha384 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02 };
+const oid_sha512 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03 };
+
+fn hashMatches(comptime Hash: type, single: ocsp.SingleResponse, issuer_name_der: []const u8, issuer_key_bytes: []const u8) bool {
+    if (single.issuer_name_hash.len != Hash.digest_length or
+        single.issuer_key_hash.len != Hash.digest_length) return false;
+    var name_hash: [Hash.digest_length]u8 = undefined;
+    Hash.hash(issuer_name_der, &name_hash, .{});
+    var key_hash: [Hash.digest_length]u8 = undefined;
+    Hash.hash(issuer_key_bytes, &key_hash, .{});
+    return std.mem.eql(u8, single.issuer_name_hash, &name_hash) and
+        std.mem.eql(u8, single.issuer_key_hash, &key_hash);
+}
+
+fn issuerHashesMatch(single: ocsp.SingleResponse, issuer_name_der: []const u8, issuer_key_bytes: []const u8) bool {
+    if (issuer_name_der.len == 0 or issuer_key_bytes.len == 0) return false;
+    if (std.mem.eql(u8, single.hash_algorithm_oid, &oid_sha1)) {
+        return hashMatches(std.crypto.hash.Sha1, single, issuer_name_der, issuer_key_bytes);
+    }
+    if (std.mem.eql(u8, single.hash_algorithm_oid, &oid_sha256)) {
+        return hashMatches(std.crypto.hash.sha2.Sha256, single, issuer_name_der, issuer_key_bytes);
+    }
+    if (std.mem.eql(u8, single.hash_algorithm_oid, &oid_sha384)) {
+        return hashMatches(std.crypto.hash.sha2.Sha384, single, issuer_name_der, issuer_key_bytes);
+    }
+    if (std.mem.eql(u8, single.hash_algorithm_oid, &oid_sha512)) {
+        return hashMatches(std.crypto.hash.sha2.Sha512, single, issuer_name_der, issuer_key_bytes);
+    }
+    return false;
+}
+
+fn assertAllGoodAndCurrentForIssuer(parsed: *const ocsp.Parsed, issuer: x509.Certificate, now: i64) !void {
     if (parsed.response_status != .successful) return error.UnknownStatus;
     if (parsed.response_count == 0) return error.UnknownStatus;
     var i: usize = 0;
     while (i < parsed.response_count) : (i += 1) {
         const single = parsed.responses[i];
+        if (!issuerHashesMatch(single, issuer.subject_der, issuer.subject_public_key)) {
+            return error.UnknownStatus;
+        }
+        // Fail closed on duplicate CertID/serial entries (e.g. good + revoked).
+        const identity: ocsp.CertIdInput = .{
+            .issuer_name_der = issuer.subject_der,
+            .issuer_key_bytes = issuer.subject_public_key,
+            .serial_der = single.serial,
+        };
+        if (ocsp.singleForCertId(parsed.*, identity) == null) return error.UnknownStatus;
         switch (single.cert_status) {
             .good => {},
             .revoked => return error.Revoked,
@@ -359,7 +412,12 @@ fn mintCaAndGoodResponse(gpa: Allocator) !struct { ca_der: []u8, response: []u8,
         .dns_names = &.{"ocsp-ca.test"},
         .is_ca = true,
     });
-    const response = try ocsp.testSignedOcspResponse(gpa, kp, &[_]u8{0x44}, .good, "20260202030405Z");
+    const ca_cert = try x509.parse(ca_view);
+    const response = try ocsp.testSignedOcspResponseForCertId(gpa, kp, .{
+        .issuer_name_der = ca_cert.subject_der,
+        .issuer_key_bytes = ca_cert.subject_public_key,
+        .serial_der = &[_]u8{0x44},
+    }, .good, "20260202030405Z");
     errdefer gpa.free(response);
     return .{ .ca_der = try gpa.dupe(u8, ca_view), .response = response, .kp = kp };
 }
@@ -428,9 +486,15 @@ test "armorcli ocsp -verify -serial is fail-closed on revoked, unknown, and stal
         .is_ca = true,
     });
 
-    const good = try ocsp.testSignedOcspResponse(gpa, kp, &[_]u8{0x44}, .good, "20260202030405Z");
+    const ca_cert = try x509.parse(ca_der);
+    const identity: ocsp.CertIdInput = .{
+        .issuer_name_der = ca_cert.subject_der,
+        .issuer_key_bytes = ca_cert.subject_public_key,
+        .serial_der = &[_]u8{0x44},
+    };
+    const good = try ocsp.testSignedOcspResponseForCertId(gpa, kp, identity, .good, "20260202030405Z");
     defer gpa.free(good);
-    const revoked = try ocsp.testSignedOcspResponse(gpa, kp, &[_]u8{0x44}, .revoked, "20260202030405Z");
+    const revoked = try ocsp.testSignedOcspResponseForCertId(gpa, kp, identity, .revoked, "20260202030405Z");
     defer gpa.free(revoked);
 
     const good_parsed = try ocsp.parse(good);
@@ -642,4 +706,176 @@ test "armorcli ocsp verifyFetched rejects a stranger signature and a stale windo
     defer gpa.free(good);
     try testing.expectError(error.Stale, verifyFetched(try ocsp.parse(good), good, cert, cert, 1_900_000_000, &aw.writer));
     try verifyFetched(try ocsp.parse(good), good, cert, cert, fixture_now, &aw.writer);
+}
+
+fn appendTestDerLen(allocator: Allocator, out: *std.ArrayList(u8), len: usize) !void {
+    if (len < 128) {
+        try out.append(allocator, @intCast(len));
+        return;
+    }
+    var tmp: [@sizeOf(usize)]u8 = undefined;
+    var n = len;
+    var count: usize = 0;
+    while (n != 0) : (n >>= 8) {
+        tmp[tmp.len - 1 - count] = @intCast(n & 0xff);
+        count += 1;
+    }
+    try out.append(allocator, 0x80 | @as(u8, @intCast(count)));
+    try out.appendSlice(allocator, tmp[tmp.len - count ..]);
+}
+
+fn appendTestDerTlv(allocator: Allocator, out: *std.ArrayList(u8), tag: u8, value: []const u8) !void {
+    try out.append(allocator, tag);
+    try appendTestDerLen(allocator, out, value.len);
+    try out.appendSlice(allocator, value);
+}
+
+fn mintDuplicateSerialOcspResponse(
+    allocator: Allocator,
+    kp: Ed25519.KeyPair,
+    identity: ocsp.CertIdInput,
+) ![]u8 {
+    var name_hash: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    std.crypto.hash.Sha1.hash(identity.issuer_name_der, &name_hash, .{});
+    var key_hash: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    std.crypto.hash.Sha1.hash(identity.issuer_key_bytes, &key_hash, .{});
+
+    var tbs_body: std.ArrayList(u8) = .empty;
+    defer tbs_body.deinit(allocator);
+    const pub_bytes = kp.public_key.toBytes();
+    var rid_hash: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    std.crypto.hash.Sha1.hash(&pub_bytes, &rid_hash, .{});
+    var rid_inner: std.ArrayList(u8) = .empty;
+    defer rid_inner.deinit(allocator);
+    try appendTestDerTlv(allocator, &rid_inner, x509.Tag.octet_string, &rid_hash);
+    try appendTestDerTlv(allocator, &tbs_body, 0xA2, rid_inner.items);
+    try appendTestDerTlv(allocator, &tbs_body, x509.Tag.generalized_time, "20260102030405Z");
+
+    var responses_body: std.ArrayList(u8) = .empty;
+    defer responses_body.deinit(allocator);
+    for ([_]ocsp.CertStatus{ .good, .revoked }) |status| {
+        var sha1_alg: std.ArrayList(u8) = .empty;
+        defer sha1_alg.deinit(allocator);
+        try appendTestDerTlv(allocator, &sha1_alg, x509.Tag.oid, &oid_sha1);
+        try appendTestDerTlv(allocator, &sha1_alg, x509.Tag.null_value, "");
+
+        var cert_id_body: std.ArrayList(u8) = .empty;
+        defer cert_id_body.deinit(allocator);
+        try appendTestDerTlv(allocator, &cert_id_body, x509.Tag.sequence, sha1_alg.items);
+        try appendTestDerTlv(allocator, &cert_id_body, x509.Tag.octet_string, &name_hash);
+        try appendTestDerTlv(allocator, &cert_id_body, x509.Tag.octet_string, &key_hash);
+        try appendTestDerTlv(allocator, &cert_id_body, x509.Tag.integer, identity.serial_der);
+
+        var single_body: std.ArrayList(u8) = .empty;
+        defer single_body.deinit(allocator);
+        try appendTestDerTlv(allocator, &single_body, x509.Tag.sequence, cert_id_body.items);
+        if (status == .good) {
+            try appendTestDerTlv(allocator, &single_body, 0x80, "");
+        } else {
+            var rev_body: std.ArrayList(u8) = .empty;
+            defer rev_body.deinit(allocator);
+            try appendTestDerTlv(allocator, &rev_body, x509.Tag.generalized_time, "20260102030405Z");
+            try appendTestDerTlv(allocator, &single_body, x509.Tag.context_1_constructed, rev_body.items);
+        }
+        try appendTestDerTlv(allocator, &single_body, x509.Tag.generalized_time, "20260102030405Z");
+        var next_body: std.ArrayList(u8) = .empty;
+        defer next_body.deinit(allocator);
+        try appendTestDerTlv(allocator, &next_body, x509.Tag.generalized_time, "20260202030405Z");
+        try appendTestDerTlv(allocator, &single_body, x509.Tag.context_0_constructed, next_body.items);
+        try appendTestDerTlv(allocator, &responses_body, x509.Tag.sequence, single_body.items);
+    }
+    try appendTestDerTlv(allocator, &tbs_body, x509.Tag.sequence, responses_body.items);
+
+    var tbs: std.ArrayList(u8) = .empty;
+    defer tbs.deinit(allocator);
+    try appendTestDerTlv(allocator, &tbs, x509.Tag.sequence, tbs_body.items);
+    const sig_bytes = (try kp.sign(tbs.items, null)).toBytes();
+
+    var ed_alg: std.ArrayList(u8) = .empty;
+    defer ed_alg.deinit(allocator);
+    try appendTestDerTlv(allocator, &ed_alg, x509.Tag.oid, &[_]u8{ 0x2B, 0x65, 0x70 });
+    var sig_bits: std.ArrayList(u8) = .empty;
+    defer sig_bits.deinit(allocator);
+    try sig_bits.append(allocator, 0);
+    try sig_bits.appendSlice(allocator, &sig_bytes);
+
+    var basic_body: std.ArrayList(u8) = .empty;
+    defer basic_body.deinit(allocator);
+    try basic_body.appendSlice(allocator, tbs.items);
+    try appendTestDerTlv(allocator, &basic_body, x509.Tag.sequence, ed_alg.items);
+    try appendTestDerTlv(allocator, &basic_body, x509.Tag.bit_string, sig_bits.items);
+    var basic: std.ArrayList(u8) = .empty;
+    defer basic.deinit(allocator);
+    try appendTestDerTlv(allocator, &basic, x509.Tag.sequence, basic_body.items);
+
+    var rb_body: std.ArrayList(u8) = .empty;
+    defer rb_body.deinit(allocator);
+    try appendTestDerTlv(allocator, &rb_body, x509.Tag.oid, &[_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01 });
+    try appendTestDerTlv(allocator, &rb_body, x509.Tag.octet_string, basic.items);
+    var rb: std.ArrayList(u8) = .empty;
+    defer rb.deinit(allocator);
+    try appendTestDerTlv(allocator, &rb, x509.Tag.sequence, rb_body.items);
+
+    var outer_body: std.ArrayList(u8) = .empty;
+    defer outer_body.deinit(allocator);
+    try appendTestDerTlv(allocator, &outer_body, 0x0A, &[_]u8{0});
+    try appendTestDerTlv(allocator, &outer_body, x509.Tag.context_0_constructed, rb.items);
+    var outer: std.ArrayList(u8) = .empty;
+    errdefer outer.deinit(allocator);
+    try appendTestDerTlv(allocator, &outer, x509.Tag.sequence, outer_body.items);
+    return outer.toOwnedSlice(allocator);
+}
+
+test "armorcli ocsp -verify rejects cross-CA CertID issuer hashes and duplicate serials" {
+    const gpa = testing.allocator;
+    const ca1_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x6A)));
+    const ca2_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x6B)));
+
+    var ca1_buf: [2048]u8 = undefined;
+    const ca1_der = try x509_selfsign.buildSelfSigned(&ca1_buf, .{
+        .common_name = "ocsp ca one",
+        .not_before = fixture_now - 1000,
+        .not_after = fixture_now + 100_000,
+        .serial = &.{0x01},
+        .key_pair = ca1_kp,
+        .is_ca = true,
+    });
+    var ca2_buf: [2048]u8 = undefined;
+    const ca2_der = try x509_selfsign.buildSelfSigned(&ca2_buf, .{
+        .common_name = "ocsp ca two",
+        .not_before = fixture_now - 1000,
+        .not_after = fixture_now + 100_000,
+        .serial = &.{0x02},
+        .key_pair = ca2_kp,
+        .is_ca = true,
+    });
+    const ca1 = try x509.parse(ca1_der);
+    const ca2 = try x509.parse(ca2_der);
+
+    var aw = Writer.Allocating.init(gpa);
+    defer aw.deinit();
+
+    // (a) Signed by CA1, but CertID carries CA2's issuerNameHash / issuerKeyHash.
+    const cross_ca = try ocsp.testSignedOcspResponseForCertId(gpa, ca1_kp, .{
+        .issuer_name_der = ca2.subject_der,
+        .issuer_key_bytes = ca2.subject_public_key,
+        .serial_der = &[_]u8{0x44},
+    }, .good, "20260202030405Z");
+    defer gpa.free(cross_ca);
+    const cross_parsed = try ocsp.parse(cross_ca);
+    try testing.expectError(error.UnknownStatus, authenticate(gpa, .{ .serial = "44", .at_epoch = fixture_now }, cross_parsed, cross_ca, &.{ca1_der}, &aw.writer));
+    try testing.expectError(error.UnknownStatus, authenticate(gpa, .{ .at_epoch = fixture_now }, cross_parsed, cross_ca, &.{ca1_der}, &aw.writer));
+    try testing.expectError(error.UnknownStatus, authenticate(gpa, .{ .serial = "44", .at_epoch = fixture_now }, cross_parsed, cross_ca, &.{ ca1_der, ca2_der }, &aw.writer));
+
+    // (b) Duplicate serial 44 (good + revoked) under CA1 must fail closed.
+    const dup_der = try mintDuplicateSerialOcspResponse(gpa, ca1_kp, .{
+        .issuer_name_der = ca1.subject_der,
+        .issuer_key_bytes = ca1.subject_public_key,
+        .serial_der = &[_]u8{0x44},
+    });
+    defer gpa.free(dup_der);
+    const dup_parsed = try ocsp.parse(dup_der);
+    try testing.expectEqual(@as(usize, 2), dup_parsed.response_count);
+    try testing.expectError(error.UnknownStatus, authenticate(gpa, .{ .serial = "44", .at_epoch = fixture_now }, dup_parsed, dup_der, &.{ca1_der}, &aw.writer));
+    try testing.expectError(error.UnknownStatus, authenticate(gpa, .{ .at_epoch = fixture_now }, dup_parsed, dup_der, &.{ca1_der}, &aw.writer));
 }

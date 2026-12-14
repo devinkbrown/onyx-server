@@ -180,7 +180,7 @@ fn dcKeyPem(buf: []u8, key: *const dc_mint.DcPrivateKey) ![]const u8 {
         .ed25519 => |kp| {
             var seed = kp.secret_key.seed();
             defer std.crypto.secureZero(u8, &seed);
-            var der = pkey_cmd.ed25519Pkcs8Der(seed);
+            var der = pkey_cmd.ed25519Pkcs8Der(&seed);
             defer std.crypto.secureZero(u8, &der);
             return pem.encode(buf, "PRIVATE KEY", &der);
         },
@@ -250,7 +250,10 @@ fn writeLeafFixture(gpa: Allocator, tmp: *std.testing.TmpDir, delegation: bool, 
     });
     var pem_buf: [2048]u8 = undefined;
     try tmp.dir.writeFile(io, .{ .sub_path = "leaf.pem", .data = try pem.encode(&pem_buf, "CERTIFICATE", der) });
-    const key_der = pkey_cmd.ed25519Pkcs8Der(kp.secret_key.seed());
+    var seed = kp.secret_key.seed();
+    defer std.crypto.secureZero(u8, &seed);
+    var key_der = pkey_cmd.ed25519Pkcs8Der(&seed);
+    defer std.crypto.secureZero(u8, &key_der);
     try tmp.dir.writeFile(io, .{ .sub_path = "leaf.key", .data = try pem.encode(&pem_buf, "PRIVATE KEY", &key_der) });
     return .{
         .cert = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/leaf.pem", .{tmp.sub_path}),

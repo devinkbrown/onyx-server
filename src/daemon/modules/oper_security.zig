@@ -137,7 +137,7 @@ fn mesh(c: *anyopaque, _: I) anyerror!void {
 }
 fn route(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
-    try x.server.handleRoute(x.conn);
+    try x.server.handleRoute(x.conn, x.parsed);
 }
 fn nethealth(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);

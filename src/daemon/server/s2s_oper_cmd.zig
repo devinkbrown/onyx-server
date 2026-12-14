@@ -133,6 +133,16 @@ pub fn addWardLive(
     defer if (policy_snap) |*snap| self.destroyPolicyUndo(snap);
     const undo_before = self.moderationSnapshot(moderation_undo.FactKey.ofWard(match, pattern));
     const now = platform.realtimeMillis();
+    const expires_ms: i64 = if (secs > 0) blk: {
+        const delta = std.math.mul(i64, secs, 1000) catch {
+            try noticeTo(self, conn, "WARD: duration out of range");
+            return;
+        };
+        break :blk std.math.add(i64, now, delta) catch {
+            try noticeTo(self, conn, "WARD: duration out of range");
+            return;
+        };
+    } else 0;
     const ward = warden.Ward{
         .match = match,
         .pattern = pattern,
@@ -141,7 +151,7 @@ pub fn addWardLive(
         .reason = reason,
         .set_by = conn.session.displayName(),
         .created_ms = now,
-        .expires_ms = if (secs > 0) now + secs * 1000 else 0,
+        .expires_ms = expires_ms,
     };
     self.warden.add(ward) catch {
         try noticeTo(self, conn, "WARD: could not add ward (limit or invalid input)");
@@ -384,18 +394,22 @@ pub fn peerRemoteName(conn: *const ConnState) ?[]const u8 {
 }
 
 pub fn findSquitVictim(self: anytype, target: []const u8) ?SquitVictim {
-    var it = self.reactors[0].clients.iterator();
-    while (it.next()) |entry| {
-        const remote = activeMeshPeerName(entry.value) orelse continue;
-        if (std.ascii.eqlIgnoreCase(remote, target)) return .{ .id = entry.id, .token = entry.value.token };
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |entry| {
+            const remote = activeMeshPeerName(entry.value) orelse continue;
+            if (std.ascii.eqlIgnoreCase(remote, target)) return .{ .id = entry.id, .token = entry.value.token };
+        }
     }
     // An oper may cancel an admitted named handshake, but a retained
     // retiring leg cannot shadow an established survivor or be revived.
-    it = self.reactors[0].clients.iterator();
-    while (it.next()) |entry| {
-        if (!entry.value.meshAdmissionOpen() or entry.value.isActiveMeshPeer()) continue;
-        const remote = peerRemoteName(entry.value) orelse continue;
-        if (std.ascii.eqlIgnoreCase(remote, target)) return .{ .id = entry.id, .token = entry.value.token };
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |entry| {
+            if (!entry.value.meshAdmissionOpen() or entry.value.isActiveMeshPeer()) continue;
+            const remote = peerRemoteName(entry.value) orelse continue;
+            if (std.ascii.eqlIgnoreCase(remote, target)) return .{ .id = entry.id, .token = entry.value.token };
+        }
     }
     return null;
 }
@@ -560,4 +574,265 @@ pub fn handleTestline(self: anytype, conn: *ConnState, parsed: *const irc_line.L
 /// matches `mask` (RPL_TESTMASK 727).
 pub fn handleTestmask(self: anytype, conn: *ConnState, parsed: *const irc_line.LineView) !void {
     return oper_cmd.handleTestmask(self, conn, parsed);
+}
+
+/// Bounded cross-shard outbound S2S connect handoff + off-lock DNS worker.
+/// Reactor 0 owns every S2S link slot; shards 1..N enqueue resolved literal
+/// addresses here and wake shard 0, while non-literal hostnames resolve off
+/// `world.lockWrite()` on a lazily spawned worker thread joined in `deinit`.
+pub const PendingConnectQueue = struct {
+    pub const ready_capacity = 32;
+    pub const job_capacity = 16;
+    pub const dial_cache_capacity = 16;
+    pub const max_host_len = 253;
+
+    const HostJob = struct {
+        host: [max_host_len]u8 = @splat(0),
+        host_len: u16 = 0,
+        port: u16 = 0,
+        is_dial_plan: bool = false,
+
+        fn hostSlice(self: *const HostJob) []const u8 {
+            return self.host[0..self.host_len];
+        }
+    };
+
+    const ResolvedDial = struct {
+        host: [max_host_len]u8 = @splat(0),
+        host_len: u16 = 0,
+        port: u16 = 0,
+        plan: server_mod.DialPlan = undefined,
+        occupied: bool = false,
+
+        fn matches(self: *const ResolvedDial, host: []const u8, port: u16) bool {
+            return self.occupied and self.port == port and std.ascii.eqlIgnoreCase(self.host[0..self.host_len], host);
+        }
+    };
+
+    mu: std.atomic.Mutex = .unlocked,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    ready: [ready_capacity]server_mod.posix.sockaddr.in6 = undefined,
+    ready_head: usize = 0,
+    ready_count: usize = 0,
+    jobs: [job_capacity]HostJob = @splat(.{}),
+    job_head: usize = 0,
+    job_count: usize = 0,
+    resolved_dials: [dial_cache_capacity]ResolvedDial = @splat(.{}),
+
+    pub fn deinit(self: *PendingConnectQueue) void {
+        self.stop_flag.store(true, .release);
+        const maybe_thread = blk: {
+            server_mod.lockSpin(&self.mu);
+            defer self.mu.unlock();
+            const t = self.thread;
+            self.thread = null;
+            break :blk t;
+        };
+        if (maybe_thread) |t| t.join();
+    }
+
+    pub fn enqueueAddr(self: *PendingConnectQueue, addr: server_mod.posix.sockaddr.in6) bool {
+        server_mod.lockSpin(&self.mu);
+        defer self.mu.unlock();
+        if (self.ready_count >= ready_capacity) return false;
+        const tail = (self.ready_head + self.ready_count) % ready_capacity;
+        self.ready[tail] = addr;
+        self.ready_count += 1;
+        return true;
+    }
+
+    pub fn popAddr(self: *PendingConnectQueue) ?server_mod.posix.sockaddr.in6 {
+        server_mod.lockSpin(&self.mu);
+        defer self.mu.unlock();
+        if (self.ready_count == 0) return null;
+        const addr = self.ready[self.ready_head];
+        self.ready_head = (self.ready_head + 1) % ready_capacity;
+        self.ready_count -= 1;
+        return addr;
+    }
+
+    pub fn enqueueConnectHost(self: *PendingConnectQueue, server: *server_mod.LinuxServer, host: []const u8, port: u16) bool {
+        return self.enqueueHostJob(server, host, port, false);
+    }
+
+    pub fn requestDialPlan(self: *PendingConnectQueue, server: *server_mod.LinuxServer, host: []const u8, port: u16) void {
+        if (!isValidConnectHostname(host)) return;
+        _ = self.enqueueHostJob(server, host, port, true);
+    }
+
+    pub fn takeResolvedDialPlan(self: *PendingConnectQueue, host: []const u8, port: u16) ?server_mod.DialPlan {
+        server_mod.lockSpin(&self.mu);
+        defer self.mu.unlock();
+        for (&self.resolved_dials) |*slot| {
+            if (!slot.matches(host, port)) continue;
+            const plan = slot.plan;
+            slot.occupied = false;
+            return plan;
+        }
+        return null;
+    }
+
+    pub fn hasAnyResolvedDials(self: *PendingConnectQueue) bool {
+        server_mod.lockSpin(&self.mu);
+        defer self.mu.unlock();
+        for (self.resolved_dials) |slot| {
+            if (slot.occupied) return true;
+        }
+        return false;
+    }
+
+    fn enqueueHostJob(self: *PendingConnectQueue, server: *server_mod.LinuxServer, host: []const u8, port: u16, is_dial_plan: bool) bool {
+        if (host.len == 0 or host.len > max_host_len) return false;
+        server_mod.lockSpin(&self.mu);
+        defer self.mu.unlock();
+        if (self.stop_flag.load(.acquire)) return false;
+        if (is_dial_plan) {
+            var i: usize = 0;
+            while (i < self.job_count) : (i += 1) {
+                const idx = (self.job_head + i) % job_capacity;
+                if (self.jobs[idx].is_dial_plan and self.jobs[idx].port == port and
+                    std.ascii.eqlIgnoreCase(self.jobs[idx].hostSlice(), host))
+                    return true;
+            }
+        }
+        if (self.job_count >= job_capacity) return false;
+        if (self.thread == null) {
+            self.thread = std.Thread.spawn(.{}, resolverWorker, .{ self, server }) catch return false;
+        }
+        const tail = (self.job_head + self.job_count) % job_capacity;
+        var job = HostJob{ .host_len = @intCast(host.len), .port = port, .is_dial_plan = is_dial_plan };
+        @memcpy(job.host[0..host.len], host);
+        self.jobs[tail] = job;
+        self.job_count += 1;
+        return true;
+    }
+
+    fn takeJob(self: *PendingConnectQueue) ?HostJob {
+        server_mod.lockSpin(&self.mu);
+        defer self.mu.unlock();
+        if (self.job_count == 0) return null;
+        const job = self.jobs[self.job_head];
+        self.job_head = (self.job_head + 1) % job_capacity;
+        self.job_count -= 1;
+        return job;
+    }
+
+    fn storeResolvedDial(self: *PendingConnectQueue, host: []const u8, port: u16, plan: server_mod.DialPlan) void {
+        server_mod.lockSpin(&self.mu);
+        defer self.mu.unlock();
+        for (&self.resolved_dials) |*slot| {
+            if (slot.matches(host, port)) {
+                slot.plan = plan;
+                return;
+            }
+        }
+        for (&self.resolved_dials) |*slot| {
+            if (!slot.occupied) {
+                slot.occupied = true;
+                slot.host_len = @intCast(host.len);
+                slot.port = port;
+                @memcpy(slot.host[0..host.len], host);
+                slot.plan = plan;
+                return;
+            }
+        }
+        self.resolved_dials[0].occupied = true;
+        self.resolved_dials[0].host_len = @intCast(host.len);
+        self.resolved_dials[0].port = port;
+        @memcpy(self.resolved_dials[0].host[0..host.len], host);
+        self.resolved_dials[0].plan = plan;
+    }
+
+    fn resolverWorker(self: *PendingConnectQueue, server: *server_mod.LinuxServer) void {
+        while (!self.stop_flag.load(.acquire)) {
+            const job = self.takeJob() orelse {
+                os_runtime.sleepMillis(10);
+                continue;
+            };
+            if (self.stop_flag.load(.acquire)) break;
+            if (job.is_dial_plan) {
+                const plan = server_mod.dialPlanForHost(job.hostSlice(), job.port, 2_000) catch continue;
+                self.storeResolvedDial(job.hostSlice(), job.port, plan);
+                server.wakeShard(0);
+            } else {
+                const addr = server_mod.sockaddrForHost(job.hostSlice(), job.port, 2_000) catch continue;
+                if (self.enqueueAddr(addr)) server.wakeShard(0);
+            }
+        }
+    }
+};
+
+fn isValidConnectHostname(host: []const u8) bool {
+    if (host.len == 0 or host.len > PendingConnectQueue.max_host_len) return false;
+    if (std.mem.indexOfScalar(u8, host, '%') != null) return false;
+    for (host) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '_') continue;
+        return false;
+    }
+    return true;
+}
+
+pub fn initiateConnect(self: *server_mod.LinuxServer, host: []const u8, port: u16) !RingFdToken {
+    if (self.reactors[0].clients.len() >= self.config.max_clients) return error.SocketUnavailable;
+    if (self.config.require_secured and !self.s2sSecured()) {
+        self.traceLog(.info, .s2s, "skipped plaintext S2S dial ([mesh].require_secured)");
+        return error.SecuredS2sRequired;
+    }
+    if (server_mod.sockaddrIn6(host, port)) |addr| {
+        if (self.rx() == &self.reactors[0]) return self.initiateS2sConnectToAddr(addr);
+        if (!self.pending_s2s_connects.enqueueAddr(addr)) return error.SocketUnavailable;
+        self.wakeShard(0);
+        return .{ .slot = 0, .gen = 0 };
+    } else |err| {
+        if (std.mem.indexOfScalar(u8, host, '%') != null) return err;
+    }
+    if (!isValidConnectHostname(host)) return error.InvalidAddress;
+    if (!self.pending_s2s_connects.enqueueConnectHost(self, host, port)) return error.SocketUnavailable;
+    return .{ .slot = 0, .gen = 0 };
+}
+
+pub fn drainPendingConnects(self: *server_mod.LinuxServer) void {
+    if (self.rx() != &self.reactors[0]) return;
+    while (self.pending_s2s_connects.popAddr()) |addr| {
+        _ = self.initiateS2sConnectToAddr(addr) catch |err| switch (err) {
+            error.SubmissionQueueFull => {
+                _ = self.pending_s2s_connects.enqueueAddr(addr);
+                return;
+            },
+            else => {},
+        };
+    }
+    // Kick mesh auto-connect immediately when async hostname DNS finishes
+    // instead of waiting for the next 10s redial tick.
+    if (self.pending_s2s_connects.hasAnyResolvedDials()) {
+        var attempts: usize = 0;
+        while (attempts < self.mesh_dials.len and self.pending_s2s_connects.hasAnyResolvedDials()) : (attempts += 1) {
+            if (self.sweepMeshAutoConnect(false, 1)) break;
+        }
+    }
+}
+
+test "PendingConnectQueue bounds ready slots and validates connect hostnames" {
+    var q = PendingConnectQueue{};
+    defer q.deinit();
+    const addr = try server_mod.sockaddrIn6("127.0.0.1", 7000);
+    for (0..PendingConnectQueue.ready_capacity) |_| {
+        try std.testing.expect(q.enqueueAddr(addr));
+    }
+    try std.testing.expect(!q.enqueueAddr(addr));
+    var popped: usize = 0;
+    while (q.popAddr() != null) popped += 1;
+    try std.testing.expectEqual(@as(usize, PendingConnectQueue.ready_capacity), popped);
+    try std.testing.expect(!q.hasAnyResolvedDials());
+    q.storeResolvedDial("peer-1.mesh.example", 7000, .{ .primary = addr, .alt = null });
+    try std.testing.expect(q.hasAnyResolvedDials());
+    const resolved = q.takeResolvedDialPlan("PEER-1.MESH.EXAMPLE", 7000);
+    try std.testing.expect(resolved != null);
+    try std.testing.expect(!q.hasAnyResolvedDials());
+    try std.testing.expect(isValidConnectHostname("peer-1.mesh.example"));
+    try std.testing.expect(!isValidConnectHostname(""));
+    try std.testing.expect(!isValidConnectHostname("bad host"));
+    try std.testing.expect(!isValidConnectHostname("fe80::1%eth0"));
+    try std.testing.expect(!isValidConnectHostname("bad\r\nhost"));
 }

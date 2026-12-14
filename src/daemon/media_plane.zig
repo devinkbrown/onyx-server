@@ -451,6 +451,12 @@ pub const MediaPlane = struct {
     rtcp_out_len: usize = 0,
     rtcp_out_mutex: std.atomic.Mutex = .unlocked,
 
+    /// Maximum distinct RTP SSRCs a single WebRTC endpoint may claim in
+    /// `physical_ssrcs`, `physical_cache`, and `sfu_srtp.owners` (covers audio,
+    /// simulcast video layers, screen share, and RTX without letting one peer
+    /// exhaust server-wide SSRC ownership or recipients' outbound SRTP tables).
+    pub const max_ssrcs_per_endpoint: usize = 8;
+
     /// Install (or clear, with null) the forwarded-packet tap. Mutex-guarded
     /// so it is safe from any thread, but the intended use is once, before
     /// `start`. The callback then runs on the media pump thread and must
@@ -2222,7 +2228,9 @@ pub const MediaPlane = struct {
             if (term.owns(from) or dtls13_server.offersDtls13(bytes)) {
                 if (term.handleDatagram(from, bytes, now, &out)) |response| _ = socket.trySendTo(from, response);
                 if (term.srtpProfile(from) == @import("../proto/dtls_srtp.zig").profile_aes128_cm_sha1_80) if (term.exportedKeys(from)) |keys| {
+                    lockSpin(&self.mutex);
                     if (self.srtp_hub.noteEstablished(from, keys)) self.routing_crypto[actual.association] = .{ .live = true, .endpoint = actual.row.identity.stamp.endpoint, .binding_revision = actual.row.identity.stamp.binding_revision, .addr = from };
+                    self.mutex.unlock();
                 };
                 try self.finishRoutingInbound(domain, actual.ordinal);
                 return;
@@ -2231,7 +2239,9 @@ pub const MediaPlane = struct {
         if (self.dtls) |term| {
             if (term.handleDatagram(from, bytes, now, &out)) |response| _ = socket.trySendTo(from, response);
             if (term.srtpProfile(from) == @import("../proto/dtls_srtp.zig").profile_aes128_cm_sha1_80) if (term.exportedKeys(from)) |keys| {
+                lockSpin(&self.mutex);
                 if (self.srtp_hub.noteEstablished(from, keys)) self.routing_crypto[actual.association] = .{ .live = true, .endpoint = actual.row.identity.stamp.endpoint, .binding_revision = actual.row.identity.stamp.binding_revision, .addr = from };
+                self.mutex.unlock();
             };
         }
         try self.finishRoutingInbound(domain, actual.ordinal);
@@ -2314,18 +2324,28 @@ pub const MediaPlane = struct {
                         ctx.owner.mutex.unlock();
                         return err;
                     };
-                    for (ctx.owner.physical_ssrcs, 0..) |entry, i| if (entry.live and entry.ssrc == header.header.ssrc) {
-                        if (!std.meta.eql(entry.endpoint, row.identity.stamp.endpoint)) {
-                            ctx.owner.mutex.unlock();
-                            return error.ForeignSsrc;
+                    var owned_count: usize = 0;
+                    for (ctx.owner.physical_ssrcs, 0..) |entry, i| if (entry.live) {
+                        if (entry.ssrc == header.header.ssrc) {
+                            if (!std.meta.eql(entry.endpoint, row.identity.stamp.endpoint)) {
+                                ctx.owner.mutex.unlock();
+                                return error.ForeignSsrc;
+                            }
+                            slot = i;
+                            break;
                         }
-                        slot = i;
-                        break;
+                        if (std.meta.eql(entry.endpoint, row.identity.stamp.endpoint)) owned_count += 1;
                     };
-                    if (slot == null) for (ctx.owner.physical_ssrcs, 0..) |entry, i| if (!entry.live) {
-                        slot = i;
-                        break;
-                    };
+                    if (slot == null) {
+                        if (owned_count >= max_ssrcs_per_endpoint) {
+                            ctx.owner.mutex.unlock();
+                            return error.SsrcCapacity;
+                        }
+                        for (ctx.owner.physical_ssrcs, 0..) |entry, i| if (!entry.live) {
+                            slot = i;
+                            break;
+                        };
+                    }
                     if (slot == null) {
                         ctx.owner.mutex.unlock();
                         return error.SsrcCapacity;
@@ -2544,24 +2564,31 @@ pub const MediaPlane = struct {
     pub const FirPliSsrcBudget = struct {
         pub const window_ms: i64 = 1000;
         pub const limit: u16 = 4;
-        pub const max_tracked: usize = 8;
-        const Slot = struct { ssrc: u32 = 0, started_ms: i64 = 0, used: u16 = 0 };
+        pub const max_tracked: usize = sfu_srtp.max_owners;
+        pub const max_tracked_per_call: usize = 32;
+        const Slot = struct { call_serial: u64 = 0, ssrc: u32 = 0, started_ms: i64 = 0, used: u16 = 0 };
         slots: [max_tracked]Slot = @splat(.{}),
         dropped: u64 = 0,
 
         pub fn allow(self: *FirPliSsrcBudget, ssrc: u32, now_ms: i64) bool {
+            return self.allowForCall(0, ssrc, now_ms);
+        }
+
+        pub fn allowForCall(self: *FirPliSsrcBudget, call_serial: u64, ssrc: u32, now_ms: i64) bool {
             if (now_ms <= 0) {
                 self.dropped +|= 1;
                 return false;
             }
             var free: ?*Slot = null;
+            var call_live: usize = 0;
             for (&self.slots) |*slot| {
-                if (slot.used != 0 and slot.ssrc == ssrc) {
+                const expired = slot.used == 0 or (now_ms >= slot.started_ms and now_ms - slot.started_ms >= window_ms);
+                if (slot.used != 0 and slot.ssrc == ssrc and slot.call_serial == call_serial) {
                     if (now_ms < slot.started_ms) {
                         self.dropped +|= 1;
                         return false;
                     }
-                    if (now_ms - slot.started_ms >= window_ms) slot.* = .{ .ssrc = ssrc, .started_ms = now_ms };
+                    if (now_ms - slot.started_ms >= window_ms) slot.* = .{ .call_serial = call_serial, .ssrc = ssrc, .started_ms = now_ms };
                     if (slot.used >= limit) {
                         self.dropped +|= 1;
                         return false;
@@ -2569,13 +2596,18 @@ pub const MediaPlane = struct {
                     slot.used += 1;
                     return true;
                 }
-                if (free == null and (slot.used == 0 or now_ms - slot.started_ms >= window_ms)) free = slot;
+                if (!expired and call_serial != 0 and slot.call_serial == call_serial) call_live += 1;
+                if (free == null and expired) free = slot;
+            }
+            if (call_serial != 0 and call_live >= max_tracked_per_call) {
+                self.dropped +|= 1;
+                return false;
             }
             const slot = free orelse {
                 self.dropped +|= 1;
                 return false;
             };
-            slot.* = .{ .ssrc = ssrc, .started_ms = now_ms, .used = 1 };
+            slot.* = .{ .call_serial = call_serial, .ssrc = ssrc, .started_ms = now_ms, .used = 1 };
             return true;
         }
     };
@@ -2694,7 +2726,7 @@ pub const MediaPlane = struct {
             const feedback = try encodeNativeAction(&action, destination.stream_id, &storage);
             lockSpin(&self.mutex);
             defer self.mutex.unlock();
-            if (action.kind == .keyframe and !self.fir_pli_ssrc_budget.allow(action.ssrc, self.retransmitNow())) return error.FeedbackRateLimited;
+            if (action.kind == .keyframe and !self.fir_pli_ssrc_budget.allowForCall(source.source.endpoint.call.serial, action.ssrc, self.retransmitNow())) return error.FeedbackRateLimited;
             return self.enqueueWireBytesLocked(source.source, target, .rtcp, source.stream_id, feedback, .native_feedback);
         }
         var storage: [12 + 64 * 4]u8 = undefined;
@@ -2713,7 +2745,7 @@ pub const MediaPlane = struct {
         };
         lockSpin(&self.mutex);
         defer self.mutex.unlock();
-        if (action.kind == .keyframe and !self.fir_pli_ssrc_budget.allow(action.ssrc, self.retransmitNow())) return error.FeedbackRateLimited;
+        if (action.kind == .keyframe and !self.fir_pli_ssrc_budget.allowForCall(source.source.endpoint.call.serial, action.ssrc, self.retransmitNow())) return error.FeedbackRateLimited;
         return self.enqueueCanonicalBytesLocked(source.source, target, .rtcp, source.stream_id, wire);
     }
     fn retransmitNow(self: *MediaPlane) i64 {
@@ -3431,19 +3463,25 @@ pub const MediaPlane = struct {
     fn relay(self: *MediaPlane, sock: *MediaSocket, source: TransportAddress, packet: []const u8, ssrc: u32, seq: ?u16) void {
         var plain_buf: [media_socket.max_datagram]u8 = undefined;
         var canonical: []const u8 = packet;
-        switch (self.dtlsState(source)) {
-            .not_dtls => {}, // plaintext source: canonical IS the input packet
-            .unavailable => return, // DTLS source with no context ⇒ drop (fail-closed)
-            // Inbound is SRTP under the source's key (the hub reads ssrc/seq from
-            // the packet's own header). Drop on auth/replay/ownership failure.
-            .ready => canonical = self.srtp_hub.unprotectRtp(source, packet, &plain_buf) orelse return,
-        }
         var targets: [media_transport.max_forward]TransportAddress = undefined;
         var chanbuf: [256]u8 = undefined;
         var chanlen: usize = 0;
         var partbuf: [64]u8 = undefined;
         var partlen: usize = 0;
         lockSpin(&self.mutex);
+        switch (self.dtlsStateLocked(source)) {
+            .not_dtls => {}, // plaintext source: canonical IS the input packet
+            .unavailable => {
+                self.mutex.unlock();
+                return; // DTLS source with no context ⇒ drop (fail-closed)
+            },
+            // Inbound is SRTP under the source's key (the hub reads ssrc/seq from
+            // the packet's own header). Drop on auth/replay/ownership failure.
+            .ready => canonical = self.srtp_hub.unprotectRtp(source, packet, &plain_buf) orelse {
+                self.mutex.unlock();
+                return;
+            },
+        }
         var cursor = self.transport.beginForwardFromSource(source, canonical, ssrc, seq);
         // Copy the source's channel out under the lock so the cross-leg sink can
         // use it after we unlock (the composite key may be freed).
@@ -3517,15 +3555,20 @@ pub const MediaPlane = struct {
     fn handleRtcp(self: *MediaPlane, sock: *MediaSocket, source: TransportAddress, packet: []const u8) void {
         var plain_buf: [media_socket.max_datagram]u8 = undefined;
         var canonical: []const u8 = packet;
-        switch (self.dtlsState(source)) {
-            .not_dtls => {},
-            .unavailable => return, // DTLS source with no context ⇒ drop
-            .ready => canonical = self.srtp_hub.unprotectRtcp(source, packet, &plain_buf) orelse return,
-        }
-
         var chanbuf: [256]u8 = undefined;
         var chanlen: usize = 0;
         lockSpin(&self.mutex);
+        switch (self.dtlsStateLocked(source)) {
+            .not_dtls => {},
+            .unavailable => {
+                self.mutex.unlock();
+                return; // DTLS source with no context ⇒ drop
+            },
+            .ready => canonical = self.srtp_hub.unprotectRtcp(source, packet, &plain_buf) orelse {
+                self.mutex.unlock();
+                return;
+            },
+        }
         if (self.transport.channelForSource(source)) |chan| {
             if (chan.len <= chanbuf.len) {
                 @memcpy(chanbuf[0..chan.len], chan);
@@ -3573,6 +3616,10 @@ pub const MediaPlane = struct {
         defer self.allocator.free(missing);
         var scratch: [media_socket.max_datagram]u8 = undefined;
         var enc_buf: [media_socket.max_datagram + sfu_srtp.rtp_overhead]u8 = undefined;
+        // Require `requester` to be bound in `self.transport` on the SAME
+        // channel as `media_ssrc` before serving any cached packet. Prevents
+        // unbound UDP amplification and cross-channel plaintext RTP disclosure.
+        //
         // The retransmit cache holds the canonical (plaintext, for a DTLS source)
         // packet. The requester's leg decides the on-wire form: a group-key peer
         // gets the cached bytes verbatim (byte-identical when DTLS-SRTP is off); a
@@ -3587,24 +3634,44 @@ pub const MediaPlane = struct {
         // (`media_transport.rtx_capacity` packets per publisher). A distinct
         // RFC 4588 RTX SSRC is not the product: re-protecting an index already
         // sent to this recipient would reuse an SRTP nonce.
-        const req_state = self.dtlsState(requester);
-        if (req_state == .unavailable) return; // DTLS peer with no context ⇒ nothing to send
         for (missing) |seq| {
             lockSpin(&self.mutex);
+            const req_chan = self.transport.channelForSource(requester);
+            const pub_composite = self.transport.by_ssrc.get(media_ssrc);
+            const same_channel = if (req_chan != null and pub_composite != null) blk: {
+                const nul = std.mem.indexOfScalar(u8, pub_composite.?, 0) orelse pub_composite.?.len;
+                break :blk std.ascii.eqlIgnoreCase(req_chan.?, pub_composite.?[0..nul]);
+            } else false;
+            if (!same_channel) {
+                self.mutex.unlock();
+                return;
+            }
+            const req_state = self.dtlsStateLocked(requester);
+            if (req_state == .unavailable) {
+                self.mutex.unlock();
+                return;
+            }
             const got = self.transport.copyRetransmitFreshAt(media_ssrc, seq, &scratch, self.retransmitNow());
-            self.mutex.unlock();
             if (got) |retained| {
                 const canonical = scratch[0..retained.len];
+                var wire_to_send: []const u8 = canonical;
+                var can_send = false;
                 switch (req_state) {
                     // Re-protect under the requester's own key. The hub derives
                     // the SRTP nonce from `canonical`'s header, and copyRetransmit
                     // guarantees that header carries `media_ssrc` — so the replay
                     // window and the nonce can never diverge on the NACK path.
                     .ready => if (self.srtp_hub.protectRtp(requester, canonical, &enc_buf)) |wire| {
-                        if (self.retransmitAllowedByRecovery(retained.sent_ms)) sock.sendTo(requester, wire);
+                        wire_to_send = wire;
+                        can_send = true;
                     },
-                    else => if (self.retransmitAllowedByRecovery(retained.sent_ms)) sock.sendTo(requester, canonical),
+                    .not_dtls => can_send = true,
+                    .unavailable => {},
                 }
+                self.mutex.unlock();
+                if (can_send and self.retransmitAllowedByRecovery(retained.sent_ms)) sock.sendTo(requester, wire_to_send);
+            } else {
+                self.mutex.unlock();
             }
         }
     }
@@ -8517,4 +8584,141 @@ test "physical legacy group duplicate RTP cannot renew cached retransmit lifetim
     fixture.peers[1].sendTo(fixture.destination, retry);
     const fresh = fixture.peers[1].recvFrom(&received) orelse return error.TestUnexpectedResult;
     try testing.expectEqualSlices(u8, later, fresh.data);
+}
+
+test "WebRTC endpoint SSRC cap prevents global physical_ssrcs exhaustion and preserves other publishers" {
+    const fixture = try FiveBlockerGroupFixture.createWithCapacity(false, 16);
+    defer fixture.destroy();
+    const owner = fixture.physical.owner;
+    var storage: [128]u8 = undefined;
+    var received: [1024]u8 = undefined;
+
+    // Peer 0 may claim up to max_ssrcs_per_endpoint distinct SSRCs.
+    for (0..MediaPlane.max_ssrcs_per_endpoint) |i| {
+        const ssrc: u32 = @intCast(50_000 + i);
+        const pkt = try rtp_profile.encodePacket(.{
+            .header = .{ .payload_type = 111, .sequence = @intCast(i + 1), .timestamp = @intCast((i + 1) * 480), .ssrc = ssrc },
+            .payload = "ok",
+        }, &storage);
+        fixture.peers[0].sendTo(fixture.destination, pkt);
+        for (fixture.peers[1..]) |*peer| {
+            const delivered = peer.recvFrom(&received) orelse return error.TestUnexpectedResult;
+            try testing.expectEqualSlices(u8, pkt, delivered.data);
+        }
+    }
+
+    // Attempts past max_ssrcs_per_endpoint must fail closed with SsrcCapacity
+    // without consuming any additional physical_ssrcs slots.
+    for (0..4) |extra| {
+        lockSpin(&owner.mutex);
+        const before_refused = owner.routing_ingress_refused;
+        owner.mutex.unlock();
+        const ssrc: u32 = @intCast(60_000 + extra);
+        const pkt = try rtp_profile.encodePacket(.{
+            .header = .{ .payload_type = 111, .sequence = @intCast(extra + 1), .timestamp = @intCast((extra + 1) * 480), .ssrc = ssrc },
+            .payload = "excess",
+        }, &storage);
+        fixture.peers[0].sendTo(fixture.destination, pkt);
+        const deadline = std.Io.Clock.Timestamp.fromNow(testing.io, .{ .clock = .awake, .raw = .fromSeconds(2) });
+        while (true) {
+            lockSpin(&owner.mutex);
+            const refused = owner.routing_ingress_refused;
+            const last = owner.routing_last_ingress_error;
+            owner.mutex.unlock();
+            if (refused > before_refused) {
+                try testing.expect(last != null and last.? == error.SsrcCapacity);
+                break;
+            }
+            if (deadline.untilNow(testing.io).raw.nanoseconds >= 0) return error.TestUnexpectedResult;
+            std.Thread.yield() catch {};
+        }
+    }
+
+    lockSpin(&owner.mutex);
+    var live_ssrcs: usize = 0;
+    for (owner.physical_ssrcs) |entry| if (entry.live) {
+        live_ssrcs += 1;
+    };
+    owner.mutex.unlock();
+    try testing.expectEqual(MediaPlane.max_ssrcs_per_endpoint, live_ssrcs);
+
+    // Another publisher (peer 2) can still claim a fresh SSRC and forward normally.
+    const other_pkt = try rtp_profile.encodePacket(.{
+        .header = .{ .payload_type = 111, .sequence = 1, .timestamp = 480, .ssrc = 77_001 },
+        .payload = "other-pub",
+    }, &storage);
+    fixture.peers[2].sendTo(fixture.destination, other_pkt);
+    const delivered_p0 = fixture.peers[0].recvFrom(&received) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualSlices(u8, other_pkt, delivered_p0.data);
+    const delivered_p1 = fixture.peers[1].recvFrom(&received) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualSlices(u8, other_pkt, delivered_p1.data);
+}
+
+test "FIR PLI per-SSRC budget scales beyond 8 SSRCs and isolates rooms per call" {
+    var budget: MediaPlane.FirPliSsrcBudget = .{};
+    // Room 1 floods its full per-call cap of distinct SSRCs.
+    for (0..MediaPlane.FirPliSsrcBudget.max_tracked_per_call) |i| {
+        try testing.expect(budget.allowForCall(1, @intCast(1000 + i), 1000));
+    }
+    // Room 1 cannot occupy more than max_tracked_per_call slots.
+    try testing.expect(!budget.allowForCall(1, 1999, 1000));
+    // Room 2 is completely unaffected and still gets its own full keyframe budget.
+    for (0..MediaPlane.FirPliSsrcBudget.max_tracked_per_call) |i| {
+        try testing.expect(budget.allowForCall(2, @intCast(2000 + i), 1000));
+    }
+}
+
+test "standalone handleNack rejects unbound and cross-channel requesters" {
+    var plane = MediaPlane.init(testing.allocator);
+    defer plane.deinit();
+
+    var srv_sock = try MediaSocket.bind(loopback_be, 0);
+    defer srv_sock.deinit();
+    var alice_sock = try MediaSocket.bind(loopback_be, 0);
+    defer alice_sock.deinit();
+    var charlie_sock = try MediaSocket.bind(loopback_be, 0);
+    defer charlie_sock.deinit();
+    var bob_sock = try MediaSocket.bind(loopback_be, 0);
+    defer bob_sock.deinit();
+    var eve_sock = try MediaSocket.bind(loopback_be, 0);
+    defer eve_sock.deinit();
+
+    const alice_addr = try TransportAddress.fromBytes(&.{ 127, 0, 0, 1 }, try alice_sock.localPort());
+    const charlie_addr = try TransportAddress.fromBytes(&.{ 127, 0, 0, 1 }, try charlie_sock.localPort());
+    const bob_addr = try TransportAddress.fromBytes(&.{ 127, 0, 0, 1 }, try bob_sock.localPort());
+    const eve_addr = try TransportAddress.fromBytes(&.{ 127, 0, 0, 1 }, try eve_sock.localPort());
+
+    var prng = std.Random.DefaultPrng.init(0x5EC);
+    _ = try plane.transport.allocate("#secret", "alice", prng.random());
+    _ = try plane.transport.allocate("#secret", "charlie", prng.random());
+    _ = try plane.transport.allocate("#other", "bob", prng.random());
+    try testing.expect(plane.transport.bindRemote("#secret", "alice", alice_addr));
+    try testing.expect(plane.transport.bindRemote("#secret", "charlie", charlie_addr));
+    try testing.expect(plane.transport.bindRemote("#other", "bob", bob_addr));
+
+    // Cache one RTP packet from alice in #secret under ssrc 0x5EC0.
+    var rtp: [20]u8 = @splat(0);
+    rtp[0] = 0x80;
+    rtp[1] = 111;
+    std.mem.writeInt(u16, rtp[2..4], 42, .big);
+    std.mem.writeInt(u32, rtp[8..12], 0x5EC0, .big);
+    @memcpy(rtp[12..20], "secret!!");
+    var ignored: [0]TransportAddress = .{};
+    _ = plane.transport.forwardFromSource(alice_addr, &rtp, 0x5EC0, 42, &ignored);
+
+    var fci: [4]u8 = @splat(0);
+    std.mem.writeInt(u16, fci[0..2], 42, .big);
+
+    // Unbound Eve and cross-channel Bob must receive 0 packets.
+    plane.handleNack(&srv_sock, eve_addr, 0x5EC0, &fci);
+    try testing.expect(!try eve_sock.testOnlyReadableNow());
+    plane.handleNack(&srv_sock, bob_addr, 0x5EC0, &fci);
+    try testing.expect(!try bob_sock.testOnlyReadableNow());
+
+    // Same-channel Charlie receives the cached packet.
+    charlie_sock.setRecvTimeoutMs(1000);
+    plane.handleNack(&srv_sock, charlie_addr, 0x5EC0, &fci);
+    var buf: [64]u8 = undefined;
+    const got = charlie_sock.recvFrom(&buf) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualSlices(u8, &rtp, got.data);
 }

@@ -65,6 +65,84 @@ const max_client_flight_cert_len: usize = 256 * 1024;
 /// the tag and silently fall back to a full handshake.
 const tls12_ems_ticket_tag = [4]u8{ 'E', 'M', '1', '2' };
 
+/// Maximum ticket lifetime (7 days, matching RFC 8446 §4.6.1 and `tls_server.zig`).
+/// Clamped at both mint and acceptance so an over-long config cannot keep a
+/// ticket (and its master_secret) alive past 7 days.
+const max_ticket_lifetime_seconds: u32 = 604_800;
+
+fn effectiveTicketLifetimeSeconds(configured: u32) u32 {
+    return @min(configured, max_ticket_lifetime_seconds);
+}
+
+/// Bounded, evicting single-use replay cache dedicated to TLS 1.2 RFC 5077
+/// session tickets. Kept strictly separate from the shared TLS 1.3 0-RTT
+/// `tls_resumption.ReplayGuard` so TLS 1.2 resumptions (which carry no 0-RTT
+/// early data) can never exhaust the non-evicting 0-RTT binder ring or DoS
+/// TLS 1.2 resumption itself.
+const Tls12TicketReplayCache = struct {
+    const capacity: usize = 2048;
+
+    const Entry = struct {
+        scope: usize = 0,
+        tag: [ChaCha20Poly1305.tag_length]u8 = @splat(0),
+        expires_at: i64 = 0,
+        occupied: bool = false,
+    };
+
+    mutex: std.atomic.Mutex = .unlocked,
+    entries: [capacity]Entry = @splat(.{}),
+    next: usize = 0,
+
+    fn lockSpin(m: *std.atomic.Mutex) void {
+        while (!m.tryLock()) std.Thread.yield() catch {};
+    }
+
+    fn checkAndRecord(
+        self: *Tls12TicketReplayCache,
+        scope: usize,
+        tag: *const [ChaCha20Poly1305.tag_length]u8,
+        now_s: i64,
+        remaining_ttl_s: u32,
+    ) bool {
+        lockSpin(&self.mutex);
+        defer self.mutex.unlock();
+
+        var free_slot: ?usize = null;
+        var matched = false;
+        for (0..capacity) |step| {
+            const idx = (self.next + step) % capacity;
+            var entry = &self.entries[idx];
+            if (entry.occupied and now_s > entry.expires_at) {
+                std.crypto.secureZero(u8, &entry.tag);
+                entry.* = .{};
+            }
+            if (entry.occupied) {
+                if (entry.scope == scope and
+                    std.crypto.timing_safe.eql([ChaCha20Poly1305.tag_length]u8, entry.tag, tag.*))
+                {
+                    matched = true;
+                }
+            } else if (free_slot == null) {
+                free_slot = idx;
+            }
+        }
+        if (matched) return false;
+        const slot = free_slot orelse self.next;
+        self.entries[slot] = .{
+            .scope = scope,
+            .tag = tag.*,
+            .expires_at = now_s +| @as(i64, remaining_ttl_s),
+            .occupied = true,
+        };
+        if (free_slot == null or slot == self.next) {
+            self.next = (slot + 1) % capacity;
+        }
+        return true;
+    }
+};
+
+var tls12_ticket_replay_cache: Tls12TicketReplayCache = .{};
+
 /// RFC 8446 §4.1.3 downgrade-protection sentinel ("DOWNGRD" + 0x01). A server
 /// that supports TLS 1.3 but negotiates TLS 1.2 MUST stamp the last 8 bytes of
 /// ServerHello.random with this value. This daemon ALWAYS supports TLS 1.3 (the
@@ -165,7 +243,9 @@ pub const Config = struct {
     /// DER OCSPResponse to staple via CertificateStatus (RFC 6066) when the
     /// client offers status_request. Empty = no staple (byte-identical wire).
     ocsp_staple: []const u8 = &.{},
-    /// Single-use guard against ticket replay. Shared with the TLS 1.3 leg.
+    /// Enables single-use TLS 1.2 ticket replay tracking (scoped to this guard
+    /// identity, backed by the dedicated TLS 1.2 ticket cache so TLS 1.2
+    /// resumptions never consume TLS 1.3 0-RTT `ReplayGuard` slots).
     replay_guard: ?*tls_resumption.ReplayGuard = null,
     /// Wall-clock seconds at handshake time (the crypto layer takes no clock).
     /// Stamps issued tickets and bounds the accepted-ticket lifetime window.
@@ -261,6 +341,9 @@ pub const Server = struct {
     ems_negotiated: bool = false,
     selected_suite: ?tls12.CipherSuite = null,
     selected_alpn: ?[]u8 = null,
+    /// SHA-256 of the ClientHello SNI host_name, or null if absent. Sealed into
+    /// v5 tickets and verified on resume to prevent cross-vhost ticket reuse.
+    client_sni_digest: ?[32]u8 = null,
     /// RFC 8449 record_size_limit advertised by the client: the max
     /// TLSPlaintext.fragment it will accept. Default 2^14+1 = "no restriction
     /// beyond the protocol max". Outbound application records are fragmented to
@@ -1050,7 +1133,10 @@ pub const Server = struct {
             if (seen.isSet(typ)) return error.BadHandshake;
             seen.set(typ);
             switch (typ) {
-                0x0000 => tls_server.validateServerNameExtension(body) catch return error.BadHandshake,
+                0x0000 => {
+                    tls_server.validateServerNameExtension(body) catch return error.BadHandshake;
+                    self.client_sni_digest = parseSniDigest(body);
+                },
                 0x000b => {
                     // RFC 8422 §5.1.2: ec_point_formats<1..2^8-1>; a list
                     // without uncompressed(0) MUST abort with illegal_parameter.
@@ -1508,28 +1594,31 @@ pub const Server = struct {
         // abbreviated path.
         @memcpy(ticket_nonce[0..tls12_ems_ticket_tag.len], &tls12_ems_ticket_tag);
 
-        const sealed = tls_resumption.sealTicket(
+        const lifetime = effectiveTicketLifetimeSeconds(self.config.ticket_lifetime_seconds);
+        const sealed = tls_resumption.sealTicketBound(
             self.allocator,
             key,
             aead_nonce,
             @backingInt(suite),
             &self.master_secret,
             &ticket_nonce,
-            self.config.now_unix_seconds * 1000,
+            self.config.now_unix_seconds *| 1000,
             0, // no 0-RTT in TLS 1.2
             0, // ticket_age_add: unused (no 0-RTT freshness window in TLS 1.2)
-            self.config.ticket_lifetime_seconds,
+            lifetime,
+            self.selected_alpn orelse &.{},
+            self.client_sni_digest,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            // sealTicket only rejects oversized inputs, which cannot occur with
-            // the fixed 48-byte master_secret + 8-byte nonce above.
+            // sealTicketBound only rejects oversized inputs, which cannot occur
+            // with the fixed 48-byte master_secret + 8-byte nonce + valid ALPN.
             else => return error.BadState,
         };
         defer self.allocator.free(sealed);
 
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(self.allocator);
-        try appendU32(self.allocator, &body, self.config.ticket_lifetime_seconds);
+        try appendU32(self.allocator, &body, lifetime);
         try appendU16(self.allocator, &body, @intCast(sealed.len));
         try body.appendSlice(self.allocator, sealed);
 
@@ -1578,35 +1667,45 @@ pub const Server = struct {
         {
             return false;
         }
+        // v5 tickets bind negotiated ALPN and SNI digest; refuse cross-ALPN or
+        // cross-SNI resumption so the caller falls back cleanly to a full handshake.
+        if (opened.opened.has_binding) {
+            const cur_alpn = self.selected_alpn orelse &.{};
+            if (!std.mem.eql(u8, cur_alpn, opened.opened.alpn)) return false;
+            const ticket_sni: ?[32]u8 = if (opened.opened.has_sni) opened.opened.sni_digest else null;
+            if (!sniDigestEql(self.client_sni_digest, ticket_sni)) return false;
+        }
 
         // Lifetime enforcement: a ticket's freshness can only be judged
-        // against a real clock. Absent one (now_unix_seconds == 0, the
+        // against a real clock. Absent one (now_unix_seconds <= 0, the
         // no-clock sentinel) we cannot validate a ticket's age at all —
         // refuse resumption fail-closed rather than silently accepting a
         // ticket of unknown/unbounded age. The caller always falls back to a
         // full handshake on a `false` return, so this never fails the
         // connection, only the resumption fast path.
-        if (self.config.now_unix_seconds == 0) return false;
+        if (self.config.now_unix_seconds <= 0) return false;
         const issued_s = @divTrunc(opened.opened.issued_unix_ms, 1000);
         // No issue time, or a ticket that does not carry the lifetime it was
         // minted with, cannot be shown to be inside that window.
         const sealed_lifetime = opened.opened.ticket_lifetime orelse return false;
-        if (issued_s == 0) return false;
+        if (issued_s <= 0) return false;
         if (self.config.now_unix_seconds < issued_s) return false;
-        if (self.config.now_unix_seconds - issued_s > @as(i64, sealed_lifetime)) return false;
+        const effective_lifetime = effectiveTicketLifetimeSeconds(sealed_lifetime);
+        const age_s = self.config.now_unix_seconds - issued_s;
+        if (age_s > @as(i64, effective_lifetime)) return false;
+        const remaining_ttl_s: u32 = @intCast(@as(i64, effective_lifetime) - age_s);
 
         // Replay defence: a ticket presented twice must NOT take the abbreviated
-        // path again. The replay guard caps binders at SHA-384 size (48 bytes),
-        // so we bind on the ticket's 16-byte ChaCha20-Poly1305 AEAD tag (the
-        // trailing bytes of the sealed blob), which uniquely identifies it. A
-        // repeat falls through to a fresh full handshake (new ECDHE, replay-safe)
-        // rather than failing. This mirrors the TLS 1.3 path's intent — a replay
-        // still connects, it just loses the resumption fast path. (TLS 1.2 has no
-        // 0-RTT, so there is no early-data window to refuse separately.)
+        // path again. Track TLS 1.2 ticket tags in the dedicated evicting
+        // `tls12_ticket_replay_cache` scoped by `replay_guard` rather than in
+        // the shared non-evicting TLS 1.3 0-RTT `ReplayGuard`, bounded to the
+        // ticket's remaining lifetime so TLS 1.2 resumptions cannot DoS 0-RTT.
         if (self.config.replay_guard) |g| {
-            const tag = ticket[ticket.len - ChaCha20Poly1305.tag_length ..];
-            const replay_ttl: u32 = @min(sealed_lifetime, 604_800);
-            if (!g.checkAndRecordAt(tag, self.config.now_unix_seconds, replay_ttl)) return false;
+            if (ticket.len < ChaCha20Poly1305.tag_length) return false;
+            const tag = ticket[ticket.len - ChaCha20Poly1305.tag_length ..][0..ChaCha20Poly1305.tag_length];
+            if (!tls12_ticket_replay_cache.checkAndRecord(@intFromPtr(g), tag, self.config.now_unix_seconds, remaining_ttl_s)) {
+                return false;
+            }
         }
 
         self.selected_suite = suite;
@@ -1699,6 +1798,21 @@ pub const Server = struct {
         return owned;
     }
 };
+
+fn parseSniDigest(body: []const u8) ?[32]u8 {
+    if (body.len < 5 or body[2] != 0) return null;
+    const name_len: usize = std.mem.readInt(u16, body[3..5], .big);
+    if (name_len == 0 or 5 + name_len != body.len) return null;
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(body[5 .. 5 + name_len], &out, .{});
+    return out;
+}
+
+fn sniDigestEql(a: ?[32]u8, b: ?[32]u8) bool {
+    const da = a orelse return b == null;
+    const db = b orelse return false;
+    return std.mem.eql(u8, &da, &db);
+}
 
 /// Whether the ClientHello extensions block carries extension `typ`. Walks
 /// only the (type, length) framing; a malformed block is a decode error.
@@ -5091,4 +5205,288 @@ test "tls12 security: pre-auth ClientHello rejects 1-byte-record amplification a
     defer s2.deinit();
     const big_header = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x01, 0x00, 0x00 };
     try std.testing.expectError(error.BadHandshake, s2.feed(&big_header));
+}
+
+test "tls12 security: ticket binds ALPN and SNI and falls back to full handshake on mismatch" {
+    const allocator = std.testing.allocator;
+    const key = ecdsa_p256.KeyPair.generate(std.testing.io);
+    var cert_buf: [2048]u8 = undefined;
+    const cert = try x509_selfsign.buildSelfSignedEcdsaP256(&cert_buf, .{
+        .common_name = "a.test",
+        .not_before = 1_704_067_200,
+        .not_after = 1_893_456_000,
+        .serial = &.{ 5, 6, 7, 8 },
+        .key_pair = key,
+        .dns_names = &.{ "a.test", "b.test" },
+        .is_ca = true,
+    });
+    const chain = [_][]const u8{cert};
+    const anchors = [_][]const u8{cert};
+    var guard = tls_resumption.ReplayGuard{};
+
+    // Mint a ticket bound to ALPN "a" and SNI "a.test".
+    const stored = blk: {
+        var server = try Server.init(allocator, .{
+            .cert_chain = &chain,
+            .ecdsa_p256_signing_key = key,
+            .alpn_protocols = &.{ "a", "b" },
+            .enable_session_tickets = true,
+            .ticket_key = test_ticket_key,
+            .replay_guard = &guard,
+            .now_unix_seconds = 1_700_000_000,
+        });
+        defer server.deinit();
+        var client = try tls12_client.Client.init(allocator, .{
+            .server_name = "a.test",
+            .trust_anchors = &anchors,
+            .alpn_protocols = &.{"a"},
+            .now_unix_seconds = 1_735_689_600,
+        });
+        defer client.deinit();
+        try client.requestSessionTicket();
+        try driveFullHandshake(allocator, &server, &client);
+        try std.testing.expectEqualSlices(u8, "a", server.selectedAlpn().?);
+        break :blk client.takeSessionTicket() orelse return error.TestUnexpectedResult;
+    };
+    defer allocator.free(stored);
+
+    // (a) Attempting resumption with a different ALPN ("b") falls back to a full
+    // handshake without consuming the ticket's replay slot.
+    {
+        var server = try Server.init(allocator, .{
+            .cert_chain = &chain,
+            .ecdsa_p256_signing_key = key,
+            .alpn_protocols = &.{ "a", "b" },
+            .enable_session_tickets = true,
+            .ticket_key = test_ticket_key,
+            .replay_guard = &guard,
+            .now_unix_seconds = 1_700_000_001,
+        });
+        defer server.deinit();
+        var client = try tls12_client.Client.init(allocator, .{
+            .server_name = "a.test",
+            .trust_anchors = &anchors,
+            .alpn_protocols = &.{"b"},
+            .now_unix_seconds = 1_735_689_600,
+        });
+        defer client.deinit();
+        try client.setSessionTicket(stored);
+
+        const ch = try client.start();
+        defer allocator.free(ch);
+        const sf = switch (try server.feed(ch)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(sf);
+        try std.testing.expect(!server.resuming);
+        try std.testing.expect(serverHelloFlightHasCertificate(sf));
+        const cf = switch (try client.feed(sf)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(cf);
+        const sfin = switch (try server.feed(cf)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(sfin);
+        _ = try client.feed(sfin);
+        try std.testing.expect(server.handshakeDone() and client.handshakeDone());
+        try std.testing.expectEqualSlices(u8, "b", server.selectedAlpn().?);
+    }
+
+    // (b) Attempting resumption with matching ALPN "a" but different SNI ("b.test")
+    // also falls back to a full handshake.
+    {
+        var server = try Server.init(allocator, .{
+            .cert_chain = &chain,
+            .ecdsa_p256_signing_key = key,
+            .alpn_protocols = &.{ "a", "b" },
+            .enable_session_tickets = true,
+            .ticket_key = test_ticket_key,
+            .replay_guard = &guard,
+            .now_unix_seconds = 1_700_000_002,
+        });
+        defer server.deinit();
+        var client = try tls12_client.Client.init(allocator, .{
+            .server_name = "b.test",
+            .trust_anchors = &anchors,
+            .alpn_protocols = &.{"a"},
+            .now_unix_seconds = 1_735_689_600,
+        });
+        defer client.deinit();
+        try client.setSessionTicket(stored);
+
+        const ch = try client.start();
+        defer allocator.free(ch);
+        const sf = switch (try server.feed(ch)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(sf);
+        try std.testing.expect(!server.resuming);
+        try std.testing.expect(serverHelloFlightHasCertificate(sf));
+    }
+
+    // (c) Presenting the same ticket with matching ALPN "a" and SNI "a.test"
+    // succeeds on the abbreviated path (mismatches did not burn its replay slot).
+    {
+        var server = try Server.init(allocator, .{
+            .cert_chain = &chain,
+            .ecdsa_p256_signing_key = key,
+            .alpn_protocols = &.{ "a", "b" },
+            .enable_session_tickets = true,
+            .ticket_key = test_ticket_key,
+            .replay_guard = &guard,
+            .now_unix_seconds = 1_700_000_003,
+        });
+        defer server.deinit();
+        var client = try tls12_client.Client.init(allocator, .{
+            .server_name = "a.test",
+            .trust_anchors = &anchors,
+            .alpn_protocols = &.{"a"},
+            .now_unix_seconds = 1_735_689_600,
+        });
+        defer client.deinit();
+        try client.setSessionTicket(stored);
+
+        const ch = try client.start();
+        defer allocator.free(ch);
+        const sf = switch (try server.feed(ch)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(sf);
+        try std.testing.expect(server.resuming);
+        try std.testing.expect(!serverHelloFlightHasCertificate(sf));
+        const cf = switch (try client.feed(sf)) {
+            .bytes_to_send => |b| b,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer allocator.free(cf);
+        switch (try server.feed(cf)) {
+            .bytes_to_send => |b| allocator.free(b),
+            .need_more => {},
+        }
+        try std.testing.expect(server.handshakeDone() and client.handshakeDone());
+        try std.testing.expectEqualSlices(u8, "a", server.selectedAlpn().?);
+    }
+}
+
+test "tls12 security: minted ticket lifetime clamps to 604800s and replay TTL uses remaining lifetime" {
+    const allocator = std.testing.allocator;
+    const fixture = try makeFixture(allocator);
+    defer fixture.deinit(allocator);
+    const chain = [_][]const u8{fixture.cert};
+    const anchors = [_][]const u8{fixture.cert};
+
+    // Configure an over-long lifetime (> 7 days) and verify both wire hint and
+    // sealed ticket clamp to max_ticket_lifetime_seconds (604,800s).
+    var server = try Server.init(allocator, .{
+        .cert_chain = &chain,
+        .ecdsa_p256_signing_key = fixture.key,
+        .enable_session_tickets = true,
+        .ticket_key = test_ticket_key,
+        .now_unix_seconds = 1_700_000_000,
+        .ticket_lifetime_seconds = 1_000_000,
+    });
+    defer server.deinit();
+    var client = try tls12_client.Client.init(allocator, .{
+        .server_name = "localhost",
+        .trust_anchors = &anchors,
+        .now_unix_seconds = 1_735_689_600,
+    });
+    defer client.deinit();
+    try client.requestSessionTicket();
+    try driveFullHandshake(allocator, &server, &client);
+
+    const stored = client.takeSessionTicket() orelse return error.TestUnexpectedResult;
+    defer allocator.free(stored);
+    const decoded = try tls_resumption.decodeStoredSession(stored);
+    try std.testing.expectEqual(max_ticket_lifetime_seconds, decoded.ticket_lifetime);
+
+    const opened = try tls_resumption.openTicket(allocator, test_ticket_key, decoded.ticket);
+    defer {
+        std.crypto.secureZero(u8, opened.plain);
+        allocator.free(opened.plain);
+    }
+    try std.testing.expectEqual(@as(?u32, max_ticket_lifetime_seconds), opened.opened.ticket_lifetime);
+
+    // Remaining-lifetime TTL check on the TLS 1.2 replay cache: a ticket with
+    // 10s remaining expires after 10s (not after its full original lifetime).
+    var cache = Tls12TicketReplayCache{};
+    const tag: [ChaCha20Poly1305.tag_length]u8 = @splat(0x42);
+    try std.testing.expect(cache.checkAndRecord(1, &tag, 1_700_000_090, 10));
+    try std.testing.expect(!cache.checkAndRecord(1, &tag, 1_700_000_100, 0));
+    // At t = 1_700_000_101 (> 1_700_000_090 + 10), the cache entry has expired.
+    try std.testing.expect(cache.checkAndRecord(1, &tag, 1_700_000_101, 10));
+}
+
+test "tls12 security: 2048 TLS 1.2 resumptions do not exhaust shared TLS 1.3 0-RTT ReplayGuard" {
+    const allocator = std.testing.allocator;
+    const fixture = try makeFixture(allocator);
+    defer fixture.deinit(allocator);
+    const chain = [_][]const u8{fixture.cert};
+    var shared_guard = tls_resumption.ReplayGuard{};
+
+    const base_now: i64 = 1_700_000_000;
+    const offered = [_]u8{
+        @intCast(@backingInt(tls12.CipherSuite.tls_ecdhe_ecdsa_with_aes_128_gcm_sha256) >> 8),
+        @intCast(@backingInt(tls12.CipherSuite.tls_ecdhe_ecdsa_with_aes_128_gcm_sha256) & 0xff),
+    };
+
+    var server = try Server.init(allocator, .{
+        .cert_chain = &chain,
+        .ecdsa_p256_signing_key = fixture.key,
+        .alpn_protocols = &.{"irc"},
+        .enable_session_tickets = true,
+        .ticket_key = test_ticket_key,
+        .replay_guard = &shared_guard,
+        .now_unix_seconds = base_now,
+        .ticket_lifetime_seconds = 7200,
+    });
+    defer server.deinit();
+    server.selected_suite = .tls_ecdhe_ecdsa_with_aes_128_gcm_sha256;
+    server.selected_alpn = try allocator.dupe(u8, "irc");
+    server.client_offered_ems = true;
+    server.ems_negotiated = true;
+    server.offered_suites = &offered;
+    @memset(&server.master_secret, 0x33);
+
+    var last_ticket: ?[]u8 = null;
+    defer if (last_ticket) |t| allocator.free(t);
+
+    // Run 2048 distinct TLS 1.2 ticket mint+resume cycles sharing `&shared_guard`.
+    for (0..tls_resumption.ReplayGuard.capacity) |i| {
+        server.config.now_unix_seconds = base_now;
+        const nst = try server.buildNewSessionTicket();
+        defer allocator.free(nst);
+        // NST framing: handshake_hdr(4) + lifetime(4) + ticket_len(2) + sealed_ticket.
+        const ticket_len = std.mem.readInt(u16, nst[8..10], .big);
+        const ticket_bytes = nst[10 .. 10 + ticket_len];
+
+        if (server.presented_ticket) |old| allocator.free(old);
+        server.presented_ticket = try allocator.dupe(u8, ticket_bytes);
+        server.config.now_unix_seconds = base_now + 1;
+        try std.testing.expect(server.tryResume());
+
+        if (i + 1 == tls_resumption.ReplayGuard.capacity) {
+            last_ticket = try allocator.dupe(u8, ticket_bytes);
+        }
+    }
+
+    // Replaying the most recent TLS 1.2 ticket is still refused by the TLS 1.2 cache.
+    if (server.presented_ticket) |old| allocator.free(old);
+    server.presented_ticket = try allocator.dupe(u8, last_ticket.?);
+    server.config.now_unix_seconds = base_now + 2;
+    try std.testing.expect(!server.tryResume());
+
+    // The shared TLS 1.3 0-RTT ReplayGuard must remain completely unexhausted:
+    // every single one of its 2048 slots is still available for 0-RTT binders.
+    for (0..tls_resumption.ReplayGuard.capacity) |i| {
+        var binder: [32]u8 = @splat(0);
+        std.mem.writeInt(u64, binder[0..8], @intCast(i + 1), .big);
+        try std.testing.expect(shared_guard.checkAndRecordAt(&binder, base_now + 2, 60));
+    }
 }

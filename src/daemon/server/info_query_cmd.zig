@@ -434,6 +434,19 @@ pub fn handleChanstats(self: anytype, conn: *ConnState, parsed: *const irc_line.
         return;
     }
     const channel = chan_arg;
+    const viewer_wid = self.world.findNick(conn.session.displayName());
+    const viewer_is_member = if (viewer_wid) |vw| self.world.isMember(channel, vw) else false;
+    if (!conn.session.isOper()) {
+        if (self.world.channelExists(channel)) {
+            if ((self.world.channelHasFlag(channel, .secret) or self.world.isPrivate(channel) or self.world.isHidden(channel)) and !viewer_is_member) {
+                try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
+                return;
+            }
+        } else if (self.remoteChannelSecret(channel)) {
+            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
+            return;
+        }
+    }
 
     const agg: *chanstats_mod.ChannelAgg = blk: {
         if (self.chanstats.channels.get(channel)) |a| break :blk a;
@@ -448,6 +461,20 @@ pub fn handleChanstats(self: anytype, conn: *ConnState, parsed: *const irc_line.
 
     var line: [default_reply_bytes]u8 = undefined;
     if (std.ascii.eqlIgnoreCase(sub, "TOPUSERS") or std.ascii.eqlIgnoreCase(sub, "TOP")) {
+        if (self.rosterRefused(channel)) {
+            try self.failReply(conn, "CHANSTATS", "MEMBERSHIP_SEALED", "Channel roster is sealed");
+            return;
+        }
+        if (!conn.session.isOper() and self.world.channelHasExtFlag(channel, .auditorium)) {
+            const can_view = if (viewer_wid) |vw|
+                (if (self.world.memberModes(channel, vw)) |mm| mm.canSpeakModerated() else false)
+            else
+                false;
+            if (!can_view) {
+                try self.noticeTo(conn, "CHANSTATS: TOPUSERS is hidden in auditorium (+x) channels");
+                return;
+            }
+        }
         try self.noticeTo(conn, std.fmt.bufPrint(&line, "CHANSTATS TOPUSERS for {s} ({d} lines, {d} speakers):", .{
             agg.name, agg.messages, agg.users.count(),
         }) catch "CHANSTATS TOPUSERS:");
@@ -660,18 +687,24 @@ pub fn handleDirectory(self: anytype, conn: *ConnState) !void {
 /// USERS — local user listing (RPL_USERSSTART/RPL_USERS/RPL_ENDOFUSERS).
 pub fn handleUsers(self: anytype, conn: *ConnState) !void {
     try queueNumeric(conn, .RPL_USERSSTART, &.{}, "UserID   Terminal  Host");
+    const viewer_oper = conn.session.isOper();
     var any = false;
-    var it = self.rx().clients.iterator();
-    while (it.next()) |entry| {
-        if (!entry.value.session.registered()) continue;
-        any = true;
-        var line_buf: [128]u8 = undefined;
-        const detail = std.fmt.bufPrint(&line_buf, "{s} {s} {s}", .{
-            entry.value.session.username(),
-            entry.value.session.displayName(),
-            default_host,
-        }) catch continue;
-        try queueNumeric(conn, .RPL_USERS, &.{}, detail);
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |entry| {
+            const c = entry.value;
+            if (c.closing or !c.session.registered()) continue;
+            if (c.s2s != null or c.s2s_secured != null) continue;
+            if (!viewer_oper and c != conn and c.session.umodes.contains(.invisible)) continue;
+            any = true;
+            var line_buf: [128]u8 = undefined;
+            const detail = std.fmt.bufPrint(&line_buf, "{s} {s} {s}", .{
+                c.session.username(),
+                c.session.displayName(),
+                default_host,
+            }) catch continue;
+            try queueNumeric(conn, .RPL_USERS, &.{}, detail);
+        }
     }
     if (!any) try queueNumeric(conn, .RPL_NOUSERS, &.{}, "Nobody logged in");
     try queueNumeric(conn, .RPL_ENDOFUSERS, &.{}, "End of users");

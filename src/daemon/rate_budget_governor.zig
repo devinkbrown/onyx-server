@@ -9,10 +9,13 @@
 //! reactor access and deterministic under explicit `now_ms` unit tests.
 
 const std = @import("std");
+const platform = @import("../substrate/platform.zig");
 
 pub const tier_count: usize = 5;
 pub const default_slot_count: usize = 256;
 pub const default_hysteresis_permille: u16 = 50;
+const associativity: usize = 4;
+const bucket_count: usize = default_slot_count / associativity;
 
 /// Caller privilege tier governing token burst capacity and refill rate.
 pub const Tier = enum(u8) {
@@ -153,63 +156,91 @@ fn lockSpin(mutex: *std.atomic.Mutex) void {
     while (!mutex.tryLock()) std.Thread.yield() catch {};
 }
 
-fn slotIndex(key: u64) usize {
-    var h = key ^ 0x9e3779b97f4a7c15;
+var process_salt_atomic: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+fn processSalt() u64 {
+    const existing = process_salt_atomic.load(.acquire);
+    if (existing != 0) return existing;
+    var buf: [8]u8 = undefined;
+    var candidate: u64 = 0;
+    if (platform.fillOsEntropy(&buf)) |_| {
+        candidate = std.mem.readInt(u64, &buf, .little);
+    } else |_| {
+        candidate = @intFromPtr(&process_salt_atomic) ^ 0x9e3779b97f4a7c15;
+    }
+    if (candidate == 0) candidate = 0x9e3779b97f4a7c15;
+    return process_salt_atomic.cmpxchgStrong(0, candidate, .acq_rel, .acquire) orelse candidate;
+}
+
+fn bucketIndexSalted(key: u64, salt: u64) usize {
+    var h = (key ^ salt) ^ 0x9e3779b97f4a7c15;
     h ^= h >> 30;
     h *%= 0xbf58476d1ce4e5b9;
     h ^= h >> 27;
     h *%= 0x94d049bb133111eb;
     h ^= h >> 31;
-    return @intCast(h & (default_slot_count - 1));
+    return @intCast(h & (bucket_count - 1));
 }
 
-const Slot = struct {
-    mutex: std.atomic.Mutex = .unlocked,
+fn bucketIndex(key: u64) usize {
+    return bucketIndexSalted(key, processSalt());
+}
+
+const TokenEntry = struct {
     occupied: bool = false,
     key: u64 = 0,
     tier: Tier = .unregistered,
     tokens_milli: u64 = 0,
     last_refill_ms: i64 = 0,
-    shed_level: ShedLevel = .none,
     throttled_count: u64 = 0,
 
-    fn reset(self: *Slot) void {
-        self.occupied = false;
-        self.key = 0;
-        self.tier = .unregistered;
-        self.tokens_milli = 0;
-        self.last_refill_ms = 0;
-        self.shed_level = .none;
-        self.throttled_count = 0;
+    fn reset(self: *TokenEntry) void {
+        self.* = .{};
     }
 
-    fn ensureKey(self: *Slot, key: u64, tier: Tier, budget: TierBudget, now_ms: i64) bool {
+    fn refilledTokens(self: *const TokenEntry, budget: TierBudget, now_ms: i64) u64 {
         const cap_milli: u64 = @as(u64, budget.burst_tokens) * 1000;
-        if (!self.occupied or self.key != key) {
-            const was_occupied = self.occupied;
-            self.occupied = true;
-            self.key = key;
-            self.tier = tier;
-            self.tokens_milli = cap_milli;
-            self.last_refill_ms = now_ms;
-            self.shed_level = .none;
-            self.throttled_count = 0;
-            return !was_occupied;
-        }
-        if (self.tier != tier) {
-            self.tier = tier;
-            if (self.tokens_milli > cap_milli) self.tokens_milli = cap_milli;
-        }
-        return false;
-    }
-
-    fn refill(self: *Slot, budget: TierBudget, now_ms: i64) void {
-        if (now_ms <= self.last_refill_ms) return;
+        if (now_ms <= self.last_refill_ms) return @min(cap_milli, self.tokens_milli);
         const elapsed_ms: u64 = @intCast(now_ms - self.last_refill_ms);
-        const cap_milli: u64 = @as(u64, budget.burst_tokens) * 1000;
         const added_milli = elapsed_ms *| @as(u64, budget.refill_per_sec);
-        self.tokens_milli = @min(cap_milli, self.tokens_milli +| added_milli);
+        return @min(cap_milli, self.tokens_milli +| added_milli);
+    }
+
+    fn refill(self: *TokenEntry, budget: TierBudget, now_ms: i64) void {
+        if (now_ms <= self.last_refill_ms) return;
+        self.tokens_milli = self.refilledTokens(budget, now_ms);
         self.last_refill_ms = now_ms;
+    }
+};
+
+const TokenBucket = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    ways: [associativity]TokenEntry = @splat(.{}),
+
+    fn reset(self: *TokenBucket) void {
+        for (&self.ways) |*way| way.reset();
+    }
+};
+
+const ShedEntry = struct {
+    occupied: bool = false,
+    key: u64 = 0,
+    shed_level: ShedLevel = .none,
+    touch_seq: u64 = 0,
+
+    fn reset(self: *ShedEntry) void {
+        self.* = .{};
+    }
+};
+
+const ShedBucket = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    ways: [associativity]ShedEntry = @splat(.{}),
+    next_seq: u64 = 1,
+
+    fn reset(self: *ShedBucket) void {
+        for (&self.ways) |*way| way.reset();
+        self.next_seq = 1;
     }
 };
 
@@ -217,7 +248,8 @@ const Slot = struct {
 /// shedding classifier.
 pub const Governor = struct {
     config: Config = .{},
-    slots: [default_slot_count]Slot = @splat(.{}),
+    buckets: [bucket_count]TokenBucket = @splat(.{}),
+    shed_buckets: [bucket_count]ShedBucket = @splat(.{}),
     admitted_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     throttled_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     shed_transitions: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -241,17 +273,77 @@ pub const Governor = struct {
     /// Consume `cost` tokens and return detailed admission outcome and remaining tokens.
     pub fn admitDetailed(self: *Governor, key: u64, tier: Tier, cost: u32, now_ms: i64) AdmitResult {
         const budget = self.config.budgetFor(tier);
-        const idx = slotIndex(key);
-        const slot = &self.slots[idx];
+        const cap_milli: u64 = @as(u64, budget.burst_tokens) * 1000;
+        const idx = bucketIndex(key);
+        const bucket = &self.buckets[idx];
 
-        lockSpin(&slot.mutex);
-        defer slot.mutex.unlock();
+        lockSpin(&bucket.mutex);
+        defer bucket.mutex.unlock();
 
-        if (slot.ensureKey(key, tier, budget, now_ms)) {
-            _ = self.active_slots_count.fetchAdd(1, .acq_rel);
+        var entry: ?*TokenEntry = null;
+        var empty_way: ?*TokenEntry = null;
+        var idle_victim: ?*TokenEntry = null;
+        for (&bucket.ways) |*way| {
+            if (way.occupied and way.key == key) {
+                entry = way;
+                break;
+            }
+            if (!way.occupied) {
+                if (empty_way == null) empty_way = way;
+                continue;
+            }
+            const way_budget = self.config.budgetFor(way.tier);
+            const way_cap_milli: u64 = @as(u64, way_budget.burst_tokens) * 1000;
+            if (way.refilledTokens(way_budget, now_ms) >= way_cap_milli) {
+                if (idle_victim == null or way.last_refill_ms < idle_victim.?.last_refill_ms) {
+                    idle_victim = way;
+                }
+            }
         }
-        slot.refill(budget, now_ms);
 
+        if (entry) |existing| {
+            if (existing.tier != tier) {
+                existing.tier = tier;
+                if (existing.tokens_milli > cap_milli) existing.tokens_milli = cap_milli;
+            }
+            existing.refill(budget, now_ms);
+        } else if (empty_way) |fresh| {
+            fresh.* = .{
+                .occupied = true,
+                .key = key,
+                .tier = tier,
+                .tokens_milli = cap_milli,
+                .last_refill_ms = now_ms,
+                .throttled_count = 0,
+            };
+            _ = self.active_slots_count.fetchAdd(1, .acq_rel);
+            entry = fresh;
+        } else if (idle_victim) |victim| {
+            // Reclaim only an idle slot whose bucket has already refilled to
+            // full capacity (zero rate debt).
+            victim.* = .{
+                .occupied = true,
+                .key = key,
+                .tier = tier,
+                .tokens_milli = cap_milli,
+                .last_refill_ms = now_ms,
+                .throttled_count = 0,
+            };
+            entry = victim;
+        } else {
+            // All ways in this set hold actively depleted peers: fail closed
+            // without evicting their throttle debt or minting fresh bursts.
+            if (cost == 0) {
+                _ = self.admitted_total.fetchAdd(1, .acq_rel);
+                _ = self.tier_admitted[@backingInt(tier)].fetchAdd(1, .acq_rel);
+                return .{ .allowed = true, .remaining_tokens = 0, .tier = tier };
+            }
+            _ = self.throttled_total.fetchAdd(1, .acq_rel);
+            _ = self.tier_throttled[@backingInt(tier)].fetchAdd(1, .acq_rel);
+            return .{ .allowed = false, .remaining_tokens = 0, .tier = tier };
+        }
+
+        const slot = entry.?;
         const cost_milli: u64 = @as(u64, cost) * 1000;
         if (cost == 0 or slot.tokens_milli >= cost_milli) {
             slot.tokens_milli -= cost_milli;
@@ -275,20 +367,42 @@ pub const Governor = struct {
     }
 
     /// Update and return the SendQ shedding level for `key` using configured hysteresis.
+    /// Tracked in a separate table from token buckets so shedding probes never
+    /// initialize or reset token budgets.
     pub fn shedLevel(self: *Governor, key: u64, queued_bytes: usize, max_bytes: usize) ShedLevel {
-        const idx = slotIndex(key);
-        const slot = &self.slots[idx];
+        const idx = bucketIndex(key);
+        const bucket = &self.shed_buckets[idx];
 
-        lockSpin(&slot.mutex);
-        defer slot.mutex.unlock();
+        lockSpin(&bucket.mutex);
+        defer bucket.mutex.unlock();
 
-        if (!slot.occupied or slot.key != key) {
-            const was_occupied = slot.occupied;
-            slot.reset();
-            slot.occupied = true;
-            slot.key = key;
-            if (!was_occupied) _ = self.active_slots_count.fetchAdd(1, .acq_rel);
+        var entry: ?*ShedEntry = null;
+        var empty_way: ?*ShedEntry = null;
+        var lru_way: *ShedEntry = &bucket.ways[0];
+        for (&bucket.ways) |*way| {
+            if (way.occupied and way.key == key) {
+                entry = way;
+                break;
+            }
+            if (!way.occupied) {
+                if (empty_way == null) empty_way = way;
+                continue;
+            }
+            if (way.touch_seq < lru_way.touch_seq) lru_way = way;
         }
+
+        const slot = entry orelse blk: {
+            const target = empty_way orelse lru_way;
+            target.* = .{
+                .occupied = true,
+                .key = key,
+                .shed_level = .none,
+                .touch_seq = 0,
+            };
+            break :blk target;
+        };
+        slot.touch_seq = bucket.next_seq;
+        bucket.next_seq +|= 1;
 
         const next = classifyConnectionShedHysteresis(
             slot.shed_level,
@@ -310,12 +424,14 @@ pub const Governor = struct {
 
     /// Per-slot throttled admissions for `key` (0 if evicted or unseen).
     pub fn slotThrottledCount(self: *Governor, key: u64) u64 {
-        const idx = slotIndex(key);
-        const slot = &self.slots[idx];
-        lockSpin(&slot.mutex);
-        defer slot.mutex.unlock();
-        if (!slot.occupied or slot.key != key) return 0;
-        return slot.throttled_count;
+        const idx = bucketIndex(key);
+        const bucket = &self.buckets[idx];
+        lockSpin(&bucket.mutex);
+        defer bucket.mutex.unlock();
+        for (&bucket.ways) |*way| {
+            if (way.occupied and way.key == key) return way.throttled_count;
+        }
+        return 0;
     }
 
     /// Capture a lock-free atomic snapshot of governor counters.
@@ -338,10 +454,15 @@ pub const Governor = struct {
 
     /// Clear all slots and reset every counter back to zero.
     pub fn reset(self: *Governor) void {
-        for (&self.slots) |*slot| {
-            lockSpin(&slot.mutex);
-            slot.reset();
-            slot.mutex.unlock();
+        for (&self.buckets) |*bucket| {
+            lockSpin(&bucket.mutex);
+            bucket.reset();
+            bucket.mutex.unlock();
+        }
+        for (&self.shed_buckets) |*bucket| {
+            lockSpin(&bucket.mutex);
+            bucket.reset();
+            bucket.mutex.unlock();
         }
         self.admitted_total.store(0, .release);
         self.throttled_total.store(0, .release);
@@ -458,4 +579,70 @@ test "rate_budget_governor: concurrent access remains consistent and leak-free" 
 
     const snap = gov.snapshot();
     try testing.expectEqual(@as(u64, 4 * 64), snap.admitted_total + snap.throttled_total);
+}
+
+test "rate_budget_governor: colliding keys cannot bypass throttling or reset peer rate debt" {
+    const testing = std.testing;
+    var gov = Governor.init(.{});
+
+    // Find 6 distinct keys that all map into the exact same 4-way set.
+    var colliding: [6]u64 = undefined;
+    var found: usize = 0;
+    const target_bucket = bucketIndex(1);
+    var cand: u64 = 1;
+    while (found < colliding.len) : (cand += 1) {
+        if (bucketIndex(cand) == target_bucket) {
+            colliding[found] = cand;
+            found += 1;
+        }
+    }
+
+    // Exhaust burst on colliding[0] and colliding[1], then alternate them.
+    for (0..8) |_| try testing.expect(gov.admit(colliding[0], .unregistered, 1, 1_000));
+    for (0..8) |_| try testing.expect(gov.admit(colliding[1], .unregistered, 1, 1_000));
+    for (0..4) |_| {
+        try testing.expect(!gov.admit(colliding[0], .unregistered, 1, 1_000));
+        try testing.expect(!gov.admit(colliding[1], .unregistered, 1, 1_000));
+    }
+    try testing.expectEqual(@as(u64, 4), gov.slotThrottledCount(colliding[0]));
+    try testing.expectEqual(@as(u64, 4), gov.slotThrottledCount(colliding[1]));
+
+    // Fill the remaining two ways in the same set and exhaust them too.
+    for (0..8) |_| try testing.expect(gov.admit(colliding[2], .unregistered, 1, 1_000));
+    for (0..8) |_| try testing.expect(gov.admit(colliding[3], .unregistered, 1, 1_000));
+    try testing.expect(!gov.admit(colliding[2], .unregistered, 1, 1_000));
+    try testing.expect(!gov.admit(colliding[3], .unregistered, 1, 1_000));
+
+    // 5th and 6th colliding keys must fail closed while all 4 ways hold active
+    // rate debt — never evicting peers or minting fresh bursts.
+    try testing.expect(!gov.admit(colliding[4], .unregistered, 1, 1_000));
+    try testing.expect(!gov.admit(colliding[5], .unregistered, 1, 1_000));
+    try testing.expect(!gov.admit(colliding[0], .unregistered, 1, 1_000));
+    try testing.expectEqual(@as(u64, 5), gov.slotThrottledCount(colliding[0]));
+
+    // Once existing ways have fully refilled to idle capacity, eviction is safe.
+    try testing.expect(gov.admit(colliding[4], .unregistered, 1, 10_000));
+}
+
+test "rate_budget_governor: shedLevel before first admit preserves full initial burst and peer rate debt" {
+    const testing = std.testing;
+    var gov = Governor.init(.{});
+
+    // Probing shedLevel before the first admit (even at now_ms = 0) must not
+    // zero-initialize the token bucket or starve the initial burst.
+    try testing.expectEqual(ShedLevel.none, gov.shedLevel(999, 0, 100));
+    const first = gov.admitDetailed(999, .registered, 1, 0);
+    try testing.expect(first.allowed);
+    try testing.expectEqual(@as(u32, 19), first.remaining_tokens);
+
+    // Exhausting key 999 and calling shedLevel on a colliding key must not wipe
+    // 999's rate debt.
+    for (0..19) |_| try testing.expect(gov.admit(999, .registered, 1, 0));
+    try testing.expect(!gov.admit(999, .registered, 1, 0));
+
+    const target_bucket = bucketIndex(999);
+    var other: u64 = 1000;
+    while (bucketIndex(other) != target_bucket) : (other += 1) {}
+    try testing.expectEqual(ShedLevel.critical, gov.shedLevel(other, 98, 100));
+    try testing.expect(!gov.admit(999, .registered, 1, 0));
 }

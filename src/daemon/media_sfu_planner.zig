@@ -304,6 +304,20 @@ pub fn planStage(input: StageInput) StagePlan {
     };
 }
 
+fn connIsOper(conn: anytype) bool {
+    const T = @TypeOf(conn);
+    const info = @typeInfo(T);
+    if (info == .pointer) {
+        const Child = info.pointer.child;
+        if (@typeInfo(Child) == .@"struct" and @hasField(Child, "session")) {
+            return conn.session.isOper();
+        }
+    } else if (info == .@"struct" and @hasField(T, "session")) {
+        return conn.session.isOper();
+    }
+    return false;
+}
+
 /// Dispatch `MEDIA <CODECS|PRIORITY|RECOVERY|STAGE|METRICS> <#chan> ...` once
 /// `media_cmd.handle` has validated channel existence and membership.
 pub fn handleSubcommand(
@@ -491,18 +505,30 @@ pub fn handleSubcommand(
 
         self.stats.onMediaSfuPlan();
         var buf: [320]u8 = undefined;
-        const detail = std.fmt.bufPrint(&buf, "participants={d} speaking={d} video={d} screen={d} abr_kf_suppressed={d} abr_rate_limited={d} total_kf_suppressed={d} total_rate_limited={d} profile={s} fec={s}", .{
-            roster.len,
-            speaking_count,
-            video_count,
-            screen_count,
-            room_kf_suppressed,
-            room_rate_limited,
-            self.media_abr.total_keyframes_suppressed,
-            self.media_abr.total_rate_limited,
-            prof_str,
-            fec_str,
-        }) catch return true;
+        const detail = if (connIsOper(conn))
+            std.fmt.bufPrint(&buf, "participants={d} speaking={d} video={d} screen={d} abr_kf_suppressed={d} abr_rate_limited={d} total_kf_suppressed={d} total_rate_limited={d} profile={s} fec={s}", .{
+                roster.len,
+                speaking_count,
+                video_count,
+                screen_count,
+                room_kf_suppressed,
+                room_rate_limited,
+                self.media_abr.total_keyframes_suppressed,
+                self.media_abr.total_rate_limited,
+                prof_str,
+                fec_str,
+            }) catch return true
+        else
+            std.fmt.bufPrint(&buf, "participants={d} speaking={d} video={d} screen={d} abr_kf_suppressed={d} abr_rate_limited={d} profile={s} fec={s}", .{
+                roster.len,
+                speaking_count,
+                video_count,
+                screen_count,
+                room_kf_suppressed,
+                room_rate_limited,
+                prof_str,
+                fec_str,
+            }) catch return true;
         try self.sendMediaEventReply(conn, "METRICS", channel, detail);
         return true;
     }
@@ -694,23 +720,41 @@ test "media_sfu_planner handleSubcommand dispatches all 5 subcommands and bumps 
         }
     };
 
+    const FakeSession = struct {
+        oper: bool = false,
+        pub fn isOper(self: @This()) bool {
+            return self.oper;
+        }
+    };
+    const FakeConn = struct {
+        session: FakeSession = .{},
+    };
+
     var srv = FakeServer{ .allocator = testing.allocator };
     defer srv.deinit();
+    const user_conn = FakeConn{ .session = .{ .oper = false } };
+    const oper_conn = FakeConn{ .session = .{ .oper = true } };
 
-    try testing.expect(!try handleSubcommand(&srv, @as(u8, 0), "#call", "UNKNOWN", &.{ "UNKNOWN", "#call" }));
+    try testing.expect(!try handleSubcommand(&srv, &user_conn, "#call", "UNKNOWN", &.{ "UNKNOWN", "#call" }));
     try testing.expectEqual(@as(u64, 0), srv.stats.sfu_plans);
 
-    try testing.expect(try handleSubcommand(&srv, @as(u8, 0), "#call", "CODECS", &.{ "CODECS", "#call", "vp8,opus" }));
-    try testing.expect(try handleSubcommand(&srv, @as(u8, 0), "#call", "PRIORITY", &.{ "PRIORITY", "#call", "2" }));
-    try testing.expect(try handleSubcommand(&srv, @as(u8, 0), "#call", "RECOVERY", &.{ "RECOVERY", "#call", "8", "120" }));
-    try testing.expect(try handleSubcommand(&srv, @as(u8, 0), "#call", "STAGE", &.{ "STAGE", "#call", "promote" }));
-    try testing.expect(try handleSubcommand(&srv, @as(u8, 0), "#call", "METRICS", &.{ "METRICS", "#call" }));
-    try testing.expectEqual(@as(u64, 5), srv.stats.sfu_plans);
-    try testing.expectEqual(@as(usize, 5), srv.replies.items.len);
+    try testing.expect(try handleSubcommand(&srv, &user_conn, "#call", "CODECS", &.{ "CODECS", "#call", "vp8,opus" }));
+    try testing.expect(try handleSubcommand(&srv, &user_conn, "#call", "PRIORITY", &.{ "PRIORITY", "#call", "2" }));
+    try testing.expect(try handleSubcommand(&srv, &user_conn, "#call", "RECOVERY", &.{ "RECOVERY", "#call", "8", "120" }));
+    try testing.expect(try handleSubcommand(&srv, &user_conn, "#call", "STAGE", &.{ "STAGE", "#call", "promote" }));
+    try testing.expect(try handleSubcommand(&srv, &user_conn, "#call", "METRICS", &.{ "METRICS", "#call" }));
+    try testing.expect(try handleSubcommand(&srv, &oper_conn, "#call", "METRICS", &.{ "METRICS", "#call" }));
+    try testing.expectEqual(@as(u64, 6), srv.stats.sfu_plans);
+    try testing.expectEqual(@as(usize, 6), srv.replies.items.len);
 
     try testing.expect(std.mem.indexOf(u8, srv.replies.items[0], "CODECS #call order=opus,vp8") != null);
     try testing.expect(std.mem.indexOf(u8, srv.replies.items[1], "PRIORITY #call speakers=2 pinned=2") != null);
     try testing.expect(std.mem.indexOf(u8, srv.replies.items[2], "RECOVERY #call mode=rtx_fec") != null);
     try testing.expect(std.mem.indexOf(u8, srv.replies.items[3], "STAGE #call action=promote participants=2 speaking=1 queued=1") != null);
-    try testing.expect(std.mem.indexOf(u8, srv.replies.items[4], "METRICS #call participants=2 speaking=1 video=1 screen=0 abr_kf_suppressed=2 abr_rate_limited=1 total_kf_suppressed=5 total_rate_limited=3 profile=opus+vp8 fec=rs_block") != null);
+    // Non-oper METRICS must omit global cross-channel ABR totals.
+    try testing.expect(std.mem.indexOf(u8, srv.replies.items[4], "METRICS #call participants=2 speaking=1 video=1 screen=0 abr_kf_suppressed=2 abr_rate_limited=1 profile=opus+vp8 fec=rs_block") != null);
+    try testing.expect(std.mem.indexOf(u8, srv.replies.items[4], "total_kf_suppressed") == null);
+    try testing.expect(std.mem.indexOf(u8, srv.replies.items[4], "total_rate_limited") == null);
+    // Oper METRICS retains the global ABR totals.
+    try testing.expect(std.mem.indexOf(u8, srv.replies.items[5], "METRICS #call participants=2 speaking=1 video=1 screen=0 abr_kf_suppressed=2 abr_rate_limited=1 total_kf_suppressed=5 total_rate_limited=3 profile=opus+vp8 fec=rs_block") != null);
 }

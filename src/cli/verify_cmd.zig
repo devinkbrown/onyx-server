@@ -71,7 +71,10 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
 /// order preserved: leaf first, then intermediates, like a server cert file.
 pub fn decodeChain(gpa: Allocator, text: []const u8, chain: *[max_chain][]u8, count: *usize) !void {
     count.* = 0;
-    errdefer for (chain[0..count.*]) |c| gpa.free(c);
+    errdefer {
+        for (chain[0..count.*]) |c| gpa.free(c);
+        count.* = 0;
+    }
 
     var rest = text;
     while (count.* < max_chain) {
@@ -89,6 +92,7 @@ pub fn decodeChain(gpa: Allocator, text: []const u8, chain: *[max_chain][]u8, co
         rest = block[end + end_marker.len ..];
     }
     if (count.* == 0) return error.BeginNotFound;
+    if (std.mem.indexOf(u8, rest, "-----BEGIN CERTIFICATE-----") != null) return error.ChainTooLong;
 }
 
 /// RFC 9525, same rule as the TLS clients: an IP literal matches an
@@ -124,6 +128,8 @@ pub fn dnsPatternMatches(pattern: []const u8, name: []const u8) bool {
 pub const VerifyError = error{
     NoMatchingAnchor,
     NameMismatch,
+    EmptyChain,
+    ChainTooLong,
 };
 
 /// Apply the handshake's presented-chain and trust-anchor name constraints,
@@ -152,9 +158,17 @@ pub fn verifyChain(
     now: i64,
     expected_name: ?[]const u8,
 ) !void {
+    if (chain.len == 0) return error.EmptyChain;
     if (expected_name) |name| {
         const leaf = try x509.parse(chain[0]);
         if (!presentedNameMatches(name, leaf)) return error.NameMismatch;
+    }
+    for (chain[1..]) |issuer_der| {
+        const issuer = try x509.parse(issuer_der);
+        // RFC 5280 §6.1.4(k): every issuing certificate in the chain must be a CA.
+        if (!issuer.basic_constraints_ca) return error.BadCertificate;
+        // RFC 5280 §6.1.4(n): a CA carrying KeyUsage must permit keyCertSign.
+        if (issuer.key_usage_present and !issuer.key_usage_cert_sign) return error.BadCertificate;
     }
 
     var full = try gpa.alloc([]const u8, chain.len + 1);
@@ -440,4 +454,123 @@ test "armorcli verify arg parsing requires -CAfile" {
     try testing.expectEqualStrings("ca.pem", opts.ca_file);
     try testing.expectEqualStrings("x.test", opts.name.?);
     try testing.expectEqualStrings("cert.pem", opts.in_path);
+}
+
+test "armorcli verify rejects forged leaf under CA=false, CA=true without keyCertSign, empty chain, and oversized PEM" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const gpa = testing.allocator;
+    const now: i64 = 1_800_000_000;
+
+    // Empty chain must fail closed instead of indexing chain[0].
+    try testing.expectError(error.EmptyChain, verifyChain(gpa, &.{}, &.{}, now, null));
+    try testing.expectError(error.EmptyChain, verifyChain(gpa, &.{}, &.{}, now, "victim.example"));
+
+    const root_kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0xd1)));
+    const ee_kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0xd2)));
+    const forged_kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0xd3)));
+    const nocs_kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0xd4)));
+    const good_ca_kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0xd5)));
+    const leaf_kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0xd6)));
+
+    var root_buf: [1024]u8 = undefined;
+    const root_der = try x509_verify.mintEd25519CertExt(
+        &root_buf,
+        "Onyx Verify Root",
+        "Onyx Verify Root",
+        root_kp.public_key.toBytes(),
+        root_kp,
+        now - 1000,
+        now + 100_000,
+        .{ .is_ca = true },
+    );
+
+    // End-entity certificate (CA=false) trying to act as an intermediate issuer.
+    var ee_buf: [1024]u8 = undefined;
+    const ee_der = try x509_verify.mintEd25519CertExt(
+        &ee_buf,
+        "Onyx Verify Root",
+        "legit.example",
+        ee_kp.public_key.toBytes(),
+        root_kp,
+        now - 1000,
+        now + 100_000,
+        .{ .dns_names = &.{"legit.example"} },
+    );
+    var forged_buf: [1024]u8 = undefined;
+    const forged_leaf = try x509_verify.mintEd25519CertExt(
+        &forged_buf,
+        "legit.example",
+        "victim.example",
+        forged_kp.public_key.toBytes(),
+        ee_kp,
+        now - 1000,
+        now + 100_000,
+        .{ .dns_names = &.{"victim.example"} },
+    );
+    try testing.expectError(error.BadCertificate, verifyChain(gpa, &.{ forged_leaf, ee_der }, &.{root_der}, now, "victim.example"));
+
+    // CA=true intermediate whose KeyUsage omits keyCertSign (only digitalSignature set).
+    var nocs_buf: [1024]u8 = undefined;
+    const nocs_der = try x509_verify.mintEd25519CertExt(
+        &nocs_buf,
+        "Onyx Verify Root",
+        "Onyx No-CertSign CA",
+        nocs_kp.public_key.toBytes(),
+        root_kp,
+        now - 1000,
+        now + 100_000,
+        .{ .is_ca = true, .key_usage_digital_signature = true },
+    );
+    var under_nocs_buf: [1024]u8 = undefined;
+    const under_nocs_leaf = try x509_verify.mintEd25519CertExt(
+        &under_nocs_buf,
+        "Onyx No-CertSign CA",
+        "app.example",
+        leaf_kp.public_key.toBytes(),
+        nocs_kp,
+        now - 1000,
+        now + 100_000,
+        .{ .dns_names = &.{"app.example"} },
+    );
+    try testing.expectError(error.BadCertificate, verifyChain(gpa, &.{ under_nocs_leaf, nocs_der }, &.{root_der}, now, "app.example"));
+
+    // Control: CA=true intermediate carrying keyCertSign verifies cleanly.
+    var good_ca_buf: [1024]u8 = undefined;
+    const good_ca_der = try x509_verify.mintEd25519CertExt(
+        &good_ca_buf,
+        "Onyx Verify Root",
+        "Onyx Valid CA",
+        good_ca_kp.public_key.toBytes(),
+        root_kp,
+        now - 1000,
+        now + 100_000,
+        .{
+            .is_ca = true,
+            .extra_oid = &.{ 0x55, 0x1D, 0x0F },
+            .extra_value = &.{ 0x03, 0x02, 0x02, 0x04 }, // KeyUsage BIT STRING: keyCertSign (bit 5)
+        },
+    );
+    var good_leaf_buf: [1024]u8 = undefined;
+    const good_leaf = try x509_verify.mintEd25519CertExt(
+        &good_leaf_buf,
+        "Onyx Valid CA",
+        "app.example",
+        leaf_kp.public_key.toBytes(),
+        good_ca_kp,
+        now - 1000,
+        now + 100_000,
+        .{ .dns_names = &.{"app.example"} },
+    );
+    try verifyChain(gpa, &.{ good_leaf, good_ca_der }, &.{root_der}, now, "app.example");
+
+    // decodeChain must fail closed when extra CERTIFICATE blocks exceed max_chain.
+    var pem_buf: [2048]u8 = undefined;
+    const one_pem = try pem.encode(&pem_buf, "CERTIFICATE", root_der);
+    var over_pem = Writer.Allocating.init(gpa);
+    defer over_pem.deinit();
+    for (0..max_chain + 1) |_| try over_pem.writer.writeAll(one_pem);
+    var chain_out: [max_chain][]u8 = undefined;
+    var count: usize = 0;
+    try testing.expectError(error.ChainTooLong, decodeChain(gpa, over_pem.written(), &chain_out, &count));
+    try testing.expectEqual(@as(usize, 0), count);
 }

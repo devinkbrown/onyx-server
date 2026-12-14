@@ -430,6 +430,7 @@ pub fn mapToServerConfig(cfg: config_format.Config, base: server.Config) server.
     if (cfg.mesh.mesh_pass) |v| out.mesh_pass = v;
     if (cfg.mesh.admission_token) |v| out.mesh_admission_token = v;
     if (cfg.mesh.trust_roots.len != 0) out.mesh_trust_roots = cfg.mesh.trust_roots;
+    if (cfg.mesh.pq_trust_roots.len != 0) out.mesh_pq_trust_roots = cfg.mesh.pq_trust_roots;
     if (cfg.mesh.admission_roots.len != 0) out.mesh_admission_roots = cfg.mesh.admission_roots;
     out.mesh_admission_min_revocation_epoch = cfg.mesh.admission_min_revocation_epoch;
     out.require_pq_auth = cfg.mesh.require_pq_auth;
@@ -3289,4 +3290,26 @@ test "community reporting requires complete startup-only configuration" {
     try testing.expect(loaded.config.community_reporting.enabled());
     try testing.expectEqualStrings("Care team", loaded.config.community_reporting.recipient.?);
     try testing.expect(loaded.config.community_reporting.canReview("Reviewer"));
+}
+
+test "mesh pq_trust_roots maps to server.Config and fails closed when required without pins" {
+    const allocator = testing.allocator;
+    const base: server.Config = .{ .port = 6680 };
+    const classical_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+    const pq_hex = "2222222222222222222222222222222222222222222222222222222222222222";
+    const good_toml =
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\nrequire_pq_auth = true\n" ++
+        "trust_roots = [\"" ++ classical_hex ++ "\"]\n" ++
+        "pq_trust_roots = [\"hybrid:" ++ pq_hex ++ "\"]\n";
+    var loaded = try loadFromTextQuiet(allocator, good_toml, base, .{});
+    defer loaded.deinit(allocator);
+    try testing.expect(loaded.config.require_pq_auth);
+    try testing.expectEqual(@as(usize, 1), loaded.config.mesh_trust_roots.len);
+    try testing.expectEqual(@as(usize, 1), loaded.config.mesh_pq_trust_roots.len);
+    try testing.expectEqualStrings("hybrid:" ++ pq_hex, loaded.config.mesh_pq_trust_roots[0]);
+
+    const missing_pq_toml =
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\nrequire_pq_auth = true\n" ++
+        "trust_roots = [\"" ++ classical_hex ++ "\"]\n";
+    try testing.expectError(error.ParseError, loadFromTextQuiet(allocator, missing_pq_toml, base, .{}));
 }

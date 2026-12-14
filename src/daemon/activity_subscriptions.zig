@@ -92,6 +92,29 @@ pub const SubscriptionStore = struct {
         return list.find(id) != null;
     }
 
+    /// Rekey subscriber list when a channel is renamed in place.
+    pub fn renameChannel(self: *SubscriptionStore, old: []const u8, new: []const u8) void {
+        if (std.ascii.eqlIgnoreCase(old, new)) return;
+        const removed = self.channels.fetchRemove(old) orelse return;
+        const old_key = removed.key;
+        var list = removed.value;
+        const new_key = self.allocator.dupe(u8, new) catch {
+            self.allocator.free(old_key);
+            list.deinit(self.allocator);
+            return;
+        };
+        self.allocator.free(old_key);
+        if (self.channels.fetchRemove(new_key)) |existing| {
+            self.allocator.free(existing.key);
+            var ex_list = existing.value;
+            ex_list.deinit(self.allocator);
+        }
+        self.channels.put(new_key, list) catch {
+            self.allocator.free(new_key);
+            list.deinit(self.allocator);
+        };
+    }
+
     /// Record one add or remove against `reaction`'s stable target msgid.
     /// Does not require any current subscriber.
     pub fn recordReaction(
@@ -218,4 +241,16 @@ test "reaction tally is stored with no subscribers and read after subscribe" {
     try testing.expect(try store.subscribe("#chat", 9));
     const tally = try store.reactionTally("#chat", 9, "msg-stable-1", &buf);
     try testing.expectEqualStrings("target=msg-stable-1 fire=1", tally);
+}
+
+test "renameChannel rekeys activity subscribers without leaking" {
+    var store = SubscriptionStore.init(testing.allocator);
+    defer store.deinit();
+    _ = try store.subscribe("#old", 41);
+    _ = try store.subscribe("#old", 42);
+    store.renameChannel("#old", "#new");
+    try testing.expectEqual(@as(usize, 0), store.subscribers("#old").len);
+    try testing.expectEqual(@as(usize, 2), store.subscribers("#new").len);
+    try testing.expect(store.isSubscribed("#new", 41));
+    try testing.expect(store.isSubscribed("#new", 42));
 }

@@ -5,15 +5,10 @@
 This runbook describes the shipped tree. For full configuration details, use
 [reference/config.md](reference/config.md) and `etc/onyx-server.reference.toml`.
 
-## Verified fleet baseline (2026-11-25)
+## Production fleet
 
-The [production paths and acceptance record](ops/onyx-server-paths.md) owns
-the current image revision, executable hash, process observations and mesh
-metrics. Use that record before an operation; source HEAD does not identify
-the running image. eshmaki.me uses OpenRC (`/etc/init.d/onyx-server`), while
-ircx.us uses systemd (`onyx-server.service`). Both nodes use
-`[tls] ktls = "txrx"`; expect the boot line
-`kTLS TX+RX offload ACTIVE (txrx)` after restart.
+Check the running image, supervisors, service paths, and mesh acceptance before
+an operation. [Production fleet record](ops/onyx-server-paths.md#current-fleet)
 
 ## Operator Model
 
@@ -24,7 +19,7 @@ Onyx Server runs as a long-lived network daemon with:
   `lib/systemd/system/onyx-server.service` and normally installed as
   `/etc/systemd/system/onyx-server.service`;
 - state under `/var/lib/onyx-server` in the packaged unit;
-- ReleaseFast production binaries from `zig build release` or `zig build package`;
+- ReleaseFast binaries from `zig build release` or `zig build package`;
 - session-preserving reload via SIGUSR2/Helix when the candidate capabilities
   and live-state guards allow it. The 0.11.8 fleet acceptance used Helix on both
   nodes with the durable presence store, WebTransport configured and local ACME
@@ -115,23 +110,16 @@ before opening the listeners.
 
 ## Hot Upgrade
 
-> **Current fleet (2026-11-06):** since 0.10.3 Helix carries the durable mesh
-> presence store (`mesh.presence_store_path`), so mesh nodes use `reload`.
-> Expect `mesh presence authority adopted hot (issuer epoch N, …; no cold
-> epoch advance)` in the successor log. The epoch must equal the one before
-> the reload. Moving from 0.10.2 or earlier still needs one cold restart,
-> because the old binary refuses before exec. Cold restarts, one node at a time:
-> `sudo rc-service onyx-server restart` (eshmaki.me, OpenRC) and
-> `sudo systemctl restart onyx-server.service` (ircx.us). Since 0.10.4 OpenBSD
-> carries the lease over SCM_RIGHTS. Windows hands the lease over after the
-> predecessor exits and logs `handed over`, or `opened cold after refused
-> handover` when it falls back. A reload that refuses now names each blocking
-> client: look for `client not sealable … reason=` in the log. Turning on
-> `presence_store_path` (or `guest_issuer_path`) for the first time needs a
-> cold restart. A reload would exec a successor that expects carried state the
-> old process never sealed, and that successor exits. Both fleet nodes run
-> `[tls] ktls = "txrx"`; expect the boot line
-> `kTLS TX+RX offload ACTIVE (txrx)` after restart.
+Hot adoption carries the durable guest presence store and preserves its issuer
+epoch. On Linux, check for `mesh presence authority adopted hot` and compare
+the issuer epoch in the successor log. Look for `client not sealable … reason=`
+when a client blocks reload. OpenBSD passes the lease with `SCM_RIGHTS`. Windows
+reports `handed over` or `opened cold after refused handover`.
+
+Use a cold restart when enabling the presence store or guest issuer path for the
+first time, or when upgrading from 0.10.2 or earlier. Restart one node at a time
+using its current supervisor. Verify links and client recovery between nodes.
+[Mesh acceptance checklist](ops/mesh-metrics-deploy-checklist.md)
 
 Use Helix reload for production upgrades where the listener set allows it:
 
@@ -189,21 +177,8 @@ Expect `links_active >= 1` and `peers_up >= 1` with `partitioned = 0` on both.
 for `HandshakeTooLarge` / `PrekeyRejected` / `BadSignature` — usually wire
 domain or trust-root skew).
 
-One-line deploy sequence: [`docs/ops/mesh-metrics-deploy-checklist.md`](ops/mesh-metrics-deploy-checklist.md).
-Cross-node PRIVMSG (guest auto when SASL unset if the network allows unregistered
-nicks; SASL when creds present — fail-closed on SASL fail):
-
-```sh
-# Guest path (no credentials; works when nodes accept NICK+USER → 001)
-MESH_SMOKE_B=peer.example:6697 MESH_SMOKE_INSECURE_TLS=1 \
-  python3 tools/mesh_chat_smoke.py
-
-# SASL path (preferred for account-bound checks)
-export MESH_SMOKE_SASL_USER=… MESH_SMOKE_SASL_PASS=…   # or ANNOUNCE_SASL_*
-python3 tools/mesh_chat_smoke.py 127.0.0.1:6667 peer.example:6697
-# B is TLS by default; channel #root; unique PRIVMSG both directions.
-# MESH_SMOKE_REQUIRE_SASL=1 → exit 2 if credentials missing (no guest fallback).
-```
+Follow the [mesh deployment acceptance checklist](ops/mesh-metrics-deploy-checklist.md),
+including the [verified TLS chat smoke](ops/mesh-metrics-deploy-checklist.md#cross-node-chat-smoke).
 
 ### MESSAGE_V2 activation runbook
 

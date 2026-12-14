@@ -202,6 +202,9 @@ test "services-backed EXTERNAL verifier maps a bound certfp to its account" {
     defer binds.deinit();
     services.attachCertfpBinds(&binds);
 
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount("alice", "correct-horse-battery-staple", &scratch);
+
     const fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     try services.bindCertfp("alice", fp);
 

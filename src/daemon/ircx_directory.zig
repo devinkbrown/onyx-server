@@ -704,6 +704,23 @@ pub fn handleModexExtended(
     return false;
 }
 
+fn presetModesApplied(self: anytype, channel: []const u8, synth_params: []const []const u8) bool {
+    var changes_buf: [ircx_modex.DEFAULT_MAX_CHANGES]ircx_modex.ModeChange = undefined;
+    const req = ircx_modex.parseParams(synth_params, &changes_buf) catch return false;
+    var flags_buf: [24]u8 = undefined;
+    const base = self.world.channelModeString(channel, &flags_buf);
+    var ext_buf: [32]u8 = undefined;
+    const ext = chanmode_ext.renderModes(self.world.channelExtModes(channel), &ext_buf) catch ext_buf[0..0];
+    for (req.changes) |chg| {
+        const letter = chg.letter orelse continue;
+        const present = (std.mem.indexOfScalar(u8, base, letter) != null) or
+            (std.mem.indexOfScalar(u8, ext, letter) != null);
+        const want = chg.op == .add;
+        if (present != want) return false;
+    }
+    return true;
+}
+
 fn handleModexPreset(
     self: anytype,
     id: client_model.ClientId,
@@ -786,6 +803,7 @@ fn handleModexPreset(
             synth.param_count += 1;
         }
         try self.handleModex(id, conn, &synth);
+        if (!presetModesApplied(self, channel, synth.paramSlice())) return;
 
         var buf: [line_buf_bytes]u8 = undefined;
         const line = std.fmt.bufPrint(
@@ -969,12 +987,14 @@ test "ircx_directory: handleIrcxExtended routes all subcommands and enforces ope
             if (std.ascii.eqlIgnoreCase(name, "#public")) return flag == .cloneable or flag == .auditorium;
             return false;
         }
-        pub fn channelExtModes(_: *const @This(), name: []const u8) chanmode_ext.ExtChannelFlags {
-            if (std.ascii.eqlIgnoreCase(name, "#public")) return chanmode_ext.ExtChannelFlags.fromFlags(&.{ .cloneable, .auditorium });
+        pub_base_modes: []const u8 = "+nt",
+        pub_ext_modes: chanmode_ext.ExtChannelFlags = chanmode_ext.ExtChannelFlags.fromFlags(&.{ .cloneable, .auditorium }),
+        pub fn channelExtModes(self: *const @This(), name: []const u8) chanmode_ext.ExtChannelFlags {
+            if (std.ascii.eqlIgnoreCase(name, "#public")) return self.pub_ext_modes;
             return chanmode_ext.ExtChannelFlags.empty();
         }
-        pub fn channelModeString(_: *const @This(), _: []const u8, out: []u8) []const u8 {
-            const s = "+nt";
+        pub fn channelModeString(self: *const @This(), _: []const u8, out: []u8) []const u8 {
+            const s = self.pub_base_modes;
             @memcpy(out[0..s.len], s);
             return out[0..s.len];
         }
@@ -1013,6 +1033,7 @@ test "ircx_directory: handleIrcxExtended routes all subcommands and enforces ope
             },
         } = &.{},
         modex_calls: usize = 0,
+        modex_accept: bool = true,
 
         pub fn init(a: std.mem.Allocator) !@This() {
             var props = ircx_prop_store.DefaultStore.init(a);
@@ -1077,6 +1098,10 @@ test "ircx_directory: handleIrcxExtended routes all subcommands and enforces ope
         pub fn handleModex(self: *@This(), _: client_model.ClientId, _: *MockConn, parsed: *const irc_line.LineView) !void {
             try std.testing.expectEqualStrings("MODEX", parsed.command);
             self.modex_calls += 1;
+            if (self.modex_accept) {
+                self.world.pub_base_modes = "+mnt";
+                self.world.pub_ext_modes = chanmode_ext.ExtChannelFlags.fromFlags(&.{ .cloneable, .auditorium, .opmoderate });
+            }
         }
     };
 
@@ -1132,9 +1157,19 @@ test "ircx_directory: handleIrcxExtended routes all subcommands and enforces ope
     try std.testing.expect(try handleModexExtended(&srv, id, &conn, &.{ "#public", "EXPLAIN" }));
     try std.testing.expect(std.mem.indexOf(u8, conn.notices.items, "CLONEABLE") != null);
 
+    // Rejected MODEX must not emit MODEX PRESET APPLIED.
+    srv.modex_accept = false;
     conn.notices.clearRetainingCapacity();
     try std.testing.expect(try handleModexExtended(&srv, id, &conn, &.{ "#public", "PRESET", "APPLY", "auditorium-stage" }));
     try std.testing.expectEqual(@as(usize, 1), srv.modex_calls);
+    try std.testing.expect(std.mem.indexOf(u8, conn.notices.items, "MODEX PRESET APPLIED") == null);
+
+    // Accepted MODEX applying all preset modes emits MODEX PRESET APPLIED.
+    srv.modex_accept = true;
+    conn.notices.clearRetainingCapacity();
+    try std.testing.expect(try handleModexExtended(&srv, id, &conn, &.{ "#public", "PRESET", "APPLY", "auditorium-stage" }));
+    try std.testing.expectEqual(@as(usize, 2), srv.modex_calls);
+    try std.testing.expect(std.mem.indexOf(u8, conn.notices.items, "MODEX PRESET APPLIED channel=#public preset=auditorium-stage") != null);
 
     // Unrelated MODEX falls through (returns false).
     try std.testing.expect(!try handleModexExtended(&srv, id, &conn, &.{ "#public", "+MODERATED" }));

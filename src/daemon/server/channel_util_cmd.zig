@@ -13,6 +13,7 @@ const channel_rename = @import("../../proto/channel_rename.zig");
 const client_model = @import("../client.zig");
 const cloak = @import("../../proto/cloak.zig");
 const invite = @import("../../proto/invite.zig");
+const ircx_access_store = @import("../../proto/ircx_access_store.zig");
 const ircx_prop_store = @import("../../proto/ircx_prop_store.zig");
 const kill_relay = @import("../../proto/kill_relay.zig");
 const monitor = @import("../../proto/monitor.zig");
@@ -77,14 +78,17 @@ pub fn handleInvite(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         try queueNumeric(conn, .ERR_NOSUCHNICK, &.{args.nick}, "No such nick");
         return;
     };
-    if (self.channelConcealedOrMissing(id, args.channel, conn.session.hasPriv(.oper_override))) {
+    const active_override = overrideActive(conn);
+    if (self.channelConcealedOrMissing(id, args.channel, active_override)) {
         try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{args.channel}, "No such channel");
         return;
     }
     const inviter_modes = self.world.memberModes(args.channel, worldIdFromClient(id));
+    const normal_on_channel = inviter_modes != null;
+    const normal_is_op = if (inviter_modes) |m| m.isOperator() else false;
     const result = invite.checkInvitePreconditions(.{
-        .on_channel = inviter_modes != null or conn.session.hasPriv(.oper_override),
-        .is_operator = (if (inviter_modes) |m| m.isOperator() else false) or conn.session.hasPriv(.oper_override),
+        .on_channel = normal_on_channel or active_override,
+        .is_operator = normal_is_op or active_override,
         .invite_only = self.world.channelHasFlag(args.channel, .invite_only),
         .free_invite = self.world.channelHasFlag(args.channel, .free_invite),
         .target_on_channel = self.world.isMember(args.channel, target_wid),
@@ -94,6 +98,9 @@ pub fn handleInvite(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         .deny_not_on_channel => return queueNumeric(conn, .ERR_NOTONCHANNEL, &.{args.channel}, "You're not on that channel"),
         .deny_user_on_channel => return queueNumeric(conn, .ERR_USERONCHANNEL, &.{ args.nick, args.channel }, "is already on channel"),
         .deny_chan_op_privs_needed => return queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{args.channel}, "You're not channel operator"),
+    }
+    if (active_override and (!normal_on_channel or (self.world.channelHasFlag(args.channel, .invite_only) and !self.world.channelHasFlag(args.channel, .free_invite) and !normal_is_op))) {
+        self.auditOverrideUse(conn, "INVITE", args.channel, args.nick);
     }
     if (self.connFor(clientIdFromWorld(target_wid))) |tconn| {
         if (tconn.session.umodes.contains(.no_invite) and !conn.session.isOper()) {
@@ -140,7 +147,7 @@ pub fn handleInvite(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         if (mid.eql(id)) continue;
         const mconn = self.connFor(mid) orelse continue;
         if (!mconn.session.hasCap(.invite_notify)) continue;
-        try self.deliver(mid, notif);
+        self.deliver(mid, notif) catch continue;
     }
 }
 
@@ -248,7 +255,7 @@ pub fn sendKillToOwner(self: anytype, target_nick: []const u8, killer: []const u
                 if (!link.established()) continue;
                 if (link.routeNickNode(target_nick) == null) continue;
                 link.sendKill(origin, killer, target_nick, reason) catch continue;
-                if (!self.flushSecuredS2sOutboundTo(pid, link)) continue;
+                if (!self.flushSecuredS2sOutboundStatus(pid, link).accepted()) continue;
                 return true;
             } else if (slot.value.s2s) |link| {
                 if (!link.established()) continue;
@@ -496,6 +503,20 @@ pub fn handleRename(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{old}, "You're not channel operator");
         return;
     }
+    if (!self.isChannelNameCached(new) or new.len > self.config.channellen) {
+        try self.failReply(conn, "RENAME", "INVALID_PARAMS", "Invalid target channel name");
+        return;
+    }
+    if (self.saccess.matchChannel(new)) |entry| {
+        try queueNumeric(conn, .ERR_UNAVAILRESOURCE, &.{new}, server_mod.LinuxServer.serverAccessReason(entry, "Channel blocked by SACCESS"));
+        return;
+    }
+    if (self.chan_resv.match(new, self.nowMs())) |resv| {
+        if (!conn.session.isOper()) {
+            try queueNumeric(conn, .ERR_UNAVAILRESOURCE, &.{new}, resv.reason);
+            return;
+        }
+    }
     const ok = self.world.renameChannel(old, new) catch {
         try self.failReply(conn, "RENAME", "CANNOT_RENAME", "Could not rename channel");
         return;
@@ -504,6 +525,7 @@ pub fn handleRename(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         try self.failReply(conn, "RENAME", "CHANNEL_NAME_IN_USE", "Target channel name is already in use");
         return;
     }
+    rekeyRenamedChannelAuxStores(self, old, new);
 
     // Native RENAME line, sourced from the renamer's prefix.
     var pfx_buf: ClientPrefixBuffer = undefined;
@@ -882,10 +904,59 @@ pub fn handlePins(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
         return;
     }
 
+    // Enforce propAccess on ALL mutating subcommands before any no-op early return.
+    const entity = ircx_prop_store.Entity{ .kind = .channel, .id = channel };
+    if (self.propAccess(id, conn, entity) == null) {
+        try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{channel}, "You're not channel operator");
+        return;
+    }
     if (mutation.changed) {
         if (!try persistPinsValue(self, id, conn, channel, mutation.value)) return;
     }
     try emitPinsReply(self, conn, channel, mutation.value);
+}
+
+fn rekeyRenamedChannelAuxStores(self: anytype, old: []const u8, new: []const u8) void {
+    if (std.ascii.eqlIgnoreCase(old, new)) return;
+    // Activity subscriptions
+    self.activity_subs.renameChannel(old, new);
+    // MLOCK
+    if (self.mlocks.fetchRemove(old)) |kv| {
+        self.allocator.free(kv.key);
+        if (self.allocator.dupe(u8, new)) |nk| {
+            if (self.mlocks.fetchRemove(nk)) |prev| {
+                self.allocator.free(prev.key);
+                self.allocator.free(prev.value);
+            }
+            self.mlocks.put(self.allocator, nk, kv.value) catch {
+                self.allocator.free(nk);
+                self.allocator.free(kv.value);
+            };
+        } else |_| {
+            self.allocator.free(kv.value);
+        }
+    }
+    // Channel PROPs
+    const old_entity = ircx_prop_store.Entity{ .kind = .channel, .id = old };
+    const new_entity = ircx_prop_store.Entity{ .kind = .channel, .id = new };
+    var prop_views: [ircx_prop_store.default_max_props_per_entity]ircx_prop_store.EntryView = undefined;
+    if (self.props.listPropsRaw(old_entity, &prop_views)) |rows| {
+        for (rows) |ev| {
+            _ = self.props.setProp(new_entity, ev.key, ev.value, .{ .id = ev.owner, .access = ev.access }) catch {};
+        }
+        self.props.clearEntity(old_entity) catch {};
+    } else |_| {}
+    // Channel ACCESS entries
+    var acc_views: [ircx_access_store.DEFAULT_MAX_ENTRIES]ircx_access_store.EntryView = undefined;
+    if (self.access.list(old, &acc_views)) |entries| {
+        const now_s = self.accessNowSeconds();
+        self.access.now_seconds = now_s;
+        for (entries) |ev| {
+            const rem: ?u64 = if (ev.expires_at) |exp| (if (exp > now_s) exp - now_s else continue) else null;
+            self.access.add(new, ev.level, ev.mask, ev.set_by, rem) catch {};
+        }
+        _ = self.access.clear(.{ .channel = old }) catch {};
+    } else |_| {}
 }
 
 pub fn pushMarkreadOnJoin(self: anytype, conn: *ConnState, channel: []const u8) !void {
@@ -1408,6 +1479,10 @@ pub fn handleActivity(self: anytype, id: client_model.ClientId, conn: *ConnState
     }
     const cid = monitorIdFromClient(id);
     if (std.ascii.eqlIgnoreCase(sub, "SUBSCRIBE")) {
+        if (self.channelConcealedOrMissing(id, channel, false)) {
+            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
+            return;
+        }
         if (!self.world.isMember(channel, worldIdFromClient(id))) {
             try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{channel}, "You're not on that channel");
             return;
@@ -1427,6 +1502,14 @@ pub fn handleActivity(self: anytype, id: client_model.ClientId, conn: *ConnState
     } else if (std.ascii.eqlIgnoreCase(sub, "TALLY")) {
         if (parsed.param_count < 3) {
             try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"ACTIVITY"}, "Not enough parameters");
+            return;
+        }
+        if (self.channelConcealedOrMissing(id, channel, conn.session.isOper())) {
+            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
+            return;
+        }
+        if (!conn.session.isOper() and !self.world.isMember(channel, worldIdFromClient(id))) {
+            try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{channel}, "You're not on that channel");
             return;
         }
         const target = parsed.paramSlice()[2];

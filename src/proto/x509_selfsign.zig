@@ -375,6 +375,12 @@ fn buildTbs(out: []u8, params: anytype, signature_algorithm: SignatureAlgorithm,
     try writeName(&body, params.common_name);
     try writeSubjectPublicKeyInfo(&body, public_key);
     var want_ext = params.dns_names.len != 0 or params.ip_addresses.len != 0 or params.is_ca;
+    if (comptime @hasField(@TypeOf(params), "ocsp_url")) {
+        if (params.ocsp_url.len != 0) want_ext = true;
+    }
+    if (comptime @hasField(@TypeOf(params), "must_staple")) {
+        if (params.must_staple) want_ext = true;
+    }
     if (comptime @hasField(@TypeOf(params), "eku_ocsp_signing")) {
         if (params.eku_ocsp_signing) want_ext = true;
     }

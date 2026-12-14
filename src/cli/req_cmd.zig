@@ -109,14 +109,16 @@ pub fn buildCsrPem(key_text: []const u8, cn: []const u8, dns_names: []const []co
 
     var der_buf: [1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &der_buf);
-    var cri_buf: [2048]u8 = undefined;
-    var csr_buf: [2560]u8 = undefined;
+    var cri_buf: [5120]u8 = undefined;
+    var csr_buf: [5632]u8 = undefined;
 
     if (pem.decode(key_text, "EC PRIVATE KEY", &der_buf)) |key_der| {
         var scalar = try ec_pkcs.parseScalar(key_der);
         defer std.crypto.secureZero(u8, &scalar);
-        const sk = try ecdsa_p256.SecretKey.fromBytes(scalar);
-        const kp = try ecdsa_p256.keyPairFromSecretKey(sk);
+        var sk = try ecdsa_p256.SecretKey.fromBytes(scalar);
+        defer ecdsa_p256.wipeSecretKey(&sk);
+        var kp = try ecdsa_p256.keyPairFromSecretKey(sk);
+        defer ecdsa_p256.wipeKeyPair(&kp);
 
         const spki = ecP256Spki(kp.public_key.toUncompressedSec1());
         const cri = try csr.certificationRequestInfo(&cri_buf, .{
@@ -162,7 +164,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
         std.crypto.secureZero(u8, key_text);
         gpa.free(key_text);
     }
-    var out_buf: [4096]u8 = undefined;
+    var out_buf: [7680]u8 = undefined;
     const csr_pem = try buildCsrPem(key_text, opts.common_name, opts.dns(), &out_buf);
     if (opts.out_path) |path| {
         try common.writePublicFile(io, std.Io.Dir.cwd(), path, csr_pem);
@@ -250,4 +252,41 @@ test "armorcli req fails closed on a non-key input and bad args" {
     try testing.expectError(error.Usage, parseArgs(&.{ "-cn", "x" })); // missing -key
     try testing.expectError(error.Usage, parseArgs(&.{ "-key", "k.pem" })); // missing -cn
     try testing.expectError(error.NotImplemented, parseArgs(&.{ "-key", "k", "-cn", "c", "-passin", "stdin" }));
+}
+
+test "armorcli req handles max_dns = 16 max-length SAN entries without NoSpaceLeft" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var key_buf: [512]u8 = undefined;
+    const key_pem = try pkey_cmd.generatePem(io, .ec, &key_buf);
+    defer std.crypto.secureZero(u8, &key_buf);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ec.key", .data = key_pem });
+    const key_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/ec.key", .{tmp.sub_path});
+    defer gpa.free(key_path);
+
+    // 16 distinct 253-byte DNS names + 255-byte CN (worst-case valid CSR size).
+    const cn_buf: [255]u8 = @splat('c');
+    var name_storage: [Options.max_dns][253]u8 = undefined;
+    var opts: Options = .{
+        .key_path = key_path,
+        .common_name = &cn_buf,
+        .dns_count = Options.max_dns,
+    };
+    for (0..Options.max_dns) |i| {
+        @memset(&name_storage[i], 'a');
+        name_storage[i][0] = 'a' + @as(u8, @intCast(i));
+        name_storage[i][63] = '.';
+        name_storage[i][127] = '.';
+        name_storage[i][191] = '.';
+        opts.dns_names[i] = &name_storage[i];
+    }
+
+    var aw = Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try run(gpa, io, opts, &aw.writer);
+    try testing.expect(std.mem.startsWith(u8, aw.written(), "-----BEGIN CERTIFICATE REQUEST-----\n"));
+    try testing.expect(std.mem.endsWith(u8, aw.written(), "-----END CERTIFICATE REQUEST-----\n"));
 }

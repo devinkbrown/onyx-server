@@ -12,6 +12,9 @@ and exact per-recipient msgid/time. By default it also cold-restarts the hub B
 and verifies that surviving edge sockets remain live and a new B attachment
 can resume after mesh reconnection.
 
+The Linux issuer fixture also uses this client's account-token SASL path.
+Native Windows test coverage in this script exercises password authentication.
+
 Windows uses the `UPGRADE` command for guarded native Helix handoff, rather
 than the POSIX USR2 signal. This fixture deliberately cold-restarts the hub:
 that check does not prove preservation of its physical sockets across Helix.
@@ -102,23 +105,33 @@ class Client:
         self.send(line)
         return self.wait(lambda reply: needle in reply, start, operation, timeout)
 
-    def register(self, nick: str, account: bytes | None = None, password: bytes | None = None) -> None:
+    def authenticate(self, mechanism: bytes, payload: bytes) -> bytes:
+        response = self.command(b"CAP REQ :" + CAPS, b" CAP ", "CAP REQ")
+        if b" ACK " not in response or not all(cap in response for cap in CAPS.split()):
+            raise RuntimeError(f"{self.label}: required IRCv3 capabilities refused")
+        self.command(b"AUTHENTICATE " + mechanism, b"AUTHENTICATE +", "SASL challenge")
+        start = len(self.seen)
+        self.send(b"AUTHENTICATE " + base64.b64encode(payload))
+        numeric = re.compile(rb"(?:@\S+ )?:\S+ (90[2-7]) ")
+        outcome = self.wait(numeric.match, start, "SASL outcome")
+        return numeric.match(outcome)[1]
+
+    def register(
+        self,
+        nick: str,
+        account: bytes | None = None,
+        password: bytes | None = None,
+        *,
+        account_token: bytes | None = None,
+    ) -> None:
         self.command(b"CAP LS 302", b" LS ", "CAP LS")
         if account is not None:
-            response = self.command(b"CAP REQ :" + CAPS, b" CAP ", "CAP REQ")
-            if b" ACK " not in response or not all(cap in response for cap in CAPS.split()):
-                raise RuntimeError(f"{self.label}: required IRCv3 capabilities refused")
-            self.command(b"AUTHENTICATE PLAIN", b"AUTHENTICATE +", "SASL challenge")
-            assert password is not None
-            encoded = base64.b64encode(b"\0" + account + b"\0" + password)
-            start = len(self.seen)
-            self.send(b"AUTHENTICATE " + encoded)
-            outcome = self.wait(
-                lambda line: any(b" " + code + b" " in line for code in (b"903", b"904", b"905", b"906", b"907")),
-                start,
-                "SASL outcome",
-            )
-            if b" 903 " not in outcome:
+            if account_token is not None:
+                outcome = self.authenticate(b"SESSION-TOKEN", account + b"\0" + account_token)
+            else:
+                assert password is not None
+                outcome = self.authenticate(b"PLAIN", b"\0" + account + b"\0" + password)
+            if outcome != b"903":
                 raise RuntimeError(f"{self.label}: SASL login refused")
         start = len(self.seen)
         self.send(b"CAP END")

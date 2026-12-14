@@ -6,6 +6,9 @@
 
 const std = @import("std");
 const server_mod = @import("../server.zig");
+const messaging_cmd = @import("messaging_cmd.zig");
+const auditorium = server_mod.auditorium;
+const auditoriumRank = server_mod.LinuxServer.auditoriumRank;
 
 const clientPrefix = server_mod.clientPrefix;
 const emitReplyLine = server_mod.emitReplyLine;
@@ -144,18 +147,35 @@ pub fn handleEdit(self: anytype, id: client_model.ClientId, conn: *ConnState, li
         return;
     };
 
+    if (messaging_cmd.senderSilenced(self, conn)) return;
+    if (world_model.isChannelName(edit.target) and self.channelConcealedOrMissing(id, edit.target, false)) {
+        try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{edit.target}, "No such channel");
+        return;
+    }
+    if (!try messaging_cmd.messageContentGates(self, id, conn, "EDIT", edit.target, edit.text, false)) return;
+
     var key_buf: [320]u8 = undefined;
     const store_target = self.historyKeyForTarget(conn, edit.target, &key_buf);
     if (world_model.isChannelName(edit.target)) {
-        if (self.channelConcealedOrMissing(id, edit.target, false)) {
-            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{edit.target}, "No such channel");
-            return;
-        }
         if (!self.world.isMember(edit.target, worldIdFromClient(id))) {
             try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{edit.target}, "You're not on that channel");
             return;
         }
-    } else if (self.world.findNick(edit.target) == null) {
+        if (self.botChannelSpeakDenied(conn, edit.target)) {
+            try queueNumeric(conn, .ERR_CANNOTSENDTOCHAN, &.{edit.target}, "Cannot send to channel (bot grant)");
+            return;
+        }
+        if (self.channelEncryptionPolicy(edit.target) == .required and !server_mod.e2ee_policy.isCanonicalRoomEnvelope(edit.text)) {
+            try self.messageFailReply(conn, "EDIT", "E2EE_REQUIRED", edit.target, "Channel requires encrypted messages");
+            return;
+        }
+        if (try self.channelSpeechGate(id, conn, edit.target, edit.target, edit.text, false, 0, false) != .allow) return;
+    } else if (self.world.findNick(edit.target)) |recipient| {
+        const rid = clientIdFromWorld(recipient);
+        if (self.connFor(rid)) |rconn| {
+            if (!try messaging_cmd.dmRecipientAllowed(self, id, conn, rid, rconn, edit.target, "EDIT", edit.text, false)) return;
+        }
+    } else {
         try queueNumeric(conn, .ERR_NOSUCHNICK, &.{edit.target}, "No such nick");
         return;
     }
@@ -373,13 +393,19 @@ pub fn handleNickChange(self: anytype, id: client_model.ClientId, conn: *ConnSta
     var logical_channels = self.world.channels.iterator();
     while (logical_channels.next()) |entry| {
         var belongs = false;
+        var highest_rank = auditorium.Rank.regular;
         for (logical_ids.items) |logical_id| {
-            if (entry.value_ptr.members.contains(worldIdFromClient(logical_id))) {
+            const lwid = worldIdFromClient(logical_id);
+            if (entry.value_ptr.members.get(lwid)) |mm| {
                 belongs = true;
-                break;
+                const r = auditoriumRank(mm);
+                if (@backingInt(r) > @backingInt(highest_rank)) highest_rank = r;
             }
         }
-        if (belongs) self.recordHistoryEventSender(entry.key_ptr.*, old_prefix, "NICK", nick_body);
+        if (!belongs) continue;
+        if (self.world.channelHasExtFlag(entry.key_ptr.*, .auditorium) and
+            !auditorium.shouldRelayJoinPart(highest_rank)) continue;
+        self.recordHistoryEventSender(entry.key_ptr.*, old_prefix, "NICK", nick_body);
     }
 
     // Propagate the nick change across the mesh so remote members rename the
@@ -1650,6 +1676,9 @@ pub fn finishLoginWithFactor(
     factor: dispatch.SessionAuthFactor,
 ) !void {
     if (!self.authenticationAvailable()) return error.StorePoisoned;
+    if (self.account_services) |svc| {
+        if (svc.accountAuthBlocked(account)) return error.AccountBlocked;
+    }
     const id = idFromToken(conn.token);
     if (!self.retireOrdinaryGuestForAccountBind(conn)) return error.GuestPresenceUnavailable;
     retireMediaBeforeAccountMutation(self, id, conn, account);

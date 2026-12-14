@@ -1011,6 +1011,7 @@ pub const MediaRooms = struct {
             try plan.physical_growth.?.ensureTotalCapacity(required);
         }
         if (shared != null and plan.old_call == null) {
+            if (self.profiles.count() >= max_snapshot_rows) return error.ParticipantCapacityExceeded;
             plan.new_call_key = try self.allocator.dupe(u8, channel);
             if (self.profiles.unmanaged.available == 0) {
                 const count = std.math.add(u32, self.profiles.count(), 1) catch return error.SequenceExhausted;
@@ -1029,6 +1030,7 @@ pub const MediaRooms = struct {
         var channel_buf: [128]u8 = undefined;
         const channel = try transportChannel(channel_input, &channel_buf);
         if (self.transport_revision == std.math.maxInt(u64)) return error.SequenceExhausted;
+        if (self.profiles.get(channel) == null and self.profiles.count() >= max_snapshot_rows) return error.ParticipantCapacityExceeded;
         const plan = try self.allocator.create(SharedProfilePlan);
         plan.* = .{ .owner = self, .revision = self.transport_revision, .old = self.profiles.get(channel), .old_key = if (self.profiles.getEntry(channel)) |entry| @intFromPtr(entry.key_ptr.*.ptr) else 0, .state = mapState(self.profiles), .agreed = agreed };
         errdefer self.allocator.destroy(plan);
@@ -1061,6 +1063,7 @@ pub const MediaRooms = struct {
     /// Record the call's negotiated codec/FEC set for `channel` (overwrites any
     /// prior profile). `codecs` is copied inline (truncated to the cap).
     pub fn setProfile(self: *MediaRooms, channel: []const u8, codecs: []const sdp.Codec, fec: sdp.Fec) Error!void {
+        if (!self.profiles.contains(channel) and self.profiles.count() >= max_snapshot_rows) return error.ParticipantCapacityExceeded;
         self.clearParticipantProfilesForChannel(channel);
         var prof = CallProfile{ .fec = fec };
         const n = @min(codecs.len, max_profile_codecs);
@@ -1081,7 +1084,10 @@ pub const MediaRooms = struct {
         return self.profiles.get(channel);
     }
 
-    fn clearProfile(self: *MediaRooms, channel: []const u8) void {
+    /// Clear any cached negotiated profile for `channel` (case-insensitive).
+    /// Callers invoke this when an ephemeral channel empties without an active
+    /// Room/Domain call so stale profiles do not leak or block Helix continuity.
+    pub fn clearProfile(self: *MediaRooms, channel: []const u8) void {
         if (self.profiles.fetchRemove(channel)) |kv| self.allocator.free(kv.key);
     }
 
@@ -3571,4 +3577,38 @@ fn casePreparedProfileGrowthOom(allocator: std.mem.Allocator) !void {
 test "media room ASCII metadata prepared growth allocation failures preserve old raw keys and retry" {
     try testing.checkAllAllocationFailures(testing.allocator, casePreparedRoomGrowthOom, .{});
     try testing.checkAllAllocationFailures(testing.allocator, casePreparedProfileGrowthOom, .{});
+}
+
+test "media room clearProfile restores upgradeContinuityReady and prepareSharedProfile enforces max_snapshot_rows" {
+    var rooms = MediaRooms.init(testing.allocator);
+    defer rooms.deinit();
+    const profile = testProfile();
+
+    // Ephemeral profile blocks upgradeContinuityReady until cleared via pub clearProfile.
+    try rooms.setProfile("#Ephemeral", profile.slice(), profile.fec);
+    try testing.expect(rooms.profileOf("#ephemeral") != null);
+    try testing.expect(!rooms.upgradeContinuityReady());
+    rooms.clearProfile("#EPHEMERAL");
+    try testing.expect(rooms.profileOf("#ephemeral") == null);
+    try testing.expect(rooms.upgradeContinuityReady());
+
+    // Fill profiles up to max_snapshot_rows; updating an existing row still
+    // succeeds, while preparing or inserting a new row past the cap fails closed.
+    var name_buf: [32]u8 = undefined;
+    for (0..max_snapshot_rows) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "#cap-{d}", .{i});
+        try rooms.setProfile(name, profile.slice(), profile.fec);
+    }
+    try testing.expectEqual(@as(u32, max_snapshot_rows), rooms.profiles.count());
+    try testing.expectError(error.ParticipantCapacityExceeded, rooms.prepareSharedProfile("#overflow", profile));
+    try testing.expectError(error.ParticipantCapacityExceeded, rooms.setProfile("#overflow", profile.slice(), profile.fec));
+
+    // Existing channel still prepares cleanly at capacity.
+    const update_plan = try rooms.prepareSharedProfile("#cap-0", profile);
+    update_plan.deinit();
+
+    // Clearing one slot allows a new channel profile again.
+    rooms.clearProfile("#cap-0");
+    const new_plan = try rooms.prepareSharedProfile("#overflow", profile);
+    new_plan.deinit();
 }

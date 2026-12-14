@@ -28,14 +28,14 @@ The `oper.security` module registers the mesh oper commands `MESH`, `NETSTAT`, `
 
 ## ROUTE
 
-- Syntax: `ROUTE`
-- Description: Renders this node plus one-hop routes to every established peer. Multi-hop routes are reserved for a later route-table substrate.
+- Syntax: `ROUTE [<nick|#channel>]`
+- Description: With no arguments, renders the multi-hop shortest-path routing table (destination, next hop, hop distance, and reachability) across known Undertow nodes. Given a `<nick>`, resolves the local or remote hosting node and next-hop path. Given `<#channel>` or `<&channel>`, lists all nodes currently hosting members of that channel.
 - Privileges: Oper (`.access = .oper`).
-- Parameters: None.
-- Replies: Server notices containing route report lines.
+- Parameters: Optional `<nick>` or `<#channel>` target.
+- Replies: Server notices containing formatted `route_report` lines.
 - Errors: `ERR_NOPRIVILEGES 481`.
-- Example: `ROUTE`
-- Sources: `src/daemon/modules/oper_security.zig`, `src/daemon/server.zig`
+- Examples: `ROUTE`, `ROUTE alice`, `ROUTE #root`
+- Sources: `src/daemon/modules/oper_security.zig`, `src/daemon/oper_cmd.zig`, `src/proto/route_report.zig`, `src/substrate/undertow/partition_detector.zig`
 
 ## NETHEALTH
 

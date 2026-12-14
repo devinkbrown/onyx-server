@@ -1,7 +1,7 @@
 # Operations documentation
 
 Use the [release runbook](../RUNBOOK.md) for authorized release ordering,
-rollback and recovery. [Production paths](onyx-server-paths.md) owns the
+rollback and recovery. [Production paths](onyx-server-paths.md#current-fleet) owns the
 accepted fleet's exact services, paths, version, artifact hashes, configured
 listeners and recovery scope. The [guide index](../guide/README.md) maps setup,
 service management, testing, TLS, persistence and Helix tasks.
@@ -15,11 +15,6 @@ service management, testing, TLS, persistence and Helix tasks.
 | [OCG2 runtime activation](ocg2-runtime-activation.md) | Supported authority modes and staged rollout; no assumption that minting is live |
 | [OpenBSD service policy](openbsd-service-policy.md) | Strict policy compiler/helper contract and native acceptance still required |
 | [Roadmap acceptance inventory](roadmap-acceptance-ledger-2026-10-26.md) | All 98 criteria and their unchanged accepted/partial/open statuses |
-
-The [latest release audit](../audit/release-and-test-speed-2026-11-03.md)
-distinguishes production source, later test-only changes, cold-token recovery,
-exact-event checks and limits of live acceptance. A later documentation commit
-does not imply a different daemon was built or deployed.
 
 Old release/deploy reports, benchmark pilots and wave diaries were removed from
 the working tree. Their original bytes remain in

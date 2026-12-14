@@ -113,6 +113,8 @@ pub const Options = struct {
     cipher: Cipher = .chacha20_poly1305,
     /// Not on the command line (tests use cheap parameters).
     kdf: argon2_kdf.Params = default_kdf,
+    /// Plaintext size cap (not on the command line; tests lower this to exercise boundary round-trips).
+    max_plain_bytes: usize = max_input_bytes,
 };
 
 pub fn usage(w: *Writer) Writer.Error!void {
@@ -180,13 +182,14 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
         std.crypto.secureZero(u8, pass);
         gpa.free(pass);
     }
-    const input = try readAll(gpa, io, opts.in_path);
+    const read_limit = if (opts.decrypt) sealedLen(opts.max_plain_bytes, 10) else opts.max_plain_bytes;
+    const input = try readAll(gpa, io, opts.in_path, read_limit);
     defer {
         std.crypto.secureZero(u8, input);
         gpa.free(input);
     }
     const result = if (opts.decrypt)
-        try decrypt(gpa, input, pass)
+        try decryptCapped(gpa, input, pass, opts.max_plain_bytes)
     else
         try encrypt(gpa, io, input, pass, opts.cipher, opts.kdf, default_chunk_log2);
     defer {
@@ -200,19 +203,27 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
     }
 }
 
-fn readAll(gpa: Allocator, io: std.Io, path: []const u8) ![]u8 {
-    if (std.mem.eql(u8, path, "-")) {
+fn readAll(gpa: Allocator, io: std.Io, path: []const u8, limit: usize) ![]u8 {
+    // Zig 0.17 `Reader.appendRemainingAligned` returns `error.StreamTooLong`
+    // when input length >= limit (not > limit). Allow one extra byte and reject
+    // anything strictly exceeding `limit`.
+    const bytes = if (std.mem.eql(u8, path, "-")) blk: {
         var rbuf: [4096]u8 = undefined;
         var fr = std.Io.File.stdin().readerStreaming(io, &rbuf);
-        return fr.interface.allocRemaining(gpa, .limited(max_input_bytes)) catch |err| switch (err) {
-            error.StreamTooLong => error.InputTooLarge,
-            else => err,
+        break :blk fr.interface.allocRemaining(gpa, .limited(limit +| 1)) catch |err| switch (err) {
+            error.StreamTooLong => return error.InputTooLarge,
+            else => return err,
         };
-    }
-    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_input_bytes)) catch |err| switch (err) {
-        error.StreamTooLong => error.InputTooLarge,
-        else => err,
+    } else std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(limit +| 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.InputTooLarge,
+        else => return err,
     };
+    if (bytes.len > limit) {
+        std.crypto.secureZero(u8, bytes);
+        gpa.free(bytes);
+        return error.InputTooLarge;
+    }
+    return bytes;
 }
 
 pub fn sealedLen(plain_len: usize, chunk_log2: u8) usize {
@@ -260,6 +271,10 @@ pub fn encrypt(
 /// Decrypt a container. Every chunk authenticates before the result is
 /// returned; any failure returns an error and no plaintext.
 pub fn decrypt(gpa: Allocator, sealed: []const u8, pass: []const u8) ![]u8 {
+    return decryptCapped(gpa, sealed, pass, max_input_bytes);
+}
+
+fn decryptCapped(gpa: Allocator, sealed: []const u8, pass: []const u8, max_plain: usize) ![]u8 {
     if (pass.len == 0) return error.EmptyPassphrase;
     if (sealed.len < header_len) return error.Truncated;
     const header = sealed[0..header_len];
@@ -283,6 +298,7 @@ pub fn decrypt(gpa: Allocator, sealed: []const u8, pass: []const u8) ![]u8 {
     const rem = body.len % (c + tag_len);
     if (rem < tag_len) return error.Truncated;
     const plain_len = body.len - (body.len / (c + tag_len) + 1) * tag_len;
+    if (plain_len > max_plain) return error.InputTooLarge;
 
     var key: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &key);
@@ -491,4 +507,81 @@ test "armorcli enc run encrypts and decrypts files with a passphrase file" {
     defer gpa.free(pw);
     try testing.expectEqualStrings("s3cret passphrase", pw);
     try testing.expectError(error.EmptyPassphrase, run(gpa, io, .{ .pass_path = paths[4], .in_path = paths[1], .kdf = fast_kdf }, &aw.writer));
+}
+
+test "armorcli enc run(-e) -> run(-d) round-trips a max-cap plaintext and rejects over-cap plaintext on decrypt" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cap: usize = 4096;
+    var max_plain: [cap]u8 = undefined;
+    for (&max_plain, 0..) |*b, i| b.* = @truncate(i *% 17 +% 3);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pw", .data = "cap-secret\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "max_plain", .data = &max_plain });
+
+    var paths: [6][]u8 = undefined;
+    const names = [_][]const u8{ "pw", "max_plain", "sealed", "over_sealed", "over_plain", "min_chunk_sealed" };
+    for (names, 0..) |n, i| paths[i] = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, n });
+    defer for (paths) |p| gpa.free(p);
+
+    // Encrypt at exact cap -> ciphertext is larger than `cap`, yet decrypt must accept it.
+    var aw = Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try run(gpa, io, .{
+        .pass_path = paths[0],
+        .in_path = paths[1],
+        .out_path = paths[2],
+        .kdf = fast_kdf,
+        .max_plain_bytes = cap,
+    }, &aw.writer);
+    try run(gpa, io, .{
+        .decrypt = true,
+        .pass_path = paths[0],
+        .in_path = paths[2],
+        .out_path = "-",
+        .max_plain_bytes = cap,
+    }, &aw.writer);
+    try testing.expectEqualSlices(u8, &max_plain, aw.written());
+
+    // Exact-cap ciphertext at minimum chunk size (length == sealedLen(cap, 10)) also decrypts.
+    const min_chunk_sealed = try encrypt(gpa, io, &max_plain, "cap-secret", .chacha20_poly1305, fast_kdf, 10);
+    defer gpa.free(min_chunk_sealed);
+    try testing.expectEqual(sealedLen(cap, 10), min_chunk_sealed.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "min_chunk_sealed", .data = min_chunk_sealed });
+    aw.clearRetainingCapacity();
+    try run(gpa, io, .{
+        .decrypt = true,
+        .pass_path = paths[0],
+        .in_path = paths[5],
+        .out_path = "-",
+        .max_plain_bytes = cap,
+    }, &aw.writer);
+    try testing.expectEqualSlices(u8, &max_plain, aw.written());
+
+    // Plaintext one byte over cap is rejected on encrypt.
+    var over_plain: [cap + 1]u8 = @splat(0x55);
+    try tmp.dir.writeFile(io, .{ .sub_path = "over_plain", .data = &over_plain });
+    aw.clearRetainingCapacity();
+    try testing.expectError(error.InputTooLarge, run(gpa, io, .{
+        .pass_path = paths[0],
+        .in_path = paths[4],
+        .out_path = "-",
+        .kdf = fast_kdf,
+        .max_plain_bytes = cap,
+    }, &aw.writer));
+
+    // A ciphertext whose plaintext exceeds `cap` (even if ciphertext <= sealedLen(cap, 10)) is rejected.
+    const over_sealed = try encrypt(gpa, io, &over_plain, "cap-secret", .chacha20_poly1305, fast_kdf, default_chunk_log2);
+    defer gpa.free(over_sealed);
+    try tmp.dir.writeFile(io, .{ .sub_path = "over_sealed", .data = over_sealed });
+    aw.clearRetainingCapacity();
+    try testing.expectError(error.InputTooLarge, run(gpa, io, .{
+        .decrypt = true,
+        .pass_path = paths[0],
+        .in_path = paths[3],
+        .out_path = "-",
+        .max_plain_bytes = cap,
+    }, &aw.writer));
 }

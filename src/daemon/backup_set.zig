@@ -218,6 +218,24 @@ fn readPrivateFileAllocWindows(allocator: std.mem.Allocator, io: std.Io, private
     };
 }
 
+const posix_file_permissions: std.Io.File.Permissions = if (std.posix.mode_t == u0 or builtin.os.tag == .windows)
+    .default_file
+else
+    .fromMode(0o600);
+const posix_dir_permissions: std.Io.File.Permissions = if (std.posix.mode_t == u0 or builtin.os.tag == .windows)
+    .default_dir
+else
+    .fromMode(0o700);
+
+fn requirePrivateDirPosix(io: std.Io, dir: std.Io.Dir) !void {
+    if (comptime builtin.os.tag == .windows or std.posix.mode_t == u0) return;
+    const as_file = try dir.openFile(io, ".", .{ .mode = .read_only, .allow_directory = true });
+    defer as_file.close(io);
+    const st = try as_file.stat(io);
+    if (st.kind != .directory) return error.InsecurePermissions;
+    if ((st.permissions.toMode() & 0o077) != 0) return error.InsecurePermissions;
+}
+
 /// Read `backup_dir/latest.json`, require the included and excluded family
 /// lists, and reopen the account snapshot as `scratch_dir/restored.wal`.
 pub fn restoreDrill(allocator: std.mem.Allocator, io: std.Io, backup_dir: []const u8, scratch_dir: []const u8) !void {
@@ -266,24 +284,39 @@ pub fn restoreDrillWithEncryptionKey(allocator: std.mem.Allocator, io: std.Io, b
     const snap_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ backup_dir, verified.accounts_name });
     defer allocator.free(snap_path);
     const snap = try std.Io.Dir.cwd().readFileAlloc(io, snap_path, allocator, .limited(max_backup_file_bytes));
-    defer allocator.free(snap);
+    defer {
+        std.crypto.secureZero(u8, snap);
+        allocator.free(snap);
+    }
     if (snap.len == 0) return error.EmptySnapshot;
 
-    std.Io.Dir.cwd().createDir(io, scratch_dir, .default_dir) catch |err| switch (err) {
+    std.Io.Dir.cwd().createDir(io, scratch_dir, posix_dir_permissions) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
-    const wal_path = try std.fmt.allocPrint(allocator, "{s}/restored.wal", .{scratch_dir});
-    defer allocator.free(wal_path);
-    std.Io.Dir.cwd().deleteFile(io, wal_path) catch |err| switch (err) {
+    const scratch_handle = try std.Io.Dir.cwd().openDir(io, scratch_dir, .{});
+    defer scratch_handle.close(io);
+    try requirePrivateDirPosix(io, scratch_handle);
+
+    scratch_handle.deleteFile(io, "restored.wal") catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
-    const restored_snap = try std.fmt.allocPrint(allocator, "{s}/restored.wal.snap", .{scratch_dir});
-    defer allocator.free(restored_snap);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = restored_snap, .data = snap });
+    {
+        var atomic = try scratch_handle.createFileAtomic(io, "restored.wal.snap", .{
+            .replace = true,
+            .permissions = posix_file_permissions,
+        });
+        defer atomic.deinit(io);
+        if (comptime builtin.os.tag != .windows and std.posix.mode_t != u0) {
+            try atomic.file.setPermissions(io, posix_file_permissions);
+        }
+        try atomic.file.writeStreamingAll(io, snap);
+        try atomic.file.sync(io);
+        try atomic.replace(io);
+    }
 
-    var restored = try store_mod.OroStore.openWithConfig(allocator, io, std.Io.Dir.cwd(), wal_path, .{ .encryption_key = encryption_key });
+    var restored = try store_mod.OroStore.openWithConfig(allocator, io, scratch_handle, "restored.wal", .{ .encryption_key = encryption_key });
     restored.deinit();
 }
 
@@ -536,4 +569,61 @@ test "Windows backup set requires private directories and protects published and
     var restored = try store_mod.OroStore.openPrivateWindowsWithConfig(allocator, io, tmp.dir, "scratch/restored.wal", .{});
     defer restored.deinit();
     try std.testing.expectEqualStrings("backup-secret", restored.get(.accounts, "private") orelse return error.TestUnexpectedResult);
+}
+
+test "POSIX restoreDrill creates 0700 scratch dir, 0600 snapshot, and refuses group/world-readable scratch dir" {
+    if (comptime builtin.os.tag == .windows or std.posix.mode_t == u0) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDir(io, "backup", .fromMode(0o700));
+    var source = try store_mod.OroStore.open(allocator, io, tmp.dir, "src.wal");
+    defer source.deinit();
+    try source.put(.accounts, "alice", "secret-account-row");
+    try source.snapshotAndTruncate();
+    const snap = try tmp.dir.readFileAlloc(io, "src.wal.snap", allocator, .limited(max_backup_file_bytes));
+    defer {
+        std.crypto.secureZero(u8, snap);
+        allocator.free(snap);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "backup/accounts-1.db.snap", .data = snap });
+    var manifest_buf: [4096]u8 = undefined;
+    const manifest = try writeManifest(&manifest_buf, 1, &.{
+        .{ .kind = "accounts", .name = "accounts-1.db.snap", .source = "src.wal.snap" },
+    }, false);
+    try tmp.dir.writeFile(io, .{ .sub_path = "backup/latest.json", .data = manifest });
+
+    const backup_rel = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/backup", .{tmp.sub_path});
+    defer allocator.free(backup_rel);
+
+    // Pre-existing group/world-readable scratch dir must be refused fail-closed.
+    try tmp.dir.createDir(io, "broad", .fromMode(0o700));
+    {
+        const broad = try tmp.dir.openFile(io, "broad", .{ .mode = .read_only, .allow_directory = true });
+        defer broad.close(io);
+        try broad.setPermissions(io, .fromMode(0o755));
+    }
+    const broad_rel = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/broad", .{tmp.sub_path});
+    defer allocator.free(broad_rel);
+    try std.testing.expectError(error.InsecurePermissions, restoreDrill(allocator, io, backup_rel, broad_rel));
+
+    // Fresh scratch dir must be created 0700 and restored.wal.snap written 0600.
+    const scratch_rel = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/scratch", .{tmp.sub_path});
+    defer allocator.free(scratch_rel);
+    try restoreDrill(allocator, io, backup_rel, scratch_rel);
+
+    const scratch_dir = try tmp.dir.openDir(io, "scratch", .{});
+    defer scratch_dir.close(io);
+    {
+        const dir_file = try scratch_dir.openFile(io, ".", .{ .mode = .read_only, .allow_directory = true });
+        defer dir_file.close(io);
+        const dir_st = try dir_file.stat(io);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0), dir_st.permissions.toMode() & 0o077);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), dir_st.permissions.toMode() & 0o777);
+    }
+    const snap_st = try scratch_dir.statFile(io, "restored.wal.snap", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0), snap_st.permissions.toMode() & 0o077);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), snap_st.permissions.toMode() & 0o777);
 }

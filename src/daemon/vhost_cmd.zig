@@ -11,13 +11,15 @@ const cloak = @import("../proto/cloak.zig");
 const host_request_mod = @import("host_request.zig");
 const privacy_preview = @import("privacy_preview.zig");
 
-/// `VHOST <newhost|LIST|USE|OFF|CLAIM|REQUEST|OFFERLIST|APPROVE|DENY|OFFER|SET|PREVIEW>`
+/// `VHOST <newhost|LIST [PENDING]|PENDING|USE|OFF|CLAIM|REQUEST|OFFERLIST|APPROVE|DENY|OFFER|SET|PREVIEW>`
 pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void {
     if (parsed.param_count < 1 or parsed.paramSlice()[0].len == 0) {
         return list(self, id, conn); // bare VHOST shows the wardrobe
     }
     const p = parsed.paramSlice();
-    if (std.ascii.eqlIgnoreCase(p[0], "LIST")) {
+    if (isPendingListCommand(p)) {
+        return handleReview(self, id, conn, p);
+    } else if (std.ascii.eqlIgnoreCase(p[0], "LIST")) {
         return list(self, id, conn);
     } else if (std.ascii.eqlIgnoreCase(p[0], "USE")) {
         return handleUse(self, id, conn, p);
@@ -110,7 +112,13 @@ pub fn handleRequest(self: anytype, conn: anytype, p: []const []const u8) !void 
     try self.noticeTo(conn, "VHOST request submitted; pending operator approval");
 }
 
-/// `VHOST LIST|APPROVE <account>|DENY <account> [:reason]` — oper review side.
+fn isPendingListCommand(p: []const []const u8) bool {
+    if (p.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(p[0], "PENDING")) return true;
+    return std.ascii.eqlIgnoreCase(p[0], "LIST") and p.len >= 2 and std.ascii.eqlIgnoreCase(p[1], "PENDING");
+}
+
+/// `VHOST PENDING|LIST PENDING|APPROVE <account>|DENY <account> [:reason]` — oper review side.
 pub fn handleReview(self: anytype, id: anytype, conn: anytype, p: []const []const u8) !void {
     _ = id;
     const Server = @TypeOf(self.*);
@@ -118,7 +126,7 @@ pub fn handleReview(self: anytype, id: anytype, conn: anytype, p: []const []cons
         try self.replyNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission Denied- You're not an IRC operator");
         return;
     }
-    if (std.ascii.eqlIgnoreCase(p[0], "LIST")) {
+    if (std.ascii.eqlIgnoreCase(p[0], "LIST") or std.ascii.eqlIgnoreCase(p[0], "PENDING")) {
         var buf: [128]host_request_mod.Request = undefined;
         const pending = self.host_requests.pendingList(&buf) catch &.{};
         for (pending) |r| {
@@ -271,4 +279,89 @@ pub fn handleSet(self: anytype, conn: anytype, p: []const []const u8) !void {
     const note = std.fmt.bufPrint(&b, "VHOST SET {s} -> {s}", .{ account, host }) catch return;
     try self.publishOperEvent(.oper_action, .notice, note);
     try self.noticeTo(conn, "VHOST set and applied");
+}
+
+test "vhost_cmd: VHOST PENDING and VHOST LIST PENDING reach oper pending-request review" {
+    try std.testing.expect(isPendingListCommand(&.{"PENDING"}));
+    try std.testing.expect(isPendingListCommand(&.{ "LIST", "PENDING" }));
+    try std.testing.expect(!isPendingListCommand(&.{"LIST"}));
+    try std.testing.expect(!isPendingListCommand(&.{ "LIST", "other" }));
+
+    const MockConn = struct {
+        session: struct {
+            oper: bool = false,
+            pub fn isOper(self: *const @This()) bool {
+                return self.oper;
+            }
+            pub fn displayName(_: *const @This()) []const u8 {
+                return "Oper";
+            }
+        } = .{},
+        last_numeric: []const u8 = "",
+        output: std.ArrayList(u8) = .empty,
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            self.output.deinit(alloc);
+        }
+    };
+    const MockServer = struct {
+        pub const reply_scratch_bytes: usize = 512;
+        alloc: std.mem.Allocator,
+        host_requests: host_request_mod.Queue,
+
+        pub fn init(alloc: std.mem.Allocator) @This() {
+            return .{ .alloc = alloc, .host_requests = host_request_mod.Queue.init(alloc, .{}) };
+        }
+        pub fn deinit(self: *@This()) void {
+            self.host_requests.deinit();
+        }
+        pub fn serverName(_: *const @This()) []const u8 {
+            return "irc.example";
+        }
+        pub fn nowMs(_: *const @This()) i64 {
+            return 1000;
+        }
+        pub fn isGeneratedCloakHost(_: *const @This(), _: []const u8) bool {
+            return false;
+        }
+        pub fn replyNumeric(_: *@This(), conn: *MockConn, code: anytype, _: []const []const u8, _: []const u8) !void {
+            conn.last_numeric = @tagName(code);
+        }
+        pub fn emitReply(self: *@This(), conn: *MockConn, line: []const u8) !void {
+            try conn.output.appendSlice(self.alloc, line);
+        }
+        pub fn noticeTo(self: *@This(), conn: *MockConn, text: []const u8) !void {
+            try conn.output.appendSlice(self.alloc, text);
+            try conn.output.append(self.alloc, '\n');
+        }
+        pub fn failReply(_: *@This(), _: *MockConn, _: []const u8, _: []const u8, _: []const u8) !void {}
+        pub fn grantDurablePersona(_: *@This(), _: []const u8, _: []const u8, _: []const u8, _: anytype) !void {}
+        pub fn applyVhostToAccount(_: *@This(), _: []const u8, _: []const u8) bool {
+            return true;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var srv = MockServer.init(alloc);
+    defer srv.deinit();
+    try srv.host_requests.submit("alice", "vanity.example.net", 1000);
+
+    var conn = MockConn{};
+    defer conn.deinit(alloc);
+
+    // Non-oper is rejected with ERR_NOPRIVILEGES.
+    try handleReview(&srv, @as(u32, 1), &conn, &.{"PENDING"});
+    try std.testing.expectEqualStrings("ERR_NOPRIVILEGES", conn.last_numeric);
+    try std.testing.expectEqual(@as(usize, 0), conn.output.items.len);
+
+    // Oper receives pending requests via both VHOST PENDING and VHOST LIST PENDING.
+    conn.session.oper = true;
+    conn.last_numeric = "";
+    try handleReview(&srv, @as(u32, 1), &conn, &.{"PENDING"});
+    try std.testing.expect(std.mem.indexOf(u8, conn.output.items, "VHOST pending alice -> vanity.example.net") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conn.output.items, "VHOST: end of pending list") != null);
+
+    conn.output.clearRetainingCapacity();
+    try handleReview(&srv, @as(u32, 1), &conn, &.{ "LIST", "PENDING" });
+    try std.testing.expect(std.mem.indexOf(u8, conn.output.items, "VHOST pending alice -> vanity.example.net") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conn.output.items, "VHOST: end of pending list") != null);
 }

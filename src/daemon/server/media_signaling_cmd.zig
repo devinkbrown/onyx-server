@@ -609,23 +609,39 @@ pub fn mediaNegotiateJoined(self: anytype, id: client_model.ClientId, conn: *Con
         error.DtlsUnavailable => return self.failReply(conn, "MEDIA", "DTLS_UNAVAILABLE", "DTLS-SRTP keying is not enabled on this server"),
         else => return err,
     };
-    const turn = try MediaAuthorityTurn.require(self, id, conn, if (action == .offer) .offer else .answer, channel);
+    const turn = MediaAuthorityTurn.require(self, id, conn, if (action == .offer) .offer else .answer, channel) catch |err| switch (err) {
+        error.BadState => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media signaling state is not ready; retry"),
+    };
     const owner = self.media_routing_owner orelse return self.failReply(conn, "MEDIA", "TRANSPORT_UNAVAILABLE", "Media transport is unavailable");
     var candidate: ?PreparedMediaOfferCommand = PreparedMediaOfferCommand.prepare(turn, mediaRoutingBacking(owner).domain, negotiation) catch |err| switch (err) {
         error.NoTransportSelected, error.BrowserTransportUnroutable => null,
         error.BadState => return self.failReply(conn, "MEDIA", "SECURE_SIGNALING_REQUIRED", "Endpoint credentials require a live protected signaling connection"),
         error.DtlsUnavailable => return self.failReply(conn, "MEDIA", "DTLS_UNAVAILABLE", "DTLS-SRTP keying is not enabled on this server"),
+        error.ParticipantCapacityExceeded => return self.failReply(conn, "MEDIA", "CALL_FULL", "Media call has reached participant capacity"),
+        error.Busy, error.StaleCandidate, error.Closing, error.EndpointUnavailable, error.PublisherCollision, error.InvalidProfile => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media negotiation could not complete; retry"),
         else => return err,
     };
     if (candidate) |*plan| {
         defer plan.deinit();
-        try plan.domain.withLocked(plan, PreparedMediaOfferCommand.publishLocked);
+        plan.domain.withLocked(plan, PreparedMediaOfferCommand.publishLocked) catch |err| switch (err) {
+            error.ParticipantCapacityExceeded => return self.failReply(conn, "MEDIA", "CALL_FULL", "Media call has reached participant capacity"),
+            error.Busy, error.StaleCandidate, error.Closing, error.EndpointUnavailable, error.PublisherCollision, error.InvalidProfile, error.BadState => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media negotiation could not complete; retry"),
+            else => return err,
+        };
     } else {
         // Public-only negotiation creates neither an empty offer nor a
         // credential. Its Room profile and complete reply still join once.
-        var plan = try PreparedPublicMediaNegotiation.prepare(turn, mediaRoutingBacking(owner).domain, negotiation);
+        var plan = PreparedPublicMediaNegotiation.prepare(turn, mediaRoutingBacking(owner).domain, negotiation) catch |err| switch (err) {
+            error.ParticipantCapacityExceeded => return self.failReply(conn, "MEDIA", "CALL_FULL", "Media call has reached participant capacity"),
+            error.Busy, error.StaleCandidate, error.Closing, error.EndpointUnavailable, error.PublisherCollision, error.InvalidProfile, error.BadState => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media negotiation could not complete; retry"),
+            else => return err,
+        };
         defer plan.deinit();
-        try plan.domain.withLocked(&plan, PreparedPublicMediaNegotiation.publishLocked);
+        plan.domain.withLocked(&plan, PreparedPublicMediaNegotiation.publishLocked) catch |err| switch (err) {
+            error.ParticipantCapacityExceeded => return self.failReply(conn, "MEDIA", "CALL_FULL", "Media call has reached participant capacity"),
+            error.Busy, error.StaleCandidate, error.Closing, error.EndpointUnavailable, error.PublisherCollision, error.InvalidProfile, error.BadState => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media negotiation could not complete; retry"),
+            else => return err,
+        };
     }
     // Accepted issuer bytes already have protected SendQ custody. Subsequent
     // channel events use the existing Event Spine and never a label capture.
@@ -835,13 +851,23 @@ pub fn mediaStats(self: anytype, conn: *ConnState, channel: []const u8) !void {
         try self.sendMediaEventReply(conn, "STATS", channel, detail);
     }
     // Native leg (our own CadenceVox/CadenceVis codec) stats.
+    // `stream_id` is a secret per-(channel,participant) UDP capability token;
+    // only reveal it to its own participant or a server operator.
     var native_stats: [native_media_mod.max_call_participants]native_media_mod.NativeMediaTransport.Stat = undefined;
     const nn = self.native_media.statsForChannel(channel, &native_stats);
+    const viewer_nick = conn.session.displayName();
+    const viewer_oper = conn.session.isOper();
     for (native_stats[0..nn]) |s| {
         var buf: [default_reply_bytes]u8 = undefined;
-        const detail = std.fmt.bufPrint(&buf, "{s} leg=native stream={d} rx_pkts={d} rx_bytes={d}", .{
-            s.name(), s.stream_id, s.rx_packets, s.rx_bytes,
-        }) catch continue;
+        const reveal_stream = viewer_oper or std.ascii.eqlIgnoreCase(s.name(), viewer_nick);
+        const detail = if (reveal_stream)
+            std.fmt.bufPrint(&buf, "{s} leg=native stream={d} rx_pkts={d} rx_bytes={d}", .{
+                s.name(), s.stream_id, s.rx_packets, s.rx_bytes,
+            }) catch continue
+        else
+            std.fmt.bufPrint(&buf, "{s} leg=native rx_pkts={d} rx_bytes={d}", .{
+                s.name(), s.rx_packets, s.rx_bytes,
+            }) catch continue;
         try self.sendMediaEventReply(conn, "STATS", channel, detail);
     }
     var end_buf: [default_reply_bytes]u8 = undefined;

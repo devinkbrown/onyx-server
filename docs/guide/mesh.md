@@ -25,9 +25,9 @@ An account-less client publishes one mesh-presence v2 record. WHOIS and PRIVMSG 
 [the release audit](../audit/release-and-test-speed-2026-11-03.md); neither is
 a blanket certification of every topology or platform.
 
-Identity-bearing production meshes must configure a private durable
-`[mesh].presence_store_path`; startup otherwise fails with
-`MissingMeshPresenceStorePath`. Preserve that store with the node identity.
+Configure a private, durable `[mesh].presence_store_path` for each mesh node.
+Both `--check-config` and daemon startup reject an active mesh without it.
+Preserve that store with the node identity.
 Guest-presence authority, account persistence and exact-session credentials
 are separate ownership domains. See [persistence](persistence.md) and
 [credential domains](../reference/credential-domains.md).

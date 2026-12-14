@@ -332,9 +332,9 @@ pub fn broadcastSessionGroup(self: anytype, kind: s2s_link.SessionReplicaKind, w
             if (!link.supportsSessionGroupV4()) continue;
             if (skip) |node| if (link.peerShortId() == node) continue;
             const id = slotClientId(reactor, index, slot.gen);
-            if (!self.flushSecuredS2sOutboundTo(id, link)) continue;
+            if (!self.securedS2sReadyForAppend(id, link)) continue;
             link.sendSessionReplica(kind, wire) catch continue;
-            _ = self.flushSecuredS2sOutboundTo(id, link);
+            _ = self.flushSecuredS2sOutboundStatus(id, link);
         }
     }
 }

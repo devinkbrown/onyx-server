@@ -294,6 +294,13 @@ pub const PacketNumberSpace = struct {
     /// while admitting a much older out-of-order packet.
     largest_received: ?u64 = null,
 
+    /// Exclusive lower bound of packet numbers already evicted from `received`
+    /// when the range cap overflowed. Any `pn < replay_floor` (or
+    /// `received.contains(pn)`) is treated as a duplicate and discarded before
+    /// frame processing (RFC 9000 §12.3 / §13.2.3). Intentionally omitted from
+    /// `SpaceSnapshot` to preserve the frozen Helix HXWT wire layout.
+    replay_floor: u64 = 0,
+
     pub fn init(level: EncryptionLevel, max_ack_ranges: usize) PacketNumberSpace {
         return .{
             .level = level,
@@ -313,14 +320,21 @@ pub const PacketNumberSpace = struct {
         return pn;
     }
 
+    /// True when `pn` was already received or falls below the evicted replay
+    /// window floor. Duplicate packets MUST be discarded before processing
+    /// frames or triggering path migration (RFC 9000 §12.3 / §13.2.3).
+    pub fn isDuplicate(self: *const PacketNumberSpace, pn: u64) bool {
+        return pn < self.replay_floor or self.received.contains(pn);
+    }
+
     /// Record a received packet number for later acknowledgement. `ack_eliciting`
     /// marks whether the packet carried any ack-eliciting frame (anything other
     /// than ACK / PADDING / CONNECTION_CLOSE — RFC 9000 §13.2.1); if so we set
     /// the pending flag so the driver knows it owes an ACK.
     ///
     /// If recording the PN would overflow the range cap, we evict the lowest
-    /// (oldest) range to make room. Dropping an old ACK range is always safe:
-    /// the worst case is the peer retransmits a packet we already had.
+    /// (oldest) range to make room and advance `replay_floor` past it so an
+    /// evicted packet number can never be replayed.
     pub fn recordReceived(
         self: *PacketNumberSpace,
         allocator: Allocator,
@@ -329,9 +343,12 @@ pub const PacketNumberSpace = struct {
     ) Error!void {
         self.received.insert(allocator, pn) catch |err| switch (err) {
             error.BufferExceeded => {
-                // Evict the lowest range and retry once.
+                // Evict the lowest range, advance the replay floor past it, and
+                // retry once.
                 if (self.received.ranges.items.len > 0) {
-                    _ = self.received.ranges.orderedRemove(0);
+                    const evicted = self.received.ranges.orderedRemove(0);
+                    const next_floor = evicted.end +| 1;
+                    if (next_floor > self.replay_floor) self.replay_floor = next_floor;
                 }
                 try self.received.insert(allocator, pn);
             },
@@ -924,6 +941,9 @@ pub const IntakeResult = struct {
     /// Number of newly-acknowledged outbound packets appended to the caller's
     /// `newly_acked` list by inbound ACK processing.
     newly_acked_count: usize = 0,
+    /// True when the packet number had already been received (or fell below the
+    /// evicted replay floor), so the packet's frames were ignored.
+    duplicate: bool = false,
 };
 
 /// The per-connection frame engine. Owns the three packet-number spaces, the
@@ -1057,6 +1077,9 @@ pub const Engine = struct {
     ) Error!IntakeResult {
         var result = IntakeResult{};
         const sp = self.space(level);
+        if (sp.isDuplicate(pn)) {
+            return .{ .duplicate = true };
+        }
         const cs = self.cryptoStream(level);
         const crypto_readable_before = cs.readable();
 
@@ -1258,6 +1281,14 @@ pub const Engine = struct {
             space_ptr.largest_acked = part.largest_acked;
             space_ptr.ack_eliciting_pending = part.ack_eliciting_pending;
             space_ptr.largest_received = part.largest_received;
+            space_ptr.replay_floor = if (part.received.ranges.len == 0)
+                if (part.largest_received) |lr| lr +| 1 else 0
+            else if (part.largest_received != null and part.largest_received.? > part.received.max().?)
+                part.largest_received.? +| 1
+            else if (part.received.ranges.len >= part.received.max_ranges)
+                part.received.ranges[0].start
+            else
+                0;
             space_ptr.received.max_ranges = part.received.max_ranges;
             try space_ptr.received.ranges.appendSlice(allocator, part.received.ranges);
             const acked = restored.ackedSet(snapshotLevel(i));
@@ -2111,4 +2142,79 @@ test "Engine snapshot rejects oversized live configuration" {
     var source = Engine.init(allocator, .server, .{ .stream_buffer_cap = snapshot_max_stream_cap + 1 });
     defer source.deinit();
     try testing.expectError(error.SnapshotTooLarge, source.captureSnapshot(allocator));
+}
+
+test "engine intake — rejects duplicate packet numbers and evicted below-floor replays" {
+    const allocator = testing.allocator;
+    var eng = Engine.init(allocator, .server, .{ .max_ack_ranges = 2 });
+    defer eng.deinit();
+    var newly: std.ArrayList(u64) = .empty;
+    defer newly.deinit(allocator);
+
+    const ping_frames = [_]Frame{.{ .PING = {} }};
+    const r0 = try eng.intake(.application, 0, &ping_frames, &newly);
+    try testing.expect(!r0.duplicate);
+    try testing.expectEqual(@as(usize, 1), r0.ping_count);
+    eng.space(.application).onAckSent();
+
+    // Direct duplicate of an in-window PN is ignored without mutating state.
+    const dup0 = try eng.intake(.application, 0, &ping_frames, &newly);
+    try testing.expect(dup0.duplicate);
+    try testing.expectEqual(@as(usize, 0), dup0.ping_count);
+    try testing.expect(!eng.space(.application).ackPending());
+
+    // Fill max_ack_ranges=2 with {0} and {2}, then insert {4} to evict {0} and
+    // advance replay_floor to 1.
+    _ = try eng.intake(.application, 2, &ping_frames, &newly);
+    _ = try eng.intake(.application, 4, &ping_frames, &newly);
+    eng.space(.application).onAckSent();
+    try testing.expect(!eng.space(.application).received.contains(0));
+    try testing.expect(eng.space(.application).isDuplicate(0));
+
+    // Replaying evicted PN 0 below replay_floor is rejected as duplicate.
+    const evicted_dup = try eng.intake(.application, 0, &ping_frames, &newly);
+    try testing.expect(evicted_dup.duplicate);
+    try testing.expectEqual(@as(usize, 0), evicted_dup.ping_count);
+    try testing.expect(!eng.space(.application).ackPending());
+
+    // An unseen PN >= replay_floor (PN 1) is still accepted normally.
+    const unseen1 = try eng.intake(.application, 1, &ping_frames, &newly);
+    try testing.expect(!unseen1.duplicate);
+    try testing.expectEqual(@as(usize, 1), unseen1.ping_count);
+}
+
+test "Engine snapshot restore preserves replay protection for evicted low PNs" {
+    const allocator = testing.allocator;
+    var source = Engine.init(allocator, .server, .{ .max_ack_ranges = 2 });
+    defer source.deinit();
+    var newly: std.ArrayList(u64) = .empty;
+    defer newly.deinit(allocator);
+
+    const ping_frames = [_]Frame{.{ .PING = {} }};
+    // Receive PNs {0}, {2}, then {4} to fill max_ack_ranges=2 and evict {0}.
+    _ = try source.intake(.application, 0, &ping_frames, &newly);
+    _ = try source.intake(.application, 2, &ping_frames, &newly);
+    _ = try source.intake(.application, 4, &ping_frames, &newly);
+    source.space(.application).onAckSent();
+    try testing.expect(!source.space(.application).received.contains(0));
+    try testing.expect(source.space(.application).isDuplicate(0));
+
+    var snapshot = try source.captureSnapshot(allocator);
+    defer snapshot.deinit(allocator);
+    var restored = try Engine.restoreSnapshot(allocator, &snapshot);
+    defer restored.deinit();
+
+    // After Helix restore with a full range table, replay_floor stays at least
+    // the lowest retained range start (2), so evicted PN 0 remains rejected.
+    try testing.expectEqual(@as(u64, 2), restored.space(.application).replay_floor);
+    try testing.expect(restored.space(.application).isDuplicate(0));
+    const replayed = try restored.intake(.application, 0, &ping_frames, &newly);
+    try testing.expect(replayed.duplicate);
+    try testing.expectEqual(@as(usize, 0), replayed.ping_count);
+    try testing.expect(!restored.space(.application).ackPending());
+
+    // Fresh higher PNs continue to be accepted normally.
+    const fresh = try restored.intake(.application, 6, &ping_frames, &newly);
+    try testing.expect(!fresh.duplicate);
+    try testing.expectEqual(@as(usize, 1), fresh.ping_count);
 }

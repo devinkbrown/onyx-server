@@ -13,6 +13,7 @@ const common = @import("common.zig");
 
 const crl = onyx_server.crypto.crl;
 const x509 = onyx_server.crypto.x509;
+const x509_verify = onyx_server.crypto.x509_verify;
 const pem = onyx_server.proto.pem;
 const acme_cli = onyx_server.daemon.acme_cli;
 
@@ -121,8 +122,9 @@ pub fn authenticate(
     anchors: []const []const u8,
     out: *Writer,
 ) !void {
+    _ = der;
     if (anchors.len == 0) return error.NoMatchingIssuer;
-    if (!verifyAgainstAnchors(der, anchors)) return error.BadSignature;
+    if (!verifyAgainstAnchors(parsed, anchors)) return error.BadSignature;
 
     const now = opts.at_epoch orelse common.wallClockSeconds();
     if (!crl.crlIsCurrent(parsed, now)) return error.NotCurrent;
@@ -142,10 +144,12 @@ pub fn authenticate(
     try out.writeAll("CRL verifies: OK\n");
 }
 
-fn verifyAgainstAnchors(der: []const u8, anchors: []const []const u8) bool {
+fn verifyAgainstAnchors(parsed: crl.CertificateRevocationList, anchors: []const []const u8) bool {
     for (anchors) |anchor| {
         const cert = x509.parse(anchor) catch continue;
-        crl.verifyCrlSignature(der, cert.spki_der) catch continue;
+        // RFC 5280 §6.3.3(f): bind the CRL's issuer DN to the verifying CA's subject DN.
+        if (!x509_verify.namesEqual(parsed.issuer_der, cert.subject_der)) continue;
+        crl.verifyParsedCrlSignature(parsed, cert.spki_der) catch continue;
         return true;
     }
     return false;
@@ -268,9 +272,6 @@ test "armorcli crl -serial without -verify is usage, never a verdict" {
 test "armorcli crl -verify accepts the issuing CA, rejects a stranger, and gates -serial" {
     const gpa = testing.allocator;
     const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x7C)));
-    const der = try crl.testSignedCrl(gpa, kp);
-    defer gpa.free(der);
-    const parsed = try crl.parse(der);
 
     var ca_buf: [2048]u8 = undefined;
     const ca_der = try x509_selfsign.buildSelfSigned(&ca_buf, .{
@@ -282,6 +283,17 @@ test "armorcli crl -verify accepts the issuing CA, rejects a stranger, and gates
         .dns_names = &.{"crl-ca.test"},
         .is_ca = true,
     });
+    const ca_cert = try x509.parse(ca_der);
+
+    const der = try crl.testSignedCrlWithIssuerAndSerials(
+        gpa,
+        kp,
+        ca_cert.subject_der,
+        &.{ &[_]u8{0x05}, &[_]u8{ 0x00, 0x80 } },
+    );
+    defer gpa.free(der);
+    const parsed = try crl.parse(der);
+
     const other_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x22)));
     var other_buf: [2048]u8 = undefined;
     const other_der = try x509_selfsign.buildSelfSigned(&other_buf, .{
@@ -310,9 +322,26 @@ test "armorcli crl -verify accepts the issuing CA, rejects a stranger, and gates
         &aw.writer,
     ));
 
-    aw.clearRetainingCapacity();
-    try authenticate(gpa, .{ .serial = "05", .at_epoch = now_current }, parsed, der, &.{ca_der}, &aw.writer);
-    try testing.expect(std.mem.indexOf(u8, aw.written(), "serial 05: revoked") != null);
+    // A CRL signed by the CA's key but naming a different issuer DN must be rejected.
+    const other_cert = try x509.parse(other_der);
+    const wrong_dn_der = try crl.testSignedCrlWithIssuerAndSerials(gpa, kp, other_cert.subject_der, &.{&[_]u8{0x05}});
+    defer gpa.free(wrong_dn_der);
+    const wrong_dn_parsed = try crl.parse(wrong_dn_der);
+    try testing.expectError(error.BadSignature, authenticate(
+        gpa,
+        .{ .at_epoch = now_current },
+        wrong_dn_parsed,
+        wrong_dn_der,
+        &.{ca_der},
+        &aw.writer,
+    ));
+
+    // High-bit (0x80) and zero-padded serials must all report revoked.
+    for ([_][]const u8{ "05", "0005", "80", "0080", "00:80" }) |hex_serial| {
+        aw.clearRetainingCapacity();
+        try authenticate(gpa, .{ .serial = hex_serial, .at_epoch = now_current }, parsed, der, &.{ca_der}, &aw.writer);
+        try testing.expect(std.mem.indexOf(u8, aw.written(), ": revoked\n") != null);
+    }
 
     aw.clearRetainingCapacity();
     try authenticate(gpa, .{ .serial = "99", .at_epoch = now_current }, parsed, der, &.{ca_der}, &aw.writer);
@@ -326,6 +355,31 @@ test "armorcli crl -verify accepts the issuing CA, rejects a stranger, and gates
         &.{ca_der},
         &aw.writer,
     ));
+}
+
+test "armorcli crl PEM reprint handles >65 KiB DER CRLs" {
+    const gpa = testing.allocator;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x7D)));
+    const count: usize = 3500;
+    const raw_serials = try gpa.alloc([2]u8, count);
+    defer gpa.free(raw_serials);
+    const serial_slices = try gpa.alloc([]const u8, count);
+    defer gpa.free(serial_slices);
+    for (0..count) |i| {
+        const v: u16 = @intCast(0x0100 + i);
+        raw_serials[i] = .{ @intCast(v >> 8), @intCast(v & 0xff) };
+        serial_slices[i] = &raw_serials[i];
+    }
+    const big_der = try crl.testSignedCrlWithIssuerAndSerials(gpa, kp, &.{}, serial_slices);
+    defer gpa.free(big_der);
+    try testing.expect(big_der.len > 65_538);
+
+    var aw = Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try runOnDer(gpa, std.testing.io, .{ .noout = false }, big_der, &aw.writer);
+    const round = try common.loadDer(gpa, aw.written(), pem_label, .pem);
+    defer gpa.free(round);
+    try testing.expectEqualSlices(u8, big_der, round);
 }
 
 test "armorcli crl parseArgs requires -CAfile for -verify" {

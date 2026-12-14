@@ -4131,3 +4131,75 @@ test "registration ISUPPORT preserves inventory under maximum prefix and nicknam
     try t.expect(chunks > 1);
     try t.expectEqual(expected.len, matched);
 }
+
+test "SASL SCRAM gate rejects dropped credentials while non-OAuth custom verifiers ignore sasl_account_known" {
+    const salt = "saltSALTsalt";
+    const iterations: u32 = 4096;
+    const password = "pencil";
+    const UnknownGate = struct {
+        fn isKnown(_: *anyopaque, _: []const u8) bool {
+            return false;
+        }
+    };
+    const DroppedScramGate = struct {
+        present: bool,
+        record: scram_server.Credential,
+        fn matches(ptr: *anyopaque, account: []const u8, expected: sasl.ScramCredentialFingerprint) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (!self.present or !std.mem.eql(u8, account, "user")) return false;
+            if (expected.algorithm != .sha256) return false;
+            const got = sasl.fingerprintScramCredential(.sha256, self.record.salt, self.record.iterations, &self.record.stored_key, &self.record.server_key) orelse return false;
+            return std.crypto.timing_safe.eql([std.crypto.hash.sha2.Sha256.digest_length]u8, got.digest, expected.digest);
+        }
+    };
+
+    var keys = try sasl.deriveScramKeys(password, salt, iterations);
+    defer keys.wipe();
+    var db = TestScramDb{ .record = .{
+        .salt = salt,
+        .iterations = iterations,
+        .stored_key = keys.stored_key,
+        .server_key = keys.server_key,
+    } };
+    var unknown_anchor: u8 = 0;
+
+    // Dropped account fails closed via sasl_scram_gate with 904 despite valid SCRAM proof.
+    {
+        var gate = DroppedScramGate{ .present = false, .record = db.record };
+        var session = ClientSession.init();
+        session.cap.negotiated.add(.sasl);
+        session.sasl_scram256 = .{ .ptr = &db, .lookupFn = TestScramDb.lookup };
+        session.sasl_server_nonce = "SERVERNONCE";
+        session.sasl_scram_gate = .{ .ptr = &gate, .matchesFn = DroppedScramGate.matches };
+
+        var storage: [2048]u8 = undefined;
+        var replies = ReplyCtx.init(&storage);
+        try runScramSuccessDispatch(&session, &replies, keys);
+
+        try std.testing.expect(!session.logged_in);
+        try std.testing.expect(session.account() == null);
+        try expectContains(replies.written(), " 904 ");
+        try std.testing.expect(std.mem.indexOf(u8, replies.written(), " 903 ") == null);
+    }
+
+    // Matching SCRAM gate succeeds with 903 even when sasl_account_known returns
+    // false (non-OAuth hybrid/static verifiers are gated by their own store/gate,
+    // while OAUTHBEARER remains gated by sasl_account_known).
+    {
+        var gate = DroppedScramGate{ .present = true, .record = db.record };
+        var session = ClientSession.init();
+        session.cap.negotiated.add(.sasl);
+        session.sasl_scram256 = .{ .ptr = &db, .lookupFn = TestScramDb.lookup };
+        session.sasl_server_nonce = "SERVERNONCE";
+        session.sasl_account_known = .{ .ptr = &unknown_anchor, .knownFn = UnknownGate.isKnown };
+        session.sasl_scram_gate = .{ .ptr = &gate, .matchesFn = DroppedScramGate.matches };
+
+        var storage: [2048]u8 = undefined;
+        var replies = ReplyCtx.init(&storage);
+        try runScramSuccessDispatch(&session, &replies, keys);
+
+        try std.testing.expect(session.logged_in);
+        try std.testing.expectEqualStrings("user", session.account().?);
+        try expectContains(replies.written(), " 903 ");
+    }
+}

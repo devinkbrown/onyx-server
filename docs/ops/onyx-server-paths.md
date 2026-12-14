@@ -9,6 +9,8 @@ ircx.us supervises it with systemd. Re-run the commands below after any
 deployment; release notes preserve the exact historical inputs and are not
 substitutes for this table.
 
+<a id="current-fleet"></a>
+
 | | eshmaki.me | ircx.us |
 |--|------------|---------|
 | **Service** | OpenRC `/etc/init.d/onyx-server` | systemd `onyx-server.service` |
@@ -52,7 +54,7 @@ previous rollback image. Details are in the
 
 ## Prior fleet baseline (2026-12-06, 0.13.0+3e6fe793a583)
 
-Both nodes run `0.13.0+3e6fe793a583` from commit `3e6fe793a583`. The
+Both nodes ran `0.13.0+3e6fe793a583` from commit `3e6fe793a583`. The
 ReleaseSafe build with Zig `0.17.0` is 23,133,672 bytes; its SHA-256 matches
 the running executable on each node:
 `21ecfddad5c378d193c462c84dbbb0a9503d2af700b4e6a573f3f05d76aa3873`.
@@ -75,7 +77,7 @@ in the [0.13.0 release record](../audit/release-0.13.0-2026-12-06.md).
 
 ## Previous fleet baseline (2026-12-04, canonical password attachment)
 
-Both nodes run `0.12.0+ee6970622719`. Two clean ReleaseSafe builds with Zig
+Both nodes ran `0.12.0+ee6970622719`. Two clean ReleaseSafe builds with Zig
 `0.17.0` produced the same 23,049,832-byte executable. The installed and running
 images on both nodes have SHA-256
 `a43968d4efe51083c7a8d0e18c398c43c745b6f280ff1647008316d86b115e1f`.
@@ -109,7 +111,7 @@ before using it.
 
 ## Earlier fleet baseline (2026-12-04, session recovery and community reporting)
 
-Both nodes run `0.12.0+23b0b698d942` from commit
+Both nodes ran `0.12.0+23b0b698d942` from commit
 `23b0b698d942`. Two clean ReleaseSafe builds with Zig `0.17.0` produced
 the same 23,024,616-byte executable. Its SHA-256 matched the installed file
 and the running executable on each node:
@@ -438,9 +440,10 @@ MESH_SSH_PEER=trev@ircx.us python3 tools/mesh_health_smoke.py http://127.0.0.1:9
 tail -n 100 /home/kain/onyx-server-run/onyx-server.log
 ssh trev@ircx.us 'sudo -n journalctl -u onyx-server.service --since "30 minutes ago" --no-pager'
 
-# Acceptance
-tools/era2_acceptance_smoke.sh
 ```
+
+Use the [mesh deployment acceptance checklist](mesh-metrics-deploy-checklist.md)
+for the client and recovery checks after a rollout.
 
 ## Helix rollback to 0.10.4
 

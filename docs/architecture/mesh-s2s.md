@@ -148,6 +148,8 @@ MeshPass admission is inside that encrypted M1. With signer roots configured, th
 
 The secured adapter exposes `peerNodeKey`, the authenticated raw Ed25519 signing public key recovered from the Mooring session, and the daemon uses that key to verify cross-mesh oper grants ([src/daemon/secured_s2s_link.zig](../../src/daemon/secured_s2s_link.zig), [src/daemon/server.zig](../../src/daemon/server.zig)).
 
+Hybrid PQ trust-root pinning adds `[mesh].pq_trust_roots` (default `[]`): 32-byte digests `BLAKE3("onyx-mooring-hybrid-root-v1\0" || ed25519_pk || mldsa65_pk)` accepted as 64-character hex, standard base64, or with an optional `"hybrid:"` prefix (`node_identity.decodeHybridRootDigest`). Entries are validated non-duplicate and fail-closed at config parse/server startup and during peer handshakes in `mooring_handshake` and `SecuredLink`. When `[mesh].require_pq_auth` is `true` and classical identity pins (`[mesh].trust_roots` or `[mesh].admission_roots`) are configured, `[mesh].pq_trust_roots` must be non-empty (`error.MissingMeshPqTrustRoots` / `error.PqTrustRootsRequired`) so classical-Ed25519-only trust roots cannot allow a rogue ML-DSA-65 key to be substituted inside `SignedPrekey`. At boot, `src/main.zig` logs `hybrid_pq_root=hybrid:<64-hex>` when a node identity is active so operators can copy the exact pin string.
+
 ## Channel CRDT model
 
 The implemented channel CRDT covers one channel. Membership is an add-wins observed-remove set keyed by stable `MemberId`, and modes are last-writer-wins registers ordered by `(HLC, replica_id)` ([src/substrate/undertow/channel_crdt.zig](../../src/substrate/undertow/channel_crdt.zig)). HLC is a wall-clock timestamp plus logical counter, encoded to the LWW key in the same order as its compare function, so cross-host LWW uses wall-clock HLC ordering rather than local monotonic age checks ([src/substrate/undertow/clock.zig](../../src/substrate/undertow/clock.zig)). Member status stores voice/op/owner/founder bits ([src/substrate/undertow/channel_crdt.zig](../../src/substrate/undertow/channel_crdt.zig)).
@@ -299,7 +301,7 @@ for exact formats, time units, defaults, retry and redirect handling.
 | `MESH` / `NETSTAT` | Renders peer state, link health, reachability counts, and quorum summary from live links and the partition detector ([src/daemon/server.zig](../../src/daemon/server.zig)). |
 | `MESH LOG` | Renders recent mesh events from the bounded mesh event ring ([src/daemon/server.zig](../../src/daemon/server.zig)). |
 | `MESH GRANTS` | Lists live cross-mesh oper grants ([src/daemon/server.zig](../../src/daemon/server.zig)). |
-| `ROUTE` | Renders this node plus one-hop established peers; the code comments note that multi-hop routes are not yet lit in this report ([src/daemon/server.zig](../../src/daemon/server.zig)). |
+| `ROUTE` | `ROUTE` computes shortest-path routes and next hops across the multi-hop Undertow topology (`partition_detector.computeRoutes`); `ROUTE <nick>` locates a local or remote member and its path, and `ROUTE <#channel>` lists all nodes hosting members ([oper_cmd.zig](../../src/daemon/oper_cmd.zig), [route_report.zig](../../src/proto/route_report.zig)). |
 | `NETHEALTH` | Renders this node and established peers with link RTT/idle health ([src/daemon/server.zig](../../src/daemon/server.zig)). |
 
 ## Current implementation boundaries

@@ -2703,6 +2703,9 @@ pub const Config = struct {
     /// `[mesh].trust_roots` as configured strings; decoded at init into
     /// Ed25519 node signing keys for secured-S2S peer allowlisting.
     mesh_trust_roots: []const []const u8 = &.{},
+    /// `[mesh].pq_trust_roots` as configured strings; decoded at init into
+    /// 32-byte hybrid Ed25519 + ML-DSA-65 root digests.
+    mesh_pq_trust_roots: []const []const u8 = &.{},
     /// `[mesh].admission_roots`: signer roots for MeshPass signed-capability
     /// tokens. Distinct from peer node identity pins. Non-empty roots are invalid
     /// unless Mooring secured S2S is configured; signed admission is never enforced
@@ -5618,6 +5621,8 @@ pub const LinuxServer = struct {
     /// Decoded `[mesh].trust_roots` Ed25519 node signing keys. Empty preserves
     /// TOFU; non-empty requires secured peers to present one of these keys.
     mesh_trusted_node_keys: [][32]u8 = &.{},
+    /// Decoded `[mesh].pq_trust_roots` hybrid Ed25519 + ML-DSA-65 root digests.
+    mesh_trusted_pq_roots: [][32]u8 = &.{},
     /// Live mesh-presence v2 subjects and their separate next hops. Null until
     /// the first ordinary guest is published. Not part of the Helix capsule.
     guest_presence: ?*guest_presence_route.Authority = null,
@@ -6143,9 +6148,11 @@ pub const LinuxServer = struct {
     webhook_server: ?webhook_http.WebhookServer = null,
     /// Oper-registered outbound subscriptions. Not the inbound webhook store.
     outbound_webhooks: [outbound_webhook_slots]?OutboundWebhook = @splat(null),
-    outbound_webhook_attempts: u64 = 0,
-    outbound_webhook_delivered: u64 = 0,
-    outbound_webhook_dropped: u64 = 0,
+    outbound_webhook_attempts: std.atomic.Value(u64) = .init(0),
+    outbound_webhook_delivered: std.atomic.Value(u64) = .init(0),
+    outbound_webhook_dropped: std.atomic.Value(u64) = .init(0),
+    outbound_webhook_worker: webhook_cmd.OutboundWebhookWorker = .{},
+    outbound_webhook_force_async: bool = false,
     /// #33 ACTIVITY: per-channel real-time activity-stream subscribers.
     activity_subs: activity_subscriptions.SubscriptionStore,
     /// Phase 3: per-account live session registry (multi-device / bouncer).
@@ -6328,17 +6335,21 @@ pub const LinuxServer = struct {
     /// under this mutex instead of traversing another reactor's mutable SlotMap
     /// or borrowing link memory.
     mesh_peer_identity_mu: std.atomic.Mutex = .unlocked,
+    /// Pending outbound S2S dials routed from foreign shards or off-lock DNS
+    /// resolution to reactor 0. Drained in `onWakePoll` / `onTimerTick`.
+    pending_s2s_connects: s2s_oper_cmd.PendingConnectQueue = .{},
     /// Content filter: oper-curated patterns that block matching messages.
     content_filter: content_filter_mod.ContentFilter,
     /// Per-channel media rooms (Onyx Server media SFU control plane): who is in each call.
     media_rooms: media_room.MediaRooms,
     /// Stateful per-receiver simulcast ABR hysteresis & keyframe/feedback rate governor (C03/C07).
     media_abr: media_abr_controller.Controller,
-    /// One active strict-recording journal per channel, keyed by owned
-    /// channel name. Guarded by `media_recorder_mu`; the Writer itself is
-    /// only driven from the maintenance reactor (single consumer), while
-    /// packet producers push through the bounded Queue under the same mutex.
-    media_recorders: std.StringHashMapUnmanaged(*ActiveMediaRecorder) = .empty,
+    /// One active strict-recording journal per channel, keyed ASCII
+    /// case-insensitively by owned channel name. Guarded by `media_recorder_mu`;
+    /// the Writer itself is only driven from the maintenance reactor (single
+    /// consumer), while packet producers push through the bounded Queue under
+    /// the same mutex.
+    media_recorders: std.HashMapUnmanaged([]const u8, *ActiveMediaRecorder, CiNameContext, std.hash_map.default_max_load_percentage) = .empty,
     /// Lifetime list: stop removes producer authority immediately; maintenance
     /// alone unlinks/finalizes entries after its current drain pass completes.
     media_recorder_head: ?*ActiveMediaRecorder = null,
@@ -6922,7 +6933,8 @@ pub const LinuxServer = struct {
         const active_identity_mesh = config.node_identity != null and
             (config.s2s_port != 0 or
                 (if (config.inherited_s2s_fd) |fd| fd >= 0 else false) or
-                config.mesh_connect.len != 0 or config.mesh_trust_roots.len != 0);
+                config.mesh_connect.len != 0 or config.mesh_trust_roots.len != 0 or
+                config.mesh_pq_trust_roots.len != 0);
         if (comptime !builtin.is_test) {
             if (active_identity_mesh and config.mesh_presence_store_path.len == 0)
                 return error.MissingMeshPresenceStorePath;
@@ -6947,6 +6959,18 @@ pub const LinuxServer = struct {
         errdefer if (durable_guest_presence) |*authority| authority.deinit();
         const durable_plan = try validateDurableDeviceBoot(config);
         try validateMeshAdmissionSecurity(config);
+        for (config.mesh_trust_roots) |root| {
+            if (decodeMeshTrustRoot(root) == null and parseMeshTrustRoot(root) == null)
+                return error.InvalidMeshTrustRoot;
+        }
+        for (config.mesh_admission_roots) |root| {
+            if (decodeMeshTrustRoot(root) == null)
+                return error.InvalidMeshAdmissionRoot;
+        }
+        if (config.require_pq_auth and (config.mesh_trust_roots.len != 0 or config.mesh_admission_roots.len != 0) and config.mesh_pq_trust_roots.len == 0)
+            return error.MissingMeshPqTrustRoots;
+        const mesh_trusted_pq_roots = try decodeMeshPqTrustRoots(allocator, config.mesh_pq_trust_roots);
+        errdefer if (mesh_trusted_pq_roots.len != 0) allocator.free(mesh_trusted_pq_roots);
         const boot_unix = @divTrunc(platform.realtimeMillis(), 1000);
         protocol_inventory.setBootUnix(boot_unix);
         protocol_inventory.setNodeId(config.node_id);
@@ -7074,16 +7098,17 @@ pub const LinuxServer = struct {
 
         var mesh_trusted_node_keys: [][32]u8 = &.{};
         if (config.mesh_trust_roots.len != 0) {
-            var valid_roots: usize = 0;
+            var valid_keys: usize = 0;
             for (config.mesh_trust_roots) |root| {
                 if (decodeMeshTrustRoot(root) != null) {
-                    valid_roots += 1;
-                } else {
-                    srvLog("onyx-server: mesh trust root '{s}' is not a 32-byte hex/base64 key; ignored\n", .{root});
+                    valid_keys += 1;
+                } else if (parseMeshTrustRoot(root) == null) {
+                    srvLog("onyx-server: mesh trust root '{s}' is not a valid 32-byte key or 20-byte node-id pin\n", .{root});
+                    return error.InvalidMeshTrustRoot;
                 }
             }
-            if (valid_roots != 0) {
-                const roots = try allocator.alloc([32]u8, valid_roots);
+            if (valid_keys != 0) {
+                const roots = try allocator.alloc([32]u8, valid_keys);
                 var n: usize = 0;
                 for (config.mesh_trust_roots) |root| {
                     if (decodeMeshTrustRoot(root)) |key| {
@@ -7150,31 +7175,20 @@ pub const LinuxServer = struct {
 
         var meshpass_roots: []meshpass.TrustRoot = &.{};
         if (config.mesh_admission_roots.len != 0) {
-            var valid_roots: usize = 0;
-            for (config.mesh_admission_roots) |root| {
-                if (decodeMeshTrustRoot(root) != null) {
-                    valid_roots += 1;
-                } else {
-                    srvLog("onyx-server: mesh admission root '{s}' is not a 32-byte hex/base64 key; ignored\n", .{root});
-                }
+            const roots = try allocator.alloc(meshpass.TrustRoot, config.mesh_admission_roots.len);
+            errdefer allocator.free(roots);
+            for (config.mesh_admission_roots, 0..) |root, idx| {
+                const key = decodeMeshTrustRoot(root) orelse {
+                    srvLog("onyx-server: mesh admission root '{s}' is not a 32-byte hex/base64 key\n", .{root});
+                    return error.InvalidMeshAdmissionRoot;
+                };
+                roots[idx] = .{
+                    .public_key = key,
+                    .realm = config.mesh_realm,
+                    .min_revocation_epoch = config.mesh_admission_min_revocation_epoch,
+                };
             }
-            if (valid_roots != 0) {
-                const roots = try allocator.alloc(meshpass.TrustRoot, valid_roots);
-                var n: usize = 0;
-                for (config.mesh_admission_roots) |root| {
-                    if (decodeMeshTrustRoot(root)) |key| {
-                        roots[n] = .{
-                            .public_key = key,
-                            .realm = config.mesh_realm,
-                            .min_revocation_epoch = config.mesh_admission_min_revocation_epoch,
-                        };
-                        n += 1;
-                    }
-                }
-                meshpass_roots = roots;
-            } else {
-                return error.InvalidMeshAdmissionRoot;
-            }
+            meshpass_roots = roots;
         }
         errdefer if (meshpass_roots.len != 0) allocator.free(meshpass_roots);
 
@@ -7300,6 +7314,7 @@ pub const LinuxServer = struct {
             .msg_ring_booted = msg_ring_booted,
             .mesh_dials = mesh_dials,
             .mesh_trusted_node_keys = mesh_trusted_node_keys,
+            .mesh_trusted_pq_roots = mesh_trusted_pq_roots,
             .durable_guest_presence = durable_guest_presence,
             .mesh_presence_hot_pending = mesh_presence_hot_pending,
             .relay_v2_required_nodes = relay_v2_required_nodes,
@@ -7561,27 +7576,45 @@ pub const LinuxServer = struct {
     pub fn mediaJoinJoined(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, channel: []const u8, kind: media_room.MediaKind) !void {
         if (self.mediaChannelRetiring(id, channel))
             return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media departure is pending; retry JOIN after cleanup");
-        const turn = try MediaAuthorityTurn.require(self, id, conn, .join, channel);
-        try turn.requireEmptyIssuer();
+        const turn = MediaAuthorityTurn.require(self, id, conn, .join, channel) catch |err| switch (err) {
+            error.BadState => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media signaling state is not ready; retry"),
+        };
+        turn.requireEmptyIssuer() catch |err| switch (err) {
+            error.BadState => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media signaling state is busy; retry"),
+        };
         const owner = self.media_routing_owner orelse return self.failReply(conn, "MEDIA", "JOIN_FAILED", "Media routing is unavailable");
         var first_kind: bool = undefined;
         var stopped_recording: bool = undefined;
         if (self.config.ws_media_relay and conn.ws != null) {
             var plan = (PreparedMediaBrowserJoin.prepare(self, mediaRoutingBacking(owner).domain, id, conn, channel, kind, turn.label()) catch |err| switch (err) {
                 error.BadState => return self.failReply(conn, "MEDIA", "SECURE_SIGNALING_REQUIRED", "Browser media credentials require a live protected signaling connection"),
+                error.ParticipantCapacityExceeded => return self.failReply(conn, "MEDIA", "CALL_FULL", "Media call has reached participant capacity"),
+                error.Busy, error.StaleCandidate, error.Closing, error.EndpointUnavailable, error.PublisherCollision, error.InvalidProfile => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media join could not complete; retry"),
                 else => return err,
             }) orelse return;
             defer plan.deinit();
             first_kind = plan.physical.first_kind;
             stopped_recording = plan.stops_recording;
-            try plan.domain.withLocked(&plan, PreparedMediaBrowserJoin.publishLocked);
+            plan.domain.withLocked(&plan, PreparedMediaBrowserJoin.publishLocked) catch |err| switch (err) {
+                error.ParticipantCapacityExceeded => return self.failReply(conn, "MEDIA", "CALL_FULL", "Media call has reached participant capacity"),
+                error.Busy, error.StaleCandidate, error.Closing, error.EndpointUnavailable, error.PublisherCollision, error.InvalidProfile, error.BadState => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media join could not complete; retry"),
+                else => return err,
+            };
             turn.published = true;
         } else {
-            var plan = (try PreparedLogicalMediaJoin.prepare(turn, mediaRoutingBacking(owner).domain, kind)) orelse return;
+            var plan = (PreparedLogicalMediaJoin.prepare(turn, mediaRoutingBacking(owner).domain, kind) catch |err| switch (err) {
+                error.ParticipantCapacityExceeded => return self.failReply(conn, "MEDIA", "CALL_FULL", "Media call has reached participant capacity"),
+                error.Busy, error.StaleCandidate, error.Closing, error.EndpointUnavailable, error.PublisherCollision, error.InvalidProfile, error.BadState => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media join could not complete; retry"),
+                else => return err,
+            }) orelse return;
             defer plan.deinit();
             first_kind = plan.physical.first_kind;
             stopped_recording = plan.stops_recording;
-            try plan.domain.withLocked(&plan, PreparedLogicalMediaJoin.publishLocked);
+            plan.domain.withLocked(&plan, PreparedLogicalMediaJoin.publishLocked) catch |err| switch (err) {
+                error.ParticipantCapacityExceeded => return self.failReply(conn, "MEDIA", "CALL_FULL", "Media call has reached participant capacity"),
+                error.Busy, error.StaleCandidate, error.Closing, error.EndpointUnavailable, error.PublisherCollision, error.InvalidProfile, error.BadState => return self.failReply(conn, "MEDIA", "TEMPORARILY_UNAVAILABLE", "Media join could not complete; retry"),
+                else => return err,
+            };
         }
         conn.reply_capture = null;
         if (first_kind) try self.broadcastMediaEvent(channel, "JOIN", conn.session.displayName(), media_room.kindName(kind));
@@ -8724,7 +8757,8 @@ pub const LinuxServer = struct {
     fn e2eeGroupExpectsExternalPeers(self: *const LinuxServer) bool {
         return self.config.s2s_port != 0 or
             self.config.mesh_connect.len != 0 or
-            self.config.mesh_trust_roots.len != 0;
+            self.config.mesh_trust_roots.len != 0 or
+            self.config.mesh_pq_trust_roots.len != 0;
     }
 
     /// Mesh-capable nodes must never report activation-ready at 0/0 (inbound-
@@ -9870,6 +9904,8 @@ pub const LinuxServer = struct {
         self.detachRuntimeAfterJoined() catch @panic("Server cleanup without actual runtime joins");
         if (self.shutdown) |run| self.requestStop(run);
         self.pool.deinit();
+        self.pending_s2s_connects.deinit();
+        self.outbound_webhook_worker.deinit();
         // Workers are joined. Submit/cancel/drain while every queued SQE still
         // points at live Conn/TLS/link/output storage; destroy rings before any
         // of that storage or its semantic owners can be released below.
@@ -10214,6 +10250,7 @@ pub const LinuxServer = struct {
         if (self.guest_presence) |auth| auth.destroy();
         if (self.durable_guest_presence) |*authority| authority.deinit();
         if (self.mesh_trusted_node_keys.len != 0) self.allocator.free(self.mesh_trusted_node_keys);
+        if (self.mesh_trusted_pq_roots.len != 0) self.allocator.free(self.mesh_trusted_pq_roots);
         if (self.session_group_roster_keys.len != 0) self.allocator.free(self.session_group_roster_keys);
         if (self.relay_v2_required_nodes.len != 0) self.allocator.free(self.relay_v2_required_nodes);
         if (self.meshpass_roots.len != 0) self.allocator.free(self.meshpass_roots);
@@ -10332,6 +10369,7 @@ pub const LinuxServer = struct {
         if (self.rx().retained_mesh_outbound_pending.swap(false, .acquire))
             self.flushRetainedMeshOutboundForCurrentReactor();
         if (self.rx() == &self.reactors[0]) {
+            s2s_oper_cmd.drainPendingConnects(self);
             self.flushPendingSecuredOutbound();
             self.retryRelayV2Outbox();
         }
@@ -11073,6 +11111,7 @@ pub const LinuxServer = struct {
         self.reconcilePendingRemotePublicIdentities();
         self.retryWebhookResumeIfPending();
         if (self.isMaintenanceReactor()) {
+            s2s_oper_cmd.drainPendingConnects(self);
             self.retryPendingMediaChannelRetirements();
             self.reconcileWebpushOutcomesLocked(null) catch {};
             // Network retry is outside the Worker mutex. The terminal consumer
@@ -11625,6 +11664,8 @@ pub const LinuxServer = struct {
         }
     }
 
+    pub const max_active_media_recorders: usize = 64;
+
     /// Create the packet journal for `channel`. Caller (`MEDIA RECORD`) has
     /// already established unanimous consent in `media_rooms`.
     pub fn startMediaRecorder(self: *LinuxServer, channel: []const u8) bool {
@@ -11633,6 +11674,7 @@ pub const LinuxServer = struct {
         lockSpin(&self.media_recorder_mu);
         defer self.media_recorder_mu.unlock();
         if (self.media_recorders.contains(channel)) return true;
+        if (self.media_recorders.count() >= max_active_media_recorders) return false;
         var dir = self.openMediaRecordingDir(io) catch return false;
         self.sweepMediaRecordingRetention(io, dir);
         const active = self.allocator.create(ActiveMediaRecorder) catch {
@@ -11936,6 +11978,8 @@ pub const LinuxServer = struct {
                 std.debug.print("onyx-server: Windows backup private directory failed ({s})\n", .{@errorName(err)});
                 return false;
             };
+        } else if (!requirePrivateBackupDirPosix(io, self.config.backup_dir)) {
+            return false;
         }
         defer if (private_writer) |*writer| writer.deinit();
         const writer_ptr: ?*backup_set.PrivateWriterWindows = if (private_writer) |*writer| writer else null;
@@ -11990,7 +12034,7 @@ pub const LinuxServer = struct {
             };
             return true;
         }
-        return writeFileAtomicStatus(io, self.config.backup_dir, "latest.json", manifest);
+        return writePrivateFileAtomicStatus(io, self.config.backup_dir, "latest.json", manifest);
     }
 
     fn copyFileToBackup(self: *LinuxServer, io: std.Io, source_path: []const u8, name: []const u8, limit: usize, private_writer: ?*backup_set.PrivateWriterWindows) bool {
@@ -11998,7 +12042,10 @@ pub const LinuxServer = struct {
             if (comptime builtin.os.tag == .windows) std.debug.print("onyx-server: Windows backup artifact {s} read failed ({s})\n", .{ name, @errorName(err) });
             return false;
         };
-        defer self.allocator.free(bytes);
+        defer {
+            std.crypto.secureZero(u8, bytes);
+            self.allocator.free(bytes);
+        }
         if (private_writer) |writer| {
             writer.writeNewFile(name, bytes) catch |err| {
                 if (comptime builtin.os.tag == .windows) std.debug.print("onyx-server: Windows backup artifact {s} publish failed ({s})\n", .{ name, @errorName(err) });
@@ -12006,7 +12053,7 @@ pub const LinuxServer = struct {
             };
             return true;
         }
-        return writeFileAtomicStatus(io, self.config.backup_dir, name, bytes);
+        return writePrivateFileAtomicStatus(io, self.config.backup_dir, name, bytes);
     }
 
     /// Map a mesh peer's link state to a compact public status string.
@@ -12231,6 +12278,35 @@ pub const LinuxServer = struct {
         _ = writeFileAtomicStatus(io, dir, name, data);
     }
 
+    fn requirePrivateBackupDirPosix(io: std.Io, path: []const u8) bool {
+        if (comptime builtin.os.tag == .windows or std.posix.mode_t == u0) return true;
+        var dir = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
+        defer dir.close(io);
+        const as_file = dir.openFile(io, ".", .{ .mode = .read_only, .allow_directory = true }) catch return false;
+        defer as_file.close(io);
+        const st = as_file.stat(io) catch return false;
+        return st.kind == .directory and (st.permissions.toMode() & 0o077) == 0;
+    }
+
+    fn writePrivateFileAtomicStatus(io: anytype, dir: []const u8, name: []const u8, data: []const u8) bool {
+        var path_buf: [1024]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, name }) catch return false;
+        const perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows or std.posix.mode_t == u0)
+            .default_file
+        else
+            .fromMode(0o600);
+        var atomic = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true, .permissions = perms }) catch return false;
+        defer atomic.deinit(io);
+        if (comptime builtin.os.tag != .windows and std.posix.mode_t != u0) {
+            atomic.file.setPermissions(io, perms) catch return false;
+        }
+        atomic.file.writeStreamingAll(io, data) catch return false;
+        atomic.file.sync(io) catch return false;
+        atomic.replace(io) catch return false;
+        if (comptime builtin.os.tag != .windows) syncIoDir(atomic.dir, io) catch return false;
+        return true;
+    }
+
     fn writeFileAtomicStatus(io: anytype, dir: []const u8, name: []const u8, data: []const u8) bool {
         var path_buf: [1024]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, name }) catch return false;
@@ -12310,6 +12386,53 @@ pub const LinuxServer = struct {
         const pfx = std.fmt.bufPrint(&pfx_buf, "{s}!{s}@deferred", .{ sender, sender }) catch return;
         const stamp = self.meshWallMs();
         if (job.kind == schedule_snapshot.kind_channel) {
+            // Re-verify channel policy and sender speakability at fire time.
+            if (self.channelEncryptionPolicy(target) == .required) return;
+            const live_wid = self.world.findNick(sender);
+            const live_conn = if (live_wid) |wid| self.connFor(clientIdFromWorld(wid)) else null;
+            const is_oper = if (live_conn) |sc| sc.session.isOper() else false;
+            const member_modes = if (live_wid) |wid| self.world.memberModes(target, wid) else null;
+            if (live_conn) |sc| {
+                if (messaging_cmd.senderSilenced(self, sc)) return;
+                if (self.botChannelSpeakDenied(sc, target)) return;
+                if (!overrideActive(sc)) {
+                    if (member_modes == null and self.world.channelHasFlag(target, .no_external)) return;
+                    const mm = member_modes orelse world_model.MemberModes.empty();
+                    if (self.world.channelHasFlag(target, .moderated) and !mm.canSpeakModerated()) return;
+                    if (self.world.channelHasFlag(target, .mod_reg) and sc.session.account() == null and !mm.canSpeakModerated()) return;
+                    if (!is_oper) {
+                        var mask_buf: ClientPrefixBuffer = undefined;
+                        const mask = clientPrefix(sc, &mask_buf);
+                        if (mask.len != 0) {
+                            var chan_buf: [64][]const u8 = undefined;
+                            const ban_ctx = banContextFor(self, sc, live_wid.?, mask, &chan_buf);
+                            if (self.world.isBannedCtx(target, ban_ctx)) return;
+                            if (!mm.canSpeakModerated() and self.world.isMutedCtx(target, ban_ctx)) return;
+                        }
+                    }
+                }
+            } else {
+                if (self.world.channelHasFlag(target, .no_external) or
+                    self.world.channelHasFlag(target, .moderated) or
+                    self.world.channelHasFlag(target, .mod_reg))
+                    return;
+            }
+            if (!is_oper) {
+                var filtered = self.content_filter.matches(body);
+                if (!filtered and color_strip.hasFormatting(body)) {
+                    var strip_buf: [default_reply_bytes]u8 = undefined;
+                    if (color_strip.stripFormattingWith(.{ .max_output_bytes = default_reply_bytes }, body, &strip_buf)) |clean| {
+                        filtered = self.content_filter.matches(clean);
+                    } else |_| {}
+                }
+                if (filtered) return;
+                const is_op = if (member_modes) |mm| mm.isOperator() else false;
+                if (!is_op) {
+                    if (self.account_services) |svc| {
+                        if (svc.chanBadwordMatches(target, body)) return;
+                    }
+                }
+            }
             var line_buf: [800]u8 = undefined;
             const line = std.fmt.bufPrint(&line_buf, ":{s} PRIVMSG {s} :{s}\r\n", .{ pfx, target, body }) catch return;
             self.broadcastChannel(target, line, null) catch {};
@@ -14828,13 +14951,13 @@ pub const LinuxServer = struct {
         defer self.allocator.free(pins);
         var pin_count: usize = 0;
         for (self.config.mesh_trust_roots) |root| {
-            if (parseMeshTrustRoot(root)) |pin| {
-                if (pin_count == pins.len) return error.TooManyExpectedRemotes;
-                pins[pin_count] = pin;
-                pin_count += 1;
-            } else {
-                self.traceLog(.warn, .s2s, "invalid mesh trust root ignored");
-            }
+            const pin = parseMeshTrustRoot(root) orelse {
+                self.traceLog(.warn, .s2s, "invalid mesh trust root rejected");
+                return error.InvalidMeshTrustRoot;
+            };
+            if (pin_count == pins.len) return error.TooManyExpectedRemotes;
+            pins[pin_count] = pin;
+            pin_count += 1;
         }
         const link = try self.allocator.create(secured_s2s_link.SecuredLink);
         errdefer self.allocator.destroy(link);
@@ -14857,6 +14980,7 @@ pub const LinuxServer = struct {
                 .supported_bands = s2s_bands,
                 .supported_features = s2s_features,
                 .require_pq_auth = self.config.require_pq_auth,
+                .trusted_pq_roots = self.mesh_trusted_pq_roots,
                 .mesh_pass = if (self.mesh_admission_token.len != 0) self.mesh_admission_token else self.config.mesh_pass,
                 .meshpass_roots = self.meshpass_roots,
                 .now_ms = wall,
@@ -14874,6 +14998,8 @@ pub const LinuxServer = struct {
             // operator-visible, not a generic link failure.
             if (err == error.DuplicateExpectedRemote or err == error.TooManyExpectedRemotes) {
                 self.traceLog(.warn, .s2s, "mesh trust root pin set refused: duplicate or too many roots");
+            } else if (err == error.PqTrustRootsRequired) {
+                self.traceLog(.warn, .s2s, "mesh PQ auth refused: classical trust roots require mesh_pq_trust_roots");
             }
             return err;
         };
@@ -14887,15 +15013,52 @@ pub const LinuxServer = struct {
         return link;
     }
 
+    pub fn decodeMeshPqTrustRoots(allocator: std.mem.Allocator, raw_roots: []const []const u8) ![][32]u8 {
+        if (raw_roots.len == 0) return &.{};
+        if (raw_roots.len > relay_v2_activation.max_roster_entries) {
+            srvLog("onyx-server: mesh pq trust root count {d} exceeds max {d}\n", .{ raw_roots.len, relay_v2_activation.max_roster_entries });
+            return error.InvalidMeshPqTrustRoot;
+        }
+        const pq_roots = try allocator.alloc([32]u8, raw_roots.len);
+        errdefer allocator.free(pq_roots);
+        for (raw_roots, 0..) |root, idx| {
+            const digest = node_identity.decodeHybridRootDigest(root) orelse {
+                srvLog("onyx-server: mesh pq trust root '{s}' is not a valid 32-byte hybrid root digest\n", .{root});
+                return error.InvalidMeshPqTrustRoot;
+            };
+            for (pq_roots[0..idx]) |prev| {
+                if (std.crypto.timing_safe.eql([32]u8, prev, digest)) {
+                    srvLog("onyx-server: duplicate mesh pq trust root rejected\n", .{});
+                    return error.DuplicateMeshPqTrustRoot;
+                }
+            }
+            pq_roots[idx] = digest;
+        }
+        return pq_roots;
+    }
+
+    pub fn sameMeshPqTrustRootSet(a: []const [32]u8, b: []const [32]u8) bool {
+        if (a.len != b.len) return false;
+        for (a) |want| {
+            var found = false;
+            for (b) |got| {
+                if (std.crypto.timing_safe.eql([32]u8, want, got)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+
     fn parseMeshTrustRoot(text: []const u8) ?[20]u8 {
         if (text.len == 40) {
             var out: [20]u8 = undefined;
             _ = std.fmt.hexToBytes(&out, text) catch return null;
             return out;
         }
-        if (text.len == 64) {
-            var key: [32]u8 = undefined;
-            _ = std.fmt.hexToBytes(&key, text) catch return null;
+        if (decodeMeshTrustRoot(text)) |key| {
             return node_identity.nodeIdFromPublicKey(key);
         }
         return null;
@@ -19498,7 +19661,6 @@ pub const LinuxServer = struct {
         // success even when the mechanism verified (closes the SCRAM/OAUTHBEARER
         // status-bypass on the CAP AUTHENTICATE path).
         conn.session.sasl_account_gate = .{ .ptr = self, .blockedFn = accountStatusGateBlocked };
-        conn.session.sasl_account_known = .{ .ptr = self, .knownFn = accountKnownGateKnown };
         // SCRAM (both digests) needs a per-connection server nonce. Generate it
         // once if either SCRAM lookup is configured, then attach whichever
         // lookups are present so SCRAM-SHA-256 and SCRAM-SHA-512 share the nonce.
@@ -19525,6 +19687,7 @@ pub const LinuxServer = struct {
         conn.session.sasl_oauth_auto_provision = self.config.sasl_oauth_auto_provision;
         conn.session.sasl_decode_max_bytes = @min(@as(usize, self.config.sasl_decode_max_bytes), sasl_mechrouter.MAX_RAW_MESSAGE);
         if (self.account_services != null) {
+            conn.session.sasl_account_known = .{ .ptr = self, .knownFn = accountKnownGateKnown };
             conn.session.login_audit = .{ .ptr = self, .record = recordSaslLogin };
             conn.session.login_throttle = .{
                 .ptr = self,
@@ -21117,6 +21280,7 @@ pub const LinuxServer = struct {
             error.InvalidNamesRoster,
             error.TextTooLong,
             error.NoSpaceLeft,
+            error.WriteFailed,
             error.OversizeLine,
             error.LineTooLong,
             => conn.closing = true,
@@ -26762,6 +26926,16 @@ pub const LinuxServer = struct {
         try self.enqueueDelivery(id, out);
     }
 
+    pub const SecuredOutboundFlush = enum {
+        drained,
+        handed_off,
+        blocked_or_invalid,
+
+        pub fn accepted(self: SecuredOutboundFlush) bool {
+            return self == .drained or self == .handed_off;
+        }
+    };
+
     /// Preserve secured-link ciphertext under ordinary peer backpressure. S2S
     /// sockets are reactor-owned; a foreign shard must never chunk a shared AEAD
     /// stream through the generic delivery fabric because a partial mailbox
@@ -26769,23 +26943,51 @@ pub const LinuxServer = struct {
     /// complete records in `link`. On the owner, use the same whole-record SendQ
     /// pager as replay/burst release, which neither poisons nor clears on a full
     /// but otherwise healthy peer queue.
+    pub fn flushSecuredS2sOutboundStatus(
+        self: *LinuxServer,
+        id: client_model.ClientId,
+        link: *secured_s2s_link.SecuredLink,
+    ) SecuredOutboundFlush {
+        // Collision losers retain their final flight only. Validate the exact
+        // connection even for an empty link buffer before callers encode new
+        // application records on a route that is already retiring.
+        const conn = self.connFor(id) orelse return .blocked_or_invalid;
+        if (!conn.ownsActiveMeshLink(link)) return .blocked_or_invalid;
+        if (link.outbound().len == 0) return .drained;
+        if (id.shard != self.rx().shard_id) {
+            self.reactors[id.shard].retained_mesh_outbound_pending.store(true, .release);
+            self.wakeShard(id.shard);
+            return .handed_off;
+        }
+        return if (self.flushMeshBurstStage(conn)) .drained else .blocked_or_invalid;
+    }
+
+    /// Pre-encode readiness check for secured S2S links. On the link's owner
+    /// shard, drains pending ciphertext first; on a foreign shard, wakes the
+    /// owner and allows appending when the retained buffer is still below the
+    /// peer's SendQ ceiling so back-to-back frames (e.g. `.ack` + `.revoke`)
+    /// are not silently dropped while genuine backpressure still bounds growth.
+    pub fn securedS2sReadyForAppend(
+        self: *LinuxServer,
+        id: client_model.ClientId,
+        link: *secured_s2s_link.SecuredLink,
+    ) bool {
+        return switch (self.flushSecuredS2sOutboundStatus(id, link)) {
+            .drained => true,
+            .handed_off => blk: {
+                const conn = self.connFor(id) orelse break :blk false;
+                break :blk link.outbound().len < conn.sendq_cap;
+            },
+            .blocked_or_invalid => false,
+        };
+    }
+
     pub fn flushSecuredS2sOutboundTo(
         self: *LinuxServer,
         id: client_model.ClientId,
         link: *secured_s2s_link.SecuredLink,
     ) bool {
-        // Collision losers retain their final flight only. Validate the exact
-        // connection even for an empty link buffer before callers encode new
-        // application records on a route that is already retiring.
-        const conn = self.connFor(id) orelse return false;
-        if (!conn.ownsActiveMeshLink(link)) return false;
-        if (link.outbound().len == 0) return true;
-        if (id.shard != self.rx().shard_id) {
-            self.reactors[id.shard].retained_mesh_outbound_pending.store(true, .release);
-            self.wakeShard(id.shard);
-            return false;
-        }
-        return self.flushMeshBurstStage(conn);
+        return self.flushSecuredS2sOutboundStatus(id, link) == .drained;
     }
 
     const NamesRosterEntry = struct {
@@ -27065,9 +27267,21 @@ pub const LinuxServer = struct {
         const prefix = clientPrefix(conn, &prefix_buf);
         const account = conn.session.account() orelse "*";
 
+        // +x AUDITORIUM: a regular member's JOIN is only relayed to ops/voiced
+        // (and the joiner itself); ops/voiced joins are relayed to everyone.
+        // Skip recording regular audience JOINs into CHATHISTORY so hidden
+        // attendees cannot be enumerated via event-playback.
+        const is_auditorium = self.world.channelHasExtFlag(channel, .auditorium);
+        const joiner_wid = self.world.findNick(conn.session.displayName());
+        const joiner_rank = if (joiner_wid) |jw|
+            auditoriumRank(self.world.memberModes(channel, jw) orelse world_model.MemberModes.empty())
+        else
+            auditorium.Rank.regular;
+        const relay_all = !is_auditorium or auditorium.shouldRelayJoinPart(joiner_rank);
+
         // draft/event-playback: record the join as a JOIN event (`:joiner JOIN
         // #chan`) in channel history for event-playback replay.
-        self.recordHistoryEvent(channel, conn, "JOIN", channel);
+        if (relay_all) self.recordHistoryEvent(channel, conn, "JOIN", channel);
 
         var plain_buf: [default_reply_bytes]u8 = undefined;
         const plain = try formatMessage(&plain_buf, prefix, "JOIN", &.{channel}, null);
@@ -27077,16 +27291,6 @@ pub const LinuxServer = struct {
 
         var tag_buf: [48]u8 = undefined;
         const tag = serverTimeTag(&tag_buf);
-
-        // +x AUDITORIUM: a regular member's JOIN is only relayed to ops/voiced
-        // (and the joiner itself); ops/voiced joins are relayed to everyone.
-        const is_auditorium = self.world.channelHasExtFlag(channel, .auditorium);
-        const joiner_wid = self.world.findNick(conn.session.displayName());
-        const joiner_rank = if (joiner_wid) |jw|
-            auditoriumRank(self.world.memberModes(channel, jw) orelse world_model.MemberModes.empty())
-        else
-            auditorium.Rank.regular;
-        const relay_all = !is_auditorium or auditorium.shouldRelayJoinPart(joiner_rank);
 
         var members = self.world.memberIterator(channel) orelse return error.NoSuchChannel;
         self.beginWakeBatch();
@@ -28890,15 +29094,31 @@ pub const LinuxServer = struct {
         return p;
     }
 
+    /// True when `channel` must never be recorded in or published via public
+    /// channel statistics (`+s`/`+p`/`+h`, sealed roster, E2EE-required, or
+    /// `+x` auditorium).
+    pub fn chanstatsHiddenChannel(self: *LinuxServer, channel: []const u8) bool {
+        if (self.world.channelHasFlag(channel, .secret) or
+            self.world.isPrivate(channel) or
+            self.world.isHidden(channel))
+            return true;
+        if (self.remoteChannelSecret(channel)) return true;
+        if (self.rosterRefused(channel)) return true;
+        if (self.channelEncryptionPolicy(channel) == .required) return true;
+        if (self.world.channelHasExtFlag(channel, .auditorium)) return true;
+        return false;
+    }
+
     /// Feed a channel PRIVMSG into the per-channel stats aggregator. No-op unless
     /// channel stats are enabled and the target is a channel.
     pub fn chanstatsMessage(self: *LinuxServer, target: []const u8, sender_prefix: []const u8, command: []const u8, text: []const u8) void {
         if (self.config.chanstats_dir.len == 0) return;
         if (!world_model.isChannelName(target)) return;
         if (!std.ascii.eqlIgnoreCase(command, "PRIVMSG")) return;
-        // Ephemeral rooms leave no persistent footprint: their messages must
-        // not accumulate into the durable chanstats aggregate either.
+        // Ephemeral and privacy-sensitive rooms leave no persistent public
+        // chanstats footprint.
         if (self.channelEphemeralTtlMs(target) != 0) return;
+        if (self.chanstatsHiddenChannel(target)) return;
         const nick = nickFromPrefix(sender_prefix);
         if (nick.len == 0) return;
         self.chanstats.recordMessage(target, nick, text, platform.realtimeMillis());
@@ -28908,6 +29128,7 @@ pub const LinuxServer = struct {
     fn chanstatsEvent(self: *LinuxServer, target: []const u8, sender_prefix: []const u8, command: []const u8, text: []const u8) void {
         if (self.config.chanstats_dir.len == 0) return;
         if (!world_model.isChannelName(target)) return;
+        if (self.chanstatsHiddenChannel(target)) return;
         const now = platform.realtimeMillis();
         if (std.ascii.eqlIgnoreCase(command, "JOIN")) {
             self.chanstats.recordEvent(target, .join, now);
@@ -29712,6 +29933,7 @@ pub const LinuxServer = struct {
                 if (!entry.value.isActiveMeshPeer()) continue;
                 const secured = entry.value.s2s_secured orelse continue;
                 secured.sendSearchQuery(wire) catch continue;
+                _ = self.flushSecuredS2sOutboundStatus(entry.id, secured);
                 sent += 1;
             }
         }
@@ -29745,8 +29967,18 @@ pub const LinuxServer = struct {
             self.destroyMeshSearchPending(&old);
             return;
         };
-        const wid = worldIdFromClient(idFromToken(pending.token));
+        const target_id = idFromToken(pending.token);
+        const wid = worldIdFromClient(target_id);
         const can_see = self.world.isMember(pending.target, wid);
+        const bot_denied = if (conn.session.account()) |acct|
+            self.accountIsGatedBot(acct) and !self.bot_grants.allows(acct, .history, pending.target, self.grantNowU64())
+        else
+            false;
+        if (!self.historyPolicyAllows(pending.target, can_see, conn.session.isOper()) or bot_denied) {
+            var old = self.mesh_search_pending.orderedRemove(at);
+            self.destroyMeshSearchPending(&old);
+            return;
+        }
         var batch: [search_cmd.max_results]lotus.Message = undefined;
         var batch_len: usize = 0;
         for (decoded[0..view.count]) |hit| {
@@ -29776,7 +30008,12 @@ pub const LinuxServer = struct {
             const replay = self.renderHistoryReplayOwned(conn, "search", pending.target, batch[0..batch_len], null) catch null;
             if (replay) |owned| {
                 defer self.allocator.free(owned);
-                LinuxServer.appendHistoryReplay(conn, owned) catch self.poisonOwnedDelivery(conn);
+                if (target_id.shard == self.rx().shard_id) {
+                    LinuxServer.appendHistoryReplay(conn, owned) catch self.poisonOwnedDelivery(conn);
+                    self.armSendIfNeeded(conn) catch {};
+                } else {
+                    self.deliver(target_id, owned) catch {};
+                }
             }
         }
         pending.got += 1;
@@ -30481,12 +30718,17 @@ pub const LinuxServer = struct {
             };
         }
         for (physical_ids) |physical_id| {
+            _ = self.activity_subs.unsubscribe(channel, monitorIdFromClient(physical_id));
             if (!self.world.isMember(channel, worldIdFromClient(physical_id))) continue;
             self.world.part(channel, worldIdFromClient(physical_id)) catch {
                 cut_failed = true;
             };
         }
         if (cut_failed) for (physical_ids) |physical_id| self.fenceMediaAndPoison(physical_id);
+        if (!self.world.channelExists(channel) and self.media_rooms.room(channel) == null) {
+            _ = self.stopMediaRecorder(channel);
+            self.media_rooms.clearProfile(channel);
+        }
         _ = self.commitPortableSessionMutation(id, conn);
         if (projection) |pending| _ = self.projectLocalChannelProjection(pending, true);
         if (publish_absence and !conn.session_mesh_announce_pending)
@@ -31044,8 +31286,12 @@ pub const LinuxServer = struct {
             try self.noticeTo(conn, "UPGRADE refused: retired session fence policy changed; cold restart required");
             return true;
         }
-        self.validateProspectiveSessionReplicaAuthority(parsed) catch {
-            try self.noticeTo(conn, "UPGRADE refused: target identity or cohort cannot preserve carried session authority; cold maintenance required");
+        self.validateProspectiveSessionReplicaAuthority(parsed) catch |err| {
+            if (err == error.ChangedMeshPqTrustRoots) {
+                try self.noticeTo(conn, "UPGRADE refused: mesh PQ trust roots changed; cold restart required");
+            } else {
+                try self.noticeTo(conn, "UPGRADE refused: target identity or cohort cannot preserve carried session authority; cold maintenance required");
+            }
             return true;
         };
         if (config_format.listenerChangeError(self.configuredListenerSet(), config_format.listenerSetFromConfig(parsed))) |why| {
@@ -31058,17 +31304,23 @@ pub const LinuxServer = struct {
     /// This read-only cut uses target roots, never predecessor cached roots.
     /// All candidate allocations and authority checks complete before exec or
     /// any replacement of World, replica, lease, projection, or client state.
-    fn validateProspectiveSessionReplicaAuthority(self: *const LinuxServer, parsed: config_format.Config) !void {
+    pub fn validateProspectiveSessionReplicaAuthority(self: *const LinuxServer, parsed: config_format.Config) !void {
         try self.validateProspectiveNodeIdentity(parsed);
         var target_config = self.config;
         target_config.relay_v2_authoring = parsed.mesh.relay_v2_authoring;
         target_config.relay_v2_activation_epoch = parsed.mesh.relay_v2_activation_epoch;
         target_config.relay_v2_roster = parsed.mesh.relay_v2_roster;
         target_config.mesh_trust_roots = parsed.mesh.trust_roots;
+        target_config.mesh_pq_trust_roots = parsed.mesh.pq_trust_roots;
         target_config.node_public_key = parsed.node.public_key;
         target_config.require_secured = parsed.mesh.require_secured;
         target_config.require_pq_auth = parsed.mesh.require_pq_auth;
         target_config.s2s_config.require_signed_frames = parsed.mesh.require_signed_frames;
+        if (parsed.mesh.require_pq_auth and (parsed.mesh.trust_roots.len != 0 or parsed.mesh.admission_roots.len != 0) and parsed.mesh.pq_trust_roots.len == 0)
+            return error.MissingMeshPqTrustRoots;
+        const prospective_pq_roots = try decodeMeshPqTrustRoots(self.allocator, parsed.mesh.pq_trust_roots);
+        defer if (prospective_pq_roots.len != 0) self.allocator.free(prospective_pq_roots);
+        if (!sameMeshPqTrustRootSet(self.mesh_trusted_pq_roots, prospective_pq_roots)) return error.ChangedMeshPqTrustRoots;
         const direct = try self.allocator.alloc([32]u8, parsed.mesh.trust_roots.len);
         defer self.allocator.free(direct);
         for (parsed.mesh.trust_roots, direct) |encoded, *key| key.* = try relay_v2_activation.decodePublicKey(encoded);
@@ -40081,18 +40333,20 @@ pub const LinuxServer = struct {
         };
         defer self.allocator.free(pins);
         var pin_count: usize = 0;
-        var pins_overflow = false;
+        var pins_invalid = false;
         for (self.config.mesh_trust_roots) |root| {
-            if (parseMeshTrustRoot(root)) |pin| {
-                if (pin_count == pins.len) {
-                    pins_overflow = true;
-                    break;
-                }
-                pins[pin_count] = pin;
-                pin_count += 1;
+            const pin = parseMeshTrustRoot(root) orelse {
+                pins_invalid = true;
+                break;
+            };
+            if (pin_count == pins.len) {
+                pins_invalid = true;
+                break;
             }
+            pins[pin_count] = pin;
+            pin_count += 1;
         }
-        if (pins_overflow) {
+        if (pins_invalid) {
             _ = self.rx().clients.free(id);
             if (close_fd_on_failure) closeFd(snap.fd);
             return null;
@@ -40121,6 +40375,7 @@ pub const LinuxServer = struct {
                 .supported_bands = s2s_bands,
                 .supported_features = s2s_features,
                 .require_pq_auth = self.config.require_pq_auth,
+                .trusted_pq_roots = self.mesh_trusted_pq_roots,
                 .mesh_pass = if (self.mesh_admission_token.len != 0) self.mesh_admission_token else self.config.mesh_pass,
                 .meshpass_roots = self.meshpass_roots,
                 .now_ms = wall,
@@ -40168,11 +40423,15 @@ pub const LinuxServer = struct {
             .inner_inbuf = snap.inner_inbuf,
             .now_ms = now_u,
             .rng_seed = snap.remote_node_id ^ now_u ^ @as(u64, @intCast(@max(@as(i32, 0), snap.fd))),
-        }) catch {
+        }) catch |err| {
             // resumeOuter owns (and wipes) its copy only after pin
             // collection succeeds; wipe the caller copy on every failure.
             resumed_established.deinit();
-            self.traceLog(.warn, .s2s, "secured link resume refused");
+            if (err == error.PqTrustRootsRequired) {
+                self.traceLog(.warn, .s2s, "secured link resume refused: classical trust roots require mesh_pq_trust_roots");
+            } else {
+                self.traceLog(.warn, .s2s, "secured link resume refused");
+            }
             self.allocator.destroy(link);
             _ = self.rx().clients.free(id);
             if (close_fd_on_failure) closeFd(snap.fd);
@@ -40354,14 +40613,13 @@ pub const LinuxServer = struct {
     }
 
     pub fn initiateS2sConnect(self: *LinuxServer, host: []const u8, port: u16) !RingFdToken {
-        const addr = try sockaddrForHost(host, port, 2_000);
-        return self.initiateS2sConnectToAddr(addr);
+        return s2s_oper_cmd.initiateConnect(self, host, port);
     }
 
     /// Open an outbound S2S link to an already-resolved peer address. Shared by
     /// the oper CONNECT path (via `initiateS2sConnect`) and the post-UPGRADE
     /// re-dial of carried mesh links (the predecessor sealed the sockaddr).
-    fn initiateS2sConnectToAddr(self: *LinuxServer, addr: posix.sockaddr.in6) !RingFdToken {
+    pub fn initiateS2sConnectToAddr(self: *LinuxServer, addr: posix.sockaddr.in6) !RingFdToken {
         if (self.rx().clients.len() >= self.config.max_clients) return error.SocketUnavailable;
         // [mesh].require_secured: never dial a plaintext outbound link. When secured
         // S2S is unavailable, refuse the dial rather than connecting in clear (the
@@ -40772,19 +41030,36 @@ pub const LinuxServer = struct {
         // A primary that could not submit its alternate retries that family
         // before the flat redial interval and without a second breaker probe.
         if (altRetryDue(dial)) return self.submitAltDial(dial);
-        if (meshRedialWaiting(dial, now, force)) return .skipped;
+        // Adopt any completed async hostname resolution before checking the
+        // healthy redial interval so initial boot/Helix hostname peers connect
+        // immediately when DNS completes (still honoring open breakers/backoff).
+        var freshly_resolved = false;
+        if (dial.addr == null) {
+            if (self.pending_s2s_connects.takeResolvedDialPlan(dial.host, dial.port)) |plan| {
+                dial.addr = plan.primary;
+                dial.alt_addr = plan.alt;
+                freshly_resolved = true;
+            }
+        }
+        if (!freshly_resolved and meshRedialWaiting(dial, now, force)) return .skipped;
         // A fresh successor's dial table has no cached resolution yet, while an
         // inherited outbound link does retain its exact dial target. Resolve
         // both families before looking for that survivor; otherwise a v6-first
         // plan misses an inherited IPv4 link and opens a duplicate.
         if (dial.addr == null) {
-            const plan = dialPlanForHost(dial.host, dial.port, 2_000) catch |err| {
+            if (sockaddrIn6(dial.host, dial.port)) |literal| {
+                dial.addr = literal;
+                dial.alt_addr = null;
+            } else |err| {
+                if (std.mem.indexOfScalar(u8, dial.host, '%') != null) {
+                    dial.last_attempt_ms = now;
+                    srvLog("onyx-server: mesh auto-connect -> {s} failed ({s}); retrying\n", .{ dial.spec, @errorName(err) });
+                    return .attempted;
+                }
+                self.pending_s2s_connects.requestDialPlan(self, dial.host, dial.port);
                 dial.last_attempt_ms = now;
-                srvLog("onyx-server: mesh auto-connect -> {s} failed ({s}); retrying\n", .{ dial.spec, @errorName(err) });
-                return .attempted;
-            };
-            dial.addr = plan.primary;
-            dial.alt_addr = plan.alt;
+                return .skipped;
+            }
         }
         // Already linked to this peer via the surviving (possibly inbound)
         // link? Don't dial a duplicate — that just loops collapse→redial.
@@ -40795,7 +41070,7 @@ pub const LinuxServer = struct {
             dial.token = null;
             return .skipped;
         }
-        if (meshRedialWaiting(dial, now, force)) return .skipped;
+        if (meshRedialWaiting(dial, now, force or freshly_resolved)) return .skipped;
 
         const now_u: u64 = @intCast(@max(now, 0));
         const before = dial.breaker.state();
@@ -42228,13 +42503,19 @@ pub const LinuxServer = struct {
         var logical_channels = self.world.channels.iterator();
         while (logical_channels.next()) |entry| {
             var belongs = false;
+            var highest_rank = auditorium.Rank.regular;
             for (logical_ids.items) |logical_id| {
-                if (entry.value_ptr.members.contains(worldIdFromClient(logical_id))) {
+                const lwid = worldIdFromClient(logical_id);
+                if (entry.value_ptr.members.get(lwid)) |mm| {
                     belongs = true;
-                    break;
+                    const r = auditoriumRank(mm);
+                    if (@backingInt(r) > @backingInt(highest_rank)) highest_rank = r;
                 }
             }
-            if (belongs) self.recordHistoryEventSender(entry.key_ptr.*, old_prefix, "NICK", nick_body);
+            if (!belongs) continue;
+            if (self.world.channelHasExtFlag(entry.key_ptr.*, .auditorium) and
+                !auditorium.shouldRelayJoinPart(highest_rank)) continue;
+            self.recordHistoryEventSender(entry.key_ptr.*, old_prefix, "NICK", nick_body);
         }
         if (!conn.session_mesh_announce_pending)
             self.announceNickChange(old, newnick, membershipIdentityOf(conn), v2_authority_ready);
@@ -42710,8 +42991,8 @@ pub const LinuxServer = struct {
         return account_services_cmd.handleSessionToken(self, conn);
     }
 
-    pub fn handleCertAdd(self: *LinuxServer, conn: *ConnState) !void {
-        return account_services_cmd.handleCertAdd(self, conn);
+    pub fn handleCertAdd(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+        return account_services_cmd.handleCertAdd(self, conn, parsed);
     }
 
     pub fn handleCertList(self: *LinuxServer, conn: *ConnState) !void {
@@ -43548,7 +43829,7 @@ pub const LinuxServer = struct {
             // Drain it before regenerating HLC-bearing semantic frames; otherwise
             // every timer retry under a full peer SendQ appends another distinct
             // batch and grows the shared secured buffer without bound.
-            if (!self.flushSecuredS2sOutboundTo(peer_id, link)) return false;
+            if (!self.securedS2sReadyForAppend(peer_id, link)) return false;
         }
         var complete = true;
 
@@ -43641,7 +43922,7 @@ pub const LinuxServer = struct {
         }
 
         if (comptime @TypeOf(link) == *secured_s2s_link.SecuredLink) {
-            if (!self.flushSecuredS2sOutboundTo(peer_id, link)) return false;
+            if (!self.flushSecuredS2sOutboundStatus(peer_id, link).accepted()) return false;
         } else {
             const outbound = link.outbound();
             if (outbound.len == 0) return complete;
@@ -44222,23 +44503,32 @@ pub const LinuxServer = struct {
     }
 
     /// Select the canonical reusable session for a certificate-authenticated
-    /// legacy client that cannot send SESSION RESUME. Account and nick
-    /// comparisons are byte-exact. Multiple rows carrying one token are one
-    /// logical session. Distinct tokens for the same account+nick — whether
-    /// from two peers or twenty — collapse to one deterministic pick:
-    /// live local attachments beat live mesh leases beat detached/portable
-    /// replicas; within a tier, newer signon/issued time and higher replica
-    /// revision win; token bytes break remaining ties.
+    /// legacy client that cannot send SESSION RESUME.
     pub fn externalResumeCandidate(
         self: *LinuxServer,
         claimant: sessions_mod.ClientId,
         account: []const u8,
         nick: []const u8,
     ) ExternalResumeCandidate {
-        var best: ?CanonicalExternalPick = null;
-        var saw_unstaged_mesh_match = false;
         const rows = self.sessions.copySessionsAlloc(self.allocator, account) catch return .blocked;
         defer self.allocator.free(rows);
+        return self.canonicalSessionCandidateFromRows(claimant, account, nick, rows);
+    }
+
+    /// Use the full, current account view under the World write lock. Account
+    /// and nick comparisons are byte-exact. Live local attachments outrank
+    /// live mesh leases, then detached sessions. Within a tier the newer
+    /// signon or issue time and higher replica revision win, with token bytes
+    /// breaking remaining ties.
+    pub fn canonicalSessionCandidateFromRows(
+        self: *LinuxServer,
+        claimant: sessions_mod.ClientId,
+        account: []const u8,
+        nick: []const u8,
+        rows: []const sessions_mod.Session,
+    ) ExternalResumeCandidate {
+        var best: ?CanonicalExternalPick = null;
+        var saw_unstaged_mesh_match = false;
         for (rows) |row| {
             if (row.client == claimant or tokenIsNull(row.token) or self.sessionAttachmentFenced(row.token, null)) continue;
             if (row.attached) {
@@ -44461,13 +44751,8 @@ pub const LinuxServer = struct {
                 return .resumed;
             },
             .mesh => |token| {
-                const pm = if (self.pending_migrations) |*pending| pending else return .blocked;
-                const entry = pm.getLive(
-                    token,
-                    @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64)))),
-                ) orelse return .blocked;
-                if (!self.stagedSessionReplicaTrusted(&self.session_replica_store, token, entry)) return .blocked;
-                if (!std.mem.eql(u8, entry.account, account)) return .blocked;
+                const now: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
+                const entry = self.trustedStagedSessionForAccount(token, account, now) orelse return .blocked;
                 if (!self.restoreBootstrapLiveMigrationSnapshot(
                     id,
                     conn,
@@ -44486,6 +44771,19 @@ pub const LinuxServer = struct {
                 return .resumed;
             },
         }
+    }
+
+    pub fn trustedStagedSessionForAccount(
+        self: *const LinuxServer,
+        token: sessions_mod.Token,
+        account: []const u8,
+        now_wall: i64,
+    ) ?*const session_migrate.PendingMigrations.Entry {
+        const pending = if (self.pending_migrations) |*pending| pending else return null;
+        const entry = pending.getLive(token, now_wall) orelse return null;
+        if (!self.stagedSessionReplicaTrusted(&self.session_replica_store, token, entry) or
+            !std.mem.eql(u8, entry.account, account)) return null;
+        return entry;
     }
 
     pub fn bumpSessionListEpoch(self: *LinuxServer) void {
@@ -45639,17 +45937,17 @@ pub const LinuxServer = struct {
             opts.windows_chain_policy = builtin.os.tag == .windows and trust != null;
             var connected = false;
             opts.connect_established = &connected;
-            self.outbound_webhook_attempts += 1;
+            _ = self.outbound_webhook_attempts.fetchAdd(1, .monotonic);
             const response = self.postOutboundAtAddress(parsed, body, signature, addr, opts) catch |err| blk: {
                 if (!shouldWindowsPinnedAAAAFallback(addr, outboundHostIsHostname(parsed.host, parsed.port), connected, err)) return;
                 const fallback_addr = self.resolveOutboundWebhookAAAAAddress(parsed.host, parsed.port) catch return;
                 connected = false;
-                self.outbound_webhook_attempts += 1;
+                _ = self.outbound_webhook_attempts.fetchAdd(1, .monotonic);
                 break :blk self.postOutboundAtAddress(parsed, body, signature, fallback_addr, opts) catch return;
             };
             defer self.allocator.free(response);
             if (!self.retainedWebhookResponseAccepted(response)) return;
-            self.outbound_webhook_delivered += 1;
+            _ = self.outbound_webhook_delivered.fetchAdd(1, .monotonic);
             // Only a real successful HTTP response releases this source output.
             self.allocator.free(sub.url);
             std.crypto.secureZero(u8, sub.secret);
@@ -46225,7 +46523,11 @@ pub const LinuxServer = struct {
                 const left = self.media_rooms.leaveAll(channel, nick);
                 if (left or routing == .cleared) {
                     if (routing == .none and !legacy_pending and !own_publication) try self.broadcastMediaEvent(channel, "LEAVE", nick, "");
-                    if (self.media_rooms.room(channel) == null) _ = self.transcript.clearChannel(channel);
+                    if (self.media_rooms.room(channel) == null) {
+                        _ = self.transcript.clearChannel(channel);
+                        _ = self.stopMediaRecorder(channel);
+                        self.media_rooms.clearProfile(channel);
+                    }
                 }
             },
             .remaining => if (retire_crypto and routing == .none and !legacy_pending and !own_publication)
@@ -48454,7 +48756,7 @@ pub const LinuxServer = struct {
         const encoded = guest_direct.encode(record, &ident.sign_kp, &buffer) catch return false;
         const emitted = dest.link.forwardGuestDirect(encoded) catch return false;
         if (!emitted) return false;
-        return self.flushSecuredS2sOutboundTo(dest.id, dest.link);
+        return self.flushSecuredS2sOutboundStatus(dest.id, dest.link).accepted();
     }
 
     /// Guest counters restart on every node, so the id is only unique together
@@ -50912,35 +51214,72 @@ pub const LinuxServer = struct {
     /// (and a split it caused heals). Generous so brief flaps do not churn.
     const partition_seen_ttl_ms: u64 = 5 * 60 * 1000;
 
+    fn topoEdgeMatches(a: partition_detector.TopoNode, b: partition_detector.TopoNode) bool {
+        if (a.uplink) |au| {
+            const bu = b.uplink orelse return false;
+            return (a.node_id == b.node_id and au == bu) or (a.node_id == bu and au == b.node_id);
+        }
+        return b.uplink == null and a.node_id == b.node_id;
+    }
+
+    fn appendTopoDedup(out: []partition_detector.TopoNode, count: *usize, item: partition_detector.TopoNode) void {
+        if (count.* >= out.len) return;
+        if (item.uplink == null) {
+            for (out[0..count.*]) |existing| {
+                if (existing.node_id == item.node_id) return;
+                if (existing.uplink) |eu| if (eu == item.node_id) return;
+            }
+        } else {
+            for (out[0..count.*]) |existing| {
+                if (topoEdgeMatches(existing, item)) return;
+            }
+        }
+        out[count.*] = item;
+        count.* += 1;
+    }
+
     /// Gather the multi-hop mesh topology from `self`'s perspective: an explicit
     /// local<->peer edge per established direct link plus each peer's gossiped
     /// server registry. Returns the number of `partition_detector.TopoNode`
     /// entries written to `out`.
     pub fn assembleMeshTopology(self: *LinuxServer, local_id: u64, out: []partition_detector.TopoNode) usize {
         var tn: usize = 0;
-        var it = self.rx().clients.iterator();
-        while (it.next()) |entry| {
-            if (tn >= out.len) break;
-            const c = entry.value;
-            if (!c.isActiveMeshPeer()) continue;
-            if (c.s2s) |l| {
-                if (!l.established()) continue;
-                if (l.remoteNodeId()) |rid| {
-                    if (tn < out.len) {
-                        out[tn] = .{ .node_id = rid, .uplink = local_id };
-                        tn += 1;
-                    }
+        // Pass 1: emit every direct local<->peer edge first across all reactors
+        // so duplicate gossip from early peers can never crowd out live links.
+        for (self.reactors) |*reactor| {
+            var it = reactor.clients.iterator();
+            while (it.next()) |entry| {
+                if (tn >= out.len) break;
+                const c = entry.value;
+                if (!c.isActiveMeshPeer()) continue;
+                if (c.s2s) |l| {
+                    if (!l.established()) continue;
+                    if (l.remoteNodeId()) |rid| appendTopoDedup(out, &tn, .{ .node_id = rid, .uplink = local_id });
+                } else if (c.s2s_secured) |l| {
+                    if (!l.established()) continue;
+                    if (l.peerShortId()) |rid| appendTopoDedup(out, &tn, .{ .node_id = rid, .uplink = local_id });
                 }
-                tn += l.collectTopology(out[tn..]);
-            } else if (c.s2s_secured) |l| {
-                if (!l.established()) continue;
-                if (l.peerShortId()) |rid| {
-                    if (tn < out.len) {
-                        out[tn] = .{ .node_id = rid, .uplink = local_id };
-                        tn += 1;
-                    }
+            }
+        }
+        // Pass 2: append deduplicated gossiped edges from every established peer.
+        var scratch: [partition_detector.max_nodes]partition_detector.TopoNode = undefined;
+        for (self.reactors) |*reactor| {
+            var it = reactor.clients.iterator();
+            while (it.next()) |entry| {
+                if (tn >= out.len) break;
+                const c = entry.value;
+                if (!c.isActiveMeshPeer()) continue;
+                const gn: usize = if (c.s2s) |l| blk: {
+                    if (!l.established()) continue;
+                    break :blk l.collectTopology(&scratch);
+                } else if (c.s2s_secured) |l| blk: {
+                    if (!l.established()) continue;
+                    break :blk l.collectTopology(&scratch);
+                } else continue;
+                for (scratch[0..gn]) |item| {
+                    appendTopoDedup(out, &tn, item);
+                    if (tn >= out.len) break;
                 }
-                tn += l.collectTopology(out[tn..]);
             }
         }
         return tn;
@@ -50957,7 +51296,7 @@ pub const LinuxServer = struct {
         const local_id = ident.shortId();
         const now: u64 = @intCast(@max(@as(i64, 0), self.nowMs()));
 
-        var topo: [partition_detector.max_nodes]partition_detector.TopoNode = undefined;
+        var topo: [partition_detector.max_nodes * 4]partition_detector.TopoNode = undefined;
         const tn = self.assembleMeshTopology(local_id, &topo);
 
         // Remember the local node and every node currently in view, then forget
@@ -50974,12 +51313,19 @@ pub const LinuxServer = struct {
         const idn = self.partition_seen.ids(&ids);
         var live: [partition_detector.max_nodes]partition_detector.Liveness = undefined;
         for (0..idn) |i| live[i] = .alive;
-        var edges: [partition_detector.max_nodes]partition_detector.Edge = undefined;
+        var edges: [partition_detector.max_nodes * 4]partition_detector.Edge = undefined;
         var en: usize = 0;
         for (topo[0..tn]) |t| {
             if (t.uplink) |up| {
                 if (up == t.node_id) continue;
-                if (en < edges.len) {
+                var dup = false;
+                for (edges[0..en]) |e| {
+                    if ((e.a == t.node_id and e.b == up) or (e.a == up and e.b == t.node_id)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup and en < edges.len) {
                     edges[en] = .{ .a = t.node_id, .b = up };
                     en += 1;
                 }
@@ -51095,19 +51441,22 @@ pub const LinuxServer = struct {
     /// NETHEALTH so they reflect the same live view. The list grows with the
     /// number of peers.
     pub fn collectPeerNames(self: *LinuxServer, out: *std.ArrayList([]const u8)) !void {
-        var it = self.rx().clients.iterator();
-        while (it.next()) |entry| {
-            if (!entry.value.isActiveMeshPeer()) continue;
-            const name = establishedPeerName(entry.value) orelse continue;
-            try out.append(self.allocator, name);
+        for (self.reactors) |*reactor| {
+            var it = reactor.clients.iterator();
+            while (it.next()) |entry| {
+                if (!entry.value.isActiveMeshPeer()) continue;
+                const name = establishedPeerName(entry.value) orelse continue;
+                try out.append(self.allocator, name);
+            }
         }
     }
 
-    /// ROUTE — oper view of the mesh routing table: this node (distance 0) plus a
-    /// one-hop route to every established peer. Rendered by the pure route_report
-    /// renderer. Multi-hop routes light up when the route table substrate lands.
-    pub fn handleRoute(self: *LinuxServer, conn: *ConnState) !void {
-        return oper_cmd.handleRoute(self, conn);
+    /// ROUTE — oper view of the mesh routing table (`ROUTE`), a nick's home
+    /// node and next-hop path (`ROUTE <nick>`), or channel node span
+    /// (`ROUTE <#channel>`). Computed over the multi-hop Undertow topology and
+    /// rendered by `route_report`.
+    pub fn handleRoute(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+        return oper_cmd.handleRoute(self, conn, parsed);
     }
 
     /// NETHEALTH — this node plus each established peer, marked alive, with link
@@ -56082,7 +56431,7 @@ fn saturatingAddI64(now: i64, delay: i64) i64 {
     return now + delay;
 }
 
-const DialPlan = struct {
+pub const DialPlan = struct {
     primary: posix.sockaddr.in6,
     alt: ?posix.sockaddr.in6 = null,
 };
@@ -56104,7 +56453,7 @@ pub fn dialPlanFromAnswers(v6: ?[16]u8, v4: ?[4]u8, port: u16) ?DialPlan {
     return null;
 }
 
-fn dialPlanForHost(host: []const u8, port: u16, timeout_ms: u31) ServerError!DialPlan {
+pub fn dialPlanForHost(host: []const u8, port: u16, timeout_ms: u31) ServerError!DialPlan {
     if (sockaddrIn6(host, port)) |addr| {
         return .{ .primary = addr };
     } else |err| {

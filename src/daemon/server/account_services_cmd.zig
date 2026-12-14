@@ -71,20 +71,8 @@ pub fn handleRegister(self: anytype, conn: *ConnState, parsed: *const irc_line.L
     // account and before this connection binds to that authenticated name.
     if (!self.retireOrdinaryGuestForAccountBind(conn))
         return self.failReply(conn, "REGISTER", "TEMPORARILY_UNAVAILABLE", "Could not retire the previous guest route");
-    self.retireMediaBeforeAccountMutation(idFromToken(conn.token), conn, account);
-    _ = self.clearOperAuthorityTransition(
-        idFromToken(conn.token),
-        conn,
-        true,
-        "account registration replaced operator authority",
-    );
-    if (conn.session.account()) |old| {
-        if (!std.ascii.eqlIgnoreCase(old, account))
-            _ = self.removeTrackedSession(old, monitorIdFromClient(idFromToken(conn.token)));
-    }
-    loginSession(conn, account);
-    conn.session.auth_factor = .password;
-    self.publishAuthenticatedIdentity(idFromToken(conn.token), conn);
+    const id = idFromToken(conn.token);
+    bindPasswordAccount(self, id, conn, account, "account registration replaced operator authority");
     var buf: [default_reply_bytes]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, ":{s} REGISTER SUCCESS {s} :Account registered\r\n", .{ self.serverName(), account }) catch return;
     try appendToConn(conn, line);
@@ -112,15 +100,7 @@ pub fn handleRegister(self: anytype, conn: *ConnState, parsed: *const irc_line.L
             try channelNotice(conn, "Email {s} recorded (unverified — this server cannot verify email ownership yet)", .{email});
         }
     }
-    try self.elevateOperFromAccount(conn);
-    self.trackSession(idFromToken(conn.token), conn);
-    self.armBoundedExactResumeHoldIfNeeded(idFromToken(conn.token), conn);
-    if (!try self.enforceE2eeSessionEligibility(idFromToken(conn.token), conn)) return;
-    try self.deliverMemo(conn);
-    self.applyLoginJoinState(idFromToken(conn.token), conn);
-    self.deliverWelcome(conn);
-    self.emitClientRegistered(idFromToken(conn.token), conn);
-    self.evaluateNickProtection(conn);
+    return finishPasswordAccountLogin(self, id, conn);
 }
 
 /// Source-IP key for the login throttle, or null when the connection has no
@@ -428,9 +408,8 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, 
     var local_snapshot: ?[]u8 = null;
     defer if (local_snapshot) |bytes| self.allocator.free(bytes);
     var exact_only = false;
-    var closing_canonical = false;
-    var detached_mesh_canonical = false;
-    var source: ?PasswordAttachSource = switch (self.externalResumeCandidate(cid, account, account)) {
+    var canonical_recoverable = false;
+    var source: ?PasswordAttachSource = switch (self.canonicalSessionCandidateFromRows(cid, account, account, rows)) {
         .none => null,
         .ambiguous => return attachUnavailable(self, conn),
         .blocked => blk: {
@@ -447,7 +426,7 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, 
                 if (!std.mem.eql(u8, sibling_account, account) or !std.mem.eql(u8, sibling.session.displayName(), account)) continue;
                 if (sibling.closing) {
                     if (row.attachment_id) |attachment| {
-                        if (!self.sessionAttachmentFenced(row.token, attachment.raw)) closing_canonical = true;
+                        if (!self.sessionAttachmentFenced(row.token, attachment.raw)) canonical_recoverable = true;
                     }
                     continue;
                 }
@@ -457,13 +436,11 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, 
             break :local null;
         },
         .mesh => |token| mesh: {
-            const pending = if (self.pending_migrations) |*entry| entry else return attachUnavailable(self, conn);
             const now: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
-            const entry = pending.getLive(token, now) orelse return attachUnavailable(self, conn);
-            if (!self.stagedSessionReplicaTrusted(&self.session_replica_store, token, entry) or
-                !std.mem.eql(u8, entry.account, account)) return attachUnavailable(self, conn);
+            const entry = self.trustedStagedSessionForAccount(token, account, now) orelse
+                return attachUnavailable(self, conn);
             if (!self.tokenHasLiveMeshAttachmentLease(token, now)) {
-                detached_mesh_canonical = true;
+                canonical_recoverable = true;
                 break :mesh null;
             }
             break :mesh .{ .token = token, .snapshot = entry.snapshot, .kind = .{ .adopt_verified = true } };
@@ -499,8 +476,7 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, 
             .none => {},
             .exact, .unresolved => exact_only = true,
         }
-        const recoverable = closing_canonical or detached_mesh_canonical or
-            hasCanonicalDetachedAttachment(self, account, rows);
+        const recoverable = canonical_recoverable or hasCanonicalDetachedAttachment(self, account, rows);
         if (exact_only and !recoverable) return attachUnavailable(self, conn);
         // Even with a free nick, a fresh row can acquire signed inventory or
         // channel authority before the browser presents its exact credential.
@@ -578,23 +554,8 @@ pub fn finishPasswordIdentify(self: anytype, conn: *ConnState, account: []const 
         return self.failReply(conn, "IDENTIFY", "TEMPORARILY_UNAVAILABLE", "Could not retire the previous guest route");
     recordAccountLogin(self, conn, account, .password, conn.session.tls_certfp orelse "");
     loginRecordSuccess(self, conn, account);
-    self.retireMediaBeforeAccountMutation(idFromToken(conn.token), conn, account);
-    _ = self.clearOperAuthorityTransition(
-        idFromToken(conn.token),
-        conn,
-        true,
-        "account authentication replaced operator authority",
-    );
-    // Re-IDENTIFY to a different account: drop the previous account's session
-    // binding first (mirrors handleLogout), so a stale SessionStore entry can
-    // never keep this connection in the old account's delivery/fan-out set.
-    if (conn.session.account()) |old| {
-        if (!std.ascii.eqlIgnoreCase(old, account))
-            _ = self.removeTrackedSession(old, monitorIdFromClient(idFromToken(conn.token)));
-    }
-    loginSession(conn, account);
-    conn.session.auth_factor = .password;
-    self.publishAuthenticatedIdentity(idFromToken(conn.token), conn);
+    const id = idFromToken(conn.token);
+    bindPasswordAccount(self, id, conn, account, "account authentication replaced operator authority");
     self.restoreAccountMetadata(conn, account);
     self.restoreAccountSilence(conn, account);
     if (announce_proof) {
@@ -602,14 +563,31 @@ pub fn finishPasswordIdentify(self: anytype, conn: *ConnState, account: []const 
         const line = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :You are now identified as {s}\r\n", .{ self.serverName(), conn.session.displayName(), account }) catch return;
         try emitReplyLine(conn, line);
     }
+    return finishPasswordAccountLogin(self, id, conn);
+}
+
+fn bindPasswordAccount(self: anytype, id: client_model.ClientId, conn: *ConnState, account: []const u8, authority_reason: []const u8) void {
+    self.retireMediaBeforeAccountMutation(id, conn, account);
+    _ = self.clearOperAuthorityTransition(id, conn, true, authority_reason);
+    // Remove the old account's row before changing the connection identity.
+    if (conn.session.account()) |old| {
+        if (!std.ascii.eqlIgnoreCase(old, account))
+            _ = self.removeTrackedSession(old, monitorIdFromClient(id));
+    }
+    loginSession(conn, account);
+    conn.session.auth_factor = .password;
+    self.publishAuthenticatedIdentity(id, conn);
+}
+
+fn finishPasswordAccountLogin(self: anytype, id: client_model.ClientId, conn: *ConnState) !void {
     try self.elevateOperFromAccount(conn);
-    self.trackSession(idFromToken(conn.token), conn);
-    self.armBoundedExactResumeHoldIfNeeded(idFromToken(conn.token), conn);
-    if (!try self.enforceE2eeSessionEligibility(idFromToken(conn.token), conn)) return;
+    self.trackSession(id, conn);
+    self.armBoundedExactResumeHoldIfNeeded(id, conn);
+    if (!try self.enforceE2eeSessionEligibility(id, conn)) return;
     try self.deliverMemo(conn);
-    self.applyLoginJoinState(idFromToken(conn.token), conn);
+    self.applyLoginJoinState(id, conn);
     self.deliverWelcome(conn);
-    self.emitClientRegistered(idFromToken(conn.token), conn);
+    self.emitClientRegistered(id, conn);
     self.evaluateNickProtection(conn);
 }
 
@@ -686,6 +664,8 @@ pub fn closeDroppedAccountConnections(
 /// `DROP <account> <password> [<2fa-code>]` — delete an account (requires its
 /// password and, when TOTP 2FA is active, a valid second-factor code).
 pub fn handleDrop(self: anytype, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+    if (!self.authenticationAvailable())
+        return self.failReply(conn, "DROP", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
     const svc = self.account_services orelse return self.failReply(conn, "DROP", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
     if (parsed.param_count < 2) {
         try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"DROP"}, "Usage: DROP <account> <password> [<2fa-code>]");
@@ -778,7 +758,7 @@ pub fn handleSetpass(self: anytype, conn: *ConnState, parsed: *const irc_line.Li
     // identity by a client certificate bound to this account (a possession
     // factor), so a forgotten password can be reset after a SASL EXTERNAL login.
     if (p.len == 1 and p[0].len != 0) {
-        if (!sessionCertVerifiedFor(self, conn, account))
+        if (conn.session.auth_factor != .external or !sessionCertVerifiedFor(self, conn, account))
             return self.failReply(conn, "SETPASS", "RESET_NOT_AUTHORIZED", "One-argument SETPASS (reset without the current password) requires a connection authenticated by a client certificate bound to this account");
         svc.setAccountPasswordForced(account, p[0], &scratch) catch |err| {
             const code: []const u8 = if (err == error.InvalidPassword) "INVALID_PASSWORD" else "TEMPORARILY_UNAVAILABLE";
@@ -938,9 +918,21 @@ pub fn handleSuccessor(self: anytype, conn: *ConnState, parsed: *const irc_line.
     const action = if (params.len >= 2) params[1] else "SHOW";
 
     if (std.ascii.eqlIgnoreCase(action, "SHOW")) {
+        const caller_id = idFromToken(conn.token);
+        const live_concealed = self.world.channelExists(channel) and
+            self.channelConcealedOrMissing(caller_id, channel, server_mod.LinuxServer.overrideActive(conn));
+        const reg_private = if (svc.channelInfo(channel)) |ci|
+            (ci.channel_info.flags & services_mod.channel_flag_private) != 0
+        else |_|
+            false;
+        const has_access = conn.session.isOper() or
+            self.world.isMember(channel, worldIdFromClient(caller_id)) or
+            (if (conn.session.account()) |a| (svc.channelAccessLevelFor(channel, a) catch null) != null else false);
         var sb: [160]u8 = undefined;
         var nb: [256]u8 = undefined;
-        const msg = if (svc.channelSuccessorGet(channel, &sb)) |acct|
+        const msg = if ((live_concealed or reg_private) and !has_access)
+            std.fmt.bufPrint(&nb, "SUCCESSOR: {s} has no successor", .{channel}) catch return
+        else if (svc.channelSuccessorGet(channel, &sb)) |acct|
             std.fmt.bufPrint(&nb, "SUCCESSOR: {s} successor is {s}", .{ channel, acct }) catch return
         else
             std.fmt.bufPrint(&nb, "SUCCESSOR: {s} has no successor", .{channel}) catch return;
@@ -1378,15 +1370,100 @@ pub fn handleSessionToken(self: anytype, conn: *ConnState) !void {
     try issueSessionTokenNotice(self, conn, "SESSIONTOKEN");
 }
 
-/// `CERTADD` — bind the TLS client-certificate fingerprint presented on this
-/// connection to the caller's logged-in account, enabling future password-less
-/// SASL EXTERNAL logins. Requires both an account login and a presented cert.
-pub fn handleCertAdd(self: anytype, conn: *ConnState) !void {
+pub fn sessionHasStrongPossessionFactor(self: anytype, conn: *const ConnState, account: []const u8) bool {
+    return conn.session.auth_factor == .passkey or
+        (conn.session.auth_factor == .external and sessionCertVerifiedFor(self, conn, account));
+}
+
+pub fn verifyCredentialEnrollStepUp(
+    self: anytype,
+    conn: *ConnState,
+    svc: *services_mod.Services,
+    account: []const u8,
+    password_opt: ?[]const u8,
+    totp_opt: ?[]const u8,
+    cmd_name: []const u8,
+    usage: []const u8,
+) !bool {
+    if (svc.accountAuthBlocked(account)) {
+        try self.failReply(conn, cmd_name, "ACCOUNT_BLOCKED", "Account is suspended or forbidden");
+        return false;
+    }
+    if (sessionHasStrongPossessionFactor(self, conn, account)) return true;
+    if (svc.operStepUpRequired(account)) {
+        try self.failReply(conn, cmd_name, "STEPUP_REQUIRED", "Operator step-up requires an existing passkey or bound client certificate before enrolling new credentials");
+        return false;
+    }
+    const info = svc.accountInfo(account) catch {
+        try self.failReply(conn, cmd_name, "ACCOUNT_REQUIRED", "Account is not registered");
+        return false;
+    };
+    if ((info.account_info.flags & services_mod.account_flag_passkey_only) != 0) {
+        try self.failReply(conn, cmd_name, "STEPUP_REQUIRED", "Passkey-only account requires an existing passkey or bound client certificate before enrolling new credentials");
+        return false;
+    }
+    if (loginLockedFor(self, conn, account)) |retry_ms| {
+        try rejectLoginLocked(self, conn, retry_ms);
+        return false;
+    }
+    const pw = password_opt orelse {
+        try self.failReply(conn, cmd_name, "STEPUP_REQUIRED", usage);
+        return false;
+    };
+    if (pw.len == 0) {
+        try self.failReply(conn, cmd_name, "STEPUP_REQUIRED", usage);
+        return false;
+    }
+    _ = svc.identifyAccount(account, pw) catch {
+        loginRecordFailure(self, conn, account);
+        try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
+        return false;
+    };
+    if (self.totpRequired(account)) {
+        if (!conn.is_tls) {
+            try self.failReply(conn, cmd_name, "INSECURE_TRANSPORT", "Enrolling credentials on a 2FA-protected account requires TLS");
+            return false;
+        }
+        const now_s = totpUnixSecondsChecked() orelse {
+            try self.failReply(conn, cmd_name, "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
+            return false;
+        };
+        _ = self.totpActiveForAccount(account);
+        const code = totp_opt orelse "";
+        const ok = code.len != 0 and (self.totp.verify(account, code, now_s) catch .bad_code) == .ok;
+        if (!ok) {
+            loginRecordFailure(self, conn, account);
+            try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
+            return false;
+        }
+    }
+    loginRecordSuccess(self, conn, account);
+    return true;
+}
+
+/// `CERTADD [<current-password> [<2fa-code>]]` — bind the TLS client-certificate
+/// fingerprint presented on this connection to the caller's logged-in account,
+/// enabling future password-less SASL EXTERNAL logins. Requires step-up auth
+/// (current password + TOTP if enrolled, or an already-strong `.passkey`/`.external` session).
+pub fn handleCertAdd(self: anytype, conn: *ConnState, parsed: *const irc_line.LineView) !void {
     if (!self.authenticationAvailable())
         return self.failReply(conn, "CERTADD", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
     const svc = self.account_services orelse return self.failReply(conn, "CERTADD", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
     const account = conn.session.account() orelse return self.failReply(conn, "CERTADD", "NOT_LOGGED_IN", "Log in before binding a certificate");
     const fp = conn.session.tls_certfp orelse return self.failReply(conn, "CERTADD", "NO_CLIENT_CERT", "No TLS client certificate presented on this connection");
+    const p = parsed.paramSlice();
+    const pw_opt: ?[]const u8 = if (p.len >= 1) p[0] else null;
+    const totp_opt: ?[]const u8 = if (p.len >= 2) p[1] else null;
+    if (!try verifyCredentialEnrollStepUp(
+        self,
+        conn,
+        svc,
+        account,
+        pw_opt,
+        totp_opt,
+        "CERTADD",
+        "Supply your current password (and TOTP code if enabled): CERTADD <current-password> [<2fa-code>]",
+    )) return;
     svc.bindCertfp(account, fp) catch return self.failReply(conn, "CERTADD", "CERT_ADD_FAILED", "Could not bind certificate");
     var buf: [default_reply_bytes]u8 = undefined;
     const m = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :Certificate fingerprint {s} bound to {s}\r\n", .{ self.serverName(), conn.session.displayName(), fp, account }) catch return;

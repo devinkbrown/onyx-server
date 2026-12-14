@@ -47,6 +47,17 @@ pub const NodeIdentity = struct {
         return node_short_id.shortId(self.node_id);
     }
 
+    /// Canonical 32-byte hybrid trust-root digest binding this node's Ed25519
+    /// and ML-DSA-65 signing public keys.
+    pub fn hybridRootDigest(self: *const NodeIdentity) [32]u8 {
+        return hs.hybridRootDigest(self.sign_kp.public_key, self.pq_sign_kp.public_key);
+    }
+
+    /// Lowercase hex spelling of `hybridRootDigest` (64 characters).
+    pub fn hybridRootDigestHex(self: *const NodeIdentity) [64]u8 {
+        return std.fmt.bytesToHex(self.hybridRootDigest(), .lower);
+    }
+
     /// Build a signed prekey for this node (the AKE's transport prekey).
     pub fn signedPrekey(
         self: *const NodeIdentity,
@@ -78,6 +89,27 @@ fn nodeIdFromKey(pk: sign.PublicKey) [20]u8 {
 /// Derive Onyx Server's canonical 20-byte node id from an Ed25519 public key.
 pub fn nodeIdFromPublicKey(pk: sign.PublicKey) [20]u8 {
     return nodeIdFromKey(pk);
+}
+
+/// Decode a 32-byte hybrid Ed25519 + ML-DSA-65 trust-root digest from 64-char
+/// hex or standard base64, stripping an optional `"hybrid:"` (case-insensitive)
+/// prefix. Returns `null` on empty, wrong-length, or malformed input.
+pub fn decodeHybridRootDigest(text: []const u8) ?[32]u8 {
+    const prefix = "hybrid:";
+    const body = if (text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix))
+        text[prefix.len..]
+    else
+        text;
+    if (body.len == 0) return null;
+    var out: [32]u8 = undefined;
+    if (body.len == out.len * 2) {
+        _ = std.fmt.hexToBytes(&out, body) catch return null;
+        return out;
+    }
+    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(body) catch return null;
+    if (decoded_len != out.len) return null;
+    std.base64.standard.Decoder.decode(&out, body) catch return null;
+    return out;
 }
 
 fn kemSeed(seed: *const [32]u8) [32]u8 {
@@ -192,6 +224,57 @@ test "fromSeed derives deterministic domain-separated ML-DSA-65 identity and hyb
     try pre.verify(1500);
     try testing.expect(pre.pq_public_key != null);
     try testing.expectEqualSlices(u8, &id1.pq_sign_kp.public_key, &pre.pq_public_key.?);
+}
+
+test "hybridRootDigest, hybridRootDigestHex, and decodeHybridRootDigest round-trip hex, base64, and hybrid: prefix" {
+    var id1 = try fromSeed(@as([32]u8, @splat(0x74)), "local");
+    defer id1.deinit();
+    var id2 = try fromSeed(@as([32]u8, @splat(0x75)), "local");
+    defer id2.deinit();
+
+    const digest = id1.hybridRootDigest();
+    const expected = hs.hybridRootDigest(id1.sign_kp.public_key, id1.pq_sign_kp.public_key);
+    try testing.expectEqualSlices(u8, &expected, &digest);
+    try testing.expect(!std.mem.eql(u8, &digest, &id2.hybridRootDigest()));
+
+    const hex_lower = id1.hybridRootDigestHex();
+    try testing.expectEqualSlices(u8, &digest, &(decodeHybridRootDigest(&hex_lower) orelse return error.TestUnexpectedResult));
+
+    const hex_upper = std.fmt.bytesToHex(digest, .upper);
+    try testing.expectEqualSlices(u8, &digest, &(decodeHybridRootDigest(&hex_upper) orelse return error.TestUnexpectedResult));
+
+    var prefixed_lower: [7 + 64]u8 = undefined;
+    @memcpy(prefixed_lower[0..7], "hybrid:");
+    @memcpy(prefixed_lower[7..], &hex_lower);
+    try testing.expectEqualSlices(u8, &digest, &(decodeHybridRootDigest(&prefixed_lower) orelse return error.TestUnexpectedResult));
+
+    var prefixed_upper: [7 + 64]u8 = undefined;
+    @memcpy(prefixed_upper[0..7], "HYBRID:");
+    @memcpy(prefixed_upper[7..], &hex_upper);
+    try testing.expectEqualSlices(u8, &digest, &(decodeHybridRootDigest(&prefixed_upper) orelse return error.TestUnexpectedResult));
+
+    var b64_buf: [std.base64.standard.Encoder.calcSize(32)]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&b64_buf, &digest);
+    try testing.expectEqualSlices(u8, &digest, &(decodeHybridRootDigest(b64) orelse return error.TestUnexpectedResult));
+
+    var prefixed_b64: [7 + b64_buf.len]u8 = undefined;
+    @memcpy(prefixed_b64[0..7], "Hybrid:");
+    @memcpy(prefixed_b64[7..], b64);
+    try testing.expectEqualSlices(u8, &digest, &(decodeHybridRootDigest(&prefixed_b64) orelse return error.TestUnexpectedResult));
+
+    // Reject empty, prefix-only, malformed hex, wrong-length base64, and double prefix.
+    try testing.expect(decodeHybridRootDigest("") == null);
+    try testing.expect(decodeHybridRootDigest("hybrid:") == null);
+    try testing.expect(decodeHybridRootDigest("abcd") == null);
+    try testing.expect(decodeHybridRootDigest(&repeatBytes("zz", 32)) == null);
+    try testing.expect(decodeHybridRootDigest("hybrid:hybrid:" ++ repeatBytes("aa", 32)) == null);
+    try testing.expect(decodeHybridRootDigest(" " ++ repeatBytes("aa", 32)) == null);
+    var short_b64_buf: [std.base64.standard.Encoder.calcSize(31)]u8 = undefined;
+    const short_b64 = std.base64.standard.Encoder.encode(&short_b64_buf, digest[0..31]);
+    try testing.expect(decodeHybridRootDigest(short_b64) == null);
+    var bad_b64 = b64_buf;
+    bad_b64[0] = '!';
+    try testing.expect(decodeHybridRootDigest(&bad_b64) == null);
 }
 
 fn repeatBytes(comptime s: []const u8, comptime n: usize) [s.len * n]u8 {

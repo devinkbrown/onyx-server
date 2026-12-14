@@ -316,7 +316,10 @@ fn planNextCloneSlotFromWorld(self: anytype, id: anytype, parent: []const u8, ac
     var n: u32 = 1;
     while (n < 1000) : (n += 1) {
         const candidate = std.fmt.bufPrint(out, "{s}{d}", .{ parent, n }) catch return null;
-        if (!self.world.channelExists(candidate)) {
+        // Treat concealed (+s/+p/+h) channels identically to missing channels
+        // so probing `IRCX CLONES #parent` never reveals a concealed `#parentN`
+        // by advancing `next_slot` past it.
+        if (self.channelConcealedOrMissing(id, candidate, active_override)) {
             return .{
                 .slot_number = n,
                 .name = candidate,
@@ -324,8 +327,6 @@ fn planNextCloneSlotFromWorld(self: anytype, id: anytype, parent: []const u8, ac
                 .parent_saturated = parent_saturated,
             };
         }
-        // Concealed existing clones must not have their occupancy leaked.
-        if (self.channelConcealedOrMissing(id, candidate, active_override)) continue;
         if (self.world.channelHasExtFlag(candidate, .clone)) {
             const lim = self.world.channelLimit(candidate);
             const has_room = if (lim) |l| self.world.memberCount(candidate) < l else true;
@@ -922,6 +923,8 @@ test "live handlers enforce concealment and emit bounded clone/auditorium/bluepr
     const channels = [_]MockChannel{
         .{ .name = "#pool", .members = 10, .limit = 10, .cloneable = true },
         .{ .name = "#pool1", .members = 6, .limit = 10, .is_clone = true },
+        .{ .name = "#pubpool", .members = 5, .limit = 5, .cloneable = true },
+        .{ .name = "#pubpool1", .members = 2, .limit = 5, .is_clone = true, .concealed = true },
         .{ .name = "#secretpool", .members = 5, .limit = 5, .cloneable = true, .concealed = true },
         .{ .name = "#secretpool1", .members = 2, .limit = 5, .is_clone = true, .concealed = true },
         .{ .name = "#stage", .members = 4, .auditorium = true, .nowhisper = true, .member_ids = &aud_ids, .member_modes = &aud_modes },
@@ -952,6 +955,12 @@ test "live handlers enforce concealment and emit bounded clone/auditorium/bluepr
     conn.reset();
     try handleClones(&srv, @as(u64, 99), &conn, &.{"#pool1"});
     try std.testing.expect(std.mem.indexOf(u8, conn.notices(), "role=clone_child members=6 limit=10 saturation=60%") != null);
+
+    // Concealed #pubpool1 must not advance next_slot past #pubpool1 for outsiders.
+    conn.reset();
+    try handleClones(&srv, @as(u64, 99), &conn, &.{"#pubpool"});
+    try std.testing.expect(std.mem.indexOf(u8, conn.notices(), "visible_children=0 parent_full=yes next_slot=#pubpool1 action=create") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conn.notices(), "#pubpool2") == null);
 
     // AUDITORIUM with missing channel returns 461; concealed returns 403.
     conn.reset();

@@ -210,6 +210,7 @@ These helpers run a real daemon binary, not only `test` blocks:
 |---|---|
 | `python3 tools/runtime_smoke.py zig-out/bin/onyx-server` | Cold-boot a loopback daemon, register a client, verify PING/PONG, and shut down cleanly. |
 | `python3 tools/upgrade_smoke.py zig-out/bin/onyx-server` | Exercise Helix/SIGUSR2 hot-upgrade, inherited listener adoption, carried connection survival, WHOIS, NAMES, and post-upgrade registration. |
+| `python3 tools/issuer_session_exec_smoke.py zig-out/bin/onyx-server --scratch-dir .zig-cache` | Run three secured Linux mesh nodes. Count exact deliveries, keep four signed-in TLS connections through two upgrades, and resume from the far edge. Cold-restart two nodes in order, checking saved account tokens, altered-token rejection, and surviving peer sockets. |
 
 Run them after `zig build` or against a staged release binary when validating an
 operator-facing change.
@@ -343,30 +344,21 @@ evidence.
 
 ## Roadmap-change default
 
-For daemon/TLS/server roadmap work, run:
+While editing, use a named test selection and the semantic check:
 
 ```sh
-zig build test-smoke --summary all
-zig build test-roadmap-verbose --summary all
 zig build test-mod -Dtest-filter="<feature keyword>" --summary all
-zig build test-smoke -Doptimize=safe --summary all
-zig build all-checks --summary all
+zig build check
 ```
 
 For the account-host and operational snapshot regressions, use
 `zig build test-mod -Dtest-filter="auth host consistency" -Dtest-filter=GAP-O1 --summary all`.
 For the isolated diagnostic counters and rendering bound, use
 `zig build test-mod -Dtest-filter=daemon.diagnostics.test. --summary all`.
-Fixed subsystem gates are representative scopes; the complete release gate still
-requires the exhaustive three-root inventory and terminal counts.
-
-For deploy or Helix work, add:
-
-```sh
-zig build
-python3 tools/runtime_smoke.py zig-out/bin/onyx-server
-python3 tools/upgrade_smoke.py zig-out/bin/onyx-server
-```
+Run the affected subsystem gates, including ReleaseSafe for critical paths.
+Use the [full release gate](#broad-deterministic-lanes) for exhaustive coverage.
+`test-roadmap` already includes the three `test-smoke` test scopes. For daemon
+startup or Helix changes, exercise the [runtime smoke lanes](#runtime-smoke-lanes).
 
 When config files changed, also run:
 
@@ -374,4 +366,4 @@ When config files changed, also run:
 zig build run -- --check-config etc/onyx-server.reference.toml
 ```
 
-Source of truth: `build.zig`, `tools/parallel_tests.py`, `tools/verbose_test_runner.zig`, the gate receipts linked by the [release audit](../audit/release-and-test-speed-2026-11-03.md), and the emitted suite inventories. Current installed fleet facts live in [production paths](../ops/onyx-server-paths.md); platform-specific tests retain their recorded scope.
+See the [build graph](../../build.zig) for test selection and the [release evidence](../audit/README.md) for recorded results by source and platform.

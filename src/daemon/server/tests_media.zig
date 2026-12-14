@@ -3270,7 +3270,7 @@ test "GAP-O11 outbound webhooks sign retries and refuse loopback" {
     try server.handleOutboundWebhook(oper, &refuse_cmd);
     try std.testing.expect(std.mem.indexOf(u8, oper.send_buf[0..oper.send_len], "refusing private or local") != null);
     try std.testing.expectEqual(@as(usize, 0), server.outboundWebhookCount());
-    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_attempts);
+    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_attempts.load(.monotonic));
     lockSpin(&probe.mu);
     try std.testing.expectEqual(@as(usize, 0), probe.hits);
     probe.mu.unlock();
@@ -3336,11 +3336,11 @@ test "GAP-O11 outbound webhooks sign retries and refuse loopback" {
     try server.handleOutboundWebhook(oper, &dead_cmd);
     try std.testing.expect(std.mem.indexOf(u8, oper.send_buf[0..oper.send_len], "OUTHOOK: registered") != null);
     try server.publishOperEvent(.flood, .warn, "flood-ignored");
-    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_attempts);
+    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_attempts.load(.monotonic));
     try server.publishOperEvent(.kill, .warn, "dead-port-kill");
-    try std.testing.expectEqual(@as(u64, outbound_webhook_attempt_cap), server.outbound_webhook_attempts);
-    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_delivered);
-    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_dropped);
+    try std.testing.expectEqual(@as(u64, outbound_webhook_attempt_cap), server.outbound_webhook_attempts.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_delivered.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_dropped.load(.monotonic));
     var del_dead = try irc_line.parseLine(dead_text);
     // DEL needs the stored URL, which is the ADD argument, not the whole line.
     var del_dead_line: [160]u8 = undefined;
@@ -3358,12 +3358,12 @@ test "GAP-O11 outbound webhooks sign retries and refuse loopback" {
     oper.send_len = 0;
     try server.handleOutboundWebhook(oper, &add_live);
     try std.testing.expect(std.mem.indexOf(u8, oper.send_buf[0..oper.send_len], "OUTHOOK: registered") != null);
-    const attempts_before = server.outbound_webhook_attempts;
+    const attempts_before = server.outbound_webhook_attempts.load(.monotonic);
     try server.publishOperEvent(.flood, .warn, "flood-still-ignored");
-    try std.testing.expectEqual(attempts_before, server.outbound_webhook_attempts);
+    try std.testing.expectEqual(attempts_before, server.outbound_webhook_attempts.load(.monotonic));
     try server.publishOperEvent(.kill, .warn, "live-kill");
-    try std.testing.expectEqual(attempts_before + 2, server.outbound_webhook_attempts);
-    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_delivered);
+    try std.testing.expectEqual(attempts_before + 2, server.outbound_webhook_attempts.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_delivered.load(.monotonic));
     lockSpin(&probe.mu);
     try std.testing.expectEqual(@as(usize, 2), probe.hits);
     try std.testing.expect(probe.req_len[0] > 0);
@@ -3486,8 +3486,8 @@ test "Windows pinned webhook failover screens AAAA and stops after connection" {
     try std.testing.expectEqual(@as(usize, 1), Fixture.aaaa_calls);
     try std.testing.expectEqualDeep(try IpAddress.parse("1.1.1.7", 8443), Fixture.post_addrs[0]);
     try std.testing.expectEqualDeep(Fixture.aaaa, Fixture.post_addrs[1]);
-    try std.testing.expectEqual(@as(u64, 2), server.outbound_webhook_attempts);
-    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_delivered);
+    try std.testing.expectEqual(@as(u64, 2), server.outbound_webhook_attempts.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_delivered.load(.monotonic));
 
     Fixture.aaaa = try IpAddress.parse("fd00::1", 8443);
     Fixture.aaaa_calls = 0;
@@ -3495,8 +3495,8 @@ test "Windows pinned webhook failover screens AAAA and stops after connection" {
     server.postOutboundWebhook(sub, "{}");
     try std.testing.expectEqual(@as(usize, 1), Fixture.posts);
     try std.testing.expectEqual(@as(usize, 1), Fixture.aaaa_calls);
-    try std.testing.expectEqual(@as(u64, 3), server.outbound_webhook_attempts);
-    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_dropped);
+    try std.testing.expectEqual(@as(u64, 3), server.outbound_webhook_attempts.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_dropped.load(.monotonic));
 
     Fixture.aaaa = try IpAddress.parse("2606:4700:4700::1111", 8443);
     Fixture.aaaa_calls = 0;
@@ -3505,8 +3505,8 @@ test "Windows pinned webhook failover screens AAAA and stops after connection" {
     server.postOutboundWebhook(sub, "{}");
     try std.testing.expectEqual(@as(usize, 1), Fixture.posts);
     try std.testing.expectEqual(@as(usize, 0), Fixture.aaaa_calls);
-    try std.testing.expectEqual(@as(u64, 4), server.outbound_webhook_attempts);
-    try std.testing.expectEqual(@as(u64, 2), server.outbound_webhook_dropped);
+    try std.testing.expectEqual(@as(u64, 4), server.outbound_webhook_attempts.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 2), server.outbound_webhook_dropped.load(.monotonic));
 
     Fixture.posts = 0;
     Fixture.connected_on_failure = false;
@@ -3529,8 +3529,8 @@ test "Windows pinned webhook failover screens AAAA and stops after connection" {
     try std.testing.expectEqualDeep(try IpAddress.parse("1.1.1.7", 8443), Fixture.post_addrs[0]);
     try std.testing.expectEqualDeep(Fixture.aaaa, Fixture.post_addrs[1]);
     try std.testing.expect(!server.hasRetainedWebpushOverflow());
-    try std.testing.expectEqual(@as(u64, 6), server.outbound_webhook_attempts);
-    try std.testing.expectEqual(@as(u64, 2), server.outbound_webhook_delivered);
+    try std.testing.expectEqual(@as(u64, 6), server.outbound_webhook_attempts.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 2), server.outbound_webhook_delivered.load(.monotonic));
 }
 
 test "HTTPS webhook and UNFURL refuse when trust roots cannot load" {
@@ -3557,8 +3557,8 @@ test "HTTPS webhook and UNFURL refuse when trust roots cannot load" {
     server.postOutboundWebhook(.{ .url = &url, .secret = &secret, .mask = event_spine.CategoryMask.all() }, "{}");
     server.allocator = original_allocator;
     try std.testing.expect(failing.has_induced_failure);
-    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_attempts);
-    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_dropped);
+    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_attempts.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_dropped.load(.monotonic));
 
     const target = try unfurl.parseHttps("https://public.example/a");
     const addr = try std.Io.net.IpAddress.parse("1.1.1.7", target.port);
@@ -3679,9 +3679,9 @@ test "HTTPS outbound webhook reaches pinned address with injected trust anchor" 
     thread.join();
     joined = true;
     if (probe.failure) |err| return err;
-    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_attempts);
-    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_delivered);
-    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_dropped);
+    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_attempts.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_delivered.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_dropped.load(.monotonic));
     const request = probe.request[0..probe.request_len];
     try std.testing.expect(std.mem.startsWith(u8, request, "POST /signed HTTP/1.1\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, request, "Host: hook.test:") != null);
@@ -7996,9 +7996,9 @@ test "webpush consumer: accepted signed overflow retains exact downstream body a
     try std.testing.expectEqual(@as(usize, 1), WebpushConsumerFixture.historyCount(server));
     server.retryWebpushOverflowOutputsLocked(); // actual 200
     try std.testing.expect(!server.hasRetainedWebpushOverflow());
-    try std.testing.expectEqual(@as(u64, 2), server.outbound_webhook_attempts);
-    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_delivered);
-    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_dropped);
+    try std.testing.expectEqual(@as(u64, 2), server.outbound_webhook_attempts.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_delivered.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_dropped.load(.monotonic));
     try std.testing.expectEqualSlices(u8, &original_id, &(gapA4HistoryId(server, webpush_mod.overflow_oper_message).?));
     lockSpin(&probe.mu);
     defer probe.mu.unlock();
@@ -8205,10 +8205,10 @@ test "webpush consumer: malformed and truncated apparent HTTP receipts retain ex
         try std.testing.expect(delivery.destinations[0].?.url.ptr == original_url);
         try std.testing.expect(delivery.destinations[0].?.secret.ptr == original_secret);
         try std.testing.expectEqualSlices(u8, body, delivery.body[0..delivery.body_len]);
-        try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_delivered);
+        try std.testing.expectEqual(@as(u64, 0), server.outbound_webhook_delivered.load(.monotonic));
         server.retryWebpushOverflowOutputsLocked();
         try std.testing.expect(!server.hasRetainedWebpushOverflow());
-        try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_delivered);
+        try std.testing.expectEqual(@as(u64, 1), server.outbound_webhook_delivered.load(.monotonic));
         try std.testing.expectEqual(@as(usize, 1), WebpushConsumerFixture.historyCount(server));
     }
 }

@@ -25,8 +25,8 @@ zig build
 ./zig-out/bin/onyx-server packaging/onyx-server.quickstart.toml
 ```
 
-The evaluation configuration listens on plaintext IRC `:6667` and WebSocket
-`:8080`. Relative account state uses the working directory; the automatically
+The evaluation configuration binds to loopback for plaintext IRC `:6667` and
+WebSocket `:8080`. Relative account state uses the working directory. The automatically
 generated node key is stored beside the selected configuration file. Use a dedicated
 writable directory for persistent deployments. Configure certificates and TLS
 before public use; follow the [quickstart](docs/guide/00-quickstart.md) and
@@ -57,35 +57,9 @@ acceptance tests.
 
 ## Current release status
 
-The source manifest is **0.13.0**, deployed to both production nodes by Helix
-on **2026-12-06** (`0.13.0+3e6fe793a583`, SHA-256 `21ecfddad5c3…`). It
-replicates public user METADATA across the mesh (`USER_METADATA`, `0x35`),
-carries METADATA subscriptions through Helix, keeps IRCX properties of
-registered channels across cold restarts, and raises retained history to 1,024
-messages per target (`CHATHISTORY=256` per reply). It also fixes
-SCRAM-SHA-256-PLUS, keeps typing notices out of history, and stops a nick's
-METADATA from passing to the next holder of the nick.
-
-Exact running revisions and hashes, service paths, acceptance scope and
-rollback facts live in [production status](docs/ops/onyx-server-paths.md) and the
-[0.13.0 release record](docs/audit/release-0.13.0-2026-12-06.md) (superseding
-the [0.12.0 release record](docs/audit/release-0.12.0-2026-12-01.md)).
-
-Production nodes use Helix live reloads. Since 0.10.3 the durable mesh
-presence store is carried across Helix (see NEWS 0.10.3). A node with
-in-daemon `[acme]` renewal enabled (eshmaki.me) is live-upgraded too: the
-renewal worker is parked at a safe boundary before exec and its schedule is
-carried to the successor (0.11.7). The 0.9.0
-acceptance verified saved durable account-token recovery after both restarts;
-0.11.8 separately verified stable exact attachment credentials across both live
-reloads, then restored prior exact credentials and channel participation after
-reconnect. These live-upgrade checks do not claim preservation of old exact
-attachment credentials across a cold boundary.
-
-The latest published GitHub asset release, checked **2026-11-06**, is still
-[v0.5.6](https://github.com/devinkbrown/onyx-server/releases/tag/v0.5.6).
-The source version, running image and published release tag are independent.
-See [NEWS](NEWS.md) for the accepted release and later test-only changes.
+- [Accepted production deployment](docs/ops/onyx-server-paths.md#current-fleet) — running versions, upgrade method, and what passed.
+- [Source version](build.zig.zon) and [changelog](NEWS.md).
+- [Latest GitHub download](https://github.com/devinkbrown/onyx-server/releases/latest).
 
 ## Development and testing
 

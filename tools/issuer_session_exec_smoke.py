@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Linux production CLI A-B-C issuer/session journey, with real A then B exec.
+"""Linux production CLI A-B-C issuer/session journey, with hot and cold restarts.
 
 Requires the ordinary daemon, never the issuer test helper. Public test-vector
 mesh identities come from windows_mesh_smoke; TLS/session framing and delivery
@@ -12,6 +12,7 @@ prove whether that prefix was in kernel versus daemon-owned custody at the cut.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
@@ -269,17 +270,20 @@ def run(binary, timeout, scratch):
                                 provision_log.thread.join(timeout=3)
                             provision.stdout.close()
                     provision_log.restored()
-            budget.phase = "startup"
-            for index in (1, 0, 2):
+            def boot(index, log_name):
                 process = subprocess.Popen([str(pinned), str(configs[index])], cwd=directories[index],
                                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                            stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
                 budget.processes.append(process)
                 budget.nodes[process.pid] = ("ABC"[index], None)
-                log = PrivateLog(process, directories[index] / "daemon-private.log")
+                log = PrivateLog(process, directories[index] / log_name)
                 budget.nodes[process.pid] = ("ABC"[index], log)
                 logs.append(log)
                 by_node[index] = process, log
+
+            budget.phase = "startup"
+            for index in (1, 0, 2):
+                boot(index, "daemon-private.log")
 
             def links():
                 end = time.monotonic() + budget.remaining(45)
@@ -446,9 +450,65 @@ def run(binary, timeout, scratch):
             attached.append(fifth)
             participation("fifth-after-both")
             links()
+            print("PASS hot: secured A-B-C; A then B same-PID exec; four original TLS attachments; fifth C resume; exact events and retained tokens/presentation", flush=True)
+
+            for node, peer in ((0, middle), (1, observer)):
+                label = "AB"[node]
+                nick = "ColdAccount" + label
+                account = nick.lower().encode("ascii")
+                budget.phase = "issue_account_token_" + label
+                with closing(connect(node, "ColdRegistrar" + label)) as registrar:
+                    registrar.command(b"REGISTER " + account + b" * " + password,
+                                      b"REGISTER SUCCESS ", "register cold fixture account", timeout=30)
+                clients.remove(registrar)
+                with closing(connect(node, nick, account)) as issuer:
+                    if issuer.nick != nick.encode("ascii"):
+                        raise Failure("cold_account_nick_before_restart")
+                    line = issuer.command(b"SESSIONTOKEN", b" :SESSIONTOKEN ", "issue durable account token")
+                    receipt = re.search(rb" :SESSIONTOKEN " + account + rb" (sst_[0-9a-f]{32}) expires=(\d+)$", line)
+                    if receipt is None or int(receipt[2]) <= time.time():
+                        raise Failure("missing_or_expired_account_token")
+                    token = receipt[1]
+                clients.remove(issuer)
+
+                budget.phase = "cold_restart_" + label
+                previous, old_log = by_node[node]
+                stop_timeout = budget.remaining(12)
+                previous.terminate()
+                if previous.wait(timeout=stop_timeout) != 0:
+                    raise Failure("cold_predecessor_shutdown_failed")
+                old_log.thread.join(timeout=1)
+                if old_log.thread.is_alive():
+                    raise Failure("cold_predecessor_log_open")
+                old_log.restored()
+                previous.stdout.close()
+                logs.remove(old_log)
+                budget.processes.remove(previous)
+                del budget.nodes[previous.pid]
+                boot(node, "cold-daemon-private.log")
+                if by_node[node][0].pid == previous.pid:
+                    raise Failure("cold_restart_kept_process_identity")
+                links()
+
+                budget.phase = "recover_account_token_" + label
+                altered = token[:-1] + (b"1" if token.endswith(b"0") else b"0")
+                with closing(Client(tls[node], "AlteredToken" + label, budget)) as candidate:
+                    candidate.command(b"CAP LS 302", b" LS ", "CAP LS")
+                    if candidate.authenticate(b"SESSION-TOKEN", account + b"\0" + altered) != b"904":
+                        raise Failure("altered_account_token_not_refused")
+                with closing(Client(tls[node], "ColdRecovery" + label, budget)) as recovered:
+                    recovered.register("ColdRecovery" + label, account, account_token=token)
+                    whois_account = b" 330 " + b" ".join((recovered.nick, recovered.nick, account)) + b" :"
+                    recovered.command(b"WHOIS " + recovered.nick, whois_account, "saved account confirmation")
+                    recovered.ping(b"cold-account-token-" + label.encode())
+                if peer.sock.fileno() != held_fds[peer]:
+                    raise Failure("cold_restart_replaced_peer_socket")
+                peer.ping(b"cold-peer-original-" + label.encode())
+                print(f"PASS cold {label}: new process, restored secured links, saved account confirmed by WHOIS, altered token refused, original peer socket alive", flush=True)
+
             if digest(pinned) != artifact or digest(binary) != artifact:
                 raise Failure("artifact_changed")
-            print("PASS issuer session CLI: secured A-B-C; A then B same-PID exec; four original TLS attachments; fifth C resume; exact events and retained tokens/presentation")
+            print("PASS issuer session CLI: sequential hot upgrades and cold account-token recoveries")
         except Failure as exc:
             raise Failure(budget.phase + ":" + str(exc) + ";" + budget.daemon_summary()) from None
         except Exception as exc:

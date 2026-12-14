@@ -177,7 +177,11 @@ fn dumpText(cert: *const x509.Certificate, out: *Writer) !void {
     if (cert.basic_constraints_path_len) |plen| try out.print(", pathlen={d}", .{plen});
     try out.writeByte('\n');
     if (cert.must_staple) try out.writeAll("  TLS Feature: status_request (OCSP must-staple)\n");
-    if (cert.aia_ocsp_url.len > 0) try out.print("  OCSP Responder: {s}\n", .{cert.aia_ocsp_url});
+    if (cert.aia_ocsp_url.len > 0) {
+        try out.writeAll("  OCSP Responder: ");
+        try writePrintable(out, cert.aia_ocsp_url);
+        try out.writeByte('\n');
+    }
 }
 
 /// The issuer Name is not retained by ParsedCertificate, so walk the TBS
@@ -359,4 +363,26 @@ test "armorcli x509 parseArgs rejects unknown flags and missing values" {
     const opts = try parseArgs(&.{ "-in", "a.pem", "-text", "-noout", "-fingerprint" });
     try testing.expectEqualStrings("a.pem", opts.in_path);
     try testing.expect(opts.text and opts.noout and opts.fingerprint);
+}
+
+test "armorcli x509 -text escapes control sequences in AIA OCSP URL" {
+    const gpa = testing.allocator;
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x51)));
+    var der_buf: [2048]u8 = undefined;
+    const der = try x509_selfsign.buildSelfSigned(&der_buf, .{
+        .common_name = "aia.armorcli.test",
+        .not_before = 1_700_000_000,
+        .not_after = 1_900_000_000,
+        .serial = &.{0x51},
+        .key_pair = kp,
+        .ocsp_url = "http://ocsp.test/\x1b[31mred",
+    });
+
+    var aw = Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try runOnDer(gpa, std.testing.io, .{ .text = true, .noout = true }, der, &aw.writer);
+    const got = aw.written();
+    try testing.expect(std.mem.indexOf(u8, got, "  OCSP Responder: http://ocsp.test/\\x1b[31mred\n") != null);
+    try testing.expect(std.mem.indexOfScalar(u8, got, 0x1b) == null);
 }

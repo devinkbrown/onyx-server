@@ -173,6 +173,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
         .ocsp_staple = m.staple,
         .now_unix_seconds = common.wallClockSeconds(),
     };
+    defer wipeConfigKeys(&cfg);
     if (m.ech) |e| {
         cfg.ech_keys = e.keys;
         cfg.ech_retry_config_list = e.retry_config_list;
@@ -201,11 +202,27 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
     try serveListener(gpa, io, &server, cfg, .{ .naccept = opts.naccept, .handshake_timeout_ms = opts.handshake_timeout_ms }, out);
 }
 
+fn wipeConfigKeys(cfg: *tls_server.Config) void {
+    if (cfg.signing_key) |*kp| {
+        std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
+    }
+    if (cfg.ecdsa_p256_signing_key) |*kp| {
+        std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
+    }
+    if (cfg.delegated_credential) |*dc| {
+        switch (dc.private_key) {
+            .ed25519 => |*kp| std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key)),
+            .ecdsa_p256 => |*kp| std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key)),
+            .rsa => {},
+        }
+    }
+}
+
 /// Prove the loaded private keys are the private halves of the certificate
 /// SPKI and of the delegated credential's SPKI (same comparison `dc mint`
 /// uses), not merely keys of the right type.
 fn checkKeys(m: *const Material) !void {
-    const leaf_key: dc_mint.LeafKey = if (m.loaded.ecdsa_p256_signing_key) |kp|
+    var leaf_key: dc_mint.LeafKey = if (m.loaded.ecdsa_p256_signing_key) |kp|
         .{ .ecdsa_p256 = kp }
     else if (m.loaded.signing_key) |kp|
         .{ .ed25519 = kp }
@@ -213,14 +230,23 @@ fn checkKeys(m: *const Material) !void {
         .{ .rsa = k }
     else
         return error.UnsupportedAlgorithm;
+    defer switch (leaf_key) {
+        .ecdsa_p256 => |*kp| std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key)),
+        .ed25519 => |*kp| std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key)),
+        .rsa => {},
+    };
     try dc_mint.checkLeafKey(m.loaded.cert_chain[0], leaf_key);
     if (m.dc_key) |k| {
-        const dc_key: dc_mint.DcPrivateKey = if (k.ecdsa_p256_signing_key) |kp|
+        var dc_key: dc_mint.DcPrivateKey = if (k.ecdsa_p256_signing_key) |kp|
             .{ .ecdsa_p256 = kp }
         else if (k.signing_key) |kp|
             .{ .ed25519 = kp }
         else
             return error.UnsupportedAlgorithm;
+        defer switch (dc_key) {
+            .ecdsa_p256 => |*kp| std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key)),
+            .ed25519 => |*kp| std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key)),
+        };
         try dc_mint.checkDcKey(m.dc_wire, dc_key);
     }
 }
@@ -347,4 +373,28 @@ test "armorcli s_server parseArgs requires accept, cert, key and paired options"
     try testing.expectEqual(@as(u16, 4433), a.getPort());
     const b = try listenAddress("127.0.0.1:0");
     try testing.expectEqual(@as(u16, 0), b.getPort());
+}
+
+test "armorcli s_server wipeConfigKeys zeroes by-value signing and DC private keys" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const ecdsa_p256 = onyx_server.crypto.ecdsa_p256;
+
+    const ed_kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x71)));
+    const ec_kp = try ecdsa_p256.generateDeterministic(@splat(0x72));
+    const dc_kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x73)));
+
+    var cfg: tls_server.Config = .{
+        .cert_chain = &.{},
+        .signing_key = ed_kp,
+        .ecdsa_p256_signing_key = ec_kp,
+        .delegated_credential = .{
+            .wire = &.{},
+            .private_key = .{ .ed25519 = dc_kp },
+        },
+    };
+    wipeConfigKeys(&cfg);
+
+    for (std.mem.asBytes(&cfg.signing_key.?.secret_key)) |b| try testing.expectEqual(@as(u8, 0), b);
+    for (std.mem.asBytes(&cfg.ecdsa_p256_signing_key.?.secret_key)) |b| try testing.expectEqual(@as(u8, 0), b);
+    for (std.mem.asBytes(&cfg.delegated_credential.?.private_key.ed25519.secret_key)) |b| try testing.expectEqual(@as(u8, 0), b);
 }

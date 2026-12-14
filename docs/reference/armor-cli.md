@@ -20,15 +20,19 @@ usage for the built revision.
 | `rand` | `[-hex|-base64] [-out path] num`; emit 1..16 MiB of OS-seeded DRBG output. Default output is raw bytes. | [rand_cmd.zig](../../src/cli/rand_cmd.zig) |
 | `ciphers` | No arguments; list toolkit cipher information. | [ciphers_cmd.zig](../../src/cli/ciphers_cmd.zig) |
 | `asn1parse` | `[-in path] [-inform pem|der] [-label name]`; bounded ASN.1 inspection. | [asn1parse_cmd.zig](../../src/cli/asn1parse_cmd.zig) |
-| `ocsp` | `[-in path] [-inform pem|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex]`; inspect a response or verify its current supported status/issuer policy. | [ocsp_cmd.zig](../../src/cli/ocsp_cmd.zig) |
+| `ocsp` | `[-in path] [-inform pem|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex] [-at epoch]` or `-fetch -cert path -issuer path [-url url] [-CAfile bundle] [-out path]`; inspect/verify a stapled response offline or fetch one online from an OCSP responder. | [ocsp_cmd.zig](../../src/cli/ocsp_cmd.zig) |
 | `crl` | `[-in path] [-inform pem|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex] [-at epoch]`; inspect or authenticate a CRL and assess a serial under its freshness policy. | [crl_cmd.zig](../../src/cli/crl_cmd.zig) |
-| `s_client` | `-connect host:port -CAfile bundle [-servername dns] [-name dns] [-alpn proto]`; parse options/anchors and initialize the socketless client, then return unsupported (`NotImplemented`, exit 3); no live socket is opened. | [s_client_cmd.zig](../../src/cli/s_client_cmd.zig) |
+| `s_client` | `-connect host:port -CAfile bundle [-servername dns] [-name dns] [-alpn proto]` (with optional ECH/DC flags); connects to a TLS 1.3 server over TCP, verifies the chain/hostname and stapled OCSP, prints the negotiated session, and relays stdin/stdout. | [s_client_cmd.zig](../../src/cli/s_client_cmd.zig) |
+| `s_server` | `-accept port -cert path -key path [-alpn proto] [-status_file path] [-ech_config path -ech_key path] [-dc path -dc_key path]`; minimal standalone TLS 1.3 echo server for offline deployment rehearsal (no kTLS/tickets/0-RTT). | [s_server_cmd.zig](../../src/cli/s_server_cmd.zig) |
+| `enc` | `[-d] -passfile path [-in path] [-out path]`; authenticated passphrase file encryption/decryption (`ARMORENC` v1 using Argon2id + ChaCha20-Poly1305 / AES-256-GCM; passphrase from file, never argv). | [enc_cmd.zig](../../src/cli/enc_cmd.zig) |
+| `ech-gen` | Generate an X25519 ECH keypair and `ECHConfigList` for `[[tls.ech_keys]]`. | [ech_gen_cmd.zig](../../src/cli/ech_gen_cmd.zig) |
+| `dc` | Mint, inspect, or validate RFC 9345 delegated credentials for `s_server` or daemon use. | [dc_cmd.zig](../../src/cli/dc_cmd.zig) |
 
-This is an implemented subset of familiar OpenSSL-style verbs, not full argument
-or algorithm parity with OpenSSL. `s_client` has an option parser and in-memory handshake tests but no CLI network
-transport. `s_server` and `enc` are named stubs; all three unsupported live operations return
-exit 3 rather than silently doing incomplete crypto. Source:
-[stub_cmds.zig](../../src/cli/stub_cmds.zig).
+This is an implemented subset of familiar OpenSSL-style verbs (16 live verbs in
+[armor_main.zig](../../src/cli/armor_main.zig)), not full argument or algorithm
+parity with OpenSSL. All listed verbs are wired; `stub_cmds.stubs` in
+[stub_cmds.zig](../../src/cli/stub_cmds.zig) is empty, and exit `3` remains
+reserved for any future unimplemented verb.
 
 ## Practical examples
 
@@ -46,14 +50,10 @@ private key or credential into diagnostics. Certificate inspection and successfu
 parsing are not trust validation: `x509 -text` does not replace `verify` with
 explicit anchors and the expected DNS identity.
 
-The current `s_client -connect ... -CAfile ...` command is **not a live network
-diagnostic**: after valid options and anchors load it returns exit `3`. Invalid
-options or inputs can fail earlier. In-memory client/server tests prove their
-own handshake path, not a CLI connection to the supplied host. Use an actually
-implemented TLS client or the project's real daemon TLS smoke harness to verify
-a listener; do not cite this unsupported command as network acceptance.
-
-Offline `ocsp`/`crl` inspection is not a general online revocation-fetch service.
+Use `s_client`/`s_server` for standalone TLS 1.3 CLI checks alongside the
+project's daemon TLS smoke harness when validating a production listener. On
+stdin EOF `s_client` half-closes TCP rather than emitting a `close_notify`
+record, and `crl` remains an offline inspection/verification tool (no HTTP fetch).
 
 ## Exit status and verification
 

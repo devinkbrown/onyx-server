@@ -52,7 +52,7 @@ correlation instead of independently calling `relayId` again.
 Serialize this lane under one daemon-owned replay/history mutation lock
 (`relay_v2_replay_mu`). The shipped entry point is
 `admitRelayV2Detailed(msg, history, outbox, delivery)`
-(`src/daemon/server.zig`); its `.accepted` is the only outcome that
+(`src/daemon/server/s2s_relay_cmd.zig`). Its `.accepted` is the only outcome that
 authorizes live delivery, SearchIndex projection, or exact-wire re-forwarding.
 Up to five authorities join one no-fail cut — the RVG2 replay guard, the Lotus
 history store, the RVL2 accepted-event log, the RVO2 per-hop outbox, and the
@@ -64,25 +64,21 @@ inbound history-only path.
    tags, text, timestamp conversion, and the final RelayId-to-msgid encoding.
    A value this build cannot preserve exactly is rejected before any authority
    moves.
-2. Stage a complete RVG2 replay-guard candidate from the live checkpoint and
-   call `candidate.admitMessage(msg)` exactly once; only `accepted => relay_id`
-   proceeds (`src/daemon/server.zig`). No
-   live object has changed yet.
+2. Verify the signed origin and reserve its RVG2 replay insertion. Check the
+   checkpoint size bound using the current encoded size and the reserved
+   change. Only a new accepted relay id proceeds.
 3. When an outbox reservation is present, require the configured direct-neighbor
    membership (at least this node plus one neighbor) and stage a fully-allocated
-   RVL2 `prepareAccepted` plan over the live accepted-event log; it must report
-   `.inserted` (`src/daemon/server.zig`).
-4. When a history row is present, build the Lotus candidate from the live
-   history checkpoint and call `ingestExactOnce` with the exact accepted id and
-   signed fields; it must report `.inserted` (`src/daemon/server.zig`).
+   RVL2 `prepareAccepted` plan that reports `.inserted`.
+4. When a history row is present, reserve its Lotus append with
+   `prepareExactOnce` using the accepted id and signed fields.
 5. Reserve every immediate-hop retransmission before any authority becomes live:
    `relay_v2_outbox.putBatchExcluding` is itself failure-atomic and is the last
    fallible step, copying the exact wire once per eligible neighbor and
-   excluding the ingress hop (`src/daemon/server.zig`).
+   excluding the ingress hop.
 6. No fallible work remains. Commit the prepared ADS1 delivery batch to publish
-   the exact per-attachment rendered records, then swap the Lotus and RVG2
-   candidates into their live stores and commit the RVL2 plan — every step here
-   is allocation-free and cannot fail (`src/daemon/server.zig`).
+   the exact per-attachment rendered records, then commit the Lotus, RVG2, and
+   RVL2 reservations. Each commit is allocation-free.
 7. After that publication, update SearchIndex/metrics and perform local delivery
    and exact-wire mesh forwarding. Projection failure may be audited and
    repaired, but it must not roll back or duplicate the accepted authorities.
@@ -94,7 +90,7 @@ Every other combination is side-effect-free:
 - an RVL2 `.conflict`, an out-of-capacity reservation, or replay `accepted` with
   Lotus `.exact_duplicate`/`.equivocation`: the staged authorities disagree, so
   publish no candidate, audit the invariant failure, and request repair;
-- OOM anywhere before the first swap: deinitialize every candidate and leave all
+- Allocation failure before publication discards the reservations and leaves all
   live checkpoints byte-identical.
 
 A locally authored v2 message uses the same path before its first local delivery

@@ -134,14 +134,20 @@ pub fn maybeWriteStats(self: anytype) void {
                         return srv.globalMemberCount(channel, srv.world.memberCount(channel));
                     }
                     // A channel STILL EXISTS if it currently has members
-                    // (local + mesh roster) OR is durably registered.
-                    // Everything else (a transient channel whose last member
-                    // left) is pruned from stats.
+                    // (local + mesh roster) OR is durably registered, AND it
+                    // is not concealed, sealed, E2EE-required, or auditorium.
                     fn exists(ctx: *anyopaque, channel: []const u8) bool {
                         const srv: SrvPtr = @ptrCast(@alignCast(ctx));
+                        if (srv.chanstatsHiddenChannel(channel)) return false;
                         if (srv.globalMemberCount(channel, srv.world.memberCount(channel)) > 0) return true;
                         if (srv.account_services) |svc| return svc.channelIsRegistered(channel);
                         return false;
+                    }
+                    // Even during cold-restart convergence, never emit a
+                    // concealed, sealed, E2EE-required, or auditorium room.
+                    fn publicOnly(ctx: *anyopaque, channel: []const u8) bool {
+                        const srv: SrvPtr = @ptrCast(@alignCast(ctx));
+                        return !srv.chanstatsHiddenChannel(channel);
                     }
                 };
                 // The World is authoritative for a channel's current
@@ -152,6 +158,10 @@ pub fn maybeWriteStats(self: anytype) void {
                 var stats_channels = self.chanstats.channels.iterator();
                 while (stats_channels.next()) |entry| {
                     const channel = entry.key_ptr.*;
+                    if (self.chanstatsHiddenChannel(channel)) {
+                        self.chanstats.syncTopic(channel, "", "", platform.realtimeMillis());
+                        continue;
+                    }
                     if (self.world.topicInfo(channel)) |topic| {
                         self.chanstats.syncTopic(channel, Srv.nickFromPrefix(topic.setter), topic.text, platform.realtimeMillis());
                     } else {
@@ -165,8 +175,8 @@ pub fn maybeWriteStats(self: anytype) void {
                     // A cold restart temporarily has no channel projection
                     // while secured peers and resumable attachments return.
                     // Do not erase a persisted public aggregate during that
-                    // convergence window; ordinary pruning resumes after it.
-                    .exists_fn = if (cnow >= self.chanstats_prune_ready_ms) Presence.exists else null,
+                    // convergence window; still filter private/sealed/E2EE rooms.
+                    .exists_fn = if (cnow >= self.chanstats_prune_ready_ms) Presence.exists else Presence.publicOnly,
                 });
                 // Public status page feed: this node's health + its mesh
                 // peers, written alongside the channel stats.
@@ -276,12 +286,13 @@ pub fn maybeWriteStats(self: anytype) void {
     var hi: usize = 0;
     while (hi < hc) : (hi += 1) hist_buf[hi] = self.stats_history[(hstart + hi) % self.stats_history.len];
 
-    // Busiest public channels (skip secret/hidden), kept sorted desc, capped.
+    // Busiest public channels (skip secret/private/hidden/sealed/E2EE), kept sorted desc, capped.
     var tops: [20]stats_report.TopChannel = undefined;
     var ntop: usize = 0;
     var cit = self.world.channelIterator();
     while (cit.next()) |cv| {
-        if (cv.secret or cv.hidden) continue;
+        if (cv.secret or cv.hidden or self.world.isPrivate(cv.name) or
+            self.rosterRefused(cv.name) or self.channelEncryptionPolicy(cv.name) == .required) continue;
         const entry = stats_report.TopChannel{
             .name = cv.name,
             .members = @intCast(@min(cv.members, std.math.maxInt(u32))),
@@ -343,20 +354,23 @@ pub fn maybeWriteStats(self: anytype) void {
         var members: [128]stats_report.Member = undefined;
         var prefix_store: [128][1]u8 = undefined;
         var mn: usize = 0;
-        if (self.world.memberIterator(t.name)) |mit_const| {
-            var mit = mit_const;
-            while (mit.next()) |wid| {
-                if (mn == members.len) break;
-                const mc = self.connFor(server_mod.clientIdFromWorld(wid.*)) orelse continue;
-                const mm = self.world.memberModes(t.name, wid.*) orelse world_model.MemberModes.empty();
-                const hp = mm.highestPrefix();
-                var pfx: []const u8 = "";
-                if (hp != 0) {
-                    prefix_store[mn][0] = hp;
-                    pfx = prefix_store[mn][0..1];
+        const suppress_roster = self.rosterRefused(t.name) or self.world.channelHasExtFlag(t.name, .auditorium);
+        if (!suppress_roster) {
+            if (self.world.memberIterator(t.name)) |mit_const| {
+                var mit = mit_const;
+                while (mit.next()) |wid| {
+                    if (mn == members.len) break;
+                    const mc = self.connFor(server_mod.clientIdFromWorld(wid.*)) orelse continue;
+                    const mm = self.world.memberModes(t.name, wid.*) orelse world_model.MemberModes.empty();
+                    const hp = mm.highestPrefix();
+                    var pfx: []const u8 = "";
+                    if (hp != 0) {
+                        prefix_store[mn][0] = hp;
+                        pfx = prefix_store[mn][0..1];
+                    }
+                    members[mn] = .{ .nick = mc.session.displayName(), .prefix = pfx };
+                    mn += 1;
                 }
-                members[mn] = .{ .nick = mc.session.displayName(), .prefix = pfx };
-                mn += 1;
             }
         }
         var modes_buf: [40]u8 = undefined;

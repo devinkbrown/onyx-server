@@ -1386,9 +1386,16 @@ test "Q01 concealed channel replies equal missing channel for PART KICK INVITE P
     _ = try f.command("PRIVMSG #q01hide :q01public");
     try expectContains(f.subject().send_buf[0..f.subject().send_len], "q01public");
 
-    // A member of a concealed source still clones it.
+    // A non-op member of a concealed source without +d gets 482 (not 403), and
+    // once +d (cloneable) is enabled, CREATE clones it and preserves .secret.
     _ = try f.server.world.setChannelFlag("#q01hide", .secret, true);
     _ = try f.server.world.join("#q01hide", worldIdFromClient(f.viewer_id));
+    const denied_clone = try f.command("CREATE #q01clone +t #q01hide");
+    try expectContains(denied_clone, " 482 ");
+    try std.testing.expect(std.mem.indexOf(u8, denied_clone, " 403 ") == null);
+    try std.testing.expect(!f.server.world.channelExists("#q01clone"));
+
+    _ = try f.server.world.setChannelExtFlag("#q01hide", .cloneable, true);
     const cloned = try f.command("CREATE #q01clone +t #q01hide");
     try std.testing.expect(std.mem.indexOf(u8, cloned, " 403 ") == null);
     try std.testing.expect(f.server.world.channelExists("#q01clone"));
@@ -4499,7 +4506,11 @@ test "GAP-D6 daemon backup set verifies and restores into a scratch directory" {
     defer alloc.free(backup_rel);
     const scratch_rel = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/scratch", .{tmp.sub_path});
     defer alloc.free(scratch_rel);
-    try std.Io.Dir.cwd().createDir(io, backup_rel, .default_dir);
+    const backup_dir_perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows or std.posix.mode_t == u0)
+        .default_dir
+    else
+        .fromMode(0o700);
+    try std.Io.Dir.cwd().createDir(io, backup_rel, backup_dir_perms);
 
     var store = try services_mod.OroStore.open(alloc, io, std.Io.Dir.cwd(), wal_rel);
     defer store.deinit();

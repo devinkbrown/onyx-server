@@ -56,6 +56,9 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
             opts.in_path = a;
         }
     }
+    if (opts.hmac_key_path) |kpath| {
+        if (std.mem.eql(u8, opts.in_path, "-") and std.mem.eql(u8, kpath, "-")) return error.Usage;
+    }
     return opts;
 }
 
@@ -86,6 +89,9 @@ pub fn digestLine(alg: hash.Alg, name: []const u8, data: []const u8, hmac_key: ?
 }
 
 pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
+    if (opts.hmac_key_path) |kpath| {
+        if (std.mem.eql(u8, opts.in_path, "-") and std.mem.eql(u8, kpath, "-")) return error.Usage;
+    }
     const data = try common.readInput(gpa, io, opts.in_path);
     defer gpa.free(data);
 
@@ -143,5 +149,20 @@ test "armorcli dgst refuses -hmac (key on argv)" {
     const opts = try parseArgs(&.{ "-sha384", "-hmac-key", "key.bin", "input.txt" });
     try testing.expectEqual(hash.Alg.sha384, opts.alg);
     try testing.expectEqualStrings("key.bin", opts.hmac_key_path.?);
+    try testing.expectEqualStrings("input.txt", opts.in_path);
+}
+
+test "armorcli dgst refuses reading both input and -hmac-key from stdin" {
+    try testing.expectError(error.Usage, parseArgs(&.{ "-hmac-key", "-" }));
+    try testing.expectError(error.Usage, parseArgs(&.{ "-hmac-key", "-", "-" }));
+    var aw = Writer.Allocating.init(testing.allocator);
+    defer aw.deinit();
+    try testing.expectError(
+        error.Usage,
+        run(testing.allocator, testing.io, .{ .in_path = "-", .hmac_key_path = "-" }, &aw.writer),
+    );
+    // Reading HMAC key from stdin with a named input file remains valid.
+    const opts = try parseArgs(&.{ "-hmac-key", "-", "input.txt" });
+    try testing.expectEqualStrings("-", opts.hmac_key_path.?);
     try testing.expectEqualStrings("input.txt", opts.in_path);
 }

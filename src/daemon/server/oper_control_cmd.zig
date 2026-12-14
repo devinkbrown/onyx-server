@@ -8,6 +8,9 @@
 const std = @import("std");
 
 const server_mod = @import("../server.zig");
+const messaging_cmd = @import("messaging_cmd.zig");
+const user_presence_cmd = @import("user_presence_cmd.zig");
+const mode_lock_mod = server_mod.mode_lock_mod;
 const client_model = @import("../client.zig");
 const cron = @import("../../substrate/cron.zig");
 const kick = @import("../../proto/kick.zig");
@@ -419,6 +422,8 @@ pub fn handleClear(self: anytype, id: client_model.ClientId, conn: *ConnState, p
         if (mn == members.len) break;
         const mid = clientIdFromWorld(member.*);
         const mconn = self.connFor(mid) orelse continue;
+        // +Y override-protected opers cannot be mass-kicked by non-opers.
+        if (!conn.session.isOper() and self.isOverrideOper(mconn.session.displayName())) continue;
         const mm = self.world.memberModes(req.channel, member.*) orelse world_model.MemberModes.empty();
         members[mn] = .{
             .nick = mconn.session.displayName(),
@@ -676,9 +681,29 @@ pub fn handleDefer(self: anytype, id: client_model.ClientId, conn: *ConnState, p
         try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{target}, "No such channel");
         return;
     }
-    if (kind == schedule_snapshot.kind_channel and !self.world.isMember(target, worldIdFromClient(id))) {
-        try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{target}, "You're not on that channel");
-        return;
+    if (kind == schedule_snapshot.kind_channel) {
+        if (!self.world.isMember(target, worldIdFromClient(id))) {
+            try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{target}, "You're not on that channel");
+            return;
+        }
+        if (messaging_cmd.senderSilenced(self, conn)) return;
+        if (self.botChannelSpeakDenied(conn, target)) {
+            try queueNumeric(conn, .ERR_CANNOTSENDTOCHAN, &.{target}, "Cannot send to channel (bot grant)");
+            return;
+        }
+        if (self.channelEncryptionPolicy(target) == .required) {
+            try self.messageFailReply(conn, "DEFER", "E2EE_REQUIRED", target, "Channel requires encrypted messages");
+            return;
+        }
+        if (!conn.session.isOper()) {
+            const hold_limit = user_presence_cmd.channelHoldLimit(self, target);
+            if (hold_limit != 0 and self.first_holds.seen(target, conn.session.displayName()) < hold_limit) {
+                try self.noticeTo(conn, "DEFER: channel requires first-message HOLD review before scheduling");
+                return;
+            }
+        }
+        if (!try messaging_cmd.messageContentGates(self, id, conn, "DEFER", target, body, false)) return;
+        if (try self.channelSpeechGate(id, conn, target, target, body, false, 0, false) != .allow) return;
     }
     const sender = conn.session.displayName();
     if (sender.len == 0 or sender.len > schedule_snapshot.max_sender or target.len > schedule_snapshot.max_target) {
@@ -711,6 +736,7 @@ pub fn handleDefer(self: anytype, id: client_model.ClientId, conn: *ConnState, p
         .key = key,
         .cron = cron_buf[0..cron_len],
     }) catch {
+        _ = self.memo.clear(key);
         try self.noticeTo(conn, "DEFER: could not schedule (limit)");
         return;
     };
@@ -740,11 +766,24 @@ pub fn handleTempmode(self: anytype, id: client_model.ClientId, conn: *ConnState
                 try queueNumeric(conn, .ERR_UNKNOWNMODE, &.{a.channel}, "TEMPMODE supports boolean channel flags only");
                 return;
             };
-            _ = self.world.setChannelFlag(a.channel, mode, true) catch {};
+            const setter_modes = self.world.memberModes(a.channel, worldIdFromClient(id)) orelse world_model.MemberModes.empty();
+            if (!conn.session.isOper() and !setter_modes.contains(.founder)) {
+                if (self.mlocks.get(a.channel)) |spec_str| {
+                    if (mode_lock_mod.LockSpec.parse(spec_str)) |spec| {
+                        if (mode_lock_mod.evaluate(spec, a.mode_letter, true) == .forbid) {
+                            var nb: [default_reply_bytes]u8 = undefined;
+                            const note = std.fmt.bufPrint(&nb, "Mode +{c} is locked by services (MLOCK {s})", .{ a.mode_letter, spec_str }) catch return;
+                            try self.noticeTo(conn, note);
+                            return;
+                        }
+                    } else |_| {}
+                }
+            }
             _ = self.temp_modes.addParsed(a) catch {
                 try self.noticeTo(conn, "TEMPMODE: could not schedule (limit or invalid window)");
                 return;
             };
+            _ = self.world.setChannelFlag(a.channel, mode, true) catch {};
             var buf: [128]u8 = undefined;
             const line = std.fmt.bufPrint(&buf, ":{s} MODE {s} +{c}\r\n", .{ self.serverName(), a.channel, a.mode_letter }) catch return;
             try self.broadcastChannel(a.channel, line, null);
@@ -854,20 +893,22 @@ pub fn handleClones(self: anytype, conn: *ConnState) !void {
     }
 
     var conns: std.ArrayListUnmanaged(svc_clonescan.Connection) = .empty;
-    var it = self.rx().clients.iterator();
-    while (it.next()) |entry| {
-        const c = entry.value;
-        if (!c.session.registered()) continue;
-        if (c.s2s != null or c.s2s_secured != null) continue;
-        const ip = c.session.realHost();
-        if (ip.len == 0) continue;
-        const prefix = netPrefixString(a, ip) catch continue;
-        conns.append(a, .{
-            .account = c.session.account(),
-            .ip = ip,
-            .prefix = prefix,
-            .nick = c.session.displayName(),
-        }) catch break;
+    outer: for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |entry| {
+            const c = entry.value;
+            if (!c.session.registered()) continue;
+            if (c.s2s != null or c.s2s_secured != null) continue;
+            const ip = c.session.realHost();
+            if (ip.len == 0) continue;
+            const prefix = netPrefixString(a, ip) catch continue;
+            conns.append(a, .{
+                .account = c.session.account(),
+                .ip = ip,
+                .prefix = prefix,
+                .nick = c.session.displayName(),
+            }) catch break :outer;
+        }
     }
 
     var report = svc_clonescan.scan(self.allocator, conns.items, .{}) catch {

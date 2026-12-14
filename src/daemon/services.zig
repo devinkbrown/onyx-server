@@ -654,9 +654,13 @@ pub const Services = struct {
     /// the session to a verifier that was never proved. Fails closed when
     /// no SCRAM store is attached or the account has no such verifier.
     pub fn scramCredentialMatches(self: *Services, account: []const u8, expected: sasl.ScramCredentialFingerprint) bool {
-        self.lock.lockShared();
-        const scram = self.scram;
-        self.lock.unlockShared();
+        const scram = blk: {
+            self.lock.lockShared();
+            defer self.lock.unlockShared();
+            const key = accountKey(account) catch return false;
+            if (self.store.family(.accounts).get(key.asSlice()) == null) return false;
+            break :blk self.scram;
+        };
         const store = scram orelse return false;
         const current: ?sasl.ScramCredentialFingerprint = switch (expected.algorithm) {
             .sha256 => if (store.lookup(account)) |rec|
@@ -2439,6 +2443,9 @@ pub const Services = struct {
         const value = self.store.family(.props).get(cred_key) orelse return error.NotFound;
         const rec = webauthn_creds.decodeRecord(value) catch return error.InvalidRecord;
 
+        const suspended = self.accountSuspendedUnlocked(rec.account) catch return error.AuthFailed;
+        if (suspended or self.accountForbiddenUnlocked(rec.account)) return error.AuthFailed;
+
         if (rec.account.len > out.account_buf.len) return error.InvalidRecord;
         @memcpy(out.account_buf[0..rec.account.len], rec.account);
         out.account_len = rec.account.len;
@@ -2660,6 +2667,9 @@ pub const Services = struct {
         defer self.lock.unlockExclusive();
         if (self.store.preparedWritesPoisoned()) return error.StorePoisoned;
         var record = try self.loadAccount(account);
+        if ((record.flags & (account_flag_suspended | account_flag_forbidden)) != 0 or self.accountForbiddenUnlocked(record.name.asSlice())) {
+            return error.AuthFailed;
+        }
         if ((record.flags & account_flag_oper_stepup) == 0) return;
         if ((record.flags & account_flag_passkey_only) != 0) return;
         record.flags &= ~account_flag_oper_stepup;
@@ -2817,6 +2827,7 @@ pub const Services = struct {
         if (self.store.preparedWritesPoisoned()) return null;
 
         const key = accountKey(authcid) catch return null;
+        if (self.store.family(.accounts).get(key.asSlice()) == null) return null;
         if (!validSessionTokenText(token)) return null;
 
         var digest: [hash_len]u8 = undefined;
@@ -2882,6 +2893,8 @@ pub const Services = struct {
 
     fn accountForCertfpUnlocked(self: *Services, fingerprint: []const u8) ServiceError![]const u8 {
         const acct = try self.certfpOwnerUnlocked(fingerprint);
+        const key = try accountKey(acct);
+        if (self.store.family(.accounts).get(key.asSlice()) == null) return error.NotFound;
         if (try self.accountSuspendedUnlocked(acct)) return error.AuthFailed;
         // SASL EXTERNAL must honor an admin FORBID too — otherwise a certfp bound
         // before the forbid keeps logging the account in.
@@ -3223,28 +3236,139 @@ pub const Services = struct {
         return .{ .identified = .{ .name = record.name } };
     }
 
+    fn appendUniqueBatchDelete(
+        mutations: []store_mod.BatchMutation,
+        count: *usize,
+        family: store_mod.Family,
+        key: []const u8,
+    ) ServiceError!void {
+        for (mutations[0..count.*]) |existing| {
+            if (existing.family == family and std.mem.eql(u8, existing.key, key)) return;
+        }
+        if (count.* >= mutations.len) return error.BufferTooSmall;
+        mutations[count.*] = .{ .family = family, .kind = .delete, .key = key };
+        count.* += 1;
+    }
+
     pub fn dropAccount(self: *Services, name: []const u8, password: []const u8) ServiceError!CommandResult {
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
 
+        if (self.store.preparedWritesPoisoned()) return error.StorePoisoned;
+
         const record = try self.loadAccount(name);
         try verifyPassword(record, password, self.cfg.pbkdf2_rounds);
-        if ((record.flags & account_flag_passkey_only) != 0) return error.AuthFailed;
+        if (!record.allowsPasswordLogin() or self.accountForbiddenUnlocked(record.name.asSlice())) return error.AuthFailed;
+
+        const acct = record.name.asSlice();
+        var mutations: [store_contracts.max_batch_mutations]store_mod.BatchMutation = undefined;
+        var mutation_count: usize = 0;
+
+        try appendUniqueBatchDelete(&mutations, &mutation_count, .accounts, acct);
+
         var audit_key_buf: [login_audit_key_max]u8 = undefined;
-        if (loginAuditKey(&audit_key_buf, record.name.asSlice())) |audit_key| {
+        if (loginAuditKey(&audit_key_buf, acct)) |audit_key| {
             if (self.store.family(.props).get(audit_key) != null) {
-                try self.store.family(.props).delete(audit_key);
+                try appendUniqueBatchDelete(&mutations, &mutation_count, .props, audit_key);
             }
         }
-        try self.store.family(.accounts).delete(record.name.asSlice());
+
+        var totp_key_buf: [totp_key_max]u8 = undefined;
+        if (totpKey(&totp_key_buf, acct)) |totp_key| {
+            if (self.store.family(.props).get(totp_key) != null) {
+                try appendUniqueBatchDelete(&mutations, &mutation_count, .props, totp_key);
+            }
+        }
+
+        var rcd_key_buf: [rcd_key_max]u8 = undefined;
+        if (rcdKey(&rcd_key_buf, acct)) |rcd_key| {
+            if (self.store.family(.props).get(rcd_key) != null) {
+                try appendUniqueBatchDelete(&mutations, &mutation_count, .props, rcd_key);
+            }
+        }
+
+        var verify_key_buf: [verify_key_max]u8 = undefined;
+        if (verifyKey(&verify_key_buf, acct)) |verify_key| {
+            if (self.store.family(.props).get(verify_key) != null) {
+                try appendUniqueBatchDelete(&mutations, &mutation_count, .props, verify_key);
+            }
+        }
+
+        var scram_key_buf: [scram_key_max]u8 = undefined;
+        if (scramKey(&scram_key_buf, acct)) |scram_key| {
+            if (self.store.family(.props).get(scram_key) != null) {
+                try appendUniqueBatchDelete(&mutations, &mutation_count, .props, scram_key);
+            }
+        }
+
+        var session_acct_key_buf: [session_token_account_key_max]u8 = undefined;
+        var session_tok_key_buf: [session_token_key_max]u8 = undefined;
+        if (sessionTokenAccountKey(&session_acct_key_buf, acct)) |session_acct_key| {
+            if (self.store.family(.props).get(session_acct_key)) |old_hash| {
+                try appendUniqueBatchDelete(&mutations, &mutation_count, .props, session_acct_key);
+                if (old_hash.len == hash_hex_len) {
+                    if (sessionTokenKey(&session_tok_key_buf, old_hash)) |tok_key| {
+                        if (self.store.family(.props).get(tok_key) != null) {
+                            try appendUniqueBatchDelete(&mutations, &mutation_count, .props, tok_key);
+                        }
+                    }
+                }
+            }
+        }
+
+        var certfp_acct_key_buf: [certfp_account_key_max]u8 = undefined;
+        if (certfpAccountKey(&certfp_acct_key_buf, acct)) |certfp_acct_key| {
+            if (self.store.family(.props).get(certfp_acct_key) != null) {
+                try appendUniqueBatchDelete(&mutations, &mutation_count, .props, certfp_acct_key);
+            }
+        }
+
+        var webauthn_list_key_buf: [webauthn_creds.account_list_key_max]u8 = undefined;
+        var webauthn_cred_key_bufs: [webauthn_creds.max_creds_per_account][webauthn_creds.cred_key_max]u8 = undefined;
+        if (webauthn_creds.accountListKey(&webauthn_list_key_buf, acct)) |wa_list_key| {
+            if (self.store.family(.props).get(wa_list_key)) |wa_list| {
+                try appendUniqueBatchDelete(&mutations, &mutation_count, .props, wa_list_key);
+                var ids_buf: [webauthn_creds.max_creds_per_account][]const u8 = undefined;
+                const ids = webauthn_creds.listIds(wa_list, &ids_buf);
+                for (ids, 0..) |id, idx| {
+                    const cred_key = webauthn_creds.credKey(&webauthn_cred_key_bufs[idx], id) orelse continue;
+                    const val = self.store.family(.props).get(cred_key) orelse continue;
+                    const owns = if (webauthn_creds.decodeRecord(val)) |rec|
+                        std.ascii.eqlIgnoreCase(rec.account, acct)
+                    else |_|
+                        true;
+                    if (owns) try appendUniqueBatchDelete(&mutations, &mutation_count, .props, cred_key);
+                }
+            }
+        }
+
+        var props_it = self.store.maps[@backingInt(store_mod.Family.props)].map.iterator();
+        while (props_it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            if (std.mem.startsWith(u8, k, certfp_key_prefix)) {
+                if (!std.ascii.eqlIgnoreCase(entry.value_ptr.*, acct)) continue;
+                try appendUniqueBatchDelete(&mutations, &mutation_count, .props, k);
+            } else if (std.mem.startsWith(u8, k, "webauthn:")) {
+                const rec = webauthn_creds.decodeRecord(entry.value_ptr.*) catch continue;
+                if (!std.ascii.eqlIgnoreCase(rec.account, acct)) continue;
+                try appendUniqueBatchDelete(&mutations, &mutation_count, .props, k);
+            }
+        }
+
+        var prepared = try self.store.prepareBatch(mutations[0..mutation_count]);
+        defer prepared.abort();
+        try prepared.commit();
+
+        if (self.certfp_binds) |binds| _ = binds.unbindAccount(acct);
+        if (self.scram) |scram| _ = scram.remove(acct);
         return .{ .dropped_account = .{ .name = record.name } };
     }
 
     /// Change an account's password after verifying the presented current one.
     /// Errors: AuthFailed (wrong current password), InvalidPassword (new fails the
-    /// length policy or equals the current one). On success the new salt/hash are
-    /// persisted and the SCRAM mirror (if any) is re-derived so SCRAM logins track
-    /// the new password. All other account fields are preserved.
+    /// length policy or equals the current one). On success the new salt/hash,
+    /// durable SCRAM mirror, and SASL session-token revocation commit atomically.
+    /// All other account fields are preserved.
     pub fn changeAccountPassword(
         self: *Services,
         name: []const u8,
@@ -3255,9 +3379,11 @@ pub const Services = struct {
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
 
+        if (self.store.preparedWritesPoisoned()) return error.StorePoisoned;
+
         var record = try self.loadAccount(name);
         try verifyPassword(record, old_password, self.cfg.pbkdf2_rounds);
-        if ((record.flags & account_flag_passkey_only) != 0) return error.AuthFailed;
+        if (!record.allowsPasswordLogin() or self.accountForbiddenUnlocked(record.name.asSlice())) return error.AuthFailed;
         try self.validateNewPassword(new_password);
         // A change must actually change the password.
         if (std.mem.eql(u8, old_password, new_password)) return error.InvalidPassword;
@@ -3265,19 +3391,56 @@ pub const Services = struct {
         var salt: [salt_len]u8 = undefined;
         self.store.io.randomSecure(&salt) catch self.store.io.random(&salt);
         var hash: [hash_len]u8 = undefined;
+        defer secureZero(&hash);
         try hashPassword(&hash, new_password, &salt, self.cfg.pbkdf2_rounds);
         record.salt = salt;
         record.hash = hash;
 
         const encoded = try encodeAccount(record, scratch);
-        try self.store.family(.accounts).put(record.name.asSlice(), encoded);
-
-        // Re-derive the SCRAM credential so a SCRAM-SHA-256 login uses the new
-        // password; a mirror failure must not roll back the persisted change.
+        var account_token_key_buf: [session_token_account_key_max]u8 = undefined;
+        const account_token_key = sessionTokenAccountKey(&account_token_key_buf, record.name.asSlice()) orelse return error.BufferTooSmall;
+        var scram_key_buf: [scram_key_max]u8 = undefined;
+        const scram_key = scramKey(&scram_key_buf, record.name.asSlice()) orelse return error.BufferTooSmall;
+        var scram_value_buf: [ScramStore.serialized_max]u8 = undefined;
+        defer secureZero(&scram_value_buf);
+        var scram_value: ?[]const u8 = null;
+        var prepared_import: ?ScramStore.PreparedImport = null;
+        defer if (prepared_import) |*prepared| prepared.abort();
         if (self.scram) |scram| {
-            scram.deriveAndStore(record.name.asSlice(), new_password) catch return error.InvalidRecord;
-            self.persistScram(scram, record.name.asSlice());
+            const iterations = scram.derivationIterations();
+            var keys256 = sasl.deriveScramKeys(new_password, &salt, iterations) catch return error.InvalidRecord;
+            defer keys256.wipe();
+            var keys512 = sasl_scram512.deriveScramKeys(new_password, &salt, iterations) catch return error.InvalidRecord;
+            defer keys512.wipe();
+            var full = ScramStore.FullRecord{
+                .salt = &salt,
+                .iterations = iterations,
+                .stored_key = keys256.stored_key,
+                .server_key = keys256.server_key,
+                .has_512 = true,
+                .stored_key_512 = keys512.stored_key,
+                .server_key_512 = keys512.server_key,
+            };
+            defer {
+                secureZero(&full.stored_key);
+                secureZero(&full.server_key);
+                secureZero(&full.stored_key_512);
+                secureZero(&full.server_key_512);
+            }
+            scram_value = ScramStore.serializeFullRecord(full, &scram_value_buf) orelse return error.InvalidRecord;
+            prepared_import = scram.prepareImportFullRecord(record.name.asSlice(), full) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidRecord,
+            };
         }
+        var prepared = try self.store.prepareBatch(&.{
+            .{ .family = .accounts, .kind = .put, .key = record.name.asSlice(), .value = encoded },
+            .{ .family = .props, .kind = if (scram_value == null) .delete else .put, .key = scram_key, .value = scram_value },
+            .{ .family = .props, .kind = .delete, .key = account_token_key },
+        });
+        defer prepared.abort();
+        try prepared.commit();
+        if (prepared_import) |*candidate| candidate.commit();
     }
 
     /// Set an account's password WITHOUT verifying the current one — for an
@@ -4717,6 +4880,10 @@ pub const Services = struct {
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
         if (self.store.preparedWritesPoisoned()) return error.StorePoisoned;
+        const acct_key = accountKey(account) catch return error.AuthFailed;
+        if (self.store.family(.accounts).get(acct_key.asSlice()) == null) return error.AuthFailed;
+        const suspended = self.accountSuspendedUnlocked(acct_key.asSlice()) catch return error.AuthFailed;
+        if (suspended or self.accountForbiddenUnlocked(acct_key.asSlice())) return error.AuthFailed;
         var kb: [rcd_key_max]u8 = undefined;
         const k = rcdKey(&kb, account) orelse return error.NotFound;
         const v = self.store.family(.props).get(k) orelse return error.AuthFailed;
@@ -8218,6 +8385,8 @@ test "certfp binding persists across store reopen" {
         defer binds.deinit();
         var services = Services.init(&store, null);
         services.attachCertfpBinds(&binds);
+        var scratch: [record_max]u8 = undefined;
+        _ = try services.registerAccount("alice", "correct horse battery staple", &scratch);
         try services.bindCertfp("alice", fp);
         try std.testing.expectEqualStrings("alice", services.accountForCertfp(fp).?);
     }
@@ -12431,4 +12600,168 @@ test "confirmAccountEmail locks and purges durable challenge after 5 failed atte
         const info = try services.accountInfo("alice");
         try std.testing.expect(!info.account_info.email_verified);
     }
+}
+
+test "dropAccount purges all secondary credentials atomically and rejects suspended/forbidden/poisoned accounts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try openTestStore(tmp, "services-drop-complete.wal");
+    defer store.deinit();
+    var scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, 1);
+    defer scram.deinit();
+    var binds = certfp_bind_mod.CertfpBindStore.init(std.testing.allocator);
+    defer binds.deinit();
+    var services = Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    services.attachScramStore(&scram);
+    services.attachCertfpBinds(&binds);
+    scram.setLoader(services.scramLoader());
+
+    var scratch: [record_max]u8 = undefined;
+    _ = try services.registerAccount("alice", "correct horse battery staple", &scratch);
+    _ = try services.registerAccount("bob", "another horse battery staple", &scratch);
+
+    const fp_alice = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const fp_bob = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    try services.bindCertfp("alice", fp_alice);
+    try services.bindCertfp("bob", fp_bob);
+
+    const cose = [_]u8{ 0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01 };
+    try services.webauthnBind("alice", "credAlice1", &cose, 1, "alice-key", 1_700_000_000);
+    try services.webauthnBind("bob", "credBob1", &cose, 1, "bob-key", 1_700_000_000);
+    try services.totpSecretPut("alice", "JBSWY3DPEHPK3PXP");
+    try services.recoveryCodesReplace("alice", &.{ "CODEONE111", "CODETWO222" });
+    try services.setAccountEmailPending("alice", "alice@example.test", "tok12345", 100, &scratch);
+    try services.appendLoginAudit("alice", .{ .at_ms = 500, .mechanism = .password, .tls = .tls });
+    const issued = try services.issueSessionToken("alice", 1000);
+
+    // Suspended and forbidden accounts cannot self-DROP, nor authenticate via recovery/passkey.
+    _ = try services.setAccountSuspended("alice", true, &scratch);
+    try std.testing.expectError(error.AuthFailed, services.dropAccount("alice", "correct horse battery staple"));
+    try std.testing.expectError(error.AuthFailed, services.recoveryCodeConsume("alice", "CODEONE111"));
+    var cred: Services.WebauthnCredential = .{};
+    try std.testing.expectError(error.AuthFailed, services.webauthnLookup("credAlice1", &cred));
+    try std.testing.expectError(error.AuthFailed, services.notePasskeyAuthentication("alice", &scratch));
+    try std.testing.expectEqual(@as(usize, 2), services.recoveryCodesRemaining("alice"));
+    _ = try services.setAccountSuspended("alice", false, &scratch);
+
+    _ = try services.setAccountForbidden("alice", true, &scratch);
+    try std.testing.expectError(error.AuthFailed, services.dropAccount("alice", "correct horse battery staple"));
+    try std.testing.expectError(error.AuthFailed, services.recoveryCodeConsume("alice", "CODEONE111"));
+    try std.testing.expectError(error.AuthFailed, services.webauthnLookup("credAlice1", &cred));
+    try std.testing.expectError(error.AuthFailed, services.notePasskeyAuthentication("alice", &scratch));
+    try std.testing.expectEqual(@as(usize, 2), services.recoveryCodesRemaining("alice"));
+    _ = try services.setAccountForbidden("alice", false, &scratch);
+
+    // Drop alice cleanly.
+    _ = try services.dropAccount("alice", "correct horse battery staple");
+
+    // All credentials and secondary state for alice must be gone in RAM and durable store.
+    try std.testing.expect(!services.accountIsRegistered("alice"));
+    try std.testing.expect(services.accountForCertfp(fp_alice) == null);
+    try std.testing.expect(binds.accountForFingerprint(fp_alice) == null);
+    try std.testing.expect(scram.lookup("alice") == null);
+    try std.testing.expect(scram.resolve("alice") == null);
+    var tok_out: [account_max]u8 = undefined;
+    try std.testing.expect(services.validateSessionToken("alice", issued.tokenSlice(), 1001, &tok_out) == null);
+    var totp_out: [Services.totp_secret_max]u8 = undefined;
+    try std.testing.expect(services.totpSecretGet("alice", &totp_out) == null);
+    try std.testing.expectEqual(@as(usize, 0), services.recoveryCodesRemaining("alice"));
+    try std.testing.expectError(error.AuthFailed, services.recoveryCodeConsume("alice", "CODEONE111"));
+    try std.testing.expectError(error.NotFound, services.webauthnLookup("credAlice1", &cred));
+    try std.testing.expectEqual(EmailVerifyResult.no_pending, try services.confirmAccountEmail("alice", "tok12345", 101, &scratch));
+    var audit_out: [4]LoginAuditEntry = undefined;
+    try std.testing.expectEqual(@as(usize, 0), (try services.copyLoginAudit("alice", &audit_out)).len);
+
+    // Bob's credentials must remain untouched.
+    try std.testing.expectEqualStrings("bob", services.accountForCertfp(fp_bob).?);
+    try services.webauthnLookup("credBob1", &cred);
+    try std.testing.expectEqualStrings("bob", cred.account());
+
+    // Re-registering alice must not inherit any prior credentials, 2FA, or session token.
+    _ = try services.registerAccount("alice", "brand new password phrase", &scratch);
+    try std.testing.expect(services.accountForCertfp(fp_alice) == null);
+    try std.testing.expect(services.validateSessionToken("alice", issued.tokenSlice(), 1002, &tok_out) == null);
+    try std.testing.expect(services.totpSecretGet("alice", &totp_out) == null);
+    try std.testing.expectEqual(@as(usize, 0), services.recoveryCodesRemaining("alice"));
+    try std.testing.expectError(error.NotFound, services.webauthnLookup("credAlice1", &cred));
+
+    // Poisoned store must fail closed on dropAccount.
+    var plan = try store.prepareBatch(&.{.{ .family = .props, .kind = .put, .key = "poison:drop", .value = "x" }});
+    defer plan.abort();
+    store.setPreparedIoFault(.{ .sync = true });
+    try std.testing.expectError(error.IoAmbiguous, plan.commit());
+    store.setPreparedIoFault(.{});
+    try std.testing.expectError(error.StorePoisoned, services.dropAccount("alice", "brand new password phrase"));
+}
+
+test "changeAccountPassword revokes session tokens atomically and rejects poisoned/suspended stores" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try openTestStore(tmp, "services-changepass.wal");
+    defer store.deinit();
+    var scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, 1);
+    defer scram.deinit();
+    var services = Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    services.attachScramStore(&scram);
+    scram.setLoader(services.scramLoader());
+
+    var scratch: [record_max]u8 = undefined;
+    _ = try services.registerAccount("alice", "old password phrase", &scratch);
+    const tok = try services.issueSessionToken("alice", 1000);
+    var out: [account_max]u8 = undefined;
+    try std.testing.expectEqualStrings("alice", services.validateSessionToken("alice", tok.tokenSlice(), 1001, &out).?);
+
+    // Suspended accounts cannot change password.
+    _ = try services.setAccountSuspended("alice", true, &scratch);
+    try std.testing.expectError(error.AuthFailed, services.changeAccountPassword("alice", "old password phrase", "new password phrase", &scratch));
+    _ = try services.setAccountSuspended("alice", false, &scratch);
+
+    // Successful password change revokes the previously issued SASL session token.
+    try services.changeAccountPassword("alice", "old password phrase", "new password phrase", &scratch);
+    try std.testing.expect(services.validateSessionToken("alice", tok.tokenSlice(), 1002, &out) == null);
+    _ = try services.identifyAccount("alice", "new password phrase");
+    try std.testing.expect(scram.lookup("alice") != null);
+
+    // Poisoned store must fail closed.
+    var plan = try store.prepareBatch(&.{.{ .family = .props, .kind = .put, .key = "poison:chg", .value = "x" }});
+    defer plan.abort();
+    store.setPreparedIoFault(.{ .sync = true });
+    try std.testing.expectError(error.IoAmbiguous, plan.commit());
+    store.setPreparedIoFault(.{});
+    try std.testing.expectError(error.StorePoisoned, services.changeAccountPassword("alice", "new password phrase", "third password phrase", &scratch));
+}
+
+test "stale SCRAM or session-token state fails closed when .accounts row is absent" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try openTestStore(tmp, "services-stale-absent.wal");
+    defer store.deinit();
+    var scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, 1);
+    defer scram.deinit();
+    var services = Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    services.attachScramStore(&scram);
+    scram.setLoader(services.scramLoader());
+
+    var scratch: [record_max]u8 = undefined;
+    _ = try services.registerAccount("alice", "stale cred test phrase", &scratch);
+    const tok = try services.issueSessionToken("alice", 1000);
+    const rec = scram.lookup("alice") orelse return error.TestUnexpectedResult;
+    const fp = sasl.fingerprintScramCredential(.sha256, rec.salt, rec.iterations, &rec.stored_key, &rec.server_key) orelse return error.TestUnexpectedResult;
+
+    // Control: while .accounts/alice exists, both SCRAM fingerprint and session token succeed.
+    try std.testing.expect(services.scramCredentialMatches("alice", fp));
+    var out: [account_max]u8 = undefined;
+    try std.testing.expectEqualStrings("alice", services.validateSessionToken("alice", tok.tokenSlice(), 1001, &out).?);
+
+    // Delete ONLY .accounts/alice directly, leaving stale SCRAM and session-token .props entries.
+    var del_acct = try store.prepareBatch(&.{.{ .family = .accounts, .kind = .delete, .key = "alice" }});
+    defer del_acct.abort();
+    try del_acct.commit();
+
+    try std.testing.expect(scram.lookup("alice") != null);
+    try std.testing.expect(!services.scramCredentialMatches("alice", fp));
+    try std.testing.expect(services.validateSessionToken("alice", tok.tokenSlice(), 1001, &out) == null);
 }

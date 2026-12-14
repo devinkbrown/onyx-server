@@ -141,12 +141,13 @@ pub fn ecPrivateKeyDer(kp: *const ecdsa_p256.KeyPair) [121]u8 {
 
 /// PKCS#8 PrivateKeyInfo DER for an Ed25519 seed (RFC 8410 §7): the fixed
 /// 16-byte prefix `30 2e 02 01 00 30 05 06 03 2b 65 70 04 22 04 20` + seed.
-pub fn ed25519Pkcs8Der(seed: [32]u8) [48]u8 {
+/// Takes `seed` by pointer so no unwiped by-value copy is left on the stack.
+pub fn ed25519Pkcs8Der(seed: *const [32]u8) [48]u8 {
     var der: [48]u8 = [_]u8{
         0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
         0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
     } ++ @as([32]u8, @splat(0));
-    @memcpy(der[16..48], &seed);
+    @memcpy(der[16..48], seed);
     return der;
 }
 
@@ -169,7 +170,7 @@ pub fn generatePem(io: std.Io, alg: Algorithm, buf: []u8) ![]const u8 {
             defer std.crypto.secureZero(u8, &seed);
             // sign.zig stores seed || public key (RFC 8032 layout).
             @memcpy(&seed, kp.secret_key.expose()[0..32]);
-            var der = ed25519Pkcs8Der(seed);
+            var der = ed25519Pkcs8Der(&seed);
             defer std.crypto.secureZero(u8, &der);
             return pem.encode(buf, "PRIVATE KEY", &der);
         },
@@ -313,8 +314,9 @@ test "armorcli genpkey ed25519 emits PKCS#8 that fromSeed accepts" {
 }
 
 test "armorcli pkey inspection fails closed on malformed and truncated keys" {
+    const seed: [32]u8 = @splat(7);
     // Wrong OID inside PKCS#8.
-    var der = ed25519Pkcs8Der(@splat(7));
+    var der = ed25519Pkcs8Der(&seed);
     der[10] = 0x66; // corrupt the Ed25519 OID
     var pem_buf: [256]u8 = undefined;
     const bad_pem = try pem.encode(&pem_buf, "PRIVATE KEY", &der);
@@ -322,7 +324,7 @@ test "armorcli pkey inspection fails closed on malformed and truncated keys" {
 
     // Truncated DER body must be a typed error, never a crash.
     var pem_buf2: [256]u8 = undefined;
-    const good = ed25519Pkcs8Der(@splat(7));
+    const good = ed25519Pkcs8Der(&seed);
     const trunc_pem = try pem.encode(&pem_buf2, "PRIVATE KEY", good[0..20]);
     try testing.expect(std.meta.isError(inspectPem(trunc_pem)));
 

@@ -389,9 +389,13 @@ pub const Config = struct {
     pub const Mesh = struct {
         realm: []const u8 = "",
         /// Durable guest-presence store path (`mesh.presence_store_path`);
-        /// unset keeps guest presence process-local.
+        /// required on an active mesh, optional on a standalone node.
         presence_store_path: ?[]const u8 = null,
         trust_roots: []const []const u8 = &.{},
+        /// Hybrid Ed25519 + ML-DSA-65 trust-root digests (`[mesh].pq_trust_roots`).
+        /// Each entry is a 32-byte BLAKE3 digest in 64-char hex or standard base64
+        /// with an optional `"hybrid:"` prefix.
+        pq_trust_roots: []const []const u8 = &.{},
         mesh_pass: ?[]const u8 = null,
         /// Encoded MeshPass signed-capability token this node presents in the
         /// encrypted Mooring M1. Accepts hex or standard base64 text.
@@ -1102,6 +1106,12 @@ pub const Config = struct {
         return meshed and self.cloak.secret == null;
     }
 
+    /// The configured mesh cannot start with process-local guest authority.
+    pub fn meshPresenceStoreMissing(self: *const Config) bool {
+        const meshed = self.listen.s2s != 0 or self.mesh.connect.len != 0 or self.mesh.trust_roots.len != 0 or self.mesh.pq_trust_roots.len != 0;
+        return meshed and (if (self.mesh.presence_store_path) |path| path.len == 0 else true);
+    }
+
     pub fn initDefaults(allocator: std.mem.Allocator) !Config {
         const host = try allocator.dupe(u8, "127.0.0.1");
         errdefer allocator.free(host);
@@ -1208,6 +1218,7 @@ pub const Config = struct {
         allocator.free(self.classes);
         allocator.free(self.mesh.realm);
         freeStringList(allocator, self.mesh.trust_roots);
+        freeStringList(allocator, self.mesh.pq_trust_roots);
         freeStringList(allocator, self.mesh.admission_roots);
         freeStringList(allocator, self.mesh.relay_v2_roster);
         allocator.free(self.mesh.retired_session_group_fences);
@@ -1535,6 +1546,14 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
         freeStringList(allocator, cfg.mesh.trust_roots);
         cfg.mesh.trust_roots = try ownStringArray(allocator, resolver, arr);
     }
+    if (doc.get("mesh.pq_trust_roots")) |value| {
+        const arr = switch (value.*) {
+            .array => |items| items,
+            else => return error.ParseError,
+        };
+        freeStringList(allocator, cfg.mesh.pq_trust_roots);
+        cfg.mesh.pq_trust_roots = try ownStringArray(allocator, resolver, arr);
+    }
     if (doc.getArray("mesh.admission_roots")) |arr| {
         freeStringList(allocator, cfg.mesh.admission_roots);
         cfg.mesh.admission_roots = try ownStringArray(allocator, resolver, arr);
@@ -1589,6 +1608,7 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     if (try optBool(&doc, "mesh.require_secured")) |b| cfg.mesh.require_secured = b;
     if (try optBool(&doc, "mesh.require_signed_frames")) |b| cfg.mesh.require_signed_frames = b;
     if (try optBool(&doc, "mesh.require_pq_auth")) |b| cfg.mesh.require_pq_auth = b;
+    try validateMeshPqConfig(allocator, cfg);
     try validateRelayV2ActivationConfig(allocator, cfg);
     try parseMeshS2sConfig(doc, &cfg.mesh.s2s);
     cfg.mesh.s2s.require_signed_frames = cfg.mesh.require_signed_frames;
@@ -2549,7 +2569,9 @@ fn parseTlsPolicy(allocator: std.mem.Allocator, resolver: Resolver, doc: toml.Do
             .integer => |n| n,
             else => return error.@"tls.mooring_max_meshpass_len",
         };
-        if (n < 1 or n > std.math.maxInt(u16)) return error.@"tls.mooring_max_meshpass_len";
+        // Keep headroom below u16 max (65535) for Mooring M1 fixed framing,
+        // hybrid SignedPrekey, and Ed25519/ML-DSA-65 signatures.
+        if (n < 1 or n > 49152) return error.@"tls.mooring_max_meshpass_len";
         cfg.tls.mooring_max_meshpass_len = @intCast(n);
     }
     // The cap applies to our own outbound M1 too: a node whose own mesh
@@ -2637,6 +2659,35 @@ fn parseRelayV2Authoring(s: []const u8) ?relay_v2_activation.Mode {
     if (std.mem.eql(u8, s, "compat")) return .compat;
     if (std.mem.eql(u8, s, "active")) return .active;
     return null;
+}
+
+fn pqRootDigestLessThan(_: void, lhs: [32]u8, rhs: [32]u8) bool {
+    return std.mem.order(u8, &lhs, &rhs) == .lt;
+}
+
+/// Validate `[mesh].pq_trust_roots` and fail closed when `require_pq_auth` is
+/// paired with classical trust/admission roots without PQ hybrid trust roots.
+fn validateMeshPqConfig(allocator: std.mem.Allocator, cfg: Config) TomlError!void {
+    if (cfg.mesh.pq_trust_roots.len > relay_v2_activation.max_roster_entries) {
+        return error.ParseError;
+    }
+    if (cfg.mesh.pq_trust_roots.len != 0) {
+        const decoded = try allocator.alloc([32]u8, cfg.mesh.pq_trust_roots.len);
+        defer allocator.free(decoded);
+        for (cfg.mesh.pq_trust_roots, decoded) |entry, *out| {
+            out.* = node_identity.decodeHybridRootDigest(entry) orelse return error.ParseError;
+        }
+        std.mem.sort([32]u8, decoded, {}, pqRootDigestLessThan);
+        for (decoded[1..], decoded[0 .. decoded.len - 1]) |digest, prior| {
+            if (std.crypto.timing_safe.eql([32]u8, digest, prior)) return error.ParseError;
+        }
+    }
+    if (cfg.mesh.require_pq_auth and
+        (cfg.mesh.trust_roots.len != 0 or cfg.mesh.admission_roots.len != 0) and
+        cfg.mesh.pq_trust_roots.len == 0)
+    {
+        return error.ParseError;
+    }
 }
 
 /// Non-mutating deployment validation for every MESSAGE_V2 activation input.
@@ -5331,6 +5382,10 @@ test "parseToml: [tls] policy keys project onto Config" {
     try testing.expectEqual(@as(?u32, 604_800), off.tls.ticket_lifetime_seconds);
 
     // A cap that admits the decoded admission token (10 bytes) is accepted.
+    var max_meshpass_ok = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[tls]\nmooring_max_meshpass_len = 49152\n", .{});
+    defer max_meshpass_ok.deinit(allocator);
+    try testing.expectEqual(@as(?u16, 49152), max_meshpass_ok.tls.mooring_max_meshpass_len);
+
     var token_fits = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\nadmission_token = \"AAECAwQFBgcICQ==\"\n[tls]\nmooring_max_meshpass_len = 10\n", .{});
     defer token_fits.deinit(allocator);
     try testing.expectEqual(@as(?u16, 10), token_fits.tls.mooring_max_meshpass_len);
@@ -5353,6 +5408,7 @@ test "parseToml: [tls] policy keys fail closed on bad values" {
         .{ .text = "[tls]\nticket_lifetime = \"169h\"\n", .err = error.@"tls.ticket_lifetime" },
         .{ .text = "[tls]\nticket_lifetime = -5\n", .err = error.@"tls.ticket_lifetime" },
         .{ .text = "[tls]\nmooring_max_meshpass_len = 0\n", .err = error.@"tls.mooring_max_meshpass_len" },
+        .{ .text = "[tls]\nmooring_max_meshpass_len = 49153\n", .err = error.@"tls.mooring_max_meshpass_len" },
         .{ .text = "[tls]\nmooring_max_meshpass_len = 65536\n", .err = error.@"tls.mooring_max_meshpass_len" },
         .{ .text = "[mesh]\nmesh_pass = \"0123456789\"\n[tls]\nmooring_max_meshpass_len = 9\n", .err = error.@"tls.mooring_max_meshpass_len" },
         // M1 carries the decoded admission token instead: 10 bytes as hex, as
@@ -6197,6 +6253,28 @@ test "parseToml: [mesh].presence_store_path is owned and optional" {
     try testing.expect(defaults.mesh.presence_store_path == null);
 }
 
+test "active mesh requires a durable guest presence path" {
+    var cfg = try parseToml(testing.allocator, "[node]\nid = 1\n[listen]\nirc = 6667\n", .{});
+    defer cfg.deinit(testing.allocator);
+    try testing.expect(!cfg.meshPresenceStoreMissing());
+
+    var listener = cfg;
+    listener.listen.s2s = 7000;
+    try testing.expect(listener.meshPresenceStoreMissing());
+    listener.mesh.presence_store_path = "";
+    try testing.expect(listener.meshPresenceStoreMissing());
+    listener.mesh.presence_store_path = "private/mesh.wal";
+    try testing.expect(!listener.meshPresenceStoreMissing());
+
+    var dialer = cfg;
+    dialer.mesh.connect = &.{"peer.example:7000"};
+    try testing.expect(dialer.meshPresenceStoreMissing());
+
+    var trusted = cfg;
+    trusted.mesh.trust_roots = &.{"configured-root"};
+    try testing.expect(trusted.meshPresenceStoreMissing());
+}
+
 test "parseToml: [storage].encryption_key validates 64-hex key and rejects malformed inputs" {
     const allocator = testing.allocator;
     const valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -6233,4 +6311,142 @@ test "parseToml: [storage].encryption_key validates 64-hex key and rejects malfo
         \\
     ;
     try testing.expectError(error.ParseError, parseToml(allocator, bad_hex, .{}));
+}
+
+test "parseToml: [mesh].pq_trust_roots validates formats, duplicates, presence store, and require_pq_auth" {
+    const allocator = testing.allocator;
+    const d1: [32]u8 = @splat(0x1a);
+    const d2: [32]u8 = @splat(0x2b);
+    const d3: [32]u8 = @splat(0x3c);
+    const d1_hex = std.fmt.bytesToHex(d1, .lower);
+    const d1_upper = std.fmt.bytesToHex(d1, .upper);
+    const d2_hex = std.fmt.bytesToHex(d2, .lower);
+    var d1_b64_buf: [std.base64.standard.Encoder.calcSize(32)]u8 = undefined;
+    const d1_b64 = std.base64.standard.Encoder.encode(&d1_b64_buf, &d1);
+    var d3_b64_buf: [std.base64.standard.Encoder.calcSize(32)]u8 = undefined;
+    const d3_b64 = std.base64.standard.Encoder.encode(&d3_b64_buf, &d3);
+
+    // Valid mixed encodings (plain hex, hybrid:-prefixed hex, base64) + require_pq_auth + classical roots.
+    {
+        const text = try std.fmt.allocPrint(
+            allocator,
+            "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\nrequire_pq_auth = true\ntrust_roots = [\"{s}\"]\nadmission_roots = [\"{s}\"]\npq_trust_roots = [\"{s}\", \"hybrid:{s}\", \"{s}\"]\n",
+            .{ d1_hex, d2_hex, d1_hex, d2_hex, d3_b64 },
+        );
+        defer allocator.free(text);
+        var cfg = try parseToml(allocator, text, .{});
+        defer cfg.deinit(allocator);
+        try testing.expect(cfg.mesh.require_pq_auth);
+        try testing.expectEqual(@as(usize, 3), cfg.mesh.pq_trust_roots.len);
+        try testing.expectEqualStrings(&d1_hex, cfg.mesh.pq_trust_roots[0]);
+        try testing.expect(cfg.meshPresenceStoreMissing());
+    }
+
+    // pq_trust_roots alone marks a node meshed for meshPresenceStoreMissing.
+    {
+        const text = try std.fmt.allocPrint(
+            allocator,
+            "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\npq_trust_roots = [\"hybrid:{s}\"]\n",
+            .{d1_hex},
+        );
+        defer allocator.free(text);
+        var cfg = try parseToml(allocator, text, .{});
+        defer cfg.deinit(allocator);
+        try testing.expect(cfg.meshPresenceStoreMissing());
+    }
+
+    // TOFU with require_pq_auth = true (no classical pins) remains permitted.
+    {
+        var cfg = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\nrequire_pq_auth = true\n", .{});
+        defer cfg.deinit(allocator);
+        try testing.expect(cfg.mesh.require_pq_auth);
+        try testing.expectEqual(@as(usize, 0), cfg.mesh.pq_trust_roots.len);
+    }
+
+    // Classical trust_roots with require_pq_auth = false remains permitted without pq_trust_roots.
+    {
+        const text = try std.fmt.allocPrint(
+            allocator,
+            "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\ntrust_roots = [\"{s}\"]\n",
+            .{d1_hex},
+        );
+        defer allocator.free(text);
+        var cfg = try parseToml(allocator, text, .{});
+        defer cfg.deinit(allocator);
+        try testing.expect(!cfg.mesh.require_pq_auth);
+    }
+
+    // require_pq_auth = true + trust_roots without pq_trust_roots fails closed.
+    {
+        const text = try std.fmt.allocPrint(
+            allocator,
+            "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\nrequire_pq_auth = true\ntrust_roots = [\"{s}\"]\n",
+            .{d1_hex},
+        );
+        defer allocator.free(text);
+        try testing.expectError(error.ParseError, parseToml(allocator, text, .{}));
+    }
+
+    // require_pq_auth = true + admission_roots without pq_trust_roots fails closed.
+    {
+        const text = try std.fmt.allocPrint(
+            allocator,
+            "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\nrequire_pq_auth = true\nadmission_roots = [\"{s}\"]\n",
+            .{d1_hex},
+        );
+        defer allocator.free(text);
+        try testing.expectError(error.ParseError, parseToml(allocator, text, .{}));
+    }
+
+    // Duplicate decoded digests across different spellings fail closed.
+    const dup_pairs = [_][2][]const u8{
+        .{ &d1_hex, &d1_hex },
+        .{ &d1_hex, &d1_upper },
+        .{ &d1_hex, d1_b64 },
+    };
+    for (dup_pairs) |pair| {
+        const text = try std.fmt.allocPrint(
+            allocator,
+            "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\npq_trust_roots = [\"{s}\", \"{s}\"]\n",
+            .{ pair[0], pair[1] },
+        );
+        defer allocator.free(text);
+        try testing.expectError(error.ParseError, parseToml(allocator, text, .{}));
+    }
+    {
+        const text = try std.fmt.allocPrint(
+            allocator,
+            "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\npq_trust_roots = [\"{s}\", \"hybrid:{s}\"]\n",
+            .{ d1_hex, d1_hex },
+        );
+        defer allocator.free(text);
+        try testing.expectError(error.ParseError, parseToml(allocator, text, .{}));
+    }
+
+    // Malformed entries and wrong TOML shapes fail closed.
+    const invalid_cases = [_][]const u8{
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\npq_trust_roots = [\"\"]\n",
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\npq_trust_roots = [\"hybrid:\"]\n",
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\npq_trust_roots = [\"not-a-digest\"]\n",
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\npq_trust_roots = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n",
+        "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\npq_trust_roots = [123]\n",
+    };
+    for (invalid_cases) |bad| {
+        try testing.expectError(error.ParseError, parseToml(allocator, bad, .{}));
+    }
+}
+
+test "parseToml: [mesh].pq_trust_roots releases ownership across all allocation failures" {
+    const Sweep = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            const text =
+                "[node]\nid = 1\n[listen]\nirc = 6680\n[mesh]\nrequire_pq_auth = true\n" ++
+                "trust_roots = [\"1111111111111111111111111111111111111111111111111111111111111111\"]\n" ++
+                "pq_trust_roots = [\"hybrid:1111111111111111111111111111111111111111111111111111111111111111\", \"2222222222222222222222222222222222222222222222222222222222222222\"]\n";
+            var cfg = try parseToml(allocator, text, .{});
+            defer cfg.deinit(allocator);
+            try testing.expectEqual(@as(usize, 2), cfg.mesh.pq_trust_roots.len);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Sweep.run, .{});
 }

@@ -7,6 +7,7 @@
 const std = @import("std");
 
 const server_mod = @import("../server.zig");
+const messaging_cmd = @import("messaging_cmd.zig");
 const account_identity = @import("../../proto/account_identity.zig");
 const client_model = @import("../client.zig");
 const cloak = @import("../../proto/cloak.zig");
@@ -24,6 +25,8 @@ const ClientPrefixBuffer = server_mod.ClientPrefixBuffer;
 const ConnState = server_mod.ConnState;
 const activity = server_mod.activity;
 const appendToConn = server_mod.appendToConn;
+const auditorium = server_mod.auditorium;
+const auditoriumRank = server_mod.LinuxServer.auditoriumRank;
 const base64url = server_mod.base64url;
 const clientPrefix = server_mod.clientPrefix;
 const clientPrefixParts = server_mod.clientPrefixParts;
@@ -170,8 +173,8 @@ pub fn handleEvent(self: anytype, conn: *ConnState, parsed: *const irc_line.Line
             try queueNumeric(conn, .ERR_NOSUCHEVENT, &.{params[1]}, "No such event");
             return;
         };
-        if (!is_oper and typ != .media) {
-            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; only MEDIA events are client-subscribable");
+        if (!clientIrcxTypeAllowed(is_oper, typ)) {
+            try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{}, "Permission denied; USER events are for operators");
             return;
         }
         if (!conn.session.subscribesToIrcxEvent(typ)) {
@@ -719,7 +722,22 @@ pub fn mediaEventAllowed(self: anytype, id: client_model.ClientId, session: *con
     if (typ != .channel and typ != .member and typ != .media) return true;
     if (session.isOper()) return true;
     const chan = mediaEventChannel(message) orelse return false;
-    return self.world.isMember(chan, worldIdFromClient(id));
+    const wid = worldIdFromClient(id);
+    if (!self.world.isMember(chan, wid)) return false;
+    if (typ == .member and self.world.channelHasExtFlag(chan, .auditorium)) {
+        var parts = std.mem.tokenizeScalar(u8, message, ' ');
+        _ = parts.next(); // "MEMBER"
+        _ = parts.next(); // action
+        _ = parts.next(); // channel
+        if (parts.next()) |subject_nick| {
+            if (!std.ascii.eqlIgnoreCase(subject_nick, session.displayName())) {
+                const viewer_rank = auditoriumRank(self.world.memberModes(chan, wid) orelse server_mod.world_model.MemberModes.empty());
+                const subject_rank = messaging_cmd.channelRankForNick(self, chan, subject_nick) orelse auditorium.Rank.regular;
+                if (!auditorium.visibleTo(viewer_rank, subject_rank)) return false;
+            }
+        }
+    }
+    return true;
 }
 
 fn userEventSubject(conn: *const ConnState, storage: *ClientPrefixBuffer) []const u8 {
@@ -998,17 +1016,20 @@ pub fn handleObserve(self: anytype, conn: *ConnState, params: []const []const u8
     } else |_| {}
     // Immediate snapshot: enumerate the currently-matching population so the
     // operator gets present state, not only future transitions.
-    var it = self.rx().clients.iterator();
-    while (it.next()) |entry| {
-        if (!entry.value.session.registered()) continue;
-        const subj = observeSubject(entry.value, "present");
-        var hm: [512]u8 = undefined;
-        const mask_str = std.fmt.bufPrint(&hm, "{s}!{s}@{s}", .{ subj.nick, subj.user, subj.host }) catch continue;
-        if (!observe_mod.globMatch(params[1], mask_str)) continue;
-        var lbuf: [default_reply_bytes]u8 = undefined;
-        if (std.fmt.bufPrint(&lbuf, ":{s} EVENT {s} OBSERVE present {s}!{s}@{s} acct={s}\r\n", .{ self.serverName(), conn.session.displayName(), subj.nick, subj.user, subj.host, subj.account orelse "*" })) |line| {
-            try appendToConn(conn, line);
-        } else |_| {}
+    for (self.reactors) |*reactor| {
+        var it = reactor.clients.iterator();
+        while (it.next()) |entry| {
+            if (!entry.value.session.registered()) continue;
+            if (entry.value.s2s != null or entry.value.s2s_secured != null) continue;
+            const subj = observeSubject(entry.value, "present");
+            var hm: [512]u8 = undefined;
+            const mask_str = std.fmt.bufPrint(&hm, "{s}!{s}@{s}", .{ subj.nick, subj.user, subj.host }) catch continue;
+            if (!observe_mod.globMatch(params[1], mask_str)) continue;
+            var lbuf: [default_reply_bytes]u8 = undefined;
+            if (std.fmt.bufPrint(&lbuf, ":{s} EVENT {s} OBSERVE present {s}!{s}@{s} acct={s}\r\n", .{ self.serverName(), conn.session.displayName(), subj.nick, subj.user, subj.host, subj.account orelse "*" })) |line| {
+                try appendToConn(conn, line);
+            } else |_| {}
+        }
     }
     try self.noticeTo(conn, "OBSERVE: end of snapshot");
 }

@@ -7,6 +7,7 @@
 const std = @import("std");
 
 const server_mod = @import("../server.zig");
+const account_services_cmd = @import("account_services_cmd.zig");
 const account_identity = @import("../../proto/account_identity.zig");
 const certfp = @import("../../proto/certfp.zig");
 const chanserv_cmd = @import("../../proto/chanserv_cmd.zig");
@@ -667,7 +668,7 @@ pub fn handleWebauthn(self: anytype, conn: *ConnState, parsed: *const irc_line.L
     const sub = p[0];
 
     if (std.ascii.eqlIgnoreCase(sub, "STATUS")) return webauthnStatus(self, conn, svc);
-    if (std.ascii.eqlIgnoreCase(sub, "REGISTER")) return webauthnRegister(self, conn, rp, p);
+    if (std.ascii.eqlIgnoreCase(sub, "REGISTER")) return webauthnRegister(self, conn, svc, rp, p);
     if (std.ascii.eqlIgnoreCase(sub, "REGISTER-FINISH")) return webauthnRegisterFinish(self, conn, svc, rp, p);
     if (std.ascii.eqlIgnoreCase(sub, "AUTH")) return webauthnAuth(self, conn, svc, rp, p);
     if (std.ascii.eqlIgnoreCase(sub, "AUTH-FINISH")) return webauthnAuthFinish(self, conn, svc, rp, p);
@@ -711,9 +712,11 @@ fn webauthnStatus(self: anytype, conn: *ConnState, svc: *services_mod.Services) 
     try webauthnReply(self, conn, body);
 }
 
-/// `WEBAUTHN REGISTER [label]` — issue a registration challenge to the
-/// caller's own logged-in account.
-fn webauthnRegister(self: anytype, conn: *ConnState, rp: WebauthnRp, p: []const []const u8) !void {
+/// `WEBAUTHN REGISTER [label [current-password [2fa-code]]]` — issue a
+/// registration challenge to the caller's own logged-in account after step-up
+/// authentication (current password + TOTP if enabled, or an already-strong
+/// `.passkey`/`.external` session).
+fn webauthnRegister(self: anytype, conn: *ConnState, svc: *services_mod.Services, rp: WebauthnRp, p: []const []const u8) !void {
     const account = conn.session.account() orelse
         return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in before registering a passkey");
     const label = if (p.len >= 2) p[1] else "";
@@ -721,6 +724,18 @@ fn webauthnRegister(self: anytype, conn: *ConnState, rp: WebauthnRp, p: []const 
         return self.failReply(conn, "WEBAUTHN", "LABEL_TOO_LONG", "Passkey label is too long");
     if (!webauthn_creds_mod.validLabel(label))
         return self.failReply(conn, "WEBAUTHN", "BAD_LABEL", "Passkey label contains control characters");
+    const pw_opt: ?[]const u8 = if (p.len >= 3) p[2] else null;
+    const totp_opt: ?[]const u8 = if (p.len >= 4) p[3] else null;
+    if (!try account_services_cmd.verifyCredentialEnrollStepUp(
+        self,
+        conn,
+        svc,
+        account,
+        pw_opt,
+        totp_opt,
+        "WEBAUTHN",
+        "Supply your current password (and TOTP code if enabled): WEBAUTHN REGISTER <label> <current-password> [<2fa-code>]",
+    )) return;
     var challenge: [webauthn_creds_mod.challenge_len]u8 = undefined;
     if (!webauthnChallenge(self, &challenge))
         return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "No randomness source configured");
@@ -746,6 +761,14 @@ fn webauthnRegister(self: anytype, conn: *ConnState, rp: WebauthnRp, p: []const 
 fn webauthnRegisterFinish(self: anytype, conn: *ConnState, svc: *services_mod.Services, rp: WebauthnRp, p: []const []const u8) !void {
     const account = conn.session.account() orelse
         return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in before registering a passkey");
+    if (svc.accountAuthBlocked(account)) {
+        conn.webauthn_pending.clear();
+        return self.failReply(conn, "WEBAUTHN", "ACCOUNT_BLOCKED", "Account is suspended or forbidden");
+    }
+    if (svc.operStepUpRequired(account) and !account_services_cmd.sessionHasStrongPossessionFactor(self, conn, account)) {
+        conn.webauthn_pending.clear();
+        return self.failReply(conn, "WEBAUTHN", "STEPUP_REQUIRED", "Operator step-up requires an existing passkey or bound client certificate before enrolling new credentials");
+    }
     if (p.len < 4)
         return self.failReply(conn, "WEBAUTHN", "NEED_MORE_PARAMS", "Usage: WEBAUTHN REGISTER-FINISH <cred_id> <client_data_json> <authdata> [attestation_object]");
     const cred_id_b64 = p[1];
@@ -961,6 +984,8 @@ fn webauthnAuthFinish(self: anytype, conn: *ConnState, svc: *services_mod.Servic
         return webauthnAuthFail(self, conn, target_account, "UNKNOWN_CREDENTIAL", "No such passkey");
     if (!std.ascii.eqlIgnoreCase(cred.account(), target_account))
         return webauthnAuthFail(self, conn, target_account, "CREDENTIAL_ACCOUNT_MISMATCH", "Passkey is not bound to that account");
+    if (svc.accountAuthBlocked(cred.account()))
+        return webauthnAuthFail(self, conn, target_account, "ACCOUNT_BLOCKED", "Account is suspended or forbidden");
 
     const cose_key = webauthn.parseCoseKey(cred.coseKey()) catch
         return webauthnAuthFail(self, conn, target_account, "STORED_KEY_INVALID", "Stored credential key is unreadable");
@@ -1001,6 +1026,7 @@ fn webauthnAuthFinish(self: anytype, conn: *ConnState, svc: *services_mod.Servic
     svc.notePasskeyAuthentication(cred.account(), &step_scratch) catch
         return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
     self.finishLoginWithFactor(conn, cred.account(), .passkey) catch |err| switch (err) {
+        error.AccountBlocked => return webauthnAuthFail(self, conn, target_account, "ACCOUNT_BLOCKED", "Account is suspended or forbidden"),
         error.StorePoisoned => return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery"),
         error.GuestPresenceUnavailable => return self.failReply(conn, "WEBAUTHN", "TEMPORARILY_UNAVAILABLE", "Could not retire the previous guest route"),
         else => return err,
@@ -1090,11 +1116,12 @@ fn webauthnRename(self: anytype, conn: *ConnState, svc: *services_mod.Services, 
 pub fn handleAccountSet(self: anytype, conn: *ConnState, parsed: *const irc_line.LineView) !void {
     const svc = self.account_services orelse return self.failReply(conn, "ACCOUNTSET", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
     if (parsed.param_count < 4) {
-        try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"ACCOUNTSET"}, "Usage: ACCOUNTSET <account> <password> <email|flags|secure|enforce> <value>");
+        try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"ACCOUNTSET"}, "Usage: ACCOUNTSET <account> <password> <email|flags|secure|enforce> <value> [<2fa-code>]");
         return;
     }
     const p = parsed.paramSlice();
     const account = p[0];
+    if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
     const field: services_mod.AccountSetField = blk: {
         if (std.ascii.eqlIgnoreCase(p[2], "email")) break :blk .{ .email = p[3] };
         if (std.ascii.eqlIgnoreCase(p[2], "flags")) {
@@ -1123,15 +1150,36 @@ pub fn handleAccountSet(self: anytype, conn: *ConnState, parsed: *const irc_line
         try self.failReply(conn, "ACCOUNTSET", "INVALID_FIELD", "Unknown field (use email, flags, secure, or enforce)");
         return;
     };
+    _ = svc.identifyAccount(account, p[1]) catch {
+        self.loginRecordFailure(conn, account);
+        try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
+        return;
+    };
+    if (self.totpRequired(account)) {
+        if (!conn.is_tls)
+            return self.failReply(conn, "ACCOUNTSET", "INSECURE_TRANSPORT", "Updating a 2FA-protected account requires TLS");
+        const now_s = server_mod.LinuxServer.totpUnixSecondsChecked() orelse
+            return self.failReply(conn, "ACCOUNTSET", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
+        _ = self.totpActiveForAccount(account);
+        const code = if (p.len >= 5) p[4] else "";
+        const ok = code.len != 0 and (self.totp.verify(account, code, now_s) catch .bad_code) == .ok;
+        if (!ok) {
+            self.loginRecordFailure(conn, account);
+            try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
+            return;
+        }
+    }
     var scratch: [512]u8 = undefined;
     _ = svc.setAccount(account, p[1], field, &scratch) catch |err| {
         if (err == error.Forbidden) {
             try self.failReply(conn, "ACCOUNTSET", "PRIVILEGED_FLAGS", "Lifecycle flags require service_admin");
             return;
         }
-        try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account or password");
+        self.loginRecordFailure(conn, account);
+        try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
         return;
     };
+    self.loginRecordSuccess(conn, account);
     var buf: [default_reply_bytes]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :Account {s} updated ({s})\r\n", .{ self.serverName(), conn.session.displayName(), account, p[2] }) catch return;
     try emitReplyLine(conn, line);
@@ -1151,10 +1199,13 @@ pub fn handleGhost(self: anytype, conn: *ConnState, parsed: *const irc_line.Line
         try self.failReply(conn, "GHOST", "ACCOUNT_REQUIRED", "Log in before ghosting a nick");
         return;
     };
+    if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
     _ = svc.ghostAccount(account, parsed.paramSlice()[1], target) catch {
+        self.loginRecordFailure(conn, account);
         try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account or password");
         return;
     };
+    self.loginRecordSuccess(conn, account);
     const victim_wid = self.world.findNick(target) orelse {
         try self.failReply(conn, "GHOST", "NICK_NOT_OWNED", "Nick is not logged in to your account");
         return;
@@ -1244,7 +1295,7 @@ pub fn handleRecover(self: anytype, conn: *ConnState, parsed: *const irc_line.Li
                 const seed: u64 = @as(u64, @bitCast(id)) & 0xFFFFFF;
                 if (nick_enforcement.guestNick(&gbuf, seed)) |guest| {
                     self.forceRenameTo(id, hc, guest);
-                    self.armSendIfNeeded(hc) catch {};
+                    if (id.shard == self.rx().shard_id) self.armSendIfNeeded(hc) catch {};
                 } else |_| {}
             }
             // Briefly hold the freed nick for the owner to reclaim.
@@ -1337,6 +1388,30 @@ pub fn handleChannel(self: anytype, conn: *ConnState, parsed: *const irc_line.Li
     var scratch: [2048]u8 = undefined;
     switch (req) {
         .register => |r| {
+            const caller_id = server_mod.idFromToken(conn.token);
+            const active_override = server_mod.LinuxServer.overrideActive(conn);
+            if (!conn.session.isOper()) {
+                if (self.chan_resv.match(r.channel, self.nowMs()) != null) {
+                    try self.failReply(conn, "CHANNEL", "CHANNEL_RESERVED", "Channel name is reserved");
+                    return;
+                }
+                if (self.saccess.matchChannel(r.channel) != null) {
+                    try self.failReply(conn, "CHANNEL", "CHANNEL_FORBIDDEN", "Channel name is blocked by SACCESS");
+                    return;
+                }
+            }
+            if (self.world.channelExists(r.channel)) {
+                if (self.channelConcealedOrMissing(caller_id, r.channel, active_override)) {
+                    try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{r.channel}, "No such channel");
+                    return;
+                }
+                const mm = self.world.memberModes(r.channel, server_mod.worldIdFromClient(caller_id));
+                const is_op = if (mm) |m| m.isOperator() else false;
+                if (!is_op and !active_override) {
+                    try self.failReply(conn, "CHANNEL", "ACCESS_DENIED", "You must be a channel operator to register an active channel");
+                    return;
+                }
+            }
             _ = svc.registerChannel(r.channel, account, &scratch) catch |err| {
                 try self.failReply(conn, "CHANNEL", channelFailCode(err), "Channel registration failed");
                 return;
@@ -1351,15 +1426,26 @@ pub fn handleChannel(self: anytype, conn: *ConnState, parsed: *const irc_line.Li
             try channelNotice(conn, "Channel {s} dropped", .{r.channel});
         },
         .info => |r| {
+            const caller_id = server_mod.idFromToken(conn.token);
+            const active_override = server_mod.LinuxServer.overrideActive(conn);
             const result = svc.channelInfo(r.channel) catch |err| {
                 try self.failReply(conn, "CHANNEL", channelFailCode(err), "No such registered channel");
                 return;
             };
             const ci = result.channel_info;
+            const private = (ci.flags & services_mod.channel_flag_private) != 0;
+            const live_concealed = self.world.channelExists(r.channel) and
+                self.channelConcealedOrMissing(caller_id, r.channel, active_override);
+            const has_access = conn.session.isOper() or
+                self.world.isMember(r.channel, server_mod.worldIdFromClient(caller_id)) or
+                (svc.channelAccessLevelFor(r.channel, account) catch null) != null;
+            if ((private or live_concealed) and !has_access) {
+                try self.failReply(conn, "CHANNEL", channelFailCode(error.NotFound), "No such registered channel");
+                return;
+            }
             const mlock = ci.mlock.asSlice();
             const topiclock = (ci.flags & services_mod.channel_flag_topiclock) != 0;
             const guard = (ci.flags & services_mod.channel_flag_guard) != 0;
-            const private = (ci.flags & services_mod.channel_flag_private) != 0;
             try channelNotice(conn, "channel={s} founder={s} flags={d} mlock={s} topiclock={} guard={} private={}", .{ ci.name.asSlice(), ci.founder.asSlice(), ci.flags, mlock, topiclock, guard, private });
             var meta_buf: [512]u8 = undefined;
             if (svc.chanDescGet(r.channel, &meta_buf)) |desc| {

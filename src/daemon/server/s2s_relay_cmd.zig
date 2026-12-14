@@ -103,7 +103,7 @@ pub const RelayV2OutboxReservation = struct {
     unbound_excluded_peer: u64 = relay_v2_outbox.local_origin_exclusion,
 };
 
-/// Stage MESSAGE_V2 replay authority in a complete candidate, optionally
+/// Reserve MESSAGE_V2 replay authority for one authenticated origin, optionally
 /// enter the same accepted RelayId into Lotus, and publish both only at the
 /// no-fail boundary. Callers must finish routing/policy checks before asking
 /// for a history row: `.inserted` is the only outcome that authorizes live
@@ -120,31 +120,16 @@ pub fn admitRelayV2Detailed(
 ) std.mem.Allocator.Error!RelayV2AdmitOutcome {
     lockSpin(&self.relay_v2_replay_mu);
     defer self.relay_v2_replay_mu.unlock();
-    const checkpoint = self.relay_v2_replay_guard.encodeCheckpoint(self.allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .rejected,
+    var prepared_replay = try self.relay_v2_replay_guard.prepareMessage(self.allocator, msg);
+    const replay_plan = switch (prepared_replay) {
+        .ready => |*plan| plan,
+        .checked => |admission| return switch (admission) {
+            .duplicate => |id| .{ .duplicate = id },
+            else => .rejected,
+        },
     };
-    defer self.allocator.free(checkpoint);
-    var candidate = relay_v2_replay_guard.Guard.decodeCheckpoint(
-        self.allocator,
-        self.relay_v2_replay_guard.config,
-        checkpoint,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .rejected,
-    };
-    defer candidate.deinit();
-    const relay_id = switch (try candidate.admitMessage(msg)) {
-        .accepted => |id| id,
-        .duplicate => |id| return .{ .duplicate = id },
-        .equivocation,
-        .retired,
-        .origin_capacity,
-        .origin_mismatch,
-        .bad_signature,
-        .invalid_semantic,
-        => return .rejected,
-    };
+    defer replay_plan.deinit();
+    const relay_id = replay_plan.relayId();
 
     var event_log_plan: ?relay_v2_event_log.PreparedAccepted = null;
     defer if (event_log_plan) |*plan| plan.deinit();
@@ -230,11 +215,7 @@ pub fn admitRelayV2Detailed(
         lotus_plan = null;
     }
 
-    std.mem.swap(
-        relay_v2_replay_guard.Guard,
-        &self.relay_v2_replay_guard,
-        &candidate,
-    );
+    replay_plan.commit();
     if (event_log_plan) |*plan| _ = plan.commit();
     if (comptime builtin.is_test) self.test_last_relay_v2_admitted = relay_id;
     if (history) |row| {

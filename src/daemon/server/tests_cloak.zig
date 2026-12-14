@@ -3386,25 +3386,29 @@ test "threaded server: cap-bound detached EXTERNAL registration preserves and re
     try std.testing.expectEqual(@as(usize, 1), server.sessions.sessionsInto("admin", &rows).len);
 }
 
+test "password account attachment joins the live canonical session without replacing its first client" {
+    try checkPasswordAttachment(.live);
+}
+
 test "password account attachment at capacity waits for exact detached proof" {
-    try checkPasswordDetachedAttachment(.exact);
+    try checkPasswordAttachment(.exact);
 }
 
 test "password account attachment can explicitly start fresh with a free slot and nickname" {
-    try checkPasswordDetachedAttachment(.fresh);
+    try checkPasswordAttachment(.fresh);
 }
 
 test "password account attachment expires the proof after account suspension" {
-    try checkPasswordDetachedAttachment(.suspended);
+    try checkPasswordAttachment(.suspended);
 }
 
 test "password account attachment expires the proof after password reset" {
-    try checkPasswordDetachedAttachment(.password_reset);
+    try checkPasswordAttachment(.password_reset);
 }
 
-fn checkPasswordDetachedAttachment(scenario: enum { exact, fresh, suspended, password_reset }) !void {
+fn checkPasswordAttachment(scenario: enum { live, exact, fresh, suspended, password_reset }) !void {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
-    const choose_fresh = scenario != .exact;
+    const starts_detached = scenario != .live and scenario != .exact;
     defer server_mod.current_reactor = null;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3420,7 +3424,7 @@ fn checkPasswordDetachedAttachment(scenario: enum { exact, fresh, suspended, pas
         .port = 0,
         .crypto_io = std.testing.io,
         .account_services = &services,
-        .session_max_per_account = if (choose_fresh) 2 else 1,
+        .session_max_per_account = if (scenario == .exact) 1 else 2,
         .session_resume_composite_issuance = true,
     });
     defer {
@@ -3443,8 +3447,11 @@ fn checkPasswordDetachedAttachment(scenario: enum { exact, fresh, suspended, pas
     defer allocator.free(snapshot);
     const old_conn = server.connFor(old).?;
     old_conn.session.registration.registered = true;
-    old_conn.closing = true;
-    if (choose_fresh) {
+    old_conn.closing = scenario != .live;
+    if (scenario == .live) {
+        try server.processLiveLine(old, old_conn, "JOIN #password-restore");
+        try std.testing.expect(server.world.isMember("#password-restore", worldIdFromClient(old)));
+    } else if (starts_detached) {
         try std.testing.expect(server.sessions.markDetachedWithSnapshot(account, old_cid, snapshot));
         server.world.unregisterNick(worldIdFromClient(old));
     }
@@ -3456,10 +3463,20 @@ fn checkPasswordDetachedAttachment(scenario: enum { exact, fresh, suspended, pas
     claimant.session.addCap(.standard_replies);
     const claimant_wid = worldIdFromClient(next);
     try server.processLiveLine(next, claimant, "IDENTIFY *ATTACH test-recover correcthorse");
+    if (scenario == .live) {
+        try expectContains(claimant.send_buf[0..claimant.send_len], "NOTICE test-recover :You are now attached as test-recover");
+        const joined = server.sessions.resumeHandleForClient(account, monitorIdFromClient(next)).?;
+        try std.testing.expectEqual(handle.token, joined.token);
+        try std.testing.expect(!attachment.eql(joined.attachment_id.?));
+        try std.testing.expect(server.sessions.clientHasAttachment(account, old_cid, handle.token, attachment));
+        try std.testing.expect(server.world.isMember("#password-restore", worldIdFromClient(old)));
+        try std.testing.expect(server.world.isMember("#password-restore", claimant_wid));
+        return;
+    }
     try expectContains(claimant.send_buf[0..claimant.send_len], "NOTICE ClaimantGuest :You are now identified as test-recover");
     try std.testing.expect(claimant.session.account() == null);
     try std.testing.expect(!server.sessions.containsClient(account, monitorIdFromClient(next)));
-    if (choose_fresh) {
+    if (starts_detached) {
         try std.testing.expect(server.world.findNick(account) == null);
     } else {
         try std.testing.expect(server.world.findNick(account).?.eql(worldIdFromClient(old)));
@@ -3483,7 +3500,7 @@ fn checkPasswordDetachedAttachment(scenario: enum { exact, fresh, suspended, pas
     }
 
     try server.processLiveLine(next, claimant, "SESSION TOKEN");
-    if (choose_fresh) {
+    if (starts_detached) {
         try expectContains(claimant.send_buf[0..claimant.send_len], "NOTICE test-recover :SESSION TOKEN srm2l.");
         try std.testing.expectEqualStrings(account, claimant.session.account().?);
         try std.testing.expect(server.world.findNick(account).?.eql(claimant_wid));

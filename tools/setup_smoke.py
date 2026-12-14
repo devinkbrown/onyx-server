@@ -30,7 +30,8 @@ with tempfile.TemporaryDirectory(dir=args.scratch_dir) as base:
     def clean_stage(): assert not list(root.glob('.onyx-setup-*'))
     flags=['--new','--profile','media','--hostname','irc.example.test','--listen','::1','--irc-port','7000','--node-id','17','--tls-port','7001','--max-clients','256','--media-port','7100']
     missing=subprocess.run([B,'setup','--new','--bundle','no-review','--json'],cwd=base,env=env,capture_output=True,timeout=10)
-    assert missing.returncode==2 and not (root/'no-review').exists();clean_stage()
+    assert missing.returncode==2, ('CLI status mismatch', cases, missing.returncode, len(missing.stdout), len(missing.stderr))
+    assert not (root/'no-review').exists();clean_stage()
     for mode,executable,config,identity,cwd in (
         ('openrc','/usr/bin/onyx-server','/etc/onyx-server/onyx-server.toml','onyx-server:onyx-server','/var/lib/onyx-server'),
         ('systemd','/usr/local/bin/onyx-server','/etc/onyx-server/onyx-server.toml','onyx-server:onyx-server','/var/lib/onyx-server'),

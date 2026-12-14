@@ -9,6 +9,8 @@ const server_mod = @import("../server.zig");
 
 const addrText = server_mod.LinuxServer.addrText;
 const appendToConn = server_mod.appendToConn;
+const auditorium = server_mod.auditorium;
+const auditoriumRank = server_mod.LinuxServer.auditoriumRank;
 const buildGeoWhois = server_mod.buildGeoWhois;
 const hostOf = server_mod.hostOf;
 const matchCtx = server_mod.LinuxServer.matchCtx;
@@ -91,17 +93,12 @@ pub fn handleUserhost(self: anytype, conn: *ConnState, parsed: *const irc_line.L
 pub fn handleWhox(self: anytype, conn: *ConnState, target: []const u8, req: whox.Request) !void {
     const requester = conn.session.displayName();
     if (world_model.isChannelName(target) and self.world.channelExists(target)) {
-        if (self.rosterRefused(target)) {
-            try self.failReply(conn, "WHO", "MEMBERSHIP_SEALED", "Channel roster is sealed");
-            return;
-        }
-        // Same ShowChannel gate as plain WHO: a secret(+s), private(+p),
-        // or hidden(+h) roster is visible only to members and opers.
-        // Non-member non-oper gets a bare RPL_ENDOFWHO. Fail-closed.
+        const viewer_wid = self.world.findNick(requester);
+        // Check concealment BEFORE sealed-roster refusal so probing a concealed
+        // (+s/+p/+h) sealed channel never leaks existence via MEMBERSHIP_SEALED.
         if (!conn.session.isOper() and
             (self.world.channelHasFlag(target, .secret) or self.world.isPrivate(target) or self.world.isHidden(target)))
         {
-            const viewer_wid = self.world.findNick(requester);
             const is_member = if (viewer_wid) |vw| self.world.isMember(target, vw) else false;
             if (!is_member) {
                 var endbuf: [default_reply_bytes]u8 = undefined;
@@ -110,12 +107,26 @@ pub fn handleWhox(self: anytype, conn: *ConnState, target: []const u8, req: whox
                 return;
             }
         }
+        if (self.rosterRefused(target)) {
+            try self.failReply(conn, "WHO", "MEMBERSHIP_SEALED", "Channel roster is sealed");
+            return;
+        }
+        const is_auditorium = self.world.channelHasExtFlag(target, .auditorium) and !conn.session.isOper();
+        const viewer_rank = if (is_auditorium)
+            auditoriumRank(if (viewer_wid) |vw| (self.world.memberModes(target, vw) orelse world_model.MemberModes.empty()) else world_model.MemberModes.empty())
+        else
+            auditorium.Rank.regular;
         var it = self.world.memberIterator(target) orelse return;
         while (it.next()) |member| {
             const nick = self.world.nickOf(member.*) orelse continue;
             const mconn = self.connFor(clientIdFromWorld(member.*));
             if (mconn != null and userHiddenByInvisible(self, conn, member.*, mconn.?)) continue;
-            const hp = (self.world.memberModes(target, member.*) orelse world_model.MemberModes.empty()).highestPrefix();
+            const mmodes = self.world.memberModes(target, member.*) orelse world_model.MemberModes.empty();
+            if (is_auditorium) {
+                const is_self = if (viewer_wid) |vw| member.*.eql(vw) else false;
+                if (!is_self and !auditorium.visibleTo(viewer_rank, auditoriumRank(mmodes))) continue;
+            }
+            const hp = mmodes.highestPrefix();
             try emitWhoxRow(self, conn, req, requester, target, nick, usernameOf(self, member.*), mconn, hp);
         }
     } else if (self.world.findNick(target)) |wid| {
@@ -219,7 +230,10 @@ pub fn emitWhoxRow(
         fl += 1;
     }
     const idle: u32 = if (mconn) |c|
-        @intCast(@max(0, @divTrunc(self.nowMs() - c.last_activity_ms, 1000)))
+        (if (c.session.umodes.contains(.hide_idle) and !conn.session.isOper() and conn != c)
+            0
+        else
+            @intCast(@max(0, @divTrunc(self.nowMs() - c.last_activity_ms, 1000))))
     else
         0;
     const visible_ip: []const u8 = if (mconn) |c| blk: {
@@ -278,17 +292,12 @@ pub fn handleWho(self: anytype, conn: *ConnState, parsed: *const irc_line.LineVi
     }
 
     if (world_model.isChannelName(target) and self.world.channelExists(target)) {
-        if (self.rosterRefused(target)) {
-            try self.failReply(conn, "WHO", "MEMBERSHIP_SEALED", "Channel roster is sealed");
-            return;
-        }
-        // A secret (+s), private (+p), or hidden (+h) roster is visible
-        // only to members and opers. A non-member non-oper gets a bare
-        // RPL_ENDOFWHO. Fail-closed: an unknown viewer is a non-member.
+        const viewer_wid = self.world.findNick(requester);
+        // Check concealment BEFORE sealed-roster refusal so probing a concealed
+        // (+s/+p/+h) sealed channel never leaks existence via MEMBERSHIP_SEALED.
         if (!conn.session.isOper() and
             (self.world.channelHasFlag(target, .secret) or self.world.isPrivate(target) or self.world.isHidden(target)))
         {
-            const viewer_wid = self.world.findNick(requester);
             const is_member = if (viewer_wid) |vw| self.world.isMember(target, vw) else false;
             if (!is_member) {
                 const end = who.writeEndOfWho(&buf, self.serverName(), requester, target) catch return;
@@ -296,12 +305,26 @@ pub fn handleWho(self: anytype, conn: *ConnState, parsed: *const irc_line.LineVi
                 return;
             }
         }
+        if (self.rosterRefused(target)) {
+            try self.failReply(conn, "WHO", "MEMBERSHIP_SEALED", "Channel roster is sealed");
+            return;
+        }
+        const is_auditorium = self.world.channelHasExtFlag(target, .auditorium) and !conn.session.isOper();
+        const viewer_rank = if (is_auditorium)
+            auditoriumRank(if (viewer_wid) |vw| (self.world.memberModes(target, vw) orelse world_model.MemberModes.empty()) else world_model.MemberModes.empty())
+        else
+            auditorium.Rank.regular;
         var it = self.world.memberIterator(target) orelse return;
         while (it.next()) |member| {
             const nick = self.world.nickOf(member.*) orelse continue;
             const mconn = self.connFor(clientIdFromWorld(member.*));
             if (mconn != null and userHiddenByInvisible(self, conn, member.*, mconn.?)) continue;
-            const hp = (self.world.memberModes(target, member.*) orelse world_model.MemberModes.empty()).highestPrefix();
+            const mmodes = self.world.memberModes(target, member.*) orelse world_model.MemberModes.empty();
+            if (is_auditorium) {
+                const is_self = if (viewer_wid) |vw| member.*.eql(vw) else false;
+                if (!is_self and !auditorium.visibleTo(viewer_rank, auditoriumRank(mmodes))) continue;
+            }
+            const hp = mmodes.highestPrefix();
             const ctx = who.ReplyContext{
                 .server_name = self.serverName(),
                 .requester = requester,
@@ -512,8 +535,8 @@ pub fn handleListx(self: anytype, conn: *ConnState, parsed: *const irc_line.Line
             // Mesh-wide member count (local + remote roster), matching NAMES/LIST.
             .members = @intCast(self.globalMemberCount(v.name, v.members)),
             .topic = v.topic,
-            .created_ms = if (v.created_unix > 0) @as(u64, @intCast(v.created_unix)) * 1000 else 0,
-            .topic_ms = if (v.topic_time > 0) @as(u64, @intCast(v.topic_time)) * 1000 else null,
+            .created_ms = if (v.created_unix > 0) @as(u64, @intCast(v.created_unix)) *| 1000 else 0,
+            .topic_ms = if (v.topic_time > 0) @as(u64, @intCast(v.topic_time)) *| 1000 else null,
             .subject = subject,
             .language = language,
             .registered = v.registered,
@@ -546,7 +569,7 @@ pub fn handleListx(self: anytype, conn: *ConnState, parsed: *const irc_line.Line
                 .members = @intCast(members),
                 .topic = topic,
                 .created_ms = 0,
-                .topic_ms = if (set_at > 0 and topic.len != 0) @as(u64, @intCast(set_at)) * 1000 else null,
+                .topic_ms = if (set_at > 0 and topic.len != 0) @as(u64, @intCast(set_at)) *| 1000 else null,
                 .subject = subject,
                 .language = language,
                 .registered = false,

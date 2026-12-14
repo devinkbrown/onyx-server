@@ -696,10 +696,7 @@ fn validateManagedBootPlan(allocator: std.mem.Allocator, io: std.Io, loaded: *co
         return error.UnsupportedManagedTransport;
     }
     if (loaded.parsed.meshCloakSecretMissing()) return error.MissingMeshCloakSecret;
-    const mesh_active = loaded.parsed.listen.s2s != 0 or
-        loaded.parsed.mesh.connect.len != 0 or loaded.parsed.mesh.trust_roots.len != 0;
-    if (mesh_active and (loaded.parsed.mesh.presence_store_path == null or
-        loaded.parsed.mesh.presence_store_path.?.len == 0)) return error.MissingMeshPresenceStorePath;
+    if (loaded.parsed.meshPresenceStoreMissing()) return error.MissingMeshPresenceStorePath;
     if (boot.configCheckError(loaded.io, loaded.tls.ktls) != null) return error.InvalidManagedIoPolicy;
     if (boot.unsecuredMeshPeerError(loaded.parsed.mesh.connect.len, loaded.parsed.mesh.require_secured) != null) return error.UnsecuredManagedMesh;
     if (loaded.parsed.node.secret_key) |secret| {
@@ -1263,7 +1260,8 @@ fn setupValidationError(loaded: *const onyx_server.daemon.config_boot.Loaded) ?[
     return boot.configCheckError(loaded.io, loaded.tls.ktls) orelse
         boot.portableTransportError(builtin.os.tag, loaded.parsed) orelse
         boot.unsecuredMeshPeerError(loaded.parsed.mesh.connect.len, loaded.parsed.mesh.require_secured) orelse
-        (if (loaded.parsed.meshCloakSecretMissing()) @as(?[]const u8, "meshed nodes require the same configured cloak secret") else null);
+        (if (loaded.parsed.meshCloakSecretMissing()) @as(?[]const u8, "meshed nodes require the same configured cloak secret") else null) orelse
+        (if (loaded.parsed.meshPresenceStoreMissing()) @as(?[]const u8, "active mesh requires [mesh].presence_store_path") else null);
 }
 
 fn setupPrepareBundle(init: std.process.Init, opts: setup.Options, base: onyx_server.daemon.server.Config) !setup_bundle.Prepared {
@@ -2120,6 +2118,10 @@ pub fn main(init: std.process.Init) !void {
                         std.debug.print("config ERROR in {s}: meshed node ([mesh] connect or [listen] s2s set) has no shared [cloak] secret; per-boot cloak keys break host/subnet ban federation and persistence — set the SAME [cloak] secret on every mesh node\n", .{path});
                         std.process.exit(1);
                     }
+                    if (l.parsed.meshPresenceStoreMissing()) {
+                        std.debug.print("config ERROR in {s}: active mesh requires [mesh].presence_store_path\n", .{path});
+                        std.process.exit(1);
+                    }
                     // A public-key-only activation plan relies on the persisted
                     // node seed used by normal boot. Validate that exact existing
                     // identity without generating or changing the keyfile, so a
@@ -2566,6 +2568,12 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
+    if (held) |h| {
+        if (h.parsed.meshPresenceStoreMissing()) {
+            std.debug.print("onyx-server: fatal — active mesh requires [mesh].presence_store_path for durable guest authority\n", .{});
+            return error.MissingMeshPresenceStorePath;
+        }
+    }
     if (comptime builtin.os.tag == .openbsd) {
         native_driver.config_path = srv_cfg.config_path;
         srv_cfg.native_upgrade_hooks = native_driver.hooks();
@@ -2869,6 +2877,7 @@ pub fn main(init: std.process.Init) !void {
     if (held) |h| {
         srv_cfg.require_secured = h.parsed.mesh.require_secured;
         srv_cfg.require_pq_auth = h.parsed.mesh.require_pq_auth;
+        if (h.parsed.mesh.pq_trust_roots.len != 0) srv_cfg.mesh_pq_trust_roots = h.parsed.mesh.pq_trust_roots;
     }
     const dprop_requested = if (held) |h|
         srv_cfg.sasl_enabled and h.parsed.sasl.account_db != null
@@ -2935,15 +2944,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (node_id_holder != null) {
-        if (held) |h| {
-            const mesh_active = h.parsed.listen.s2s != 0 or
-                h.parsed.mesh.connect.len != 0 or h.parsed.mesh.trust_roots.len != 0;
-            if (mesh_active and srv_cfg.mesh_presence_store_path.len == 0) {
-                std.debug.print("onyx-server: fatal — active node-identity mesh requires [mesh].presence_store_path for durable guest authority\n", .{});
-                return error.MissingMeshPresenceStorePath;
-            }
-        }
         srv_cfg.node_identity = &node_id_holder.?;
+        const pq_root_hex = node_id_holder.?.hybridRootDigestHex();
+        std.debug.print("onyx-server: hybrid_pq_root=hybrid:{s}\n", .{pq_root_hex});
         if (held) |h| {
             if (h.parsed.mesh.mesh_pass) |mp| srv_cfg.mesh_pass = mp;
         }

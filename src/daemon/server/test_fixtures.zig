@@ -2949,14 +2949,18 @@ pub const NativeCloakPolicy = struct {
         local.reset();
     }
 
-    fn finishProbes(author: *LiveClient, remote: *LiveClient, local: *LiveClient, accepted: bool) !void {
-        // Sent only after the candidate either registered or reached real EOF.
-        // B's local/secured ordered queues close both observation windows.
+    fn finishProbes(author: *LiveClient, remote: *LiveClient, local: *LiveClient, subject: ?*LiveClient) !void {
+        errdefer std.debug.print("native moderation registration probe: accepted={any}\n", .{subject != null});
+        // 001 can arrive before the pipelined commands have run. Fence those
+        // commands on their own socket before sending the observer markers.
+        // A denied connection has already reached EOF at the caller.
+        if (subject) |client| try nativeCloakPing(client, "policy-pipeline-processed");
         try command(author, "NOTICE PolicyObserverA :policy-probe-remote-barrier\r\nNOTICE PolicyObserverB :policy-probe-local-barrier\r\nPING :policy-probe-owner-alive\r\n", "PONG");
         try recvUntil(remote, "NOTICE PolicyObserverA :policy-probe-remote-barrier", 300);
         try recvUntil(local, "NOTICE PolicyObserverB :policy-probe-local-barrier", 300);
-        try std.testing.expectEqual(@as(usize, if (accepted) 1 else 0), std.mem.count(u8, remote.written(), "PRIVMSG PolicyObserverA :policy-pipelined-remote\r\n"));
-        try std.testing.expectEqual(@as(usize, if (accepted) 1 else 0), std.mem.count(u8, local.written(), "PRIVMSG PolicyObserverB :policy-pipelined-local\r\n"));
+        const expected: usize = @intFromBool(subject != null);
+        try std.testing.expectEqual(expected, std.mem.count(u8, remote.written(), "PRIVMSG PolicyObserverA :policy-pipelined-remote\r\n"));
+        try std.testing.expectEqual(expected, std.mem.count(u8, local.written(), "PRIVMSG PolicyObserverB :policy-pipelined-local\r\n"));
         try privacy(remote.written());
         try privacy(local.written());
     }
@@ -3035,6 +3039,7 @@ pub const NativeCloakPolicy = struct {
     }
 
     pub fn speech(subject: *LiveClient, remote: *LiveClient, local: *LiveClient, marker: []const u8, allowed: bool) !void {
+        errdefer std.debug.print("native moderation channel probe: {s} allowed={any}\n", .{ marker, allowed });
         try remote.readAvailable();
         try local.readAvailable();
         try privacy(remote.written());
@@ -3327,7 +3332,7 @@ pub fn runNativeCloakPolicyJourney(kind: NativeCloakPolicy.Kind, cross_node: boo
         if (!cross_node and destination_index == 0) continue;
         const author = if (destination_index == 0) &admin_a else &admin_b;
         for (cases, 0..) |case, case_index| {
-            errdefer std.debug.print("native moderation case: {d}\n", .{case_index});
+            errdefer std.debug.print("native moderation destination: {d}, case: {d}\n", .{ destination_index, case_index });
             try NativeCloakPolicy.prepareProbes(&observer_a, &observer_b);
             var subject = try NativeCloakPolicy.open(try destination.boundPort(), case.nick, case.user, case.ip);
             defer closeFd(subject.fd);
@@ -3335,12 +3340,12 @@ pub fn runNativeCloakPolicyJourney(kind: NativeCloakPolicy.Kind, cross_node: boo
             if (registration_denied) {
                 try recvUntil(&subject, if (kind == .saccess) "ERROR :continuity-saccess" else "Banned: continuity-ward", 300);
                 try NativeCloakPolicy.eof(&subject);
-                try NativeCloakPolicy.finishProbes(author, &observer_a, &observer_b, false);
+                try NativeCloakPolicy.finishProbes(author, &observer_a, &observer_b, null);
                 try NativeCloakPolicy.retired(a.server, b.server, case.nick);
             } else {
                 var case_reply_buffer: [256]u8 = undefined;
                 try recvUntil(&subject, try std.fmt.bufPrint(&case_reply_buffer, " 001 {s} ", .{case.nick}), 300);
-                try NativeCloakPolicy.finishProbes(author, &observer_a, &observer_b, true);
+                try NativeCloakPolicy.finishProbes(author, &observer_a, &observer_b, &subject);
                 // Check the actual new host at the owner, without exposing its IP to
                 // an independent observer. All cases must be genuinely post-rotation.
                 subject.reset();
@@ -3385,7 +3390,7 @@ pub fn runNativeCloakPolicyJourney(kind: NativeCloakPolicy.Kind, cross_node: boo
         var granted = try NativeCloakPolicy.open(try b.server.boundPort(), "Returner", "returner", "203.0.113.9");
         defer closeFd(granted.fd);
         try recvUntil(&granted, " 001 Returner ", 300);
-        try NativeCloakPolicy.finishProbes(&admin_b, &observer_a, &observer_b, true);
+        try NativeCloakPolicy.finishProbes(&admin_b, &observer_a, &observer_b, &granted);
         try NativeCloakPolicy.quit(&granted, a.server, b.server, "Returner");
         try NativeCloakPolicy.command(&admin_b, try std.fmt.bufPrint(&command_buffer, "SACCESS DELETE GRANT {s}\r\n", .{mask}), " 802 PolicyAdminB * GRANT ");
         try NativeCloakPolicy.prepareProbes(&observer_a, &observer_b);
@@ -3393,7 +3398,7 @@ pub fn runNativeCloakPolicyJourney(kind: NativeCloakPolicy.Kind, cross_node: boo
         defer closeFd(denied_again.fd);
         try recvUntil(&denied_again, "ERROR :continuity-saccess", 300);
         try NativeCloakPolicy.eof(&denied_again);
-        try NativeCloakPolicy.finishProbes(&admin_b, &observer_a, &observer_b, false);
+        try NativeCloakPolicy.finishProbes(&admin_b, &observer_a, &observer_b, null);
         try NativeCloakPolicy.retired(a.server, b.server, "Returner");
     }
     phase = .delete;
@@ -3425,7 +3430,7 @@ pub fn runNativeCloakPolicyJourney(kind: NativeCloakPolicy.Kind, cross_node: boo
     var recovered = try NativeCloakPolicy.open(try b.server.boundPort(), "Returner", "returner", "203.0.113.9");
     defer closeFd(recovered.fd);
     try recvUntil(&recovered, " 001 Returner ", 300);
-    try NativeCloakPolicy.finishProbes(&admin_b, &observer_a, &observer_b, true);
+    try NativeCloakPolicy.finishProbes(&admin_b, &observer_a, &observer_b, &recovered);
     try NativeCloakPolicy.command(&recovered, "JOIN #policy-native\r\n", " 366 Returner #policy-native ");
     try NativeCloakPolicy.speech(&recovered, &observer_a, &observer_b, "policy-after-delete", kind != .access);
     try NativeCloakPolicy.privacy(observer_a.written());
@@ -3450,7 +3455,7 @@ pub fn runNativeCloakPolicyJourney(kind: NativeCloakPolicy.Kind, cross_node: boo
         var expired_a = try NativeCloakPolicy.open(try a.server.boundPort(), "Returner", "returner", "203.0.113.9");
         defer closeFd(expired_a.fd);
         try recvUntil(&expired_a, " 001 Returner ", 300);
-        try NativeCloakPolicy.finishProbes(&admin_a, &observer_a, &observer_b, true);
+        try NativeCloakPolicy.finishProbes(&admin_a, &observer_a, &observer_b, &expired_a);
         try NativeCloakPolicy.command(&expired_a, "JOIN #policy-native\r\n", " 366 Returner #policy-native ");
         try NativeCloakPolicy.speech(&expired_a, &observer_a, &observer_b, "policy-after-access-expiry-a", false);
         try NativeCloakPolicy.quit(&expired_a, a.server, b.server, "Returner");
@@ -3486,7 +3491,7 @@ pub fn runNativeCloakPolicyJourney(kind: NativeCloakPolicy.Kind, cross_node: boo
             var returned = try NativeCloakPolicy.open(try destination.boundPort(), "Returner", "returner", "203.0.113.9");
             defer closeFd(returned.fd);
             try recvUntil(&returned, " 001 Returner ", 300);
-            try NativeCloakPolicy.finishProbes(if (index == 0) &admin_a else &admin_b, &observer_a, &observer_b, true);
+            try NativeCloakPolicy.finishProbes(if (index == 0) &admin_a else &admin_b, &observer_a, &observer_b, &returned);
             try NativeCloakPolicy.command(&returned, "JOIN #policy-native\r\n", " 366 Returner #policy-native ");
             try NativeCloakPolicy.speech(&returned, &observer_a, &observer_b, "policy-after-real-ward-expiry", true);
             try NativeCloakPolicy.quit(&returned, a.server, b.server, "Returner");

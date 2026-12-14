@@ -91,7 +91,7 @@ fn recordAad(counter: u64) [8]u8 {
 
 /// Named errors this adapter raises (it also surfaces handshake, allocation, and
 /// inner-link errors; the methods use `anyerror` to carry the union).
-pub const HandshakeError = error{ HandshakeTooLarge, RecordTooLarge, PrekeyRejected, UnexpectedRemote, TooManyExpectedRemotes, DuplicateExpectedRemote };
+pub const HandshakeError = error{ HandshakeTooLarge, RecordTooLarge, PrekeyRejected, UnexpectedRemote, TooManyExpectedRemotes, DuplicateExpectedRemote, PqTrustRootsRequired };
 
 pub const Options = struct {
     allocator: std.mem.Allocator,
@@ -225,9 +225,29 @@ pub const SecuredLink = struct {
         return out;
     }
 
+    fn pqAuthEnabled(opts: Options) bool {
+        return (opts.local_prekey.supported_features & hs.feature_pq_auth_mldsa65) != 0 and
+            (opts.cfg.supported_features & hs.feature_pq_auth_mldsa65) != 0;
+    }
+
+    fn validatePqPolicy(opts: Options, use_pq_auth: bool) anyerror!void {
+        if ((opts.cfg.require_pq_auth or opts.cfg.trusted_pq_roots.len != 0) and !use_pq_auth) {
+            return error.PqAuthRequired;
+        }
+        const has_classical_pins = opts.trusted_node_keys.len != 0 or
+            opts.expected_remotes.len != 0 or
+            opts.expected_remote != null or
+            opts.cfg.meshpass_roots.len != 0;
+        if (opts.cfg.require_pq_auth and has_classical_pins and opts.cfg.trusted_pq_roots.len == 0) {
+            return error.PqTrustRootsRequired;
+        }
+    }
+
     /// Initialize. The responder immediately queues its prekey preamble and stands
     /// up its session; the initiator waits for the responder's preamble.
     pub fn init(opts: Options) anyerror!SecuredLink {
+        const use_pq_auth = pqAuthEnabled(opts);
+        try validatePqPolicy(opts, use_pq_auth);
         const expected = try collectExpectedRemotes(opts.allocator, opts.expected_remote, opts.expected_remotes);
         errdefer opts.allocator.free(expected);
         const expected_count = expected.len;
@@ -258,9 +278,6 @@ pub const SecuredLink = struct {
             };
             ephem.* = xwing.KeyPair.generate(opts.rng);
             const ttl_ms = opts.local_prekey.not_after_ms -| opts.local_prekey.not_before_ms;
-            const use_pq_auth = (opts.local_prekey.supported_features & hs.feature_pq_auth_mldsa65) != 0 and
-                (opts.cfg.supported_features & hs.feature_pq_auth_mldsa65) != 0;
-            if (opts.cfg.require_pq_auth and !use_pq_auth) return error.PqAuthRequired;
             const ephem_prekey = if (use_pq_auth)
                 try hs.SignedPrekey.createHybrid(
                     &opts.identity.sign_kp,
@@ -350,8 +367,15 @@ pub const SecuredLink = struct {
     /// CRDT link is stood up established with a FRESH empty replica; the caller
     /// restores the carried roster via `primeResumedMember` before feeding bytes.
     pub fn resumeOuter(opts: Options, rs: ResumeState) anyerror!SecuredLink {
-        // Collect pins before taking ownership of `rs.established`: on a
-        // pin error the capsule stays the caller's to wipe.
+        // Validate PQ policy and collect pins before taking ownership of
+        // `rs.established`: on any failure the capsule stays the caller's to wipe.
+        const use_pq_auth = pqAuthEnabled(opts);
+        try validatePqPolicy(opts, use_pq_auth);
+        if ((opts.cfg.require_pq_auth or opts.cfg.trusted_pq_roots.len != 0) and
+            (rs.established.accepted_features & hs.feature_pq_auth_mldsa65) == 0)
+        {
+            return error.PqAuthRequired;
+        }
         const expected = try collectExpectedRemotes(opts.allocator, opts.expected_remote, opts.expected_remotes);
         errdefer opts.allocator.free(expected);
         const expected_count = expected.len;
@@ -1778,7 +1802,10 @@ pub const SecuredLink = struct {
                 const nego_pq = ((remote_prekey.supported_features & hs.feature_pq_auth_mldsa65) != 0) and
                     ((self.cfg.supported_features & hs.feature_pq_auth_mldsa65) != 0) and
                     ((self.local_prekey.supported_features & hs.feature_pq_auth_mldsa65) != 0);
-                if (self.cfg.require_pq_auth and !nego_pq) return error.PqAuthRequired;
+                if ((self.cfg.require_pq_auth or self.cfg.trusted_pq_roots.len != 0) and !nego_pq) return error.PqAuthRequired;
+                if (self.cfg.trusted_pq_roots.len != 0 and !hs.pqRootAllowed(self.cfg.trusted_pq_roots, remote_prekey.node_key, remote_prekey.pq_public_key)) {
+                    return error.PrekeyRejected;
+                }
                 self.wipeEphemeralKem();
                 const ephem = try self.allocator.create(xwing.KeyPair);
                 var ephem_owned = true;
@@ -1885,7 +1912,15 @@ pub const SecuredLink = struct {
         self.wipeEphemeralKem();
         const peer_short = self.session.?.peerShortId().?;
         const link = try self.allocator.create(s2s_link.S2sLink);
-        errdefer self.allocator.destroy(link);
+        var link_initialized = false;
+        errdefer {
+            if (self.inner == link) {
+                self.inner = null;
+                self.phase = .ake;
+            }
+            if (link_initialized) link.deinit();
+            self.allocator.destroy(link);
+        }
         // End-to-end frame signing: hand the inner peer this node's signing
         // key so direct-owned state frames carry a self-certifying origin
         // proof. `local_node_id` above is derived from the SAME identity, so
@@ -1913,6 +1948,7 @@ pub const SecuredLink = struct {
             return err;
         };
         owned_key.secret_key.page = null;
+        link_initialized = true;
         if (self.local_nicks) |resolver| link.setLocalNickResolver(resolver);
         if (self.residence_verifier) |v| link.setResidenceVerifier(v);
         if (self.session_token_resolver) |resolver| link.setSessionTokenResolver(resolver);
@@ -4179,4 +4215,518 @@ test "secured link negotiates hybrid Ed25519 + ML-DSA-65 authentication and enfo
     });
     defer classical_b.deinit();
     try testing.expectError(error.PqAuthRequired, strict_a.feed(classical_b.outbound(), 20));
+}
+
+test "secured link: initiator beginCrdt allocation failure cleans up without UAF or leaks" {
+    var ida = try node_identity.fromSeed(@as([32]u8, @splat(0x61)), "local");
+    defer ida.deinit();
+    var idb = try node_identity.fromSeed(@as([32]u8, @splat(0x62)), "local");
+    defer idb.deinit();
+    const pre_a = try ida.signedPrekey(1, 10, 1000, 0b1111, 0b1);
+    const pre_b = try idb.signedPrekey(2, 10, 1000, 0b1111, 0b1);
+
+    const Sweep = struct {
+        fn run(
+            allocator: std.mem.Allocator,
+            id_a: *const node_identity.NodeIdentity,
+            id_b: *const node_identity.NodeIdentity,
+            p_a: hs.SignedPrekey,
+            p_b: hs.SignedPrekey,
+        ) !void {
+            var rng = DeterministicIo{ .s = 0xCAFE01 };
+            var a = try SecuredLink.init(.{
+                .allocator = allocator,
+                .role = .initiator,
+                .identity = id_a,
+                .local_prekey = p_a,
+                .cfg = cfgFor(id_a.realm, "mp"),
+                .rng = rng.io(),
+                .server_name = "a.onyx",
+            });
+            defer a.deinit();
+
+            var b = try SecuredLink.init(.{
+                .allocator = testing.allocator,
+                .role = .responder,
+                .identity = id_b,
+                .local_prekey = p_b,
+                .cfg = cfgFor(id_b.realm, "mp"),
+                .rng = rng.io(),
+                .server_name = "b.onyx",
+            });
+            defer b.deinit();
+
+            const preamble = try testing.allocator.dupe(u8, b.outbound());
+            defer testing.allocator.free(preamble);
+            b.clearOutbound();
+            try a.feed(preamble, 20);
+
+            const m1 = try testing.allocator.dupe(u8, a.outbound());
+            defer testing.allocator.free(m1);
+            a.clearOutbound();
+            try b.feed(m1, 20);
+
+            const m2 = try testing.allocator.dupe(u8, b.outbound());
+            defer testing.allocator.free(m2);
+            b.clearOutbound();
+            try a.feed(m2, 20);
+
+            try testing.expectEqual(Phase.established, a.phase);
+            try testing.expect(a.inner != null);
+            try testing.expect(a.outbound().len > 0);
+        }
+    };
+
+    try testing.checkAllAllocationFailures(
+        testing.allocator,
+        Sweep.run,
+        .{ &ida, &idb, pre_a, pre_b },
+    );
+}
+
+test "secured link enforces PqTrustRootsRequired, trusted_pq_roots pinning, and blocks quantum-MITM" {
+    const pq_sign = @import("../crypto/pq_sign.zig");
+
+    var ida = try node_identity.fromSeed(@as([32]u8, @splat(0x71)), "pqpin");
+    defer ida.deinit();
+    var idb = try node_identity.fromSeed(@as([32]u8, @splat(0x72)), "pqpin");
+    defer idb.deinit();
+    var mitm_pq = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0xEE)));
+    defer mitm_pq.deinit();
+
+    const pq_features: u128 = 0b1 | hs.feature_pq_auth_mldsa65;
+    const pre_a = try ida.signedPrekey(1, 10, 1000, 0b1111, pq_features);
+    const pre_b = try idb.signedPrekey(2, 10, 1000, 0b1111, pq_features);
+    const cls_pre_a = try ida.signedPrekey(3, 10, 1000, 0b1111, 0b1);
+    const cls_pre_b = try idb.signedPrekey(4, 10, 1000, 0b1111, 0b1);
+
+    const root_a = [_][32]u8{ida.hybridRootDigest()};
+    const root_b = [_][32]u8{idb.hybridRootDigest()};
+    const cls_key_a = [_][32]u8{ida.sign_kp.public_key};
+    const cls_key_b = [_][32]u8{idb.sign_kp.public_key};
+    const exp_a = [_][20]u8{ida.node_id};
+    const exp_b = [_][20]u8{idb.node_id};
+
+    var rng = DeterministicIo{ .s = 0xD00D01 };
+
+    // 1. require_pq_auth = true with classical pins and no trusted_pq_roots fails closed
+    //    with PqTrustRootsRequired across expected_remote, expected_remotes, and trusted_node_keys.
+    var strict_no_roots = cfgFor(ida.realm, "mp");
+    strict_no_roots.supported_features = pq_features;
+    strict_no_roots.require_pq_auth = true;
+
+    for ([_]Role{ .initiator, .responder }) |role| {
+        try testing.expectError(error.PqTrustRootsRequired, SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = role,
+            .identity = &ida,
+            .local_prekey = pre_a,
+            .cfg = strict_no_roots,
+            .rng = rng.io(),
+            .server_name = "a.onyx",
+            .expected_remote = idb.node_id,
+        }));
+        try testing.expectError(error.PqTrustRootsRequired, SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = role,
+            .identity = &ida,
+            .local_prekey = pre_a,
+            .cfg = strict_no_roots,
+            .rng = rng.io(),
+            .server_name = "a.onyx",
+            .expected_remotes = &exp_b,
+        }));
+        try testing.expectError(error.PqTrustRootsRequired, SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = role,
+            .identity = &ida,
+            .local_prekey = pre_a,
+            .cfg = strict_no_roots,
+            .rng = rng.io(),
+            .server_name = "a.onyx",
+            .trusted_node_keys = &cls_key_b,
+        }));
+    }
+
+    // 2. trusted_pq_roots non-empty requires local PQ auth capability at init.
+    var roots_without_pq_cfg = cfgFor(ida.realm, "mp");
+    roots_without_pq_cfg.trusted_pq_roots = &root_b;
+    for ([_]Role{ .initiator, .responder }) |role| {
+        try testing.expectError(error.PqAuthRequired, SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = role,
+            .identity = &ida,
+            .local_prekey = cls_pre_a,
+            .cfg = roots_without_pq_cfg,
+            .rng = rng.io(),
+            .server_name = "a.onyx",
+        }));
+    }
+
+    // 3. Matching classical + PQ trust roots establish cleanly.
+    var cfg_a = cfgFor(ida.realm, "mp");
+    cfg_a.supported_features = pq_features;
+    cfg_a.require_pq_auth = true;
+    cfg_a.trusted_pq_roots = &root_b;
+
+    var cfg_b = cfgFor(idb.realm, "mp");
+    cfg_b.supported_features = pq_features;
+    cfg_b.require_pq_auth = true;
+    cfg_b.trusted_pq_roots = &root_a;
+
+    {
+        var a = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .initiator,
+            .identity = &ida,
+            .local_prekey = pre_a,
+            .cfg = cfg_a,
+            .rng = rng.io(),
+            .server_name = "a.onyx",
+            .expected_remote = idb.node_id,
+            .trusted_node_keys = &cls_key_b,
+        });
+        defer a.deinit();
+        var b = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .responder,
+            .identity = &idb,
+            .local_prekey = pre_b,
+            .cfg = cfg_b,
+            .rng = rng.io(),
+            .server_name = "b.onyx",
+            .expected_remotes = &exp_a,
+            .trusted_node_keys = &cls_key_a,
+        });
+        defer b.deinit();
+        try pump(&a, &b, false);
+        try testing.expect(a.established() and b.established());
+        try testing.expect((a.session.?.established().?.accepted_features & hs.feature_pq_auth_mldsa65) != 0);
+    }
+
+    // 4. Initiator .await_prekey rejects quantum-MITM (same Ed25519 key, fresh ML-DSA-65 key)
+    //    BEFORE generating ephemeral KEM or sending M1.
+    {
+        var a = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .initiator,
+            .identity = &ida,
+            .local_prekey = pre_a,
+            .cfg = cfg_a,
+            .rng = rng.io(),
+            .server_name = "a.onyx",
+            .expected_remote = idb.node_id,
+            .trusted_node_keys = &cls_key_b,
+        });
+        defer a.deinit();
+
+        var mitm_kem = xwing.KeyPair.generate(rng.io());
+        defer mitm_kem.wipe();
+        const mitm_pre_b = try hs.SignedPrekey.createHybrid(
+            &idb.sign_kp,
+            &mitm_pq,
+            &mitm_kem,
+            idb.realm,
+            9,
+            10,
+            1000,
+            1,
+            0b1111,
+            pq_features,
+        );
+        const wire = try hs.encodeSignedPrekey(testing.allocator, &mitm_pre_b);
+        defer testing.allocator.free(wire);
+        const framed = try testing.allocator.alloc(u8, 4 + wire.len);
+        defer testing.allocator.free(framed);
+        std.mem.writeInt(u32, framed[0..4], @intCast(wire.len), .little);
+        @memcpy(framed[4..], wire);
+
+        try testing.expectError(error.PrekeyRejected, a.feed(framed, 20));
+        try testing.expect(a.ephemeral_kem == null);
+        try testing.expectEqual(@as(usize, 0), a.outbound().len);
+    }
+
+    // 5. Initiator with trusted_pq_roots (even require_pq_auth = false) rejects classical-only responder.
+    {
+        var pin_only_a = cfg_a;
+        pin_only_a.require_pq_auth = false;
+        var a = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .initiator,
+            .identity = &ida,
+            .local_prekey = pre_a,
+            .cfg = pin_only_a,
+            .rng = rng.io(),
+            .server_name = "a.onyx",
+        });
+        defer a.deinit();
+        var cls_b = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .responder,
+            .identity = &idb,
+            .local_prekey = cls_pre_b,
+            .cfg = cfgFor(idb.realm, "mp"),
+            .rng = rng.io(),
+            .server_name = "b-cls.onyx",
+        });
+        defer cls_b.deinit();
+        try testing.expectError(error.PqAuthRequired, a.feed(cls_b.outbound(), 20));
+        try testing.expect(a.ephemeral_kem == null);
+        try testing.expectEqual(@as(usize, 0), a.outbound().len);
+    }
+
+    // 6. Responder rejects quantum-MITM initiator (same Ed25519 key, fresh ML-DSA-65 key)
+    //    without emitting M2.
+    {
+        var b = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .responder,
+            .identity = &idb,
+            .local_prekey = pre_b,
+            .cfg = cfg_b,
+            .rng = rng.io(),
+            .server_name = "b.onyx",
+            .expected_remote = ida.node_id,
+            .trusted_node_keys = &cls_key_a,
+        });
+        defer b.deinit();
+        const preamble = try testing.allocator.dupe(u8, b.outbound());
+        defer testing.allocator.free(preamble);
+        b.clearOutbound();
+
+        const resp_pre = try hs.decodeSignedPrekey(preamble[4..]);
+        var mitm_kem = xwing.KeyPair.generate(rng.io());
+        defer mitm_kem.wipe();
+        const mitm_pre_a = try hs.SignedPrekey.createHybrid(
+            &ida.sign_kp,
+            &mitm_pq,
+            &mitm_kem,
+            ida.realm,
+            10,
+            10,
+            1000,
+            1,
+            0b1111,
+            pq_features,
+        );
+        var mitm_cfg = cfgFor(ida.realm, "mp");
+        mitm_cfg.supported_features = pq_features;
+        var mitm_initr = hs.Initiator.initWithPq(testing.allocator, &ida.sign_kp, &mitm_pq, mitm_pre_a, &mitm_kem.secret_key, resp_pre, mitm_cfg);
+        defer mitm_initr.deinit();
+        const m1 = try mitm_initr.start(rng.io());
+        defer testing.allocator.free(m1);
+        const framed_m1 = try testing.allocator.alloc(u8, 4 + m1.len);
+        defer testing.allocator.free(framed_m1);
+        std.mem.writeInt(u32, framed_m1[0..4], @intCast(m1.len), .little);
+        @memcpy(framed_m1[4..], m1);
+
+        try testing.expectError(error.IdentityMismatch, b.feed(framed_m1, 20));
+        try testing.expectEqual(@as(usize, 0), b.outbound().len);
+        try testing.expect(!b.established());
+    }
+
+    // 7. Responder with trusted_pq_roots (even require_pq_auth = false) rejects classical-only initiator.
+    {
+        var pin_only_b = cfg_b;
+        pin_only_b.require_pq_auth = false;
+        var b = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .responder,
+            .identity = &idb,
+            .local_prekey = pre_b,
+            .cfg = pin_only_b,
+            .rng = rng.io(),
+            .server_name = "b.onyx",
+        });
+        defer b.deinit();
+        const preamble = try testing.allocator.dupe(u8, b.outbound());
+        defer testing.allocator.free(preamble);
+        b.clearOutbound();
+
+        var cls_a = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .initiator,
+            .identity = &ida,
+            .local_prekey = cls_pre_a,
+            .cfg = cfgFor(ida.realm, "mp"),
+            .rng = rng.io(),
+            .server_name = "a-cls.onyx",
+        });
+        defer cls_a.deinit();
+        try cls_a.feed(preamble, 20);
+        try testing.expectError(error.PqAuthRequired, b.feed(cls_a.outbound(), 20));
+        try testing.expectEqual(@as(usize, 0), b.outbound().len);
+    }
+}
+
+test "resumeOuter enforces PQ policy, rejects classical-only carried links, and enforces meshpass_roots parity" {
+    var rng = DeterministicIo{ .s = 0x7711 };
+    const meshpass_mod = @import("../proto/meshpass.zig");
+    const meshpass_roots = [_]meshpass_mod.TrustRoot{.{ .public_key = @as([32]u8, @splat(0x5a)) }};
+
+    // 1. Classical-only carried Established must be rejected on resumeOuter when
+    // require_pq_auth = true OR trusted_pq_roots is non-empty, leaving `est` intact
+    // for caller cleanup (no leak, no double-wipe). Also verify meshpass_roots parity
+    // on both init and resumeOuter.
+    {
+        var pair = try EstablishedPair.init();
+        defer pair.deinit();
+        const outer = try pair.b.exportOuterChecked();
+        var secret: [hs.Established.serialized_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &secret);
+        outer.established.serialize(&secret);
+        var est = hs.Established.deserialize(&secret);
+        defer est.deinit();
+        try testing.expectEqual(@as(u32, 0), est.accepted_features & hs.feature_pq_auth_mldsa65);
+
+        const pq_features = 0b1 | hs.feature_pq_auth_mldsa65;
+        const pq_pre_b = try pair.idb.signedPrekey(3, 10, 1000, 0b1111, pq_features);
+        const pq_roots = [_][32]u8{pair.ida.hybridRootDigest()};
+
+        const rs = SecuredLink.ResumeState{
+            .established = est,
+            .send_counter = outer.send_counter,
+            .recv_counter = outer.recv_counter,
+            .feed_seq = outer.feed_seq,
+            .inner = pair.b.snapshotInner().?,
+            .remote_name = pair.b.snapshotInnerRemoteName(),
+            .rec_inbuf = outer.rec_inbuf,
+            .inner_inbuf = outer.inner_inbuf,
+            .now_ms = 1000,
+            .rng_seed = 1,
+        };
+
+        // 1a. init refuses require_pq_auth + meshpass_roots without trusted_pq_roots.
+        var cfg_mp = cfgFor(pair.idb.realm, "mp");
+        cfg_mp.supported_features = pq_features;
+        cfg_mp.require_pq_auth = true;
+        cfg_mp.meshpass_roots = &meshpass_roots;
+        try testing.expectError(error.PqTrustRootsRequired, SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .responder,
+            .identity = &pair.idb,
+            .local_prekey = pq_pre_b,
+            .cfg = cfg_mp,
+            .rng = rng.io(),
+            .server_name = "b.onyx",
+        }));
+
+        // 1b. resumeOuter refuses require_pq_auth + meshpass_roots without trusted_pq_roots.
+        try testing.expectError(error.PqTrustRootsRequired, SecuredLink.resumeOuter(.{
+            .allocator = testing.allocator,
+            .role = pair.b.role,
+            .identity = &pair.idb,
+            .local_prekey = pq_pre_b,
+            .cfg = cfg_mp,
+            .rng = rng.io(),
+            .server_name = pair.b.server_name,
+        }, rs));
+
+        // 1c. resumeOuter refuses classical-only carried link when require_pq_auth = true.
+        var cfg_req = cfgFor(pair.idb.realm, "mp");
+        cfg_req.supported_features = pq_features;
+        cfg_req.require_pq_auth = true;
+        try testing.expectError(error.PqAuthRequired, SecuredLink.resumeOuter(.{
+            .allocator = testing.allocator,
+            .role = pair.b.role,
+            .identity = &pair.idb,
+            .local_prekey = pq_pre_b,
+            .cfg = cfg_req,
+            .rng = rng.io(),
+            .server_name = pair.b.server_name,
+        }, rs));
+
+        // 1d. resumeOuter refuses classical-only carried link when trusted_pq_roots != 0 (even require_pq_auth = false).
+        var cfg_pin = cfgFor(pair.idb.realm, "mp");
+        cfg_pin.supported_features = pq_features;
+        cfg_pin.require_pq_auth = false;
+        cfg_pin.trusted_pq_roots = &pq_roots;
+        try testing.expectError(error.PqAuthRequired, SecuredLink.resumeOuter(.{
+            .allocator = testing.allocator,
+            .role = pair.b.role,
+            .identity = &pair.idb,
+            .local_prekey = pq_pre_b,
+            .cfg = cfg_pin,
+            .rng = rng.io(),
+            .server_name = pair.b.server_name,
+        }, rs));
+    }
+
+    // 2. Positive: PQ-negotiated Established resumes cleanly with require_pq_auth +
+    // trusted_pq_roots + meshpass_roots populated.
+    {
+        var ida = try node_identity.fromSeed(@as([32]u8, @splat(0x41)), "local");
+        defer ida.deinit();
+        var idb = try node_identity.fromSeed(@as([32]u8, @splat(0x42)), "local");
+        defer idb.deinit();
+        const pq_features = 0b1 | hs.feature_pq_auth_mldsa65;
+        const pre_a = try ida.signedPrekey(1, 10, 1000, 0b1111, pq_features);
+        const pre_b = try idb.signedPrekey(2, 10, 1000, 0b1111, pq_features);
+        const roots_a = [_][32]u8{idb.hybridRootDigest()};
+        const roots_b = [_][32]u8{ida.hybridRootDigest()};
+
+        var cfg_a = cfgFor(ida.realm, "mp");
+        cfg_a.supported_features = pq_features;
+        cfg_a.require_pq_auth = true;
+        cfg_a.trusted_pq_roots = &roots_a;
+
+        var cfg_b = cfgFor(idb.realm, "mp");
+        cfg_b.supported_features = pq_features;
+        cfg_b.require_pq_auth = true;
+        cfg_b.trusted_pq_roots = &roots_b;
+
+        var a = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .initiator,
+            .identity = &ida,
+            .local_prekey = pre_a,
+            .cfg = cfg_a,
+            .rng = rng.io(),
+            .server_name = "a.onyx",
+        });
+        defer a.deinit();
+        var b = try SecuredLink.init(.{
+            .allocator = testing.allocator,
+            .role = .responder,
+            .identity = &idb,
+            .local_prekey = pre_b,
+            .cfg = cfg_b,
+            .rng = rng.io(),
+            .server_name = "b.onyx",
+        });
+        defer b.deinit();
+        try pump(&a, &b, false);
+        try testing.expect(a.established() and b.established());
+
+        const outer = try b.exportOuterChecked();
+        var secret: [hs.Established.serialized_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &secret);
+        outer.established.serialize(&secret);
+        const est = hs.Established.deserialize(&secret);
+        try testing.expect((est.accepted_features & hs.feature_pq_auth_mldsa65) != 0);
+
+        cfg_b.meshpass_roots = &meshpass_roots;
+        var resumed = try SecuredLink.resumeOuter(.{
+            .allocator = testing.allocator,
+            .role = .responder,
+            .identity = &idb,
+            .local_prekey = pre_b,
+            .cfg = cfg_b,
+            .rng = rng.io(),
+            .server_name = "b.onyx",
+        }, .{
+            .established = est,
+            .send_counter = outer.send_counter,
+            .recv_counter = outer.recv_counter,
+            .feed_seq = outer.feed_seq,
+            .inner = b.snapshotInner().?,
+            .remote_name = b.snapshotInnerRemoteName(),
+            .rec_inbuf = outer.rec_inbuf,
+            .inner_inbuf = outer.inner_inbuf,
+            .now_ms = 1000,
+            .rng_seed = 7,
+        });
+        defer resumed.deinit();
+        try testing.expect(resumed.established());
+    }
 }

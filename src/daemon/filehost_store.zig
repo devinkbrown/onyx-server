@@ -775,7 +775,11 @@ test "filehost blob dir refuses a world-readable existing directory" {
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDir(testing.io, "open", .fromMode(0o755));
+    try tmp.dir.createDir(testing.io, "open", .fromMode(0o700));
+    const public_dir = try tmp.dir.openDir(testing.io, "open", .{ .iterate = true });
+    defer public_dir.close(testing.io);
+    // Create the insecure mode explicitly because mkdir applies the process umask.
+    try public_dir.setPermissions(testing.io, .fromMode(0o755));
     try testing.expectError(error.UnprotectedDirectory, BlobDir.openIn(testing.allocator, testing.io, tmp.dir, "open", .{}));
     try testing.expectError(error.InvalidName, BlobDir.openIn(testing.allocator, testing.io, tmp.dir, "..", .{}));
 }

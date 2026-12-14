@@ -76,11 +76,8 @@ pub fn readSome(io: std.Io, stream: net.Stream, scratch: []u8) !usize {
     var bufs = [_][]u8{scratch};
     // `Stream.read` does not compile in this std (it destructures
     // ReadResult); the control-data variant with no control buffer is the
-    // same recv.
-    const r = stream.readWithControl(io, &bufs, &.{}) catch |err| switch (err) {
-        error.ConnectionResetByPeer => return 0,
-        else => return err,
-    };
+    // same recv. Do not mask ConnectionResetByPeer as clean EOF.
+    const r = try stream.readWithControl(io, &bufs, &.{});
     return r.data_len;
 }
 
@@ -210,4 +207,32 @@ test "armorcli tls_transport splitHostPort accepts names, v4, and bracketed v6" 
     try testing.expectEqual(@as(u16, 0), (try splitHostPort("h:0")).port);
     try testing.expectError(error.BadEndpoint, splitHostPort("h:99999"));
     try testing.expectError(error.BadEndpoint, splitHostPort(":1"));
+}
+
+test "armorcli tls_transport readSome surfaces ConnectionResetByPeer instead of clean EOF" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = testing.io;
+    const linux = std.os.linux;
+
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    const client = try connect(io, "127.0.0.1", listener.socket.address.getPort());
+    defer client.close(io);
+
+    const peer = try listener.accept(io);
+    const linger: linux.linger = .{ .onoff = 1, .linger = 0 };
+    const rc = linux.setsockopt(
+        peer.socket.handle,
+        linux.SOL.SOCKET,
+        linux.SO.LINGER,
+        std.mem.asBytes(&linger),
+        @sizeOf(linux.linger),
+    );
+    try testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+    peer.close(io);
+
+    var buf: [16]u8 = undefined;
+    try testing.expectError(error.ConnectionResetByPeer, readSome(io, client, &buf));
 }

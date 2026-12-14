@@ -8,6 +8,10 @@
 const std = @import("std");
 
 const server_mod = @import("../server.zig");
+const messaging_cmd = @import("messaging_cmd.zig");
+const auditorium = server_mod.auditorium;
+const auditoriumRank = server_mod.LinuxServer.auditoriumRank;
+const mode_lock_mod = server_mod.mode_lock_mod;
 const chanmode = @import("../chanmode.zig");
 const chanmode_ext = @import("../../proto/chanmode_ext.zig");
 const channel_prop_event = @import("../../proto/channel_prop_event.zig");
@@ -164,6 +168,14 @@ pub fn handleModex(self: anytype, id: client_model.ClientId, conn: *ConnState, p
             return;
         }
         const override_modex_bypass = active_override and !setter.isOperator();
+        const mlock_spec_str: ?[]const u8 = if (!conn.session.isOper() and !setter.contains(.founder))
+            self.mlocks.get(channel)
+        else
+            null;
+        const mlock_spec: ?mode_lock_mod.LockSpec = if (mlock_spec_str) |spec_str|
+            (mode_lock_mod.LockSpec.parse(spec_str) catch null)
+        else
+            null;
         for (req.changes) |chg| {
             const flag = modexDirectExtFlag(chg) orelse continue;
             if (chanmode_ext.requiresOper(flag) and !conn.session.isOper()) {
@@ -171,6 +183,16 @@ pub fn handleModex(self: anytype, id: client_model.ClientId, conn: *ConnState, p
                 continue;
             }
             const on = chg.op == .add;
+            if (mlock_spec) |spec| {
+                if (chg.letter) |ltr| {
+                    if (mode_lock_mod.evaluate(spec, ltr, on) == .forbid) {
+                        var nb: [default_reply_bytes]u8 = undefined;
+                        const note = std.fmt.bufPrint(&nb, "Mode +{c} is locked by services (MLOCK {s})", .{ ltr, mlock_spec_str.? }) catch continue;
+                        try self.noticeTo(conn, note);
+                        continue;
+                    }
+                }
+            }
             const changed = self.world.setChannelExtFlag(channel, flag, on) catch continue;
             if (changed) appendModeLetter(&direct_applied, &direct_sign, chg.op.sign(), chg.letter.?);
         }
@@ -602,10 +624,12 @@ pub fn remindAccessExpiringIssuers(self: anytype) void {
     for (sweep.expiring) |entry| {
         if (!explanationFieldSafe(entry.set_by) or !explanationFieldSafe(entry.channel) or !explanationFieldSafe(entry.mask)) continue;
         const wid = self.world.findNick(entry.set_by) orelse continue;
-        const issuer = self.connFor(clientIdFromWorld(wid)) orelse continue;
+        const issuer_id = clientIdFromWorld(wid);
+        const issuer = self.connFor(issuer_id) orelse continue;
         if (issuer.closing) continue;
+        if (!self.accessCanManage(issuer_id, issuer, entry.channel, entry.level)) continue;
         const text = std.fmt.bufPrint(&line, "ACCESS EXPIRY channel={s} level={s} mask={s} expires_at={d}", .{ entry.channel, @tagName(entry.level), entry.mask, entry.expires_at orelse 0 }) catch continue;
-        self.noticeTo(issuer, text) catch continue;
+        self.deliverNoticeTo(issuer_id, issuer, text) catch continue;
     }
 }
 
@@ -932,15 +956,25 @@ pub fn fanUserPropNotify(self: anytype, target_nick: []const u8, line: []const u
     var it = self.world.channels.iterator();
     while (it.next()) |entry| {
         if (!entry.value_ptr.members.contains(twid)) continue;
-        var members = self.world.memberIterator(entry.key_ptr.*) orelse continue;
+        const channel = entry.key_ptr.*;
+        const is_auditorium = self.world.channelHasExtFlag(channel, .auditorium);
+        const subject_rank = if (is_auditorium)
+            auditoriumRank(self.world.memberModes(channel, twid) orelse world_model.MemberModes.empty())
+        else
+            auditorium.Rank.regular;
+        var members = self.world.memberIterator(channel) orelse continue;
         while (members.next()) |member| {
             const mid = clientIdFromWorld(member.*);
-            const skey = @as(u64, @bitCast(mid));
-            if (seen.contains(skey)) continue;
-            seen.put(skey, {}) catch {};
             const mconn = self.connFor(mid) orelse continue;
             if (except) |e| if (mconn == e) continue;
             if (!mconn.ircx) continue;
+            if (is_auditorium and !mconn.session.isOper() and !member.*.eql(twid)) {
+                const viewer_rank = auditoriumRank(self.world.memberModes(channel, member.*) orelse world_model.MemberModes.empty());
+                if (!auditorium.visibleTo(viewer_rank, subject_rank)) continue;
+            }
+            const skey = @as(u64, @bitCast(mid));
+            if (seen.contains(skey)) continue;
+            seen.put(skey, {}) catch {};
             self.deliver(mid, line) catch continue;
         }
     }
@@ -1179,13 +1213,20 @@ fn userBuiltinGet(self: anytype, entity: ircx_prop_store.Entity, key: []const u8
         const target_wid = self.world.findNick(entity.id) orelse return null;
         const requester_wid = worldIdFromClient(requester_id);
         const sees_all = conn.session.isOper() or requester_wid.eql(target_wid);
-        var names: [64][]const u8 = undefined;
-        const n = self.world.channelsOf(target_wid, &names);
+        const target_cid = clientIdFromWorld(target_wid);
+        const hide_all_chans = if (!sees_all)
+            (if (self.connFor(target_cid)) |tconn| tconn.session.umodes.contains(.hide_chans) else false)
+        else
+            false;
         var visible: usize = 0;
-        for (names[0..n]) |cn| {
-            if (!sees_all and self.channelHiddenFromWhois(cn, requester_wid)) continue;
-            memberships[visible] = cn;
-            visible += 1;
+        if (!hide_all_chans) {
+            var names: [64][]const u8 = undefined;
+            const n = self.world.channelsOf(target_wid, &names);
+            for (names[0..n]) |cn| {
+                if (!sees_all and self.channelHiddenFromWhois(cn, requester_wid)) continue;
+                memberships[visible] = cn;
+                visible += 1;
+            }
         }
         snapshot.member_of = memberships[0..visible];
     } else {
@@ -1607,6 +1648,17 @@ fn propEmitEnd(conn: *ConnState, entity: ircx_prop_store.Entity) !void {
     try appendToConn(conn, "\r\n");
 }
 
+fn propEntityChannel(entity: ircx_prop_store.Entity) ?[]const u8 {
+    return switch (entity.kind) {
+        .channel => entity.id,
+        .member => blk: {
+            const split = std.mem.indexOfScalar(u8, entity.id, ':') orelse break :blk null;
+            break :blk entity.id[0..split];
+        },
+        .user => null,
+    };
+}
+
 /// PROP <entity> [<key[,key]> [:<value>]] — IRCX property get/list/set/delete.
 /// One param lists all; two gets keys; three sets (empty trailing deletes).
 /// Replies are RPL_PROPLIST 818 + RPL_PROPEND 819. Writes are gated by
@@ -1621,6 +1673,12 @@ pub fn handleProp(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
     };
     switch (req) {
         .list => |entity| {
+            if (propEntityChannel(entity)) |chan| {
+                if (self.channelConcealedOrMissing(id, chan, conn.session.isOper())) {
+                    try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{chan}, "No such channel");
+                    return;
+                }
+            }
             // Secret props (channel keys) use the per-tier read gate: each key
             // is visible only to members at/above its tier (FOUNDERKEY→founder,
             // OWNERKEY→owner, HOSTKEY→op, VOICEKEY→voice, MEMBERKEY→member; opers
@@ -1644,6 +1702,12 @@ pub fn handleProp(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
             try propEmitEnd(conn, entity);
         },
         .get => |q| {
+            if (propEntityChannel(q.entity)) |chan| {
+                if (self.channelConcealedOrMissing(id, chan, conn.session.isOper())) {
+                    try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{chan}, "No such channel");
+                    return;
+                }
+            }
             var it = std.mem.splitScalar(u8, q.keys, ',');
             while (it.next()) |key| {
                 if (key.len == 0) continue;
@@ -1821,6 +1885,13 @@ pub fn handleProp(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
                             return;
                         }
                     }
+                } else {
+                    for (rows) |ev| {
+                        if (isReadMarkerPropKey(ev.key)) {
+                            try queueNumeric(conn, .ERR_SECURITY, &.{k.entity.id}, "Read markers are managed through MARKREAD");
+                            return;
+                        }
+                    }
                 }
                 const owner = conn.session.displayName();
                 // Sign + announce each deletion while the rows (which borrow the
@@ -1848,6 +1919,20 @@ pub fn handleProp(self: anytype, id: client_model.ClientId, conn: *ConnState, pa
                 self.props.clearEntity(k.entity) catch {};
                 try propEmitEnd(conn, k.entity);
                 return;
+            }
+            if (k.entity.kind == .channel) {
+                switch (channelBuiltinSet(self, k.entity, k.key, "", true)) {
+                    .applied => {
+                        try broadcastBuiltinMode(self, conn, k.entity.id, k.key, "", true);
+                        try propEmitEnd(conn, k.entity);
+                        return;
+                    },
+                    .bad_value => {
+                        try queueNumeric(conn, .ERR_BADVALUE, &.{ k.entity.id, k.key }, "Invalid property value");
+                        return;
+                    },
+                    .not_handled => {},
+                }
             }
             const existed = if (self.props.getProp(k.entity, k.key)) |_| true else |_| false;
             self.props.deleteProp(k.entity, k.key) catch {};
@@ -3149,7 +3234,7 @@ pub fn handleCreate(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"CREATE"}, "Invalid CREATE");
         return;
     };
-    _ = self.ircxAccessJoinEntry(req.channel, conn) catch {
+    const access_entry = self.ircxAccessJoinEntry(req.channel, conn) catch {
         try queueNumeric(conn, .ERR_BANNEDFROMCHAN, &.{req.channel}, "Cannot evaluate channel access");
         return;
     };
@@ -3158,6 +3243,12 @@ pub fn handleCreate(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         return;
     }
     if (req.clone_from) |source| {
+        if (access_entry) |entry| {
+            if (entry.level == .deny and !overrideActive(conn)) {
+                try queueNumeric(conn, .ERR_BANNEDFROMCHAN, &.{req.channel}, "Cannot join channel (ACCESS DENY)");
+                return;
+            }
+        }
         // Clone materialization is the first irreversible CREATE side effect,
         // so duplicate joinOneWith's target-only denial gates while the
         // target is still absent. Pre-seating the founder would otherwise
@@ -3165,6 +3256,12 @@ pub fn handleCreate(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         if (self.saccess.matchChannel(req.channel)) |entry| {
             try queueNumeric(conn, .ERR_UNAVAILRESOURCE, &.{req.channel}, serverAccessReason(entry, "Channel blocked by SACCESS"));
             return;
+        }
+        if (self.chan_resv.match(req.channel, self.nowMs())) |resv| {
+            if (!conn.session.isOper()) {
+                try queueNumeric(conn, .ERR_UNAVAILRESOURCE, &.{req.channel}, resv.reason);
+                return;
+            }
         }
         const chan_cap = if (conn.class_policy.max_channels != 0) conn.class_policy.max_channels else self.config.chanlimit;
         if (!conn.session.isOper() and
@@ -3181,8 +3278,21 @@ pub fn handleCreate(self: anytype, id: client_model.ClientId, conn: *ConnState, 
             try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{source}, "No such channel");
             return;
         }
+        const is_oper = conn.session.isOper();
+        const src_modes = self.world.memberModes(source, worldIdFromClient(id));
+        const caller_is_src_op = if (src_modes) |mm| mm.isOperator() else false;
+        const is_cloneable = self.world.channelHasExtFlag(source, .cloneable);
+        if (!is_oper and !caller_is_src_op and !is_cloneable) {
+            try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{source}, "Source channel is not cloneable (+d)");
+            return;
+        }
         if (try self.akickDenied(conn, req.channel, null, false)) return;
-        var prepared_clone = (self.world.prepareCloneTemplate(source, req.channel) catch |err| switch (err) {
+        const clone_policy = world_model.World.ClonePolicy{
+            .copy_key = is_oper or caller_is_src_op,
+            .copy_lists = is_oper or caller_is_src_op,
+            .copy_oper_modes = is_oper,
+        };
+        var prepared_clone = (self.world.prepareCloneTemplateWith(source, req.channel, clone_policy) catch |err| switch (err) {
             error.NoSuchChannel => {
                 try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{source}, "No such channel");
                 return;
@@ -3432,13 +3542,22 @@ pub fn notifyRemoteMetadataChange(self: anytype, nick: []const u8, key: []const 
     while (it.next()) |entry| {
         const channel = entry.key_ptr.*;
         if (!self.remoteNickInChannel(channel, nick)) continue;
+        const is_auditorium = self.world.channelHasExtFlag(channel, .auditorium);
+        const subject_rank = if (is_auditorium)
+            (messaging_cmd.channelRankForNick(self, channel, nick) orelse auditorium.Rank.regular)
+        else
+            auditorium.Rank.regular;
         var members = self.world.memberIterator(channel) orelse continue;
         while (members.next()) |member| {
             const mid = clientIdFromWorld(member.*);
+            const mconn = self.connFor(mid) orelse continue;
+            if (is_auditorium and !mconn.session.isOper()) {
+                const viewer_rank = auditoriumRank(self.world.memberModes(channel, member.*) orelse world_model.MemberModes.empty());
+                if (!auditorium.visibleTo(viewer_rank, subject_rank)) continue;
+            }
             const seen_key: u64 = @bitCast(mid);
             if (seen.contains(seen_key)) continue;
             seen.put(seen_key, {}) catch continue;
-            const mconn = self.connFor(mid) orelse continue;
             deliverMetadataLine(self, mid, mconn, nick, key, value, .public);
         }
     }
@@ -3454,22 +3573,53 @@ pub fn metadataJoinSync(self: anytype, id: client_model.ClientId, conn: *ConnSta
     const joiner_syncs = conn.session.hasCap(.metadata_2) and conn.metadata_subs.len() != 0;
     if (joiner_syncs) sendSubscribedMetadataOf(self, id, conn, channel);
     const joiner_nick = conn.session.displayName();
+    const is_auditorium = self.world.channelHasExtFlag(channel, .auditorium);
+    const joiner_rank = if (is_auditorium)
+        auditoriumRank(self.world.memberModes(channel, worldIdFromClient(id)) orelse world_model.MemberModes.empty())
+    else
+        auditorium.Rank.regular;
     var members = self.world.memberIterator(channel) orelse return;
     while (members.next()) |member| {
         const mid = clientIdFromWorld(member.*);
         if (mid.eql(id)) continue;
+        const member_rank = if (is_auditorium)
+            auditoriumRank(self.world.memberModes(channel, member.*) orelse world_model.MemberModes.empty())
+        else
+            auditorium.Rank.regular;
         if (joiner_syncs) {
-            if (self.world.nickOf(member.*)) |nick| sendSubscribedMetadataOf(self, id, conn, nick);
+            const joiner_sees_member = !is_auditorium or conn.session.isOper() or auditorium.visibleTo(joiner_rank, member_rank);
+            if (joiner_sees_member) {
+                if (self.world.nickOf(member.*)) |nick| sendSubscribedMetadataOf(self, id, conn, nick);
+            }
         }
         const mconn = self.connFor(mid) orelse continue;
         if (!mconn.session.hasCap(.metadata_2) or mconn.metadata_subs.len() == 0) continue;
+        if (is_auditorium and !mconn.session.isOper() and !auditorium.visibleTo(member_rank, joiner_rank)) continue;
         sendSubscribedMetadataOf(self, mid, mconn, joiner_nick);
     }
     // Members homed on other mesh nodes: their replicated public keys.
     if (joiner_syncs) {
-        const Ctx = struct { srv: @TypeOf(self), id: client_model.ClientId, conn: *ConnState };
-        forEachRemoteMember(self, channel, Ctx{ .srv = self, .id = id, .conn = conn }, struct {
+        const Ctx = struct {
+            srv: @TypeOf(self),
+            id: client_model.ClientId,
+            conn: *ConnState,
+            channel: []const u8,
+            is_auditorium: bool,
+            joiner_rank: auditorium.Rank,
+        };
+        forEachRemoteMember(self, channel, Ctx{
+            .srv = self,
+            .id = id,
+            .conn = conn,
+            .channel = channel,
+            .is_auditorium = is_auditorium,
+            .joiner_rank = joiner_rank,
+        }, struct {
             fn f(c: Ctx, nick: []const u8) void {
+                if (c.is_auditorium and !c.conn.session.isOper()) {
+                    const rrank = messaging_cmd.channelRankForNick(c.srv, c.channel, nick) orelse auditorium.Rank.regular;
+                    if (!auditorium.visibleTo(c.joiner_rank, rrank)) return;
+                }
                 sendSubscribedMetadataOf(c.srv, c.id, c.conn, nick);
             }
         }.f);
@@ -3504,14 +3654,24 @@ fn notifyMetadataSubscribers(
     var it = self.world.channels.iterator();
     while (it.next()) |entry| {
         if (!entry.value_ptr.members.contains(subject_wid)) continue;
-        var members = self.world.memberIterator(entry.key_ptr.*) orelse continue;
+        const channel = entry.key_ptr.*;
+        const is_auditorium = self.world.channelHasExtFlag(channel, .auditorium);
+        const subject_rank = if (is_auditorium)
+            auditoriumRank(self.world.memberModes(channel, subject_wid) orelse world_model.MemberModes.empty())
+        else
+            auditorium.Rank.regular;
+        var members = self.world.memberIterator(channel) orelse continue;
         while (members.next()) |member| {
             const mid = clientIdFromWorld(member.*);
             if (mid.eql(actor_id)) continue;
+            const mconn = self.connFor(mid) orelse continue;
+            if (is_auditorium and !mconn.session.isOper() and !member.*.eql(subject_wid)) {
+                const viewer_rank = auditoriumRank(self.world.memberModes(channel, member.*) orelse world_model.MemberModes.empty());
+                if (!auditorium.visibleTo(viewer_rank, subject_rank)) continue;
+            }
             const seen_key: u64 = @bitCast(mid);
             if (seen.contains(seen_key)) continue;
             seen.put(seen_key, {}) catch continue;
-            const mconn = self.connFor(mid) orelse continue;
             deliverMetadataLine(self, mid, mconn, store_target, key, value, visibility);
         }
     }
@@ -3601,6 +3761,10 @@ pub fn handleMetadata(self: anytype, id: client_model.ClientId, conn: *ConnState
     }
 
     if (std.ascii.eqlIgnoreCase(sub, "GET")) {
+        if (world_model.isChannelName(store_target) and self.channelConcealedOrMissing(id, store_target, conn.session.isOper())) {
+            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{target}, "No such channel");
+            return;
+        }
         var i: usize = 2;
         while (i < parsed.param_count) : (i += 1) {
             const key = parsed.paramSlice()[i];
@@ -3615,6 +3779,10 @@ pub fn handleMetadata(self: anytype, id: client_model.ClientId, conn: *ConnState
             }
         }
     } else if (std.ascii.eqlIgnoreCase(sub, "LIST")) {
+        if (world_model.isChannelName(store_target) and self.channelConcealedOrMissing(id, store_target, conn.session.isOper())) {
+            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{target}, "No such channel");
+            return;
+        }
         var views: [64]metadata_store.EntryView = undefined;
         const all = self.metadata.list(store_target, &views) catch views[0..0];
         for (all) |ev| {

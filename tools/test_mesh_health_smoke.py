@@ -108,6 +108,8 @@ class HealthTests(unittest.TestCase):
 
     def test_mesh_inconsistencies_and_nonfinite_values_fail(self):
         for body in (HEALTHY.replace("peers_up 1", "peers_up 0"), HEALTHY.replace("tcp_active 1", "tcp_active 0"),
+                     HEALTHY.replace("onyx_s2s_tcp_active 1\n", "").replace("peers_up 1", "peers_up 0"),
+                     HEALTHY.replace("onyx_s2s_links_active 1\n", ""),
                      HEALTHY.replace("links_active 1", "links_active 0"), HEALTHY.replace("partitioned 0", "partitioned 1"),
                      HEALTHY.replace("links_active 1", "links_active 1e999"),
                      HEALTHY.replace("links_active 1", "links_active bad"), HEALTHY + "onyx_s2s_links_active 1\n",
@@ -147,6 +149,57 @@ class HealthTests(unittest.TestCase):
         ok, message = health.check_node("not-a-url")
         self.assertFalse(ok)
         self.assertIn("fetch failed", message)
+
+    def test_crlf_metrics_responses_parse_cleanly(self):
+        body = (HEALTHY + POLICY + diagnostics({("tls_error", "true"): 1})).replace("\n", "\r\n")
+        ok, message = health.check_metrics("node", body)
+        self.assertTrue(ok, message)
+        self.assertIn("links_active=1.0", message)
+        self.assertIn("anon_cloak_rotation=30d", message)
+        self.assertIn("registered_tls_errors_total=1", message)
+
+    def test_fetch_http_rejects_non_http_schemes_and_bounds_response_size(self):
+        with mock.patch.object(health.urllib.request, "urlopen") as urlopen:
+            for bad in ("file:///etc/passwd", "ftp://127.0.0.1/metrics", "http:///metrics", "not-a-url"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        health.fetch_http(bad)
+            urlopen.assert_not_called()
+
+        class FakeResp:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+                self.requested: int | None = None
+
+            def read(self, n: int = -1) -> bytes:
+                self.requested = n
+                return self.payload[:n] if n >= 0 else self.payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        ok_resp = FakeResp(b"onyx_mesh_peers_up 1\n")
+        with mock.patch.object(health.urllib.request, "urlopen", return_value=ok_resp):
+            self.assertEqual(health.fetch_http("http://127.0.0.1:9130/metrics", max_bytes=64), "onyx_mesh_peers_up 1\n")
+        self.assertEqual(ok_resp.requested, 65)
+
+        big_resp = FakeResp(b"x" * 100)
+        with mock.patch.object(health.urllib.request, "urlopen", return_value=big_resp):
+            with self.assertRaises(ValueError):
+                health.fetch_http("https://127.0.0.1:9130/metrics", max_bytes=64)
+        self.assertEqual(big_resp.requested, 65)
+
+    def test_fetch_ssh_terminates_options_before_peer(self):
+        fake_proc = mock.Mock(returncode=0, stdout=HEALTHY, stderr="")
+        with mock.patch.object(health.subprocess, "run", return_value=fake_proc) as run:
+            out = health.fetch_ssh("-oProxyCommand=id", "http://127.0.0.1:9130/metrics")
+        self.assertEqual(out, HEALTHY)
+        cmd = run.call_args.args[0]
+        sep = cmd.index("--")
+        self.assertEqual(cmd[sep + 1], "-oProxyCommand=id")
 
 
 if __name__ == "__main__":

@@ -91,7 +91,7 @@ fn sessionToken(c: *anyopaque, _: I) anyerror!void {
 }
 fn certAdd(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
-    try x.server.handleCertAdd(x.conn);
+    try x.server.handleCertAdd(x.conn, x.parsed);
 }
 fn webauthn(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);

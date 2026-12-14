@@ -13,8 +13,8 @@
 //! ServerHello and Certificate exactly as authenticated by Finished, RFC 8446
 //! §4.4.4). The engine has no accessors for them yet; see the integrator notes.
 //!
-//! On stdin EOF the client half-closes TCP (the engine cannot yet emit a
-//! `close_notify`, RFC 8446 §6.1) and keeps reading until the server closes.
+//! On stdin EOF the client emits a `close_notify` alert (RFC 8446 §6.1),
+//! half-closes TCP, and keeps reading until the server closes.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -168,7 +168,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
     try out.flush();
 
     switch (opts.input) {
-        .none => {},
+        .none => sendCloseNotify(gpa, io, stream, &client),
         .bytes => |b| try relayBytes(gpa, io, stream, &client, &rr, b, out),
         .stdin => try relayStdin(gpa, io, stream, &client, &rr, opts.ign_eof, out),
     }
@@ -305,7 +305,11 @@ fn onRecord(gpa: Allocator, io: std.Io, stream: net.Stream, client: *tls_client.
                     try out.writeAll("\nclosed by peer (close_notify)\n");
                     return .closed;
                 }
-                try out.print("\npeer alert: {s}\n", .{@tagName(al.description)});
+                if (al.description.isUnknown()) {
+                    try out.print("\npeer alert: unknown({d})\n", .{@backingInt(al.description)});
+                } else {
+                    try out.print("\npeer alert: {s}\n", .{@tagName(al.description)});
+                }
             }
             return err;
         },
@@ -333,13 +337,20 @@ fn onRecord(gpa: Allocator, io: std.Io, stream: net.Stream, client: *tls_client.
     return .more;
 }
 
-/// Send `bytes`, half-close, and print everything until the server closes.
+fn sendCloseNotify(gpa: Allocator, io: std.Io, stream: net.Stream, client: *tls_client.Client) void {
+    const cn = client.closeNotify() catch return;
+    defer gpa.free(cn);
+    transport.sendAll(io, stream, cn) catch {};
+}
+
+/// Send `bytes`, send close_notify + half-close, and print everything until the server closes.
 pub fn relayBytes(gpa: Allocator, io: std.Io, stream: net.Stream, client: *tls_client.Client, rr: *transport.RecordReader, bytes: []const u8, out: *Writer) !void {
     if (bytes.len != 0) {
         const sealed = try client.encrypt(bytes);
         defer gpa.free(sealed);
         try transport.sendAll(io, stream, sealed);
     }
+    sendCloseNotify(gpa, io, stream, client);
     stream.shutdown(io, .send) catch {};
     while (try transport.readRecord(gpa, io, stream, rr)) |rec| {
         if (try onRecord(gpa, io, stream, client, rec, out) == .closed) return;
@@ -377,7 +388,10 @@ pub fn relayStdin(gpa: Allocator, io: std.Io, stream: net.Stream, client: *tls_c
         if (nfds == 2 and fds[1].revents != 0) {
             const n = posix.read(stdin_fd, &scratch) catch 0;
             if (n == 0) {
-                if (!ign_eof) stream.shutdown(io, .send) catch {};
+                if (!ign_eof) {
+                    sendCloseNotify(gpa, io, stream, client);
+                    stream.shutdown(io, .send) catch {};
+                }
                 nfds = 1;
             } else {
                 const sealed = try client.encrypt(scratch[0..n]);
@@ -467,7 +481,7 @@ pub fn scanTranscript(t: []const u8) TranscriptInfo {
 fn serverHelloGroup(body: []const u8) ?u16 {
     var c: usize = 2 + 32; // legacy_version + random
     if (body.len < c + 1) return null;
-    c += 1 + body[c]; // legacy_session_id_echo
+    c += 1 + @as(usize, body[c]); // legacy_session_id_echo
     c += 2 + 1; // cipher_suite + legacy_compression_method
     if (body.len < c + 2) return null;
     const ext_len: usize = std.mem.readInt(u16, body[c..][0..2], .big);
@@ -494,7 +508,7 @@ pub const CertIterator = struct {
 
     pub fn init(body: []const u8) ?CertIterator {
         if (body.len < 1) return null;
-        const ctx_len = body[0];
+        const ctx_len: usize = body[0];
         if (body.len < 1 + ctx_len + 3) return null;
         const p = 1 + ctx_len;
         const list_len: usize = std.mem.readInt(u24, body[p..][0..3], .big);
@@ -737,7 +751,10 @@ fn writeFixtureNames(gpa: Allocator, tmp: *std.testing.TmpDir, buf: *[1024]u8, s
     });
     var pem_buf: [2048]u8 = undefined;
     try tmp.dir.writeFile(io, .{ .sub_path = "cert.pem", .data = try pem.encode(&pem_buf, "CERTIFICATE", der) });
-    const key_der = @import("pkey_cmd.zig").ed25519Pkcs8Der(kp.secret_key.seed());
+    var key_seed = kp.secret_key.seed();
+    defer std.crypto.secureZero(u8, &key_seed);
+    var key_der = @import("pkey_cmd.zig").ed25519Pkcs8Der(&key_seed);
+    defer std.crypto.secureZero(u8, &key_der);
     try tmp.dir.writeFile(io, .{ .sub_path = "key.pem", .data = try pem.encode(&pem_buf, "PRIVATE KEY", &key_der) });
     return .{
         .kp = kp,
@@ -1136,4 +1153,172 @@ test "armorcli s_client live path still requires -connect and -CAfile" {
         .{ .connect = "noport", .ca_file = "x" },
         undefined,
     ));
+}
+
+fn sealServerAlertForTest(gpa: Allocator, client: *const tls_client.Client, desc: u8) ![]u8 {
+    const tls_record = onyx_server.crypto.tls_record;
+    const suite = client.selected_suite orelse return error.BadState;
+    const inner = [_]u8{ 2, desc, 21 }; // fatal(2), desc, ContentType.alert(21)
+    const keys = &client.server_app_keys;
+    const tag_len: usize = 16;
+    const out = try gpa.alloc(u8, tls_record.record_header_len + inner.len + tag_len);
+    errdefer gpa.free(out);
+    const aad = tls_record.makeAdditionalData(@intCast(inner.len + tag_len));
+    @memcpy(out[0..tls_record.record_header_len], &aad);
+    const nonce = tls_record.deriveNonce(keys.iv, client.app_read_seq);
+    const ct = out[tls_record.record_header_len..][0..inner.len];
+    var tag: [16]u8 = undefined;
+    switch (suite) {
+        .tls_aes_128_gcm_sha256 => {
+            const A = std.crypto.aead.aes_gcm.Aes128Gcm;
+            A.encrypt(ct, &tag, &inner, &aad, nonce, keys.key[0..A.key_length].*);
+        },
+        .tls_aes_256_gcm_sha384 => {
+            const A = std.crypto.aead.aes_gcm.Aes256Gcm;
+            A.encrypt(ct, &tag, &inner, &aad, nonce, keys.key[0..A.key_length].*);
+        },
+        .tls_chacha20_poly1305_sha256 => {
+            const A = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+            A.encrypt(ct, &tag, &inner, &aad, nonce, keys.key[0..A.key_length].*);
+        },
+    }
+    @memcpy(out[tls_record.record_header_len + inner.len ..], &tag);
+    return out;
+}
+
+test "armorcli s_client onRecord formats unknown alert descriptions without panicking" {
+    const gpa = testing.allocator;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x61)));
+    var cert_buf: [1024]u8 = undefined;
+    const der = try x509_selfsign.buildSelfSigned(&cert_buf, .{
+        .common_name = "alert.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{0x61},
+        .key_pair = kp,
+        .dns_names = &.{"alert.test"},
+        .is_ca = true,
+    });
+
+    const cases = [_]struct { desc: u8, expect: []const u8 }{
+        .{ .desc = 121, .expect = "peer alert: unknown(121)\n" },
+        .{ .desc = 255, .expect = "peer alert: unknown(255)\n" },
+        .{ .desc = 80, .expect = "peer alert: internal_error\n" },
+    };
+    for (cases) |c| {
+        var server = try tls_server.Server.init(gpa, .{ .cert_chain = &.{der}, .signing_key = kp });
+        defer server.deinit();
+        var client = try tls_client.Client.init(gpa, .{ .server_name = "alert.test", .trust_anchors = &.{der} });
+        defer client.deinit();
+        try handshakeInMemory(gpa, &server, &client);
+
+        const alert_rec = try sealServerAlertForTest(gpa, &client, c.desc);
+        defer gpa.free(alert_rec);
+
+        var aw = Writer.Allocating.init(gpa);
+        defer aw.deinit();
+        try testing.expectError(error.TlsAlert, onRecord(gpa, testing.io, undefined, &client, alert_rec, &aw.writer));
+        try testing.expect(std.mem.indexOf(u8, aw.written(), c.expect) != null);
+    }
+}
+
+test "armorcli s_client transcript parsers reject max u8 lengths without overflow" {
+    try testing.expect(CertIterator.init(&.{ 252, 0, 0, 0 }) == null);
+    try testing.expect(CertIterator.init(&.{ 255, 0, 0, 0 }) == null);
+
+    // ServerHello with legacy_session_id_echo length == 255 (truncated before extensions).
+    var sh: [4 + 2 + 32 + 1 + 4]u8 = @splat(0);
+    sh[0] = 2; // ServerHello
+    std.mem.writeInt(u24, sh[1..4], sh.len - 4, .big);
+    sh[4 + 2 + 32] = 255; // legacy_session_id_echo length
+    try testing.expect(scanTranscript(&sh).group == null);
+}
+
+test "armorcli s_client relayBytes sends close_notify before TCP half-close" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x62)));
+    const now = common.wallClockSeconds();
+    var cert_buf: [1024]u8 = undefined;
+    const der = try x509_selfsign.buildSelfSigned(&cert_buf, .{
+        .common_name = "localhost",
+        .not_before = now - 3600,
+        .not_after = now + 86400,
+        .serial = &.{0x62},
+        .key_pair = kp,
+        .dns_names = &.{"localhost"},
+        .is_ca = true,
+    });
+
+    const CloseNotifyProbe = struct {
+        gpa: Allocator,
+        listener: net.Server,
+        cfg: tls_server.Config,
+        saw_close_notify: bool = false,
+        err: ?anyerror = null,
+
+        fn main(self: *@This()) void {
+            self.runServer() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn runServer(self: *@This()) !void {
+            const stream = try self.listener.accept(testing.io);
+            defer stream.close(testing.io);
+            var engine = try tls_server.Server.init(self.gpa, self.cfg);
+            defer engine.deinit();
+            var rr: transport.RecordReader = .{};
+            defer rr.deinit(self.gpa);
+            while (!engine.handshakeDone()) {
+                const rec = try transport.readRecord(self.gpa, testing.io, stream, &rr) orelse return error.ConnectionClosed;
+                switch (try engine.feed(rec)) {
+                    .need_more => {},
+                    .bytes_to_send => |b| {
+                        defer self.gpa.free(b);
+                        try transport.sendAll(testing.io, stream, b);
+                    },
+                }
+            }
+            while (try transport.readRecord(self.gpa, testing.io, stream, &rr)) |rec| {
+                const plain = engine.decrypt(rec) catch |e| switch (e) {
+                    error.TlsAlert => {
+                        if (engine.peer_alert) |al| {
+                            self.saw_close_notify = (al.description == .close_notify);
+                        }
+                        break;
+                    },
+                    else => return e,
+                };
+                self.gpa.free(plain);
+            }
+        }
+    };
+
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var probe: CloseNotifyProbe = .{
+        .gpa = gpa,
+        .listener = try addr.listen(io, .{ .reuse_address = true }),
+        .cfg = .{ .cert_chain = &.{der}, .signing_key = kp },
+    };
+    defer probe.listener.deinit(io);
+    const thread = try std.Thread.spawn(.{}, CloseNotifyProbe.main, .{&probe});
+
+    var client = try tls_client.Client.init(gpa, .{
+        .server_name = "localhost",
+        .trust_anchors = &.{der},
+        .now_unix_seconds = now,
+    });
+    defer client.deinit();
+    const stream = try transport.connect(io, "127.0.0.1", probe.listener.socket.address.getPort());
+    defer stream.close(io);
+    var rr: transport.RecordReader = .{};
+    defer rr.deinit(gpa);
+    try handshake(gpa, io, stream, &client, &rr, .{});
+    var aw = Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try relayBytes(gpa, io, stream, &client, &rr, "hello", &aw.writer);
+    thread.join();
+    if (probe.err) |e| return e;
+    try testing.expect(probe.saw_close_notify);
 }

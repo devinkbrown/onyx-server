@@ -24,24 +24,10 @@ description: >
 
 ## Live dual-node
 
-Operational source of truth: [production paths](../../../docs/ops/onyx-server-paths.md)
-and [deployment checklist](../../../docs/ops/mesh-metrics-deploy-checklist.md).
-Read their dated artifact receipt before acting; source HEAD and the deployed
-artifact revision may differ after documentation or test-only commits.
-
-| Node | Runtime | Service manager |
-|------|---------|-----------------|
-| eshmaki.me (local) | `/home/kain/onyx-server-run` | OpenRC `/etc/init.d/onyx-server` |
-| `trev@ircx.us` | `/home/trev/onyx-server-run` | systemd `onyx-server.service` |
-
-- Metrics (loopback): `http://127.0.0.1:9130/metrics`.
-- `onyx_s2s_tcp_active` counts TCP slots; `onyx_s2s_links_active` counts established Mooring links.
-- `tcp_active>0` with `links_active=0` requires handshake/trust diagnosis.
-- Health: `MESH_SSH_PEER=trev@ircx.us python3 tools/mesh_health_smoke.py http://127.0.0.1:9130/metrics`.
-- Prefer Helix USR2 only when the image capabilities and runtime state permit it.
-  Otherwise follow the RUNBOOK cold-restart boundary, one node at a time.
-- Confirm actual service configuration, user, working directory and limits before changes.
-  Historical unit names and old artifact receipts are evidence, not deployment targets.
+Read the [current fleet record](../../../docs/ops/onyx-server-paths.md#current-fleet)
+before acting. Confirm the running image, service configuration, user, working
+directory, and limits. Use the [deployment checklist](../../../docs/ops/mesh-metrics-deploy-checklist.md)
+for restart boundaries and acceptance.
 
 ## Gates
 | Iterate | Ship |

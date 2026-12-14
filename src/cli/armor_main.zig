@@ -154,14 +154,22 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var aw = Writer.Allocating.init(gpa);
-    defer aw.deinit();
+    defer {
+        wipeAllocating(&aw);
+        aw.deinit();
+    }
 
     dispatch(gpa, io, cmd, rest.items, &aw.writer) catch |err| {
         // Flush whatever the subcommand produced (stub notices, partial help).
         std.Io.File.stdout().writeStreamingAll(io, aw.written()) catch {};
+        wipeAllocating(&aw);
         fail(gpa, io, cmd, err);
     };
     try std.Io.File.stdout().writeStreamingAll(io, aw.written());
+}
+
+fn wipeAllocating(aw: *Writer.Allocating) void {
+    std.crypto.secureZero(u8, aw.writer.buffer);
 }
 
 fn isStreaming(cmd: []const u8) bool {
@@ -256,4 +264,13 @@ test "armor per-command --help renders without touching inputs" {
     aw.clearRetainingCapacity();
     try dispatch(testing.allocator, std.testing.io, "genpkey", &.{"-h"}, &aw.writer);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "usage: armor genpkey") != null);
+}
+
+test "armor wipeAllocating zeroes buffered output before release" {
+    var aw = Writer.Allocating.init(testing.allocator);
+    defer aw.deinit();
+    try aw.writer.writeAll("-----BEGIN PRIVATE KEY-----\nsecret-material\n");
+    try testing.expect(aw.writer.buffer.len > 0);
+    wipeAllocating(&aw);
+    for (aw.writer.buffer) |b| try testing.expectEqual(@as(u8, 0), b);
 }

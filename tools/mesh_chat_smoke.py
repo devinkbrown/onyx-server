@@ -5,7 +5,8 @@
 
 Connects two clients (default: local plain 127.0.0.1:6667 + remote TLS :6697),
 negotiates CAP (optional SASL PLAIN), JOINs a shared channel, and exchanges
-unique PRIVMSG payloads both ways.
+unique PRIVMSG payloads both ways. The clients must receive welcomes from
+distinct IRC server names.
 
 Auth modes:
   * SASL (default when creds present) — CAP REQ sasl + AUTHENTICATE PLAIN;
@@ -44,6 +45,7 @@ Exit 0 = both directions OK; 1 = exchange/register/join failed;
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 import os
 import select
 import socket
@@ -70,11 +72,10 @@ def _truthy(name: str, default: bool = False) -> bool:
 
 CHANNEL = _env("MESH_SMOKE_CHANNEL", default="#root")
 TIMEOUT = float(_env("MESH_SMOKE_TIMEOUT", default="45"))
-INSECURE_TLS = _truthy("MESH_SMOKE_INSECURE_TLS", default=True)
+INSECURE_TLS = _truthy("MESH_SMOKE_INSECURE_TLS", default=False)
 
 SASL_USER = _env("MESH_SMOKE_SASL_USER", "ANNOUNCE_SASL_USER")
 SASL_PASS = _env("MESH_SMOKE_SASL_PASS", "ANNOUNCE_SASL_PASS")
-ALLOW_GUEST = _truthy("MESH_SMOKE_ALLOW_GUEST", default=False)
 REQUIRE_SASL = _truthy("MESH_SMOKE_REQUIRE_SASL", default=False)
 
 
@@ -84,14 +85,21 @@ def parse_endpoint(spec: str) -> tuple[str, int]:
         raise ValueError("empty endpoint")
     if spec.startswith("["):
         # [ipv6]:port
-        host, _, port_s = spec[1:].partition("]:")
-        if not port_s:
+        host, sep, port_s = spec[1:].partition("]:")
+        host = host.strip()
+        if not sep or not host or not port_s:
             raise ValueError(f"bad IPv6 endpoint: {spec!r}")
-        return host, int(port_s)
-    if ":" in spec:
+    elif ":" in spec:
         host, _, port_s = spec.rpartition(":")
-        return host, int(port_s)
-    raise ValueError(f"endpoint must be host:port, got {spec!r}")
+        host = host.strip()
+        if not host or not port_s:
+            raise ValueError(f"endpoint must be host:port, got {spec!r}")
+    else:
+        raise ValueError(f"endpoint must be host:port, got {spec!r}")
+    port = int(port_s)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port out of range (1..65535): {port}")
+    return host, port
 
 
 class IrcClient:
@@ -119,7 +127,7 @@ class IrcClient:
         self.use_sasl = use_sasl
         self.sock: socket.socket | ssl.SSLSocket | None = None
         self.buf = b""
-        self.registered = False
+        self.server_name: str | None = None
         self.joined = False
         self.sasl_ok = False
         self.cap_ended = False
@@ -166,30 +174,30 @@ class IrcClient:
         assert self.sock is not None
         return self.sock.fileno()
 
+    def has_pending(self) -> bool:
+        return isinstance(self.sock, ssl.SSLSocket) and self.sock.pending() > 0
+
     def pump(self) -> None:
         """Read available data and process complete lines."""
         assert self.sock is not None
-        try:
-            chunk = self.sock.recv(8192)
-        except (socket.timeout, BlockingIOError, ssl.SSLWantReadError):
-            return
-        if not chunk:
-            self.last_err = "eof"
-            return
-        self.buf += chunk
-        while b"\r\n" in self.buf:
-            raw, self.buf = self.buf.split(b"\r\n", 1)
-            line = raw.decode("utf-8", "replace")
-            self._handle(line)
+        while True:
+            try:
+                chunk = self.sock.recv(8192)
+            except (socket.timeout, BlockingIOError, ssl.SSLWantReadError):
+                return
+            if not chunk:
+                self.last_err = "eof"
+                return
+            self.buf += chunk
+            while b"\r\n" in self.buf:
+                raw, self.buf = self.buf.split(b"\r\n", 1)
+                line = raw.decode("utf-8", "replace")
+                self._handle(line)
+            if self.last_err or not self.has_pending():
+                return
 
     def _handle(self, line: str) -> None:
-        if not line:
-            return
-        # Strip IRCv3 tags if present.
-        work = line[1:] if line.startswith("@") and " " in line else line
-        if work.startswith("@"):
-            work = work.split(" ", 1)[1]
-
+        work = line.partition(" ")[2] if line.startswith("@") else line
         parts = work.split()
         if not parts:
             return
@@ -228,8 +236,16 @@ class IrcClient:
                 if self.use_sasl:
                     self.last_err = f"sasl failed ({code})"
                 self._cap_end()
-            elif code in ("001",):
-                self.registered = True
+            elif code == "001":
+                origin = parts[0][1:].rstrip(".").casefold() if parts[0].startswith(":") else ""
+                if len(parts) < 3 or not origin or any(ch in origin for ch in "!@"):
+                    self.last_err = "welcome has no server identity"
+                    return
+                if self.use_sasl and not self.sasl_ok:
+                    self.last_err = "server welcomed client before SASL success"
+                    return
+                self.server_name = origin
+                self.nick = parts[2]
                 self._send(f"JOIN {CHANNEL}")
             elif code in ("433", "436"):
                 self.nick = self.nick + "_"
@@ -249,7 +265,7 @@ class IrcClient:
             return
 
         # PRIVMSG
-        if len(parts) >= 4 and parts[1] == "PRIVMSG":
+        if len(parts) >= 4 and parts[1] == "PRIVMSG" and parts[2].lower() == CHANNEL.lower():
             # :nick!u@h PRIVMSG #chan :text
             trailing = work.split(" :", 1)
             text = trailing[1] if len(trailing) == 2 else ""
@@ -298,29 +314,29 @@ class IrcClient:
 
 def wait_until(
     clients: list[IrcClient],
-    pred,
+    pred: Callable[[], bool],
     deadline: float,
-    label: str,
 ) -> bool:
     """select-loop until pred() or deadline. Returns True if pred satisfied."""
-    while time.time() < deadline:
-        if pred():
-            return True
+    while True:
         if any(c.last_err for c in clients):
             return False
-        socks = [c for c in clients if c.sock is not None]
-        if not socks:
+        if pred():
+            return True
+        # Drain SSLSocket buffered plaintext before select() so back-to-back
+        # TLS records received in a single TCP segment never stall on select().
+        pending = [c for c in clients if c.sock is not None and c.has_pending()]
+        if pending:
+            for client in pending:
+                client.pump()
+            continue
+        remaining = deadline - time.monotonic()
+        active = [c for c in clients if c.sock is not None]
+        if remaining <= 0 or not active:
             return False
-        rlist, _, _ = select.select(socks, [], [], 0.5)
-        for c in rlist:
-            c.pump()
-        # Non-blocking drain if data already buffered mid-line is rare; also
-        # poke any client that might have partial progress.
-        for c in clients:
-            if c.sock is not None and c.sock not in rlist:
-                # Don't force-read; select is authoritative.
-                pass
-    return bool(pred())
+        readable, _, _ = select.select(active, [], [], min(0.5, remaining))
+        for client in readable:
+            client.pump()
 
 
 def resolve_endpoints(argv: list[str]) -> tuple[tuple[str, int, bool], tuple[str, int, bool]]:
@@ -349,6 +365,8 @@ def resolve_endpoints(argv: list[str]) -> tuple[tuple[str, int, bool], tuple[str
 
     ah, ap = parse_endpoint(a_spec)
     bh, bp = parse_endpoint(b_spec)
+    if (ah.rstrip(".").casefold(), ap) == (bh.rstrip(".").casefold(), bp):
+        raise ValueError("A and B use the same host and port")
     return (ah, ap, a_tls), (bh, bp, b_tls)
 
 
@@ -382,18 +400,13 @@ def main(argv: list[str]) -> int:
         print(f"mesh_chat_smoke: bad endpoint: {e}", file=sys.stderr)
         return 2
 
-    deadline = time.time() + TIMEOUT
+    deadline = time.monotonic() + TIMEOUT
     tag = uuid.uuid4().hex[:12]
     nick_a = f"mcs{tag[:6]}a"
     nick_b = f"mcs{tag[:6]}b"
     msg_a = f"mesh-chat-smoke A->{tag}"
     msg_b = f"mesh-chat-smoke B->{tag}"
-    if use_sasl:
-        auth_label = "sasl"
-    elif ALLOW_GUEST:
-        auth_label = "guest"  # MESH_SMOKE_ALLOW_GUEST=1
-    else:
-        auth_label = "guest"  # auto when SASL env unset
+    auth_label = "sasl" if use_sasl else "guest"
 
     a = IrcClient(
         "A",
@@ -433,9 +446,8 @@ def main(argv: list[str]) -> int:
         # Register both (CAP [+ SASL] + 001 + JOIN).
         if not wait_until(
             [a, b],
-            lambda: a.joined and b.joined,
+            lambda: all(client.server_name is not None and client.joined for client in (a, b)),
             deadline,
-            "register+join",
         ):
             errs = [f"{c.label}:{c.last_err}" for c in (a, b) if c.last_err]
             # Guest-only reject: clear skip-style message when 464/465.
@@ -453,12 +465,15 @@ def main(argv: list[str]) -> int:
                 return 2
             print(
                 f"FAIL: register/join incomplete "
-                f"(A reg={a.registered} sasl={a.sasl_ok} join={a.joined}; "
-                f"B reg={b.registered} sasl={b.sasl_ok} join={b.joined}"
+                f"(A reg={a.server_name is not None} sasl={a.sasl_ok} join={a.joined}; "
+                f"B reg={b.server_name is not None} sasl={b.sasl_ok} join={b.joined}"
                 + (f"; errs={errs}" if errs else "")
                 + f"; A nums={a.reg_numerics} B nums={b.reg_numerics})",
                 file=sys.stderr,
             )
+            return 1
+        if a.server_name == b.server_name:
+            print("FAIL: both welcomes came from the same IRC server", file=sys.stderr)
             return 1
         sasl_note = (
             f" sasl_ok A={a.sasl_ok} B={b.sasl_ok}" if use_sasl else " (guest)"
@@ -468,37 +483,12 @@ def main(argv: list[str]) -> int:
             f"(nicks {a.nick}, {b.nick}){sasl_note}"
         )
 
-        # A -> B
-        a.send_privmsg(msg_a)
-        if not wait_until(
-            [a, b],
-            lambda: any(msg_a in t for t in b.seen_privmsgs),
-            deadline,
-            "A->B",
-        ):
-            print(
-                f"FAIL: B did not receive A's PRIVMSG within timeout "
-                f"(B saw {b.seen_privmsgs!r})",
-                file=sys.stderr,
-            )
-            return 1
-        print(f"PASS: A→B PRIVMSG delivered ({msg_a})")
-
-        # B -> A
-        b.send_privmsg(msg_b)
-        if not wait_until(
-            [a, b],
-            lambda: any(msg_b in t for t in a.seen_privmsgs),
-            deadline,
-            "B->A",
-        ):
-            print(
-                f"FAIL: A did not receive B's PRIVMSG within timeout "
-                f"(A saw {a.seen_privmsgs!r})",
-                file=sys.stderr,
-            )
-            return 1
-        print(f"PASS: B→A PRIVMSG delivered ({msg_b})")
+        for sender, receiver, message in ((a, b, msg_a), (b, a, msg_b)):
+            sender.send_privmsg(message)
+            if not wait_until([a, b], lambda: message in receiver.seen_privmsgs, deadline):
+                print(f"FAIL: {receiver.label} did not receive {sender.label}'s PRIVMSG", file=sys.stderr)
+                return 1
+            print(f"PASS: {sender.label}→{receiver.label} PRIVMSG delivered ({message})")
         print("ALL CHECKS PASSED")
         return 0
     finally:

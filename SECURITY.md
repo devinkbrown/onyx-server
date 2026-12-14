@@ -49,14 +49,12 @@ particular vulnerability class is covered. Historical coverage planning lives in
 
 ## Supported versions
 
-Onyx Server is developed on a rolling basis; fixes land on `main`. The source
-release line is **0.10.0** (`build.zig.zon`). A source version, a public release tag
-and a deployed artifact are separate facts. Include the exact affected revision
-when reporting an issue or assessing whether a fix is present.
+Fixes land on `main`. The [source manifest](build.zig.zon) records the version.
+Include the exact affected revision when reporting an issue or assessing a fix.
 
 Operators should verify the exact artifact revision, configuration and release
 evidence before applying fixes. Prefer session-preserving Helix USR2 when the
 image capabilities and live state allow it; otherwise follow the documented
 cold-restart and durable-token recovery procedure. See the dated
-[production paths and artifact receipt](docs/ops/onyx-server-paths.md) and
+[production paths and artifact receipt](docs/ops/onyx-server-paths.md#current-fleet) and
 [release workflow](docs/RUNBOOK.md).

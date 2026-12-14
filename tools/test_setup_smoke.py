@@ -23,7 +23,7 @@ class FailureSecrecy(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.work = Path(self.temporary.name)
 
-    def exercise(self, code, exit_code, expected):
+    def exercise(self, code, exit_code, expected, *, timeout=30):
         wrapper = self.work / "fixture"
         wrapper.write_text("#!/usr/bin/env python3\n" + code + "\n")
         wrapper.chmod(0o700)
@@ -32,7 +32,7 @@ class FailureSecrecy(unittest.TestCase):
         self.assertTrue(MARKER in probe.stdout + probe.stderr, "negative fixture did not emit marker")
         result = subprocess.run(
             [sys.executable, str(ROOT / "tools/setup_smoke.py"), "--binary", str(wrapper)],
-            cwd=ROOT, capture_output=True, timeout=30,
+            cwd=ROOT, capture_output=True, timeout=timeout,
         )
         self.assertNotEqual(0, result.returncode)
         self.assertTrue(MARKER not in result.stdout + result.stderr, "captured fixture secret escaped")
@@ -57,7 +57,8 @@ class FailureSecrecy(unittest.TestCase):
             "    sys.exit(17)\n"
             f"os.execv({binary!r}, [{binary!r}] + sys.argv[1:])\n"
         )
-        self.exercise(code, 17, b"PTY status mismatch")
+        # Two headless output-stall checks wait up to 60 seconds each before PTY.
+        self.exercise(code, 17, b"PTY status mismatch", timeout=180)
 
 
 if __name__ == "__main__":

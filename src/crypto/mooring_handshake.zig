@@ -58,8 +58,37 @@ const prekey_pq_sig_domain = "tsumugi-prekey-mldsa65-v1";
 const m1_pq_sig_domain = "tsumugi-m1-mldsa65-v1";
 const m2_pq_sig_domain = "tsumugi-m2-mldsa65-v1";
 
+/// Domain separator for canonical hybrid Ed25519 + ML-DSA-65 trust-root digests.
+pub const hybrid_root_domain = "onyx-mooring-hybrid-root-v1\x00";
+
 /// Feature bit advertising hybrid Ed25519 + ML-DSA-65 node authentication.
 pub const feature_pq_auth_mldsa65: u128 = 1 << 1;
+
+/// Compute the canonical 32-byte hybrid trust-root digest binding a node's
+/// Ed25519 and ML-DSA-65 static public keys:
+/// `BLAKE3(hybrid_root_domain || ed25519_pk || pq_pk)`.
+pub fn hybridRootDigest(ed25519_pk: sign.PublicKey, pq_pk: pq_sign.PublicKey) [32]u8 {
+    var h = Blake3.init(.{});
+    h.update(hybrid_root_domain);
+    h.update(&ed25519_pk);
+    h.update(&pq_pk);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Return true iff `roots` is empty (pinning disabled) or `(ed25519_pk, pq_pk)`
+/// matches an entry in `roots` in constant time across all entries.
+pub fn pqRootAllowed(roots: []const [32]u8, ed25519_pk: sign.PublicKey, pq_pk: ?pq_sign.PublicKey) bool {
+    if (roots.len == 0) return true;
+    const pq_key = pq_pk orelse return false;
+    const got = hybridRootDigest(ed25519_pk, pq_key);
+    var matched: u8 = 0;
+    for (roots) |root| {
+        matched |= @intFromBool(std.crypto.timing_safe.eql([32]u8, got, root));
+    }
+    return matched != 0;
+}
 
 pub const State = enum { idle, m1_sent, m1_recv, m2_sent, established };
 
@@ -134,6 +163,7 @@ pub const Config = struct {
     supported_bands: u128,
     supported_features: u128 = 0,
     require_pq_auth: bool = false,
+    trusted_pq_roots: []const [32]u8 = &.{},
     mesh_pass: []const u8 = &.{},
     meshpass_roots: []const meshpass.TrustRoot = &.{},
     now_ms: u64 = 0,
@@ -446,8 +476,11 @@ pub const Initiator = struct {
         if (!std.mem.eql(u8, &self.cfg.realm, &self.responder_prekey.realm)) return error.RealmMismatch;
         if (self.cfg.mesh_pass.len > max_meshpass_len) return error.MeshPassTooLarge;
         const expected_features = self.cfg.supported_features & self.responder_prekey.supported_features;
-        if (self.cfg.require_pq_auth and (expected_features & feature_pq_auth_mldsa65) == 0) {
+        if ((self.cfg.require_pq_auth or self.cfg.trusted_pq_roots.len != 0) and (expected_features & feature_pq_auth_mldsa65) == 0) {
             return error.PqAuthRequired;
+        }
+        if (self.cfg.trusted_pq_roots.len != 0 and !pqRootAllowed(self.cfg.trusted_pq_roots, self.responder_prekey.node_key, self.responder_prekey.pq_public_key)) {
+            return error.IdentityMismatch;
         }
         if ((expected_features & feature_pq_auth_mldsa65) != 0) {
             if (self.local_pq_node == null or (self.local_prekey.supported_features & feature_pq_auth_mldsa65) == 0) {
@@ -473,6 +506,7 @@ pub const Initiator = struct {
         }
         const sealed = try sealPayload(self.allocator, &enc.shared, "M1 key", prefix.items, payload);
         defer self.allocator.free(sealed);
+        if (sealed.len - ChaCha.tag_length > std.math.maxInt(u16)) return error.MeshPassTooLarge;
 
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(self.allocator);
@@ -507,10 +541,14 @@ pub const Initiator = struct {
         const body = try decodeM2Payload(plaintext);
         if (!std.mem.eql(u8, &body.node_id, &nodeIdFromKey(body.node_key))) return error.IdentityMismatch;
         if (!std.mem.eql(u8, &body.node_id, &self.responder_prekey.node_id)) return error.IdentityMismatch;
+        if (!std.crypto.timing_safe.eql([sign.public_key_len]u8, body.node_key, self.responder_prekey.node_key)) return error.IdentityMismatch;
         const expected_bands = self.cfg.supported_bands & self.responder_prekey.supported_bands;
         const expected_features = self.cfg.supported_features & self.responder_prekey.supported_features;
         if (expected_bands == 0) return error.NoCommonBands;
-        if (self.cfg.require_pq_auth and (expected_features & feature_pq_auth_mldsa65) == 0) return error.PqAuthRequired;
+        if ((self.cfg.require_pq_auth or self.cfg.trusted_pq_roots.len != 0) and (expected_features & feature_pq_auth_mldsa65) == 0) return error.PqAuthRequired;
+        if (self.cfg.trusted_pq_roots.len != 0 and !pqRootAllowed(self.cfg.trusted_pq_roots, body.node_key, self.responder_prekey.pq_public_key)) {
+            return error.IdentityMismatch;
+        }
         if (body.accepted_bands != expected_bands or body.accepted_features != expected_features) return error.DowngradeAttempt;
         const sig_digest = digest2(self.m1_wire, m2.prefix, body.signed);
         if (!try sign.verifyCtx(m2_sig_domain, &sig_digest, body.sig, body.node_key)) return error.BadSignature;
@@ -626,10 +664,14 @@ pub const Responder = struct {
         if (!std.mem.eql(u8, &body.prekey.realm, &self.cfg.realm)) return error.RealmMismatch;
         if (!std.mem.eql(u8, &body.node_id, &nodeIdFromKey(body.node_key))) return error.IdentityMismatch;
         if (!std.mem.eql(u8, &body.node_id, &body.prekey.node_id)) return error.IdentityMismatch;
+        if (!std.crypto.timing_safe.eql([sign.public_key_len]u8, body.node_key, body.prekey.node_key)) return error.IdentityMismatch;
         const expected_bands = self.local_prekey.supported_bands & body.prekey.supported_bands;
         const expected_features = self.local_prekey.supported_features & body.prekey.supported_features;
         if (expected_bands == 0) return error.NoCommonBands;
-        if (self.cfg.require_pq_auth and (expected_features & feature_pq_auth_mldsa65) == 0) return error.PqAuthRequired;
+        if ((self.cfg.require_pq_auth or self.cfg.trusted_pq_roots.len != 0) and (expected_features & feature_pq_auth_mldsa65) == 0) return error.PqAuthRequired;
+        if (self.cfg.trusted_pq_roots.len != 0 and !pqRootAllowed(self.cfg.trusted_pq_roots, body.node_key, body.prekey.pq_public_key)) {
+            return error.IdentityMismatch;
+        }
         if (body.requested_bands != expected_bands or body.requested_features != expected_features) return error.DowngradeAttempt;
         const sig_digest = digest2(m1.prefix, body.signed, "");
         if (!try sign.verifyCtx(m1_sig_domain, &sig_digest, body.sig, body.node_key)) return error.BadSignature;
@@ -673,6 +715,7 @@ pub const Responder = struct {
         defer self.allocator.free(payload);
         const sealed = try sealPayload(self.allocator, &m2_secret, "M2 key", prefix.items, payload);
         defer self.allocator.free(sealed);
+        if (sealed.len - ChaCha.tag_length > std.math.maxInt(u16)) return error.MeshPassTooLarge;
 
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(self.allocator);
@@ -1721,4 +1764,253 @@ test "hybrid Mooring mixed-peer negotiation falls back cleanly unless require_pq
     var initr_fail = Initiator.init(std.testing.allocator, &i_node, i_pre, &i_kem.secret_key, r_classical_pre, strict_cfg_i);
     defer initr_fail.deinit();
     try std.testing.expectError(error.PqAuthRequired, initr_fail.start(rng.io()));
+}
+
+test "Initiator.start returns MeshPassTooLarge instead of panicking when M1 payload exceeds u16 wire length" {
+    const saved = max_meshpass_len;
+    defer max_meshpass_len = saved;
+    max_meshpass_len = std.math.maxInt(u16);
+
+    const allocator = std.testing.allocator;
+    const realm = @as([32]u8, @splat(0xC4));
+    var i_node = try sign.KeyPair.fromSeed(@as([32]u8, @splat(0x15)));
+    defer i_node.deinit();
+    var r_node = try sign.KeyPair.fromSeed(@as([32]u8, @splat(0x26)));
+    defer r_node.deinit();
+    var i_pq = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x37)));
+    defer i_pq.deinit();
+    var r_pq = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x48)));
+    defer r_pq.deinit();
+    var i_kem = try xwing.KeyPair.generateDeterministic(@as([32]u8, @splat(0x59)));
+    defer i_kem.wipe();
+    var r_kem = try xwing.KeyPair.generateDeterministic(@as([32]u8, @splat(0x6A)));
+    defer r_kem.wipe();
+
+    const bands: u128 = 0b1111;
+    const hybrid_features: u128 = 0b1 | feature_pq_auth_mldsa65;
+    const i_pre_hybrid = try SignedPrekey.createHybrid(&i_node, &i_pq, &i_kem, realm, 1, 10, 1000, 1, bands, hybrid_features);
+    const r_pre_hybrid = try SignedPrekey.createHybrid(&r_node, &r_pq, &r_kem, realm, 2, 10, 1000, 1, bands, hybrid_features);
+
+    // Hybrid PQ M1 adds ~10 KiB of prekey + signatures, so a 60,000-byte
+    // mesh_pass exceeds u16 M1 payload length despite fitting in max_meshpass_len.
+    const big_hybrid_pass = try allocator.alloc(u8, 60_000);
+    defer allocator.free(big_hybrid_pass);
+    @memset(big_hybrid_pass, 'P');
+
+    var rng = DeterministicIo{ .s = 0x7171 };
+    const cfg_hybrid = Config{
+        .realm = realm,
+        .supported_bands = bands,
+        .supported_features = hybrid_features,
+        .require_pq_auth = true,
+        .mesh_pass = big_hybrid_pass,
+        .now_ms = 20,
+    };
+    var initr_hybrid = Initiator.initWithPq(allocator, &i_node, &i_pq, i_pre_hybrid, &i_kem.secret_key, r_pre_hybrid, cfg_hybrid);
+    defer initr_hybrid.deinit();
+    try std.testing.expectError(error.MeshPassTooLarge, initr_hybrid.start(rng.io()));
+    try std.testing.expectEqual(State.idle, initr_hybrid.state);
+
+    // Classical M1 framing also overflows u16 when mesh_pass is near 65535.
+    const i_pre_cls = try SignedPrekey.create(&i_node, &i_kem, realm, 3, 10, 1000, 1, bands, 0b1);
+    const r_pre_cls = try SignedPrekey.create(&r_node, &r_kem, realm, 4, 10, 1000, 1, bands, 0b1);
+    const big_cls_pass = try allocator.alloc(u8, 65_000);
+    defer allocator.free(big_cls_pass);
+    @memset(big_cls_pass, 'C');
+    const cfg_cls = Config{
+        .realm = realm,
+        .supported_bands = bands,
+        .supported_features = 0b1,
+        .mesh_pass = big_cls_pass,
+        .now_ms = 20,
+    };
+    var initr_cls = Initiator.init(allocator, &i_node, i_pre_cls, &i_kem.secret_key, r_pre_cls, cfg_cls);
+    defer initr_cls.deinit();
+    try std.testing.expectError(error.MeshPassTooLarge, initr_cls.start(rng.io()));
+    try std.testing.expectEqual(State.idle, initr_cls.state);
+}
+
+test "hybridRootDigest domain-separates Ed25519 + ML-DSA-65 keys and pqRootAllowed enforces pins" {
+    try std.testing.expectEqualStrings("onyx-mooring-hybrid-root-v1\x00", hybrid_root_domain);
+    try std.testing.expectEqual(@as(usize, 28), hybrid_root_domain.len);
+    // Helix s2s_snapshot compatibility: Established wire size must remain unchanged.
+    try std.testing.expectEqual(@as(usize, 208), Established.serialized_len);
+
+    var ed_a = try sign.KeyPair.fromSeed(@as([32]u8, @splat(0x11)));
+    defer ed_a.deinit();
+    var ed_b = try sign.KeyPair.fromSeed(@as([32]u8, @splat(0x22)));
+    defer ed_b.deinit();
+    var pq_a = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x33)));
+    defer pq_a.deinit();
+    var pq_b = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x44)));
+    defer pq_b.deinit();
+
+    const digest_aa = hybridRootDigest(ed_a.public_key, pq_a.public_key);
+    var expected: [32]u8 = undefined;
+    var h = Blake3.init(.{});
+    h.update(hybrid_root_domain);
+    h.update(&ed_a.public_key);
+    h.update(&pq_a.public_key);
+    h.final(&expected);
+    try std.testing.expectEqualSlices(u8, &expected, &digest_aa);
+
+    // Changing either Ed25519 or ML-DSA-65 public key changes the digest.
+    const digest_ab = hybridRootDigest(ed_a.public_key, pq_b.public_key);
+    const digest_ba = hybridRootDigest(ed_b.public_key, pq_a.public_key);
+    try std.testing.expect(!std.mem.eql(u8, &digest_aa, &digest_ab));
+    try std.testing.expect(!std.mem.eql(u8, &digest_aa, &digest_ba));
+
+    // Empty root list disables pinning (even for classical-only peers).
+    try std.testing.expect(pqRootAllowed(&.{}, ed_a.public_key, null));
+    try std.testing.expect(pqRootAllowed(&.{}, ed_a.public_key, pq_a.public_key));
+
+    // Non-empty root list fails closed on null PQ key and on mismatched PQ or Ed25519 key.
+    const roots = [_][32]u8{ digest_ba, digest_aa };
+    try std.testing.expect(!pqRootAllowed(&roots, ed_a.public_key, null));
+    try std.testing.expect(pqRootAllowed(&roots, ed_a.public_key, pq_a.public_key));
+    try std.testing.expect(pqRootAllowed(&roots, ed_b.public_key, pq_a.public_key));
+    try std.testing.expect(!pqRootAllowed(&roots, ed_a.public_key, pq_b.public_key));
+}
+
+test "Mooring trusted_pq_roots pins hybrid identities and blocks quantum-MITM key substitution" {
+    const allocator = std.testing.allocator;
+    const realm = @as([32]u8, @splat(0xD1));
+    var i_node = try sign.KeyPair.fromSeed(@as([32]u8, @splat(0x11)));
+    defer i_node.deinit();
+    var r_node = try sign.KeyPair.fromSeed(@as([32]u8, @splat(0x22)));
+    defer r_node.deinit();
+    var i_pq = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x31)));
+    defer i_pq.deinit();
+    var r_pq = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x41)));
+    defer r_pq.deinit();
+    var mitm_pq = try pq_sign.KeyPair.fromSeed(@as([32]u8, @splat(0x99)));
+    defer mitm_pq.deinit();
+    var i_kem = try xwing.KeyPair.generateDeterministic(@as([32]u8, @splat(0x51)));
+    defer i_kem.wipe();
+    var r_kem = try xwing.KeyPair.generateDeterministic(@as([32]u8, @splat(0x61)));
+    defer r_kem.wipe();
+
+    const bands: u128 = 0b1111;
+    const pq_features: u128 = 0b1 | feature_pq_auth_mldsa65;
+    const i_pre = try SignedPrekey.createHybrid(&i_node, &i_pq, &i_kem, realm, 1, 10, 1000, 1, bands, pq_features);
+    const r_pre = try SignedPrekey.createHybrid(&r_node, &r_pq, &r_kem, realm, 2, 10, 1000, 1, bands, pq_features);
+    const i_root = [_][32]u8{hybridRootDigest(i_node.public_key, i_pq.public_key)};
+    const r_root = [_][32]u8{hybridRootDigest(r_node.public_key, r_pq.public_key)};
+
+    var rng = DeterministicIo{ .s = 0x8181 };
+    const cfg_i = Config{
+        .realm = realm,
+        .supported_bands = bands,
+        .supported_features = pq_features,
+        .require_pq_auth = true,
+        .trusted_pq_roots = &r_root,
+        .now_ms = 20,
+    };
+    const cfg_r = Config{
+        .realm = realm,
+        .supported_bands = bands,
+        .supported_features = pq_features,
+        .require_pq_auth = true,
+        .trusted_pq_roots = &i_root,
+        .now_ms = 20,
+    };
+
+    // 1. Pinned genuine hybrid peers establish cleanly.
+    {
+        var initr = Initiator.initWithPq(allocator, &i_node, &i_pq, i_pre, &i_kem.secret_key, r_pre, cfg_i);
+        defer initr.deinit();
+        var respr = Responder.initWithPq(allocator, &r_node, &r_pq, r_pre, &r_kem.secret_key, cfg_r);
+        defer respr.deinit();
+        const m1 = try initr.start(rng.io());
+        defer allocator.free(m1);
+        const m2 = try respr.recv(m1, rng.io());
+        defer allocator.free(m2);
+        var est_i = try initr.recv(m2);
+        defer est_i.deinit();
+        try std.testing.expectEqualSlices(u8, &est_i.send_key.declassify(), &respr.established.?.recv_key.declassify());
+    }
+
+    // 2. Quantum-MITM on responder: attacker has victim responder's Ed25519 key
+    //    and substitutes a fresh ML-DSA-65 keypair. Initiator.start fails closed
+    //    with IdentityMismatch BEFORE sending M1.
+    {
+        const mitm_r_pre = try SignedPrekey.createHybrid(&r_node, &mitm_pq, &r_kem, realm, 3, 10, 1000, 1, bands, pq_features);
+        try mitm_r_pre.verify(20);
+        var initr = Initiator.initWithPq(allocator, &i_node, &i_pq, i_pre, &i_kem.secret_key, mitm_r_pre, cfg_i);
+        defer initr.deinit();
+        try std.testing.expectError(error.IdentityMismatch, initr.start(rng.io()));
+        try std.testing.expectEqual(State.idle, initr.state);
+    }
+
+    // 3. Initiator.recv also enforces trusted_pq_roots on M2 if pin changes.
+    {
+        var initr = Initiator.initWithPq(allocator, &i_node, &i_pq, i_pre, &i_kem.secret_key, r_pre, cfg_i);
+        defer initr.deinit();
+        var respr = Responder.initWithPq(allocator, &r_node, &r_pq, r_pre, &r_kem.secret_key, cfg_r);
+        defer respr.deinit();
+        const m1 = try initr.start(rng.io());
+        defer allocator.free(m1);
+        const m2 = try respr.recv(m1, rng.io());
+        defer allocator.free(m2);
+        // Pin no longer matches responder's hybrid digest before M2 verification.
+        initr.cfg.trusted_pq_roots = &i_root;
+        try std.testing.expectError(error.IdentityMismatch, initr.recv(m2));
+        try std.testing.expectEqual(State.m1_sent, initr.state);
+    }
+
+    // 4. Quantum-MITM on initiator: attacker has victim initiator's Ed25519 key
+    //    and substitutes a fresh ML-DSA-65 keypair. Responder.recv fails closed
+    //    with IdentityMismatch BEFORE recording M1 in replay guard or emitting M2.
+    {
+        const mitm_i_pre = try SignedPrekey.createHybrid(&i_node, &mitm_pq, &i_kem, realm, 4, 10, 1000, 1, bands, pq_features);
+        try mitm_i_pre.verify(20);
+        var mitm_initr = Initiator.initWithPq(allocator, &i_node, &mitm_pq, mitm_i_pre, &i_kem.secret_key, r_pre, cfg_i);
+        defer mitm_initr.deinit();
+        const mitm_m1 = try mitm_initr.start(rng.io());
+        defer allocator.free(mitm_m1);
+
+        var guard = M1ReplayGuard{};
+        var guarded_cfg_r = cfg_r;
+        guarded_cfg_r.m1_replay_guard = &guard;
+        var respr = Responder.initWithPq(allocator, &r_node, &r_pq, r_pre, &r_kem.secret_key, guarded_cfg_r);
+        defer respr.deinit();
+        try std.testing.expectError(error.IdentityMismatch, respr.recv(mitm_m1, rng.io()));
+        try std.testing.expectEqual(State.idle, respr.state);
+        try std.testing.expect(respr.established == null);
+
+        var m1_digest: [32]u8 = undefined;
+        Blake3.hash(mitm_m1, &m1_digest, .{});
+        try std.testing.expect(!guard.contains(m1_digest, 20));
+    }
+
+    // 5. Classical-only peer is rejected with PqAuthRequired whenever
+    //    trusted_pq_roots is non-empty, even if require_pq_auth = false.
+    {
+        const r_cls_pre = try SignedPrekey.create(&r_node, &r_kem, realm, 5, 10, 1000, 1, bands, 0b1);
+        var pin_only_cfg_i = cfg_i;
+        pin_only_cfg_i.require_pq_auth = false;
+        var initr = Initiator.initWithPq(allocator, &i_node, &i_pq, i_pre, &i_kem.secret_key, r_cls_pre, pin_only_cfg_i);
+        defer initr.deinit();
+        try std.testing.expectError(error.PqAuthRequired, initr.start(rng.io()));
+        try std.testing.expectEqual(State.idle, initr.state);
+
+        const i_cls_pre = try SignedPrekey.create(&i_node, &i_kem, realm, 6, 10, 1000, 1, bands, 0b1);
+        const cls_cfg_i = Config{ .realm = realm, .supported_bands = bands, .supported_features = 0b1, .now_ms = 20 };
+        var cls_initr = Initiator.init(allocator, &i_node, i_cls_pre, &i_kem.secret_key, r_pre, cls_cfg_i);
+        defer cls_initr.deinit();
+        const cls_m1 = try cls_initr.start(rng.io());
+        defer allocator.free(cls_m1);
+
+        var guard = M1ReplayGuard{};
+        var pin_only_cfg_r = cfg_r;
+        pin_only_cfg_r.require_pq_auth = false;
+        pin_only_cfg_r.m1_replay_guard = &guard;
+        var respr = Responder.initWithPq(allocator, &r_node, &r_pq, r_pre, &r_kem.secret_key, pin_only_cfg_r);
+        defer respr.deinit();
+        try std.testing.expectError(error.PqAuthRequired, respr.recv(cls_m1, rng.io()));
+        try std.testing.expectEqual(State.idle, respr.state);
+        var cls_digest: [32]u8 = undefined;
+        Blake3.hash(cls_m1, &cls_digest, .{});
+        try std.testing.expect(!guard.contains(cls_digest, 20));
+    }
 }

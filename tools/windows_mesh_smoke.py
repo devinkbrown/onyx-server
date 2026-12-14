@@ -98,6 +98,7 @@ def node_config(
         f"[network]\nname = \"Windows mesh smoke\"\nserver_name = \"node-{index + 1}.smoke.local\"\n"
         f"[listen]\nhost = \"{HOST}\"\nirc = {irc}\ns2s = {s2s}\n"
         f"[mesh]\nrealm = \"windows-mesh-smoke\"\nmesh_pass = \"test-only-mesh-pass\"\n"
+        'presence_store_path = "accounts-private/mesh-presence.wal"\n'
         f"require_secured = true\nrequire_signed_frames = true\ntrust_roots = [{roots_text}]\n{connect}{relay}"
         f"[cloak]\nsecret = \"test-only-shared-cloak-secret\"\n"
         f"{tls_config}{account_config}"

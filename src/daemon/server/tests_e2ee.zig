@@ -5086,7 +5086,8 @@ test "WEBAUTHN register + passwordless auth (ES256), with tamper/challenge/regre
     var reg_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
     reg_lv.params[0] = "REGISTER";
     reg_lv.params[1] = "phone";
-    reg_lv.param_count = 2;
+    reg_lv.params[2] = "correct horse battery staple";
+    reg_lv.param_count = 3;
     try server.handleWebauthn(reg_conn, &reg_lv);
     const reg_chal = waTokenAfter(reg_conn.send_buf[0..reg_conn.send_len], "REGISTER-CHALLENGE ") orelse return error.TestUnexpectedResult;
 
@@ -5315,7 +5316,9 @@ test "WEBAUTHN malformed base64 rejected without panic" {
     conn.send_len = 0;
     var reg_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
     reg_lv.params[0] = "REGISTER";
-    reg_lv.param_count = 1;
+    reg_lv.params[1] = "";
+    reg_lv.params[2] = "correct horse battery staple";
+    reg_lv.param_count = 3;
     try server.handleWebauthn(conn, &reg_lv);
 
     conn.send_len = 0;

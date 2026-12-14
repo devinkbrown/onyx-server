@@ -179,7 +179,9 @@ fn isSecretChannelProp(entity: ircx_prop_store.Entity, key: []const u8) bool {
 }
 
 fn isReadMarkerKey(key: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(key, "draft/read") or
+    return std.ascii.startsWithIgnoreCase(key, "read.marker/") or
+        std.ascii.eqlIgnoreCase(key, "read.marker") or
+        std.ascii.eqlIgnoreCase(key, "draft/read") or
         std.ascii.eqlIgnoreCase(key, "read-marker") or
         std.ascii.startsWithIgnoreCase(key, "draft/read/");
 }
@@ -707,10 +709,30 @@ test "ircx_data_router: handleTags, handleDataPolicy, and handleInspect conceal 
             return .{};
         }
     };
+    const MockProps = struct {
+        inner: ircx_prop_store.DefaultStore,
+        extra: []const ircx_prop_store.EntryView = &.{},
+
+        pub fn listProps(
+            self: *const @This(),
+            entity: ircx_prop_store.Entity,
+            out: []ircx_prop_store.EntryView,
+        ) ![]const ircx_prop_store.EntryView {
+            const base = try self.inner.listProps(entity, out);
+            var n = base.len;
+            for (self.extra) |ev| {
+                if (n < out.len and ev.entity.kind == entity.kind and std.ascii.eqlIgnoreCase(ev.entity.id, entity.id)) {
+                    out[n] = ev;
+                    n += 1;
+                }
+            }
+            return out[0..n];
+        }
+    };
     const MockServer = struct {
         alloc: std.mem.Allocator,
         world: MockWorld = .{},
-        props: ircx_prop_store.DefaultStore,
+        props: MockProps,
         access: ircx_access_store.AccessStore,
 
         pub fn init(a: std.mem.Allocator) !@This() {
@@ -723,10 +745,10 @@ test "ircx_data_router: handleTags, handleDataPolicy, and handleInspect conceal 
             var access = ircx_access_store.AccessStore.init(a);
             errdefer access.deinit();
             try access.add("#vault", .host, "*!*@staff", "alice", null);
-            return .{ .alloc = a, .props = props, .access = access };
+            return .{ .alloc = a, .props = .{ .inner = props }, .access = access };
         }
         pub fn deinit(self: *@This()) void {
-            self.props.deinit();
+            self.props.inner.deinit();
             self.access.deinit();
         }
         pub fn channelConcealedOrMissing(self: *const @This(), _: client_model.ClientId, _: []const u8, override_active: bool) bool {
@@ -808,4 +830,19 @@ test "ircx_data_router: handleTags, handleDataPolicy, and handleInspect conceal 
     try handleTags(&srv, &conn, &.{"sst_0123456789abcdef0123456789abcdef"});
     try std.testing.expect(std.mem.indexOf(u8, conn.notices.items, "0123456789abcdef") == null);
     try std.testing.expect(std.mem.indexOf(u8, conn.notices.items, credential_redaction.redacted_marker) != null);
+
+    // Internal read.marker/* properties are excluded from public property counts.
+    try std.testing.expect(isReadMarkerKey("read.marker/alice"));
+    try std.testing.expect(isReadMarkerKey("READ.MARKER/bob"));
+    try std.testing.expect(!isReadMarkerKey("SUBJECT"));
+    const vault = ircx_prop_store.Entity{ .kind = .channel, .id = "#vault" };
+    _ = try srv.props.inner.setProp(vault, "read.marker", "timestamp=2026-01-01T00:00:00.000Z", .{ .id = "alice", .access = .owner });
+    const synthetic_markers = [_]ircx_prop_store.EntryView{
+        .{ .entity = vault, .key = "read.marker/alice", .value = "timestamp=2026-01-01T00:00:00.000Z", .owner = "alice", .access = .owner },
+    };
+    srv.props.extra = &synthetic_markers;
+    conn.notices.clearRetainingCapacity();
+    try handleInspect(&srv, id, &conn, &.{"#vault"});
+    try std.testing.expect(std.mem.indexOf(u8, conn.notices.items, "props public=2 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conn.notices.items, "read.marker") == null);
 }

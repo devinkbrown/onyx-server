@@ -63,20 +63,10 @@ After toolkit changes:
 
 ## Live dual-node (short)
 
-| Node | Runtime | Binary | Config | Unit |
-|------|---------|--------|--------|------|
-| eshmaki.me | `/home/kain/onyx-server-run` | `…/onyx-server` | `…/onyx-server.local.toml` | OpenRC `/etc/init.d/onyx-server` |
-| ircx.us (`trev@ircx.us`) | `/home/trev/onyx-server-run` | `…/onyx-server` | `…/onyx-server.local.toml` | `onyx-server.service` |
-
-Metrics: `:9130/metrics` — `links_active` = established Mooring; `tcp_active` = TCP only.  
-Health: `MESH_SSH_PEER=trev@ircx.us python3 tools/mesh_health_smoke.py http://127.0.0.1:9130/metrics`  
-As verified on 2026-12-10, both nodes run `0.13.0+6c294c199489` with artifact SHA-256
-`80f0bc01ace29ac42198a2565b4a299a435c81bbdd28bb93c9c08dc9e398ffc2` and report
-`links_active=1`, `peers_up=1`, and `partitioned=0`. The source manifest is
-`0.13.0` (`build.zig.zon`) and this image is deployed with `[tls] ktls="txrx"`
-on both nodes. Details and refresh commands:
-`docs/ops/onyx-server-paths.md`, `docs/ops/mesh-metrics-deploy-checklist.md`, and
-skill `onyx-server-mesh-ops`.
+Read [production paths and the current fleet record](docs/ops/onyx-server-paths.md#current-fleet)
+for installed versions, host paths, supervisors, and refresh commands. Use the
+[mesh acceptance checklist](docs/ops/mesh-metrics-deploy-checklist.md) and
+`onyx-server-mesh-ops` for verification and diagnosis.
 
 ## Git and deployment safety
 

@@ -7869,3 +7869,583 @@ test "multi-shard UPGRADE seal carries clients on EVERY shard (CLOEXEC cleared)"
         try std.testing.expectEqual(@as(usize, 0), fl1 & posix.FD_CLOEXEC);
     } else return error.SkipZigTest;
 }
+
+test "ROUTE renders multi-hop topology, nick/channel targets, unreachable nodes, and requires oper" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const ts = server_mod.TestSupport;
+
+    // Part A: live server dispatch enforces oper gate and resolves local nick / channel targets.
+    {
+        var live = Server.init(alloc, ts.multiOperTestConfig(0)) catch |err| switch (err) {
+            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+            else => return err,
+        };
+        defer live.deinit();
+        const port = try live.boundPort();
+        var run = std.atomic.Value(bool).init(true);
+        var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ &live, &run });
+        defer {
+            run.store(false, .release);
+            if (ts.connectLoopback(port)) |wfd| ts.closeFd(wfd) else |_| {}
+            thr.join();
+        }
+
+        const fd_op = ts.connectLoopback(port) catch return error.SkipZigTest;
+        defer ts.closeFd(fd_op);
+        const fd_user = ts.connectLoopback(port) catch return error.SkipZigTest;
+        defer ts.closeFd(fd_user);
+        var op = LiveClient{ .fd = fd_op };
+        var usr = LiveClient{ .fd = fd_user };
+
+        try ts.saslPlainPrelude(fd_op, "admin", "onyx");
+        try ts.writeAllFd(fd_op, "NICK OpRoute\r\nUSER op 0 * :Op\r\n");
+        try ts.recvUntil(&op, " 381 OpRoute ", 300);
+        try ts.writeAllFd(fd_user, "NICK PlainRoute\r\nUSER p 0 * :Plain\r\nJOIN #routechan\r\n");
+        try ts.recvUntil(&usr, "JOIN #routechan", 300);
+
+        usr.reset();
+        try ts.writeAllFd(fd_user, "ROUTE\r\n");
+        try ts.recvUntil(&usr, " 481 PlainRoute ", 300);
+
+        op.reset();
+        try ts.writeAllFd(fd_op, "ROUTE\r\n");
+        try ts.recvUntil(&op, "1 routes, 1 reachable, max distance 0", 300);
+
+        op.reset();
+        try ts.writeAllFd(fd_op, "ROUTE PlainRoute\r\n");
+        try ts.recvUntil(&op, "(local)", 300);
+
+        op.reset();
+        try ts.writeAllFd(fd_op, "ROUTE GhostUser\r\n");
+        try ts.recvUntil(&op, "ROUTE GhostUser: not found", 300);
+
+        op.reset();
+        try ts.writeAllFd(fd_op, "ROUTE #routechan\r\n");
+        try ts.recvUntil(&op, "ROUTE #routechan spans 1 node:", 300);
+
+        op.reset();
+        try ts.writeAllFd(fd_op, "ROUTE #emptychan\r\n");
+        try ts.recvUntil(&op, "ROUTE #emptychan: no members", 300);
+    }
+
+    // Part B: multi-hop BFS over S2S topology + unreachable seen node + remote nick/channel lookups.
+    defer server_mod.current_reactor = null;
+    var local_ident = try node_identity.fromSeed(@as([32]u8, @splat(0x71)), "local.route.test");
+    defer local_ident.deinit();
+    const local_id = local_ident.shortId();
+    const peer_id: u64 = 0x1111222233334444;
+    const leaf_id: u64 = 0x2222333344445555;
+    const lost_id: u64 = 0xfeedfacecafebeef;
+
+    const server = createTestServer(alloc, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .node_id = local_id,
+        .node_identity = &local_ident,
+        .crypto_io = std.testing.io,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.destroy(server);
+    defer server.deinit();
+    server_mod.current_reactor = &server.reactors[0];
+
+    const oper_id = try server.rx().clients.alloc(ConnState.init(-1));
+    const oper = server.rx().clients.get(oper_id).?;
+    oper.overflow_allocator = alloc;
+    try oper.session.setNick("RouteOper");
+    oper.session.is_oper = true;
+    oper.session.registration.registered = true;
+
+    var peer: s2s_link.S2sLink = undefined;
+    try peer.init(.{
+        .allocator = alloc,
+        .local_node_id = peer_id,
+        .remote_node_id = local_id,
+        .local_epoch_ms = 1000,
+        .server_name = "peer.onyx",
+        .config = .{ .require_signed_frames = false },
+    });
+    defer peer.deinit();
+
+    const link = try alloc.create(s2s_link.S2sLink);
+    try link.init(.{
+        .allocator = alloc,
+        .local_node_id = local_id,
+        .remote_node_id = peer_id,
+        .local_epoch_ms = 1001,
+        .server_name = "self.onyx",
+        .config = .{ .require_signed_frames = false },
+    });
+    const link_id = try server.rx().clients.alloc(ConnState.init(-1));
+    server.rx().clients.get(link_id).?.s2s = link;
+
+    try peer.start(50);
+    try peer.sendMembership("#meshroom", "RemoteRuri", 0, 100, true, .{ .username = "ruri", .host = "peer.onyx" }, "");
+    try pumpLinkPair(&peer, link, alloc);
+    try std.testing.expect(link.established());
+
+    _ = try link.peer.registry.addOrUpdate(.{
+        .node_id = leaf_id,
+        .name = "leaf.onyx",
+        .description = "",
+        .hopcount = 2,
+        .uplink = peer_id,
+        .last_seen_ms = 2000,
+    });
+    server.partition_seen.observe(lost_id, @intCast(@max(@as(i64, 0), server.nowMs())));
+
+    const route_all = try irc_line.parseLine("ROUTE");
+    try server.handleRoute(oper, &route_all);
+    {
+        const out = oper.send_buf[oper.send_offset..oper.send_len];
+        try expectContains(out, "peer.onyx");
+        try expectContains(out, "leaf.onyx");
+        try expectContains(out, "node:feedfacecafebeef");
+        try expectContains(out, "unreachable");
+        try expectContains(out, "4 routes, 3 reachable, max distance 2");
+    }
+
+    oper.send_len = 0;
+    oper.send_offset = 0;
+    const route_nick = try irc_line.parseLine("ROUTE RemoteRuri");
+    try server.handleRoute(oper, &route_nick);
+    try expectContains(oper.send_buf[oper.send_offset..oper.send_len], "ROUTE RemoteRuri is on peer.onyx via peer.onyx (1 hop)");
+
+    oper.send_len = 0;
+    oper.send_offset = 0;
+    const route_chan = try irc_line.parseLine("ROUTE #meshroom");
+    try server.handleRoute(oper, &route_chan);
+    try expectContains(oper.send_buf[oper.send_offset..oper.send_len], "ROUTE #meshroom spans 1 node: peer.onyx");
+}
+
+test "Server.init fails closed on InvalidMeshPqTrustRoot, DuplicateMeshPqTrustRoot, and MissingMeshPqTrustRoots" {
+    const alloc = std.testing.allocator;
+    var ident = try node_identity.fromSeed(@as([32]u8, @splat(0x71)), "pq-pin-test");
+    defer ident.deinit();
+    const classical_hex = std.fmt.bytesToHex(ident.sign_kp.public_key, .lower);
+    const digest = ident.hybridRootDigest();
+    const digest_hex = std.fmt.bytesToHex(digest, .lower);
+    var prefixed_buf: [7 + 64]u8 = undefined;
+    const prefixed = try std.fmt.bufPrint(&prefixed_buf, "hybrid:{s}", .{&digest_hex});
+    var b64_buf: [44]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&b64_buf, &digest);
+
+    // 1. Invalid PQ trust root strings fail closed before opening listeners.
+    {
+        const bad_roots = [_][]const u8{"not-a-valid-pq-digest"};
+        try std.testing.expectError(error.InvalidMeshPqTrustRoot, Server.init(alloc, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .node_identity = &ident,
+            .crypto_io = std.testing.io,
+            .mesh_pq_trust_roots = &bad_roots,
+        }));
+    }
+    {
+        const bad_prefixed = [_][]const u8{"hybrid:deadbeef"};
+        try std.testing.expectError(error.InvalidMeshPqTrustRoot, Server.init(alloc, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .node_identity = &ident,
+            .crypto_io = std.testing.io,
+            .mesh_pq_trust_roots = &bad_prefixed,
+        }));
+    }
+
+    // 2. Duplicate PQ trust roots (same 32-byte digest across hex, hybrid:, and base64) fail closed.
+    {
+        const dup_hex = [_][]const u8{ &digest_hex, prefixed };
+        try std.testing.expectError(error.DuplicateMeshPqTrustRoot, Server.init(alloc, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .node_identity = &ident,
+            .crypto_io = std.testing.io,
+            .mesh_pq_trust_roots = &dup_hex,
+        }));
+    }
+    {
+        const dup_b64 = [_][]const u8{ prefixed, b64 };
+        try std.testing.expectError(error.DuplicateMeshPqTrustRoot, Server.init(alloc, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .node_identity = &ident,
+            .crypto_io = std.testing.io,
+            .mesh_pq_trust_roots = &dup_b64,
+        }));
+    }
+
+    // 3. require_pq_auth = true with classical trust_roots or admission_roots but empty pq_trust_roots fails closed.
+    {
+        const classical_roots = [_][]const u8{&classical_hex};
+        try std.testing.expectError(error.MissingMeshPqTrustRoots, Server.init(alloc, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .node_identity = &ident,
+            .crypto_io = std.testing.io,
+            .require_pq_auth = true,
+            .mesh_trust_roots = &classical_roots,
+        }));
+        try std.testing.expectError(error.MissingMeshPqTrustRoots, Server.init(alloc, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .node_identity = &ident,
+            .crypto_io = std.testing.io,
+            .require_pq_auth = true,
+            .mesh_admission_roots = &classical_roots,
+        }));
+    }
+}
+
+test "live two-node secured mesh enforces require_pq_auth + mesh_pq_trust_roots and rejects mismatched PQ digest" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+
+    var ident_a = try node_identity.fromSeed(@as([32]u8, @splat(0x31)), "pq-live-mesh");
+    defer ident_a.deinit();
+    var ident_b = try node_identity.fromSeed(@as([32]u8, @splat(0x32)), "pq-live-mesh");
+    defer ident_b.deinit();
+    var ident_c = try node_identity.fromSeed(@as([32]u8, @splat(0x33)), "pq-live-mesh");
+    defer ident_c.deinit();
+
+    const a_pub_hex = std.fmt.bytesToHex(ident_a.sign_kp.public_key, .lower);
+    const b_pub_hex = std.fmt.bytesToHex(ident_b.sign_kp.public_key, .lower);
+    const c_pub_hex = std.fmt.bytesToHex(ident_c.sign_kp.public_key, .lower);
+
+    const a_pq_hex = ident_a.hybridRootDigestHex();
+    const b_pq_hex = ident_b.hybridRootDigestHex();
+    const c_pq_hex = ident_c.hybridRootDigestHex();
+    var a_pq_pin_buf: [7 + 64]u8 = undefined;
+    var b_pq_pin_buf: [7 + 64]u8 = undefined;
+    var c_pq_pin_buf: [7 + 64]u8 = undefined;
+    const a_pq_pin = try std.fmt.bufPrint(&a_pq_pin_buf, "hybrid:{s}", .{&a_pq_hex});
+    const b_pq_pin = try std.fmt.bufPrint(&b_pq_pin_buf, "hybrid:{s}", .{&b_pq_hex});
+    const c_pq_pin = try std.fmt.bufPrint(&c_pq_pin_buf, "hybrid:{s}", .{&c_pq_hex});
+
+    var bad_b_digest = ident_b.hybridRootDigest();
+    bad_b_digest[0] ^= 0xff;
+    const bad_b_hex = std.fmt.bytesToHex(bad_b_digest, .lower);
+    var bad_b_pin_buf: [7 + 64]u8 = undefined;
+    const bad_b_pin = try std.fmt.bufPrint(&bad_b_pin_buf, "hybrid:{s}", .{&bad_b_hex});
+
+    const b_s2s = server_mod.bindLoopback(true) catch return error.SkipZigTest;
+    defer closeFd(b_s2s.fd);
+    var b_peer_buf: [32]u8 = undefined;
+    const b_peer = try std.fmt.bufPrint(&b_peer_buf, "127.0.0.1:{d}", .{b_s2s.port});
+    const peers_to_b = [_][]const u8{b_peer};
+
+    const b_classical_roots = [_][]const u8{ &a_pub_hex, &c_pub_hex };
+    const b_pq_roots = [_][]const u8{ a_pq_pin, c_pq_pin };
+    const node_b = try alloc.create(Server);
+    node_b.initInPlace(alloc, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .s2s_port = b_s2s.port,
+        .inherited_s2s_fd = b_s2s.fd,
+        .node_id = ident_b.shortId(),
+        .server_name = "pq-node-b.test",
+        .node_identity = &ident_b,
+        .crypto_io = std.testing.io,
+        .mesh_realm = "pq-live-mesh",
+        .require_secured = true,
+        .require_pq_auth = true,
+        .mesh_trust_roots = &b_classical_roots,
+        .mesh_pq_trust_roots = &b_pq_roots,
+        .num_shards = 1,
+        .sweep_interval_ms = 50,
+    }) catch |err| {
+        alloc.destroy(node_b);
+        return switch (err) {
+            error.Unsupported, error.PermissionDenied, error.SocketUnavailable, error.AddressInUse => error.SkipZigTest,
+            else => err,
+        };
+    };
+    defer {
+        node_b.deinit();
+        alloc.destroy(node_b);
+    }
+    try std.testing.expectEqual(@as(usize, 2), node_b.mesh_trusted_pq_roots.len);
+    node_b.start();
+    var run_b = std.atomic.Value(bool).init(true);
+    var thr_b = try std.Thread.spawn(.{}, Server.runThreaded, .{ node_b, &run_b });
+    defer {
+        node_b.requestStop(&run_b);
+        thr_b.join();
+    }
+
+    // 1. Positive: node_a pins node_b's classical key + matching hybrid PQ root -> link establishes.
+    {
+        const a_classical_roots = [_][]const u8{&b_pub_hex};
+        const a_pq_roots = [_][]const u8{b_pq_pin};
+        const node_a = try alloc.create(Server);
+        node_a.initInPlace(alloc, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .node_id = ident_a.shortId(),
+            .server_name = "pq-node-a.test",
+            .node_identity = &ident_a,
+            .crypto_io = std.testing.io,
+            .mesh_realm = "pq-live-mesh",
+            .require_secured = true,
+            .require_pq_auth = true,
+            .mesh_trust_roots = &a_classical_roots,
+            .mesh_pq_trust_roots = &a_pq_roots,
+            .mesh_connect = &peers_to_b,
+            .num_shards = 1,
+            .sweep_interval_ms = 50,
+        }) catch |err| {
+            alloc.destroy(node_a);
+            return switch (err) {
+                error.Unsupported, error.PermissionDenied, error.SocketUnavailable, error.AddressInUse => error.SkipZigTest,
+                else => err,
+            };
+        };
+        defer {
+            node_a.deinit();
+            alloc.destroy(node_a);
+        }
+        try std.testing.expectEqual(@as(usize, 1), node_a.mesh_trusted_pq_roots.len);
+        node_a.start();
+        const port_a = try node_a.boundPort();
+        var run_a = std.atomic.Value(bool).init(true);
+        var thr_a = try std.Thread.spawn(.{}, Server.runThreaded, .{ node_a, &run_a });
+        defer {
+            node_a.requestStop(&run_a);
+            thr_a.join();
+        }
+
+        const fd_a = connectLoopback(port_a) catch return error.SkipZigTest;
+        defer closeFd(fd_a);
+        var client_a = LiveClient{ .fd = fd_a };
+        try writeAllFd(fd_a, "NICK PqGood\r\nUSER pqgood 0 * :PQ Good\r\n");
+        try recvUntil(&client_a, " 001 PqGood ", 1000);
+        try expectMeshPeerVisible(&client_a, "pq-node-b.test", 80);
+    }
+
+    // 2. Negative: node_c has node_b's exact classical key, but a mismatched PQ root digest -> rejected.
+    {
+        const c_classical_roots = [_][]const u8{&b_pub_hex};
+        const c_bad_pq_roots = [_][]const u8{bad_b_pin};
+        const node_c = try alloc.create(Server);
+        node_c.initInPlace(alloc, .{
+            .host = "127.0.0.1",
+            .port = 0,
+            .node_id = ident_c.shortId(),
+            .server_name = "pq-node-c.test",
+            .node_identity = &ident_c,
+            .crypto_io = std.testing.io,
+            .mesh_realm = "pq-live-mesh",
+            .require_secured = true,
+            .require_pq_auth = true,
+            .mesh_trust_roots = &c_classical_roots,
+            .mesh_pq_trust_roots = &c_bad_pq_roots,
+            .mesh_connect = &peers_to_b,
+            .num_shards = 1,
+            .sweep_interval_ms = 50,
+        }) catch |err| {
+            alloc.destroy(node_c);
+            return switch (err) {
+                error.Unsupported, error.PermissionDenied, error.SocketUnavailable, error.AddressInUse => error.SkipZigTest,
+                else => err,
+            };
+        };
+        defer {
+            node_c.deinit();
+            alloc.destroy(node_c);
+        }
+        node_c.start();
+        const port_c = try node_c.boundPort();
+        var run_c = std.atomic.Value(bool).init(true);
+        var thr_c = try std.Thread.spawn(.{}, Server.runThreaded, .{ node_c, &run_c });
+        defer {
+            node_c.requestStop(&run_c);
+            thr_c.join();
+        }
+
+        const fd_c = connectLoopback(port_c) catch return error.SkipZigTest;
+        defer closeFd(fd_c);
+        var client_c = LiveClient{ .fd = fd_c };
+        try writeAllFd(fd_c, "NICK PqBad\r\nUSER pqbad 0 * :PQ Bad\r\n");
+        try recvUntil(&client_c, " 001 PqBad ", 1000);
+        testSleepMs(400);
+        client_c.reset();
+        try writeAllFd(fd_c, "LINKS\r\nLUSERS\r\n");
+        try recvUntil(&client_c, " 255 ", 1000);
+        const out = client_c.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "pq-node-b.test") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, " on 2 servers") == null);
+    }
+}
+
+test "decodeMeshPqTrustRoots enforces max_roster_entries cap and sameMeshPqTrustRootSet is order- and encoding-independent" {
+    const alloc = std.testing.allocator;
+    const relay_v2_act = @import("../relay_v2_activation.zig");
+
+    // 1. Cap enforcement before allocation / O(n^2) duplicate scan.
+    const over_cap = try alloc.alloc([]const u8, relay_v2_act.max_roster_entries + 1);
+    defer alloc.free(over_cap);
+    const sample_hex = "1111111111111111111111111111111111111111111111111111111111111111";
+    for (over_cap) |*slot| slot.* = sample_hex;
+    try std.testing.expectError(error.InvalidMeshPqTrustRoot, Server.decodeMeshPqTrustRoots(alloc, over_cap));
+
+    // 2. Order- and encoding-independent set equality over deduplicated digests.
+    var id1 = try node_identity.fromSeed(@as([32]u8, @splat(0x81)), "pq-set-test");
+    defer id1.deinit();
+    var id2 = try node_identity.fromSeed(@as([32]u8, @splat(0x82)), "pq-set-test");
+    defer id2.deinit();
+    var id3 = try node_identity.fromSeed(@as([32]u8, @splat(0x83)), "pq-set-test");
+    defer id3.deinit();
+
+    const d1 = id1.hybridRootDigest();
+    const d2 = id2.hybridRootDigest();
+    const h1 = std.fmt.bytesToHex(d1, .lower);
+    const h2 = std.fmt.bytesToHex(d2, .lower);
+    const h3 = id3.hybridRootDigestHex();
+    var p1_buf: [7 + 64]u8 = undefined;
+    const p1 = try std.fmt.bufPrint(&p1_buf, "hybrid:{s}", .{&h1});
+    var b2_buf: [44]u8 = undefined;
+    const b2 = std.base64.standard.Encoder.encode(&b2_buf, &d2);
+
+    const set_orig = try Server.decodeMeshPqTrustRoots(alloc, &.{ &h1, &h2 });
+    defer alloc.free(set_orig);
+    const set_reordered = try Server.decodeMeshPqTrustRoots(alloc, &.{ b2, p1 });
+    defer alloc.free(set_reordered);
+    const set_added = try Server.decodeMeshPqTrustRoots(alloc, &.{ &h1, &h2, &h3 });
+    defer alloc.free(set_added);
+    const set_removed = try Server.decodeMeshPqTrustRoots(alloc, &.{&h1});
+    defer alloc.free(set_removed);
+    const set_rotated = try Server.decodeMeshPqTrustRoots(alloc, &.{ &h1, &h3 });
+    defer alloc.free(set_rotated);
+
+    try std.testing.expect(Server.sameMeshPqTrustRootSet(set_orig, set_reordered));
+    try std.testing.expect(!Server.sameMeshPqTrustRootSet(set_orig, set_added));
+    try std.testing.expect(!Server.sameMeshPqTrustRootSet(set_orig, set_removed));
+    try std.testing.expect(!Server.sameMeshPqTrustRootSet(set_orig, set_rotated));
+    try std.testing.expect(!Server.sameMeshPqTrustRootSet(&.{}, set_removed));
+    try std.testing.expect(Server.sameMeshPqTrustRootSet(&.{}, &.{}));
+}
+
+test "Helix UPGRADE allows reordered/re-encoded pq_trust_roots and refuses added, removed, or rotated pq_trust_roots" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const seed = @as([32]u8, @splat(0x91));
+    var local = try node_identity.fromSeed(seed, "pq-upgrade-test");
+    defer local.deinit();
+    var peer1 = try node_identity.fromSeed(@as([32]u8, @splat(0x92)), "pq-upgrade-test");
+    defer peer1.deinit();
+    var peer2 = try node_identity.fromSeed(@as([32]u8, @splat(0x93)), "pq-upgrade-test");
+    defer peer2.deinit();
+    var peer3 = try node_identity.fromSeed(@as([32]u8, @splat(0x94)), "pq-upgrade-test");
+    defer peer3.deinit();
+
+    const sk_hex = std.fmt.bytesToHex(seed, .lower);
+    const p1_cls = std.fmt.bytesToHex(peer1.sign_kp.public_key, .lower);
+    const p2_cls = std.fmt.bytesToHex(peer2.sign_kp.public_key, .lower);
+    const p1_pq_hex = peer1.hybridRootDigestHex();
+    const p2_pq_hex = peer2.hybridRootDigestHex();
+    const p3_pq_hex = peer3.hybridRootDigestHex();
+    var p1_pref_buf: [7 + 64]u8 = undefined;
+    const p1_pref = try std.fmt.bufPrint(&p1_pref_buf, "hybrid:{s}", .{&p1_pq_hex});
+    const d2 = peer2.hybridRootDigest();
+    var p2_b64_buf: [44]u8 = undefined;
+    const p2_b64 = std.base64.standard.Encoder.encode(&p2_b64_buf, &d2);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cfg_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cfg_dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(cfg_dir);
+    const cfg_path = try std.fmt.bufPrint(&cfg_path_buf, "{s}/upgrade-pq.toml", .{cfg_dir});
+
+    const initial_classical = [_][]const u8{ &p1_cls, &p2_cls };
+    const initial_pq = [_][]const u8{ &p1_pq_hex, &p2_pq_hex };
+    const server = createTestServer(alloc, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .node_id = local.shortId(),
+        .node_identity = &local,
+        .mesh_realm = "pq-upgrade-test",
+        .require_secured = true,
+        .require_pq_auth = true,
+        .mesh_trust_roots = &initial_classical,
+        .mesh_pq_trust_roots = &initial_pq,
+        .config_path = cfg_path,
+        .crypto_io = std.testing.io,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.destroy(server);
+    defer server.deinit();
+    server_mod.current_reactor = &server.reactors[0];
+    defer server_mod.current_reactor = null;
+
+    const oper_id = try addTestLocalClient(server, "PqOper", null);
+    const oper = server.connFor(oper_id).?;
+    oper.session.is_oper = true;
+    const port = try server.boundPort();
+    server.config.port = port;
+
+    // Helper to build a prospective parsed config with custom pq_trust_roots.
+    const writeCfg = struct {
+        fn write(dir: std.Io.Dir, io: std.Io, p_port: u16, sk: []const u8, cls1: []const u8, cls2: []const u8, pq_toml: []const u8) !void {
+            var buf: [2048]u8 = undefined;
+            const body = try std.fmt.bufPrint(&buf,
+                \\[node]
+                \\id = 1
+                \\secret_key = "{s}"
+                \\[listen]
+                \\irc = {d}
+                \\webtransport = 0
+                \\[mesh]
+                \\realm = "pq-upgrade-test"
+                \\require_secured = true
+                \\require_pq_auth = true
+                \\trust_roots = ["{s}", "{s}"]
+                \\pq_trust_roots = [{s}]
+                \\
+            , .{ sk, p_port, cls1, cls2, pq_toml });
+            try dir.writeFile(io, .{ .sub_path = "upgrade-pq.toml", .data = body });
+        }
+    }.write;
+
+    // 1. Reordered & re-encoded (base64 + hybrid: prefix) identical PQ root set -> ALLOWED.
+    var same_pq_buf: [256]u8 = undefined;
+    const same_pq = try std.fmt.bufPrint(&same_pq_buf, "\"{s}\", \"{s}\"", .{ p2_b64, p1_pref });
+    try writeCfg(tmp.dir, std.testing.io, port, &sk_hex, &p1_cls, &p2_cls, same_pq);
+    oper.send_len = 0;
+    try std.testing.expect(!try server.upgradeRefusedForListenerChange(oper));
+
+    // 2. Added PQ root -> REFUSED (ChangedMeshPqTrustRoots).
+    var add_pq_buf: [320]u8 = undefined;
+    const add_pq = try std.fmt.bufPrint(&add_pq_buf, "\"{s}\", \"{s}\", \"{s}\"", .{ &p1_pq_hex, &p2_pq_hex, &p3_pq_hex });
+    try writeCfg(tmp.dir, std.testing.io, port, &sk_hex, &p1_cls, &p2_cls, add_pq);
+    {
+        const text = try tmp.dir.readFileAlloc(std.testing.io, "upgrade-pq.toml", alloc, .limited(config_format.max_config_bytes));
+        defer alloc.free(text);
+        var parsed = try config_format.parseToml(alloc, text, .{});
+        defer parsed.deinit(alloc);
+        try std.testing.expectError(error.ChangedMeshPqTrustRoots, server.validateProspectiveSessionReplicaAuthority(parsed));
+    }
+    oper.send_len = 0;
+    try std.testing.expect(try server.upgradeRefusedForListenerChange(oper));
+    try expectContains(oper.send_buf[0..oper.send_len], "mesh PQ trust roots changed");
+
+    // 3. Removed PQ root -> REFUSED (ChangedMeshPqTrustRoots).
+    var rem_pq_buf: [128]u8 = undefined;
+    const rem_pq = try std.fmt.bufPrint(&rem_pq_buf, "\"{s}\"", .{&p1_pq_hex});
+    try writeCfg(tmp.dir, std.testing.io, port, &sk_hex, &p1_cls, &p2_cls, rem_pq);
+    oper.send_len = 0;
+    try std.testing.expect(try server.upgradeRefusedForListenerChange(oper));
+    try expectContains(oper.send_buf[0..oper.send_len], "mesh PQ trust roots changed");
+
+    // 4. Rotated PQ root (same count, different digest) -> REFUSED (ChangedMeshPqTrustRoots).
+    var rot_pq_buf: [256]u8 = undefined;
+    const rot_pq = try std.fmt.bufPrint(&rot_pq_buf, "\"{s}\", \"{s}\"", .{ &p1_pq_hex, &p3_pq_hex });
+    try writeCfg(tmp.dir, std.testing.io, port, &sk_hex, &p1_cls, &p2_cls, rot_pq);
+    oper.send_len = 0;
+    try std.testing.expect(try server.upgradeRefusedForListenerChange(oper));
+    try expectContains(oper.send_buf[0..oper.send_len], "mesh PQ trust roots changed");
+}

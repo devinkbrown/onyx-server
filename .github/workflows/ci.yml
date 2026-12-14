@@ -464,7 +464,8 @@ jobs:
           echo "${install_root}/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
       - name: Verify release gate scripts and metadata tests
         run: |
-          bash -n packaging/release.sh packaging/verify-release.sh
+          bash -n packaging/release.sh
+          bash -n packaging/verify-release.sh
           python3 -B tools/test_release_target_metadata.py
       - name: Run constant-time dudect harness (ReleaseFast and ReleaseSafe)
         run: |
@@ -545,8 +546,7 @@ jobs:
           tar -xf "${archive}" -C "${install_root}"
           test "$("${install_root}/zig-x86_64-linux-${ZIG_VERSION}/zig" version)" = "$ZIG_VERSION"
           echo "${install_root}/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
-      # The static-musl ReleaseFast binary is the production artifact — verify it
-      # links and produces a stripped executable on every change.
+      # Verify the packaged static-musl ReleaseFast binary is reproducible.
       - name: Build static musl release and verify reproducibility
         run: |
           zig build release -Dtarget=x86_64-linux-musl

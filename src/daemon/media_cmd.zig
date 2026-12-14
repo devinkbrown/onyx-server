@@ -36,7 +36,8 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
     }
     const sub = parsed.paramSlice()[0];
     const channel = parsed.paramSlice()[1];
-    if (!world_model.isChannelName(channel) or !self.world.channelExists(channel)) {
+    const is_quality = std.ascii.eqlIgnoreCase(sub, "QUALITY");
+    if (!world_model.isChannelName(channel) or self.channelConcealedOrMissing(id, channel, is_quality and conn.session.isOper())) {
         try self.replyNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
         return;
     }
@@ -44,7 +45,7 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
     // channel. A non-member who is not an oper still gets 442. The check
     // is here, before the membership gate, because that gate would hide
     // the summary from every oper who is not in the channel.
-    if (std.ascii.eqlIgnoreCase(sub, "QUALITY")) {
+    if (is_quality) {
         if (!self.world.isMember(channel, self.worldIdOf(id)) and !conn.session.isOper()) {
             try self.replyNumeric(conn, .ERR_NOTONCHANNEL, &.{channel}, "You're not on that channel");
             return;
@@ -77,6 +78,10 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
         return;
     }
     if (std.ascii.eqlIgnoreCase(sub, "ANSWER")) {
+        if (conn.session.hasUmode(.media_tx_deny)) {
+            try self.failReply(conn, "MEDIA", "TX_DENIED", "Media transmission is disabled for your session");
+            return;
+        }
         try self.mediaAnswer(
             id,
             conn,

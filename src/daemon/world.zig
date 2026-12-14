@@ -19,24 +19,8 @@ const nextRcuGeneration = world_rcu_state.nextRcuGeneration;
 const rcuReaderParticipant = world_rcu_state.rcuReaderParticipant;
 const rcuForgetThreadParticipants = world_rcu_state.rcuForgetThreadParticipants;
 
-/// Opaque client handle value used by the local server world.
-pub const ClientId = packed struct {
-    shard: u12,
-    slot: u20,
-    gen: u32,
-
-    pub const invalid: ClientId = .{
-        .shard = std.math.maxInt(u12),
-        .slot = std.math.maxInt(u20),
-        .gen = std.math.maxInt(u32),
-    };
-
-    pub fn eql(self: ClientId, other: ClientId) bool {
-        return self.shard == other.shard and
-            self.slot == other.slot and
-            self.gen == other.gen;
-    }
-};
+/// The World and its read mirrors index the same generational connection handle.
+pub const ClientId = world_rcu.ClientId;
 
 fn clientIdInSet(client: ClientId, clients: []const ClientId) bool {
     for (clients) |candidate| {
@@ -449,7 +433,7 @@ pub const World = struct {
                 channel.created_unix = created_unix;
                 const set = try allocator.create(world_rcu.MembershipSet);
                 errdefer allocator.destroy(set);
-                set.* = try world_rcu.MembershipSet.initWithOne(allocator, &c.domain, @bitCast(restore_client));
+                set.* = try world_rcu.MembershipSet.initWithOne(allocator, &c.domain, restore_client);
                 return .{
                     .owned_name = owned_name,
                     .folded_name = folded_name,
@@ -488,16 +472,16 @@ pub const World = struct {
                 const folded_name = try allocator.dupe(u8, foldName(name, &folded_buf));
                 errdefer allocator.free(folded_name);
                 const id_count = channel.members.count() + @intFromBool(!channel.members.contains(restore_client));
-                const ids = try allocator.alloc(world_rcu.ClientId, id_count);
+                const ids = try allocator.alloc(ClientId, id_count);
                 defer allocator.free(ids);
                 var next: usize = 0;
                 var it = channel.members.keyIterator();
                 while (it.next()) |id| {
-                    ids[next] = @bitCast(id.*);
+                    ids[next] = id.*;
                     next += 1;
                 }
                 if (!channel.members.contains(restore_client)) {
-                    ids[next] = @bitCast(restore_client);
+                    ids[next] = restore_client;
                     next += 1;
                 }
                 std.debug.assert(next == ids.len);
@@ -537,13 +521,13 @@ pub const World = struct {
                 errdefer allocator.free(owned_name);
                 var channel = Channel.init(allocator);
                 errdefer channel.deinit();
-                const ids = try allocator.alloc(world_rcu.ClientId, set.count(c.writer_participant));
+                const ids = try allocator.alloc(ClientId, set.count(c.writer_participant));
                 defer allocator.free(ids);
                 const Collector = struct {
-                    ids: []world_rcu.ClientId,
+                    ids: []ClientId,
                     next: usize = 0,
 
-                    fn append(ctx: *@This(), id: world_rcu.ClientId) void {
+                    fn append(ctx: *@This(), id: ClientId) void {
                         ctx.ids[ctx.next] = id;
                         ctx.next += 1;
                     }
@@ -551,7 +535,7 @@ pub const World = struct {
                 var collector = Collector{ .ids = ids };
                 set.iterate(c.writer_participant, &collector, Collector.append);
                 std.debug.assert(collector.next == ids.len);
-                for (ids) |id| try channel.members.put(@bitCast(id), MemberModes.empty());
+                for (ids) |id| try channel.members.put(id, MemberModes.empty());
                 try channel.members.put(restore_client, modes);
                 channel.oid = oid;
                 channel.created_unix = created_unix;
@@ -983,7 +967,7 @@ pub const World = struct {
         const r = try self.createRcuNickState();
         errdefer self.destroyDetachedRcuNickState(r);
         var it = self.nicks.iterator();
-        while (it.next()) |entry| try r.nicks.set(r.writer_participant, entry.key_ptr.*, @bitCast(entry.value_ptr.*));
+        while (it.next()) |entry| try r.nicks.set(r.writer_participant, entry.key_ptr.*, entry.value_ptr.*);
         return r;
     }
 
@@ -1010,8 +994,8 @@ pub const World = struct {
         const Counter = struct {
             exact: []const ClientId,
             count: usize = 0,
-            fn append(ctx: *@This(), _: []const u8, bits: world_rcu.ClientId) void {
-                if (clientIdInSet(@bitCast(bits), ctx.exact)) ctx.count += 1;
+            fn append(ctx: *@This(), _: []const u8, bits: ClientId) void {
+                if (clientIdInSet(bits, ctx.exact)) ctx.count += 1;
             }
         };
         var counter = Counter{ .exact = exact_clients };
@@ -1021,7 +1005,7 @@ pub const World = struct {
             if (!owner.eql(disposition.preserve_foreign)) return error.NickInUse;
             if (self.rcu_nicks) |r| {
                 const bits = r.nicks.lookup(r.writer_participant, target) orelse return error.NickInUse;
-                if (!(@as(ClientId, @bitCast(bits))).eql(owner)) return error.NickInUse;
+                if (!bits.eql(owner)) return error.NickInUse;
             }
             prepared.changed = false;
             return prepared;
@@ -1029,7 +1013,7 @@ pub const World = struct {
         if (aliases == 1 and already_exact and counter.count == 1) {
             if (self.rcu_nicks) |r| {
                 if (r.nicks.lookup(r.writer_participant, target)) |bits| {
-                    if ((@as(ClientId, @bitCast(bits))).eql(disposition.claim_exact)) {
+                    if (bits.eql(disposition.claim_exact)) {
                         prepared.changed = false;
                         return prepared;
                     }
@@ -1050,14 +1034,11 @@ pub const World = struct {
         prepared.rcu = if (self.rcu_nicks) |r| r else try self.detachedNickMirror();
         prepared.owns_rcu = self.rcu_nicks == null;
         const r = prepared.rcu.?;
-        const ids = try self.allocator.alloc(world_rcu.ClientId, exact_clients.len);
-        defer self.allocator.free(ids);
-        for (exact_clients, ids) |client, *id| id.* = @bitCast(client);
         try self.nicks.ensureUnusedCapacity(1);
         try self.client_nicks.ensureUnusedCapacity(1);
         const stage: PreparedSessionRestore.NickStage = switch (disposition) {
-            .claim_exact => |owner| .{ .claim = (try r.nicks.stageReplaceRemovingValues(r.writer_participant, target, @bitCast(owner), ids)) orelse return error.NickInUse },
-            .preserve_foreign => |foreign| .{ .preserve = (try r.nicks.stageRemoveValuesPreservingKey(r.writer_participant, target, @bitCast(foreign), ids)) orelse return error.NickInUse },
+            .claim_exact => |owner| .{ .claim = (try r.nicks.stageReplaceRemovingValues(r.writer_participant, target, owner, exact_clients)) orelse return error.NickInUse },
+            .preserve_foreign => |foreign| .{ .preserve = (try r.nicks.stageRemoveValuesPreservingKey(r.writer_participant, target, foreign, exact_clients)) orelse return error.NickInUse },
         };
         prepared.stage = stage;
         return prepared;
@@ -1094,16 +1075,16 @@ pub const World = struct {
             const keys = try self.allocator.alloc([]const u8, r.nicks.count(r.writer_participant));
             defer self.allocator.free(keys);
             const Collector = struct {
-                client: world_rcu.ClientId,
+                client: ClientId,
                 keys: [][]const u8,
                 count: usize = 0,
-                fn append(ctx: *@This(), key: []const u8, value: world_rcu.ClientId) void {
+                fn append(ctx: *@This(), key: []const u8, value: ClientId) void {
                     if (value != ctx.client) return;
                     ctx.keys[ctx.count] = key;
                     ctx.count += 1;
                 }
             };
-            var collector = Collector{ .client = @bitCast(client), .keys = keys };
+            var collector = Collector{ .client = client, .keys = keys };
             // Borrowed keys stay alive: World's graph lock excludes writers,
             // and the subsequent stage retains the source snapshot's keys.
             r.nicks.iterate(r.writer_participant, &collector, Collector.append);
@@ -1249,13 +1230,13 @@ pub const World = struct {
         var modes = MemberModes.empty();
         for (spec.exact_clients) |id| {
             const fallback = if (channel) |ch| ch.members.get(id) else null;
-            const in_rcu = if (set) |s| s.contains(c.?.writer_participant, @bitCast(id)) else false;
+            const in_rcu = if (set) |s| s.contains(c.?.writer_participant, id) else false;
             union_member = union_member or fallback != null or in_rcu;
             if (fallback) |flags| modes.bits |= flags.bits;
         }
         const source_fallback = if (channel) |ch| ch.members.contains(spec.source) else false;
-        const source_rcu = if (set) |s| s.contains(c.?.writer_participant, @bitCast(spec.source)) else false;
-        const add_keeper = if (spec.keeper) |keeper| union_member and (if (set) |s| !s.contains(c.?.writer_participant, @bitCast(keeper)) else false) else false;
+        const source_rcu = if (set) |s| s.contains(c.?.writer_participant, spec.source) else false;
+        const add_keeper = if (spec.keeper) |keeper| union_member and (if (set) |s| !s.contains(c.?.writer_participant, keeper) else false) else false;
         const fallback_final = if (channel) |ch| ch.members.count() - @intFromBool(source_fallback) + @intFromBool(spec.keeper != null and union_member and !ch.members.contains(spec.keeper.?)) else 0;
         const rcu_final = if (set) |s| s.count(c.?.writer_participant) - @intFromBool(source_rcu) + @intFromBool(add_keeper) else fallback_final;
         const cleanup = if (channel) |ch| !ch.ext_modes.has(.registered) and fallback_final == 0 and rcu_final == 0 else false;
@@ -1400,17 +1381,17 @@ pub const World = struct {
             var buf: [foldBufLen]u8 = undefined;
             const key = try self.allocator.dupe(u8, foldName(entry.name, &buf));
             errdefer self.allocator.free(key);
-            const ids = try self.allocator.alloc(world_rcu.ClientId, channel.members.count() + 1);
+            const ids = try self.allocator.alloc(ClientId, channel.members.count() + 1);
             defer self.allocator.free(ids);
             var count: usize = 0;
             var member_it = channel.members.keyIterator();
             while (member_it.next()) |id| {
                 if (id.eql(spec.source)) continue;
-                ids[count] = @bitCast(id.*);
+                ids[count] = id.*;
                 count += 1;
             }
             if (spec.keeper) |keeper| if (entry.union_member and !channel.members.contains(keeper)) {
-                ids[count] = @bitCast(keeper);
+                ids[count] = keeper;
                 count += 1;
             };
             const set = try self.allocator.create(world_rcu.MembershipSet);
@@ -1428,8 +1409,8 @@ pub const World = struct {
             prepared.reservation = reservation;
         }
         for (locks[0..lock_count]) |entry| {
-            const removals: []const world_rcu.ClientId = if (entry.source_rcu) &.{@bitCast(spec.source)} else &.{};
-            const additions: []const world_rcu.ClientId = if (entry.add_keeper_rcu) &.{@bitCast(spec.keeper.?)} else &.{};
+            const removals: []const ClientId = if (entry.source_rcu) &.{spec.source} else &.{};
+            const additions: []const ClientId = if (entry.add_keeper_rcu) &.{spec.keeper.?} else &.{};
             const stage = (entry.set.?.stageEditReserved(prepared.reservation.?, removals, additions) catch |err| switch (err) {
                 error.InvalidEdit => return error.InvalidGraph,
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1541,8 +1522,8 @@ pub const World = struct {
         try self.client_nicks.ensureUnusedCapacity(1);
         const r = try self.ensureRcuNicks();
         const current = r.nicks.lookup(r.writer_participant, nick) orelse return false;
-        if (!(@as(ClientId, @bitCast(current))).eql(from)) return false;
-        try r.nicks.set(r.writer_participant, nick, @bitCast(to));
+        if (!current.eql(from)) return false;
+        try r.nicks.set(r.writer_participant, nick, to);
         self.noteRcuNickWrite(r);
 
         forward.value_ptr.* = to;
@@ -1572,7 +1553,7 @@ pub const World = struct {
     pub fn findNick(self: *const World, nick: []const u8) ?ClientId {
         if (self.rcu_nicks) |r| {
             const p = rcuReaderParticipant(&r.domain, r.generation) catch return self.findNickFallback(nick);
-            if (r.nicks.lookup(p, nick)) |id| return @as(ClientId, @bitCast(id));
+            if (r.nicks.lookup(p, nick)) |id| return id;
             return null;
         }
         return self.findNickFallback(nick);
@@ -1584,7 +1565,7 @@ pub const World = struct {
     pub fn findNickRcu(self: *World, nick: []const u8) !?ClientId {
         const r = try self.ensureRcuNicks();
         const p = try rcuReaderParticipant(&r.domain, r.generation);
-        if (r.nicks.lookup(p, nick)) |id| return @as(ClientId, @bitCast(id));
+        if (r.nicks.lookup(p, nick)) |id| return id;
         return null;
     }
 
@@ -1597,7 +1578,7 @@ pub const World = struct {
         if (!logically_present) {
             if (self.rcu_channels) |c| {
                 if (rcuMembershipGet(c, name)) |set| {
-                    logically_present = set.contains(c.writer_participant, @bitCast(client));
+                    logically_present = set.contains(c.writer_participant, client);
                 }
             }
         }
@@ -1662,16 +1643,16 @@ pub const World = struct {
                 owned_folded = try self.allocator.dupe(u8, foldName(entry.key_ptr.*, &folded_buf));
                 detached_set = try self.allocator.create(world_rcu.MembershipSet);
                 const id_count = entry.value_ptr.members.count() + @intFromBool(fallback_modes == null);
-                const ids = try self.allocator.alloc(world_rcu.ClientId, id_count);
+                const ids = try self.allocator.alloc(ClientId, id_count);
                 defer self.allocator.free(ids);
                 var id_index: usize = 0;
                 var id_it = entry.value_ptr.members.keyIterator();
                 while (id_it.next()) |id| {
-                    ids[id_index] = @bitCast(id.*);
+                    ids[id_index] = id.*;
                     id_index += 1;
                 }
                 if (fallback_modes == null) {
-                    ids[id_index] = @bitCast(client);
+                    ids[id_index] = client;
                     id_index += 1;
                 }
                 std.debug.assert(id_index == ids.len);
@@ -1685,7 +1666,7 @@ pub const World = struct {
             }
 
             const rcu_member_present = detached_set != null or
-                set.?.contains(c.writer_participant, @bitCast(client));
+                set.?.contains(c.writer_participant, client);
             const rcu_name_present = c.names.lookup(c.writer_participant, entry.key_ptr.*) != null;
             const retire_count = @as(usize, @intFromBool(!rcu_member_present and detached_set == null)) +
                 @as(usize, @intFromBool(!rcu_name_present));
@@ -1703,7 +1684,7 @@ pub const World = struct {
                 if (member_stage) |*stage| stage.abort();
             };
             if (!rcu_member_present and detached_set == null) {
-                member_stage = try set.?.stageAddReserved(&reservation.?, @bitCast(client));
+                member_stage = try set.?.stageAddReserved(&reservation.?, client);
             }
             if (!rcu_name_present) {
                 const inserts = [_]world_rcu.ChannelRegistry(u32).Insert{
@@ -1748,13 +1729,13 @@ pub const World = struct {
         errdefer if (owns_channel) channel.deinit();
         if (existing_set) |set| {
             const rcu_count = set.count(c.writer_participant);
-            const ids = try self.allocator.alloc(world_rcu.ClientId, rcu_count);
+            const ids = try self.allocator.alloc(ClientId, rcu_count);
             defer self.allocator.free(ids);
             const Collector = struct {
-                ids: []world_rcu.ClientId,
+                ids: []ClientId,
                 next: usize = 0,
 
-                fn append(ctx: *@This(), id: world_rcu.ClientId) void {
+                fn append(ctx: *@This(), id: ClientId) void {
                     ctx.ids[ctx.next] = id;
                     ctx.next += 1;
                 }
@@ -1762,7 +1743,7 @@ pub const World = struct {
             var collector = Collector{ .ids = ids };
             set.iterate(c.writer_participant, &collector, Collector.append);
             std.debug.assert(collector.next == ids.len);
-            for (ids) |id| try channel.members.put(@bitCast(id), MemberModes.empty());
+            for (ids) |id| try channel.members.put(id, MemberModes.empty());
         }
         try channel.members.put(client, modes);
         channel.oid = existing_oid orelse self.next_oid;
@@ -1786,13 +1767,13 @@ pub const World = struct {
             detached_set.?.* = try world_rcu.MembershipSet.initWithOne(
                 self.allocator,
                 &c.domain,
-                @bitCast(client),
+                client,
             );
             detached_set_initialized = true;
         }
 
         const rcu_member_present = if (existing_set) |set|
-            set.contains(c.writer_participant, @bitCast(client))
+            set.contains(c.writer_participant, client)
         else
             true;
         const retire_count = @as(usize, @intFromBool(existing_set != null and !rcu_member_present)) +
@@ -1810,7 +1791,7 @@ pub const World = struct {
             if (member_stage) |*stage| stage.abort();
         };
         if (existing_set != null and !rcu_member_present) {
-            member_stage = try existing_set.?.stageAddReserved(&reservation.?, @bitCast(client));
+            member_stage = try existing_set.?.stageAddReserved(&reservation.?, client);
         }
         if (existing_oid == null) {
             const inserts = [_]world_rcu.ChannelRegistry(u32).Insert{
@@ -2197,7 +2178,7 @@ pub const World = struct {
             const set = if (channel_rcu) |c| rcuMembershipGet(c, entry.key_ptr.*) else null;
             const fallback_present = entry.value_ptr.members.contains(restore_client);
             const rcu_present = if (set) |membership|
-                membership.contains(channel_rcu.?.writer_participant, @bitCast(restore_client))
+                membership.contains(channel_rcu.?.writer_participant, restore_client)
             else
                 false;
             if (!fallback_present and !rcu_present) continue;
@@ -2231,7 +2212,7 @@ pub const World = struct {
                 if (self.channels.contains(entry.key_ptr.*)) continue;
                 if (Desired.contains(desired, ci, entry.key_ptr.*)) continue;
                 const membership = entry.value_ptr.*;
-                const rcu_present = membership.contains(c.writer_participant, @bitCast(restore_client));
+                const rcu_present = membership.contains(c.writer_participant, restore_client);
                 if (!rcu_present) continue;
                 removed_members[prepared.removed_count] = .{
                     .name = entry.key_ptr.*,
@@ -2284,22 +2265,19 @@ pub const World = struct {
                 if (!owner.eql(foreign)) return error.NickInUse;
             },
         }
-        const rcu_clients = try self.allocator.alloc(world_rcu.ClientId, exact_clients.len);
-        defer self.allocator.free(rcu_clients);
-        for (exact_clients, rcu_clients) |client, *rcu_client| rcu_client.* = @bitCast(client);
 
         const nick_stage: PreparedSessionRestore.NickStage = switch (disposition) {
             .claim_exact => |nick_owner| .{ .claim = (try nick_rcu.nicks.stageReplaceRemovingValues(
                 nick_rcu.writer_participant,
                 target,
-                @bitCast(nick_owner),
-                rcu_clients,
+                nick_owner,
+                exact_clients,
             )) orelse return error.NickInUse },
             .preserve_foreign => |foreign| .{ .preserve = (try nick_rcu.nicks.stageRemoveValuesPreservingKey(
                 nick_rcu.writer_participant,
                 target,
-                @bitCast(foreign),
-                rcu_clients,
+                foreign,
+                exact_clients,
             )) orelse return error.NickInUse },
         };
         prepared.nick_stage = nick_stage;
@@ -2335,7 +2313,7 @@ pub const World = struct {
                 .add => {
                     if (try plan.set.stageAddReserved(
                         prepared.member_reservation.?,
-                        @bitCast(restore_client),
+                        restore_client,
                     )) |stage| {
                         member_stages[prepared.member_stage_count] = .{ .add = stage };
                         prepared.member_stage_count += 1;
@@ -2344,7 +2322,7 @@ pub const World = struct {
                 .remove => {
                     if (try plan.set.stageRemoveReserved(
                         prepared.member_reservation.?,
-                        @bitCast(restore_client),
+                        restore_client,
                     )) |stage| {
                         member_stages[prepared.member_stage_count] = .{ .remove = stage };
                         prepared.member_stage_count += 1;
@@ -2401,8 +2379,8 @@ pub const World = struct {
         start: usize,
         end: usize,
         remove_channel: bool,
-        additions: []world_rcu.ClientId,
-        removals: []world_rcu.ClientId,
+        additions: []ClientId,
+        removals: []ClientId,
         new_owned_name: ?[]u8 = null,
         new_folded_name: ?[]u8 = null,
         rebuilt_folded_name: ?[]u8 = null,
@@ -2598,11 +2576,11 @@ pub const World = struct {
                 channel.created_unix = self.clock_unix;
                 greatest_oid = next_oid;
                 next_oid = std.math.add(u32, next_oid, 1) catch return error.InvalidGraph;
-                const ids = try a.alloc(world_rcu.ClientId, present_count);
+                const ids = try a.alloc(ClientId, present_count);
                 var index: usize = 0;
                 for (edits[start..cursor]) |edit| if (edit.desired) |modes| {
                     try channel.members.put(edit.client, modes);
-                    ids[index] = @bitCast(edit.client);
+                    ids[index] = edit.client;
                     index += 1;
                 };
                 const set = try self.allocator.create(world_rcu.MembershipSet);
@@ -2629,7 +2607,7 @@ pub const World = struct {
                     if (edit.desired == null and present) final_count -= 1;
                 }
                 try channel.members.ensureUnusedCapacity(@intCast(reserve_count));
-                const ids = try a.alloc(world_rcu.ClientId, final_count);
+                const ids = try a.alloc(ClientId, final_count);
                 var i: usize = 0;
                 var iter = channel.members.keyIterator();
                 while (iter.next()) |id| {
@@ -2639,12 +2617,12 @@ pub const World = struct {
                         break;
                     };
                     if (keep) {
-                        ids[i] = @bitCast(id.*);
+                        ids[i] = id.*;
                         i += 1;
                     }
                 }
                 for (edits[start..cursor]) |edit| if (edit.desired != null and !channel.members.contains(edit.client)) {
-                    ids[i] = @bitCast(edit.client);
+                    ids[i] = edit.client;
                     i += 1;
                 };
                 var fold_buf: [foldBufLen]u8 = undefined;
@@ -2662,8 +2640,8 @@ pub const World = struct {
                 channel: *Channel,
                 edits: []const MembershipEdit,
                 invalid: bool = false,
-                fn check(ctx: *@This(), bits: world_rcu.ClientId) void {
-                    const id: ClientId = @bitCast(bits);
+                fn check(ctx: *@This(), bits: ClientId) void {
+                    const id: ClientId = bits;
                     if (ctx.channel.members.contains(id)) return;
                     for (ctx.edits) |edit| if (edit.client.eql(id)) return;
                     ctx.invalid = true;
@@ -2673,19 +2651,19 @@ pub const World = struct {
             set.iterate(c.writer_participant, &missing_modes, MissingModes.check);
             if (missing_modes.invalid) return error.InvalidGraph;
             const addition_capacity = std.math.add(usize, cursor - start, channel.members.count()) catch return error.InvalidGraph;
-            const additions = try a.alloc(world_rcu.ClientId, addition_capacity);
-            const removals = try a.alloc(world_rcu.ClientId, cursor - start);
+            const additions = try a.alloc(ClientId, addition_capacity);
+            const removals = try a.alloc(ClientId, cursor - start);
             var add_count: usize = 0;
             var members = channel.members.keyIterator();
             while (members.next()) |member| {
-                if (set.contains(c.writer_participant, @bitCast(member.*))) continue;
+                if (set.contains(c.writer_participant, member.*)) continue;
                 var edited = false;
                 for (edits[start..cursor]) |edit| if (edit.client.eql(member.*)) {
                     edited = true;
                     break;
                 };
                 if (!edited) {
-                    additions[add_count] = @bitCast(member.*);
+                    additions[add_count] = member.*;
                     add_count += 1;
                 }
             }
@@ -2694,20 +2672,20 @@ pub const World = struct {
             var reserve_count: usize = 0;
             for (edits[start..cursor]) |edit| {
                 const fallback = channel.members.contains(edit.client);
-                const mirrored = set.contains(c.writer_participant, @bitCast(edit.client));
+                const mirrored = set.contains(c.writer_participant, edit.client);
                 if (edit.desired != null) {
                     if (!fallback) {
                         final_count += 1;
                         reserve_count += 1;
                     }
                     if (!mirrored) {
-                        additions[add_count] = @bitCast(edit.client);
+                        additions[add_count] = edit.client;
                         add_count += 1;
                     }
                 } else {
                     if (fallback) final_count -= 1;
                     if (mirrored) {
-                        removals[remove_count] = @bitCast(edit.client);
+                        removals[remove_count] = edit.client;
                         remove_count += 1;
                     }
                 }
@@ -2866,7 +2844,7 @@ pub const World = struct {
         for (active_entries) |entry| {
             const old_modes = entry.channel.members.get(client);
             if (old_modes == null or old_modes.?.bits != entry.modes.bits) changed = true;
-            if (try entry.set.stageAddReserved(&reservation, @bitCast(client))) |prepared| {
+            if (try entry.set.stageAddReserved(&reservation, client)) |prepared| {
                 staged[staged_count] = prepared;
                 staged_count += 1;
                 changed = true;
@@ -2932,7 +2910,7 @@ pub const World = struct {
 
         const set = rcuMembershipGet(c, name);
         const rcu_member_present = if (set) |membership|
-            membership.contains(c.writer_participant, @bitCast(client))
+            membership.contains(c.writer_participant, client)
         else
             false;
         // Never tear down an RCU-only channel while unrelated projected
@@ -2965,7 +2943,7 @@ pub const World = struct {
         };
 
         if (rcu_member_present) {
-            member_stage = try set.?.stageRemoveReserved(&reservation.?, @bitCast(client));
+            member_stage = try set.?.stageRemoveReserved(&reservation.?, client);
         }
         if (rcu_name_present) {
             name_stage = try c.names.stageRemoveReserved(&reservation.?, name);
@@ -3060,7 +3038,7 @@ pub const World = struct {
 
         const nick_rcu = try self.ensureRcuNicks();
         if (nick_rcu.nicks.lookup(nick_rcu.writer_participant, target)) |bits| {
-            const owner: ClientId = @bitCast(bits);
+            const owner: ClientId = bits;
             if (!clientIdInSet(owner, exact_clients)) return error.NickInUse;
         }
         if (self.findNickFallback(target)) |owner| {
@@ -3069,9 +3047,6 @@ pub const World = struct {
 
         const owned_target = try self.allocator.dupe(u8, target);
         errdefer self.allocator.free(owned_target);
-        const rcu_clients = try self.allocator.alloc(world_rcu.ClientId, exact_clients.len);
-        defer self.allocator.free(rcu_clients);
-        for (exact_clients, rcu_clients) |client, *rcu_client| rcu_client.* = @bitCast(client);
         try self.nicks.ensureUnusedCapacity(1);
         try self.client_nicks.ensureUnusedCapacity(1);
         const member_stages = try self.allocator.alloc(world_rcu.MembershipSet.StagedAdd, member_count);
@@ -3084,8 +3059,8 @@ pub const World = struct {
         var nick_stage = (try nick_rcu.nicks.stageReplaceRemovingValues(
             nick_rcu.writer_participant,
             target,
-            @bitCast(chosen),
-            rcu_clients,
+            chosen,
+            exact_clients,
         )) orelse return error.NickInUse;
         var nick_committed = false;
         defer if (!nick_committed) nick_stage.abort();
@@ -3110,7 +3085,7 @@ pub const World = struct {
         for (active_members) |entry| {
             const old_modes = entry.channel.members.get(chosen);
             if (old_modes == null or old_modes.?.bits != entry.modes.bits) changed = true;
-            if (try entry.set.stageAddReserved(&member_reservation.?, @bitCast(chosen))) |prepared| {
+            if (try entry.set.stageAddReserved(&member_reservation.?, chosen)) |prepared| {
                 member_stages[member_stage_count] = prepared;
                 member_stage_count += 1;
                 changed = true;
@@ -3487,7 +3462,7 @@ pub const World = struct {
                     mirror_members.?.count(c.writer_participant) != channel.members.count()) return error.InvalidGraph;
                 var members = channel.members.keyIterator();
                 while (members.next()) |id| {
-                    if (!mirror_members.?.contains(c.writer_participant, @bitCast(id.*))) return error.InvalidGraph;
+                    if (!mirror_members.?.contains(c.writer_participant, id.*)) return error.InvalidGraph;
                 }
             } else if (mirror_oid != null or mirror_members != null) return error.InvalidGraph;
         }
@@ -3571,7 +3546,7 @@ pub const World = struct {
                 self.allocator.destroy(set);
             };
             var members = entry.value_ptr.members.keyIterator();
-            while (members.next()) |id| try set.add(c.writer_participant, @bitCast(id.*));
+            while (members.next()) |id| try set.add(c.writer_participant, id.*);
             var folded_buf: [foldBufLen]u8 = undefined;
             const key = try self.allocator.dupe(u8, foldName(name, &folded_buf));
             var owned_key = true;
@@ -3756,9 +3731,22 @@ pub const World = struct {
         }
     };
 
+    /// Controls which source-channel properties are copied when cloning a
+    /// channel template. Non-op / non-oper callers strip secrets, access lists,
+    /// and oper-only modes to prevent privilege escalation or key leakage.
+    pub const ClonePolicy = struct {
+        copy_key: bool = true,
+        copy_lists: bool = true,
+        copy_oper_modes: bool = true,
+    };
+
     /// Own a complete clone template off-map. No destination existence or member
     /// state is published until PreparedCloneTemplate.commitSeated succeeds.
     pub fn prepareCloneTemplate(self: *World, src: []const u8, dst: []const u8) WorldError!?PreparedCloneTemplate {
+        return self.prepareCloneTemplateWith(src, dst, .{});
+    }
+
+    pub fn prepareCloneTemplateWith(self: *World, src: []const u8, dst: []const u8, policy: ClonePolicy) WorldError!?PreparedCloneTemplate {
         if (self.channels.getPtr(src) == null) return error.NoSuchChannel;
         if (self.channelExists(dst)) return null;
 
@@ -3774,17 +3762,25 @@ pub const World = struct {
         template.throttle_joins = tmpl.throttle_joins;
         template.throttle_secs = tmpl.throttle_secs;
         template.ext_modes = tmpl.ext_modes;
+        if (!policy.copy_oper_modes) {
+            template.modes.oper_only = false;
+            template.modes.admin_only = false;
+            template.ext_modes.clear(.registered);
+            template.ext_modes.clear(.service);
+        }
         template.ext_modes.set(.clone);
         template.ext_modes.clear(.cloneable);
-        template.key = if (tmpl.key) |key| try self.allocator.dupe(u8, key) else null;
+        template.key = if (policy.copy_key) (if (tmpl.key) |key| try self.allocator.dupe(u8, key) else null) else null;
         template.forward = if (tmpl.forward) |forward| try self.allocator.dupe(u8, forward) else null;
         template.topic = if (tmpl.topic) |topic_text| try self.allocator.dupe(u8, topic_text) else null;
         template.topic_setter = if (tmpl.topic_setter) |setter| try self.allocator.dupe(u8, setter) else null;
         template.topic_time = tmpl.topic_time;
-        template.bans = try self.cloneListEntries(tmpl.bans.items);
-        template.exempts = try self.cloneListEntries(tmpl.exempts.items);
-        template.invex = try self.cloneListEntries(tmpl.invex.items);
-        template.mutes = try self.cloneListEntries(tmpl.mutes.items);
+        if (policy.copy_lists) {
+            template.bans = try self.cloneListEntries(tmpl.bans.items);
+            template.exempts = try self.cloneListEntries(tmpl.exempts.items);
+            template.invex = try self.cloneListEntries(tmpl.invex.items);
+            template.mutes = try self.cloneListEntries(tmpl.mutes.items);
+        }
         return .{ .world = self, .dst = owned_dst, .template = template };
     }
 
@@ -4329,7 +4325,7 @@ pub const World = struct {
                 return channel.members.contains(client);
             };
             if (rcuMembershipGet(c, name)) |set|
-                return set.contains(p, @bitCast(client));
+                return set.contains(p, client);
             return false;
         }
         const channel = self.channels.getPtr(name) orelse return false;
@@ -4359,10 +4355,12 @@ pub const World = struct {
     /// reactor's connection set, which only sees that shard's clients. Used by
     /// LUSERS/MAP so their counts are consistent regardless of which shard the
     /// querying client landed on under multithreading.
-    pub fn localNickCount(self: *World) usize {
-        const r = self.ensureRcuNicks() catch return self.nicks.count();
-        const p = rcuReaderParticipant(&r.domain, r.generation) catch return self.nicks.count();
-        return r.nicks.count(p);
+    pub fn localNickCount(self: *const World) usize {
+        if (self.rcu_nicks) |r| {
+            const p = rcuReaderParticipant(&r.domain, r.generation) catch return self.nicks.count();
+            return r.nicks.count(p);
+        }
+        return self.nicks.count();
     }
 
     /// Materialize an empty channel so remote mesh-owned list state (+b/+e/+I)
@@ -4768,7 +4766,7 @@ pub const World = struct {
                     // removed channels have their whole set dropped below.
                     if (self.rcu_channels) |c| {
                         if (rcuMembershipGet(c, entry.key_ptr.*)) |set| {
-                            set.remove(c.writer_participant, @bitCast(client)) catch {};
+                            set.remove(c.writer_participant, client) catch {};
                             self.noteRcuChannelWrite(c);
                         }
                     }
@@ -4922,14 +4920,14 @@ test "World prepared exact nick noops remove RCU only aliases and registration e
     try world.registerNick("Chosen", a);
     try world.registerNick("Foreign", foreign);
     const r = world.rcu_nicks.?;
-    try r.nicks.set(r.writer_participant, "Ghost", @bitCast(b));
+    try r.nicks.set(r.writer_participant, "Ghost", b);
     var claimed = try world.prepareExactSessionNickOwner("Chosen", &.{ a, b }, .{ .claim_exact = a });
     defer claimed.abort();
     try std.testing.expect(claimed.changed);
     try std.testing.expectEqual(@as(?ClientId, b), world.findNick("ghost"));
     claimed.commit();
     try std.testing.expect(world.findNick("ghost") == null);
-    try r.nicks.set(r.writer_participant, "Ghost", @bitCast(b));
+    try r.nicks.set(r.writer_participant, "Ghost", b);
     var preserved = try world.prepareExactSessionNickOwner("Foreign", &.{b}, .{ .preserve_foreign = foreign });
     defer preserved.abort();
     try std.testing.expect(preserved.changed);
@@ -4958,7 +4956,7 @@ fn worldPreparedRemoveFixture(world: *World, client: ClientId, keeper: ClientId)
     try world.channels.getPtr("#Shared").?.invites.put(world.allocator, keeper, {});
     try world.channels.getPtr("#EmptyRegistered").?.invites.put(world.allocator, client, {});
     // Interrupted historical unregister can leave a nick alias with no reverse.
-    try world.rcu_nicks.?.nicks.set(world.rcu_nicks.?.writer_participant, "Ghost", @bitCast(client));
+    try world.rcu_nicks.?.nicks.set(world.rcu_nicks.?.writer_participant, "Ghost", client);
 }
 
 fn worldPreparedRemoveBefore(world: *World, client: ClientId, keeper: ClientId) !void {
@@ -5223,12 +5221,7 @@ fn advanceRcuDomainIfIdle(domain: *ebr.Domain) bool {
 }
 
 fn rcuDomainIdle(domain: *ebr.Domain) bool {
-    const n = domain.participant_count.load(.acquire);
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        if (domain.participants[i].active.load(.acquire)) return false;
-    }
-    return true;
+    return domain.isIdle();
 }
 
 /// ASCII-lowercase `name` into `buf`, returning the folded slice. Used to key
@@ -5352,7 +5345,7 @@ test "restoreMembersBatchExisting repairs fallback and RCU one-sided divergence"
 
     const c = world.rcu_channels.?;
     const fallback_set = World.rcuMembershipGet(c, "#fallback-only").?;
-    try fallback_set.remove(c.writer_participant, @bitCast(restored));
+    try fallback_set.remove(c.writer_participant, restored);
     _ = world.channels.getPtr("#rcu-only").?.members.remove(restored);
     try std.testing.expect(world.channels.getPtr("#fallback-only").?.members.contains(restored));
     try std.testing.expect(!world.isMember("#fallback-only", restored));
@@ -5393,7 +5386,7 @@ test "ensureMemberAbsent repairs either divergence direction and stale channels 
     // completes without requiring a new RCU publication.
     const c = world.rcu_channels.?;
     const set = World.rcuMembershipGet(c, "#survives").?;
-    try set.remove(c.writer_participant, @bitCast(keeper));
+    try set.remove(c.writer_participant, keeper);
     try std.testing.expect(world.channels.getPtr("#survives").?.members.contains(keeper));
     try std.testing.expect(!world.isMember("#survives", keeper));
     try std.testing.expect(try world.ensureMemberAbsent("#survives", keeper));
@@ -5406,7 +5399,7 @@ test "ensureMemberAbsent repairs either divergence direction and stale channels 
     world.removeFallbackChannel("#stale");
     try std.testing.expect(!world.channels.contains("#stale"));
     try std.testing.expect(c.names.lookup(c.writer_participant, "#stale") != null);
-    try std.testing.expect(stale_set.contains(c.writer_participant, @bitCast(target)));
+    try std.testing.expect(stale_set.contains(c.writer_participant, target));
     try std.testing.expect(try world.ensureMemberAbsent("#stale", target));
     try std.testing.expect(c.names.lookup(c.writer_participant, "#stale") == null);
     try std.testing.expect(World.rcuMembershipGet(c, "#stale") == null);
@@ -5420,8 +5413,8 @@ test "ensureMemberAbsent repairs either divergence direction and stale channels 
     try std.testing.expect(try world.ensureMemberAbsent("#stale-shared", target));
     const shared_set = World.rcuMembershipGet(c, "#stale-shared").?;
     try std.testing.expect(c.names.lookup(c.writer_participant, "#stale-shared") != null);
-    try std.testing.expect(!shared_set.contains(c.writer_participant, @bitCast(target)));
-    try std.testing.expect(shared_set.contains(c.writer_participant, @bitCast(keeper)));
+    try std.testing.expect(!shared_set.contains(c.writer_participant, target));
+    try std.testing.expect(shared_set.contains(c.writer_participant, keeper));
     // Present-side recovery reconstructs fallback from the complete RCU image
     // and reports no duplicate logical JOIN for the already-present keeper.
     try std.testing.expect(!(try world.join("#stale-shared", keeper)));
@@ -5493,7 +5486,7 @@ test "join repairs fallback-only membership and is failure-atomic on every alloc
             try world.restoreMember("#repair", target, MemberModes.fromModes(&.{.voice}));
             const c = world.rcu_channels.?;
             const set = World.rcuMembershipGet(c, "#repair").?;
-            try set.remove(c.writer_participant, @bitCast(target));
+            try set.remove(c.writer_participant, target);
             try std.testing.expect(world.channels.getPtr("#repair").?.members.contains(target));
             try std.testing.expect(!world.isMember("#repair", target));
 
@@ -5536,8 +5529,8 @@ test "join rebuilds a missing RCU set from every fallback member on every alloca
             if (result) |newly_joined| {
                 try std.testing.expect(!newly_joined);
                 const repaired = World.rcuMembershipGet(c, "#missing-set").?;
-                try std.testing.expect(repaired.contains(c.writer_participant, @bitCast(owner)));
-                try std.testing.expect(repaired.contains(c.writer_participant, @bitCast(target)));
+                try std.testing.expect(repaired.contains(c.writer_participant, owner));
+                try std.testing.expect(repaired.contains(c.writer_participant, target));
                 try std.testing.expect(world.isMember("#missing-set", owner));
                 try std.testing.expect(world.isMember("#missing-set", target));
             } else |err| switch (err) {
@@ -5585,8 +5578,8 @@ test "join reconstructs stale RCU-only channel without duplicate JOIN on every a
                 error.OutOfMemory => {
                     try std.testing.expect(!world.channels.contains("#rcu-only"));
                     const stale = World.rcuMembershipGet(c, "#rcu-only").?;
-                    try std.testing.expect(stale.contains(c.writer_participant, @bitCast(target)));
-                    try std.testing.expect(stale.contains(c.writer_participant, @bitCast(keeper)));
+                    try std.testing.expect(stale.contains(c.writer_participant, target));
+                    try std.testing.expect(stale.contains(c.writer_participant, keeper));
                     try std.testing.expectEqual(oid, c.names.lookup(c.writer_participant, "#rcu-only").?);
                     return error.OutOfMemory;
                 },
@@ -5607,7 +5600,7 @@ test "join does not grant founder when only RCU keepers survive" {
     world.removeFallbackChannel("#rcu-keeper");
     try std.testing.expect(World.rcuMembershipGet(c, "#rcu-keeper").?.contains(
         c.writer_participant,
-        @bitCast(keeper),
+        keeper,
     ));
 
     try std.testing.expect(try world.join("#rcu-keeper", target));
@@ -6035,8 +6028,8 @@ test "PreparedSessionRestore repairs desired fallback-only and RCU-only channels
     prepared.commit();
 
     const rebuilt = World.rcuMembershipGet(c, "#fallback-only").?;
-    try std.testing.expect(rebuilt.contains(c.writer_participant, @bitCast(claimant)));
-    try std.testing.expect(rebuilt.contains(c.writer_participant, @bitCast(keeper)));
+    try std.testing.expect(rebuilt.contains(c.writer_participant, claimant));
+    try std.testing.expect(rebuilt.contains(c.writer_participant, keeper));
     try std.testing.expectEqual(MemberModes.fromModes(&.{.voice}).bits, world.memberModes("#fallback-only", claimant).?.bits);
     try std.testing.expectEqual(MemberModes.fromModes(&.{.voice}).bits, world.memberModes("#fallback-only", keeper).?.bits);
 
@@ -6162,7 +6155,7 @@ test "PreparedSessionRestore exact replacement repairs removal divergence withou
     _ = try world.setChannelExtFlag("#stale-registered", .registered, true);
 
     const c = world.rcu_channels.?;
-    try World.rcuMembershipGet(c, "#fallback-only").?.remove(c.writer_participant, @bitCast(claimant));
+    try World.rcuMembershipGet(c, "#fallback-only").?.remove(c.writer_participant, claimant);
     _ = world.channels.getPtr("#rcu-only").?.members.remove(claimant);
     world.removeFallbackChannel("#stale-shared");
     world.removeFallbackChannel("#stale-drop");
@@ -6193,8 +6186,8 @@ test "PreparedSessionRestore exact replacement repairs removal divergence withou
     try std.testing.expect(!world.channels.contains("#stale-shared"));
     try std.testing.expect(world.channelExists("#stale-shared"));
     const shared_set = World.rcuMembershipGet(c, "#stale-shared").?;
-    try std.testing.expect(!shared_set.contains(c.writer_participant, @bitCast(claimant)));
-    try std.testing.expect(shared_set.contains(c.writer_participant, @bitCast(keeper)));
+    try std.testing.expect(!shared_set.contains(c.writer_participant, claimant));
+    try std.testing.expect(shared_set.contains(c.writer_participant, keeper));
     // With fallback metadata gone, even an empty RCU-only set may have belonged
     // to a registered channel. Preserve the entity conservatively for both the
     // explicitly registered case and the metadata-unknown ordinary case.
@@ -6324,8 +6317,8 @@ test "PreparedSessionRestore exact replacement is failure-atomic on every alloca
                     try std.testing.expect(world.channels.getPtr("#fallback-desired").?.members.contains(sibling));
                     try std.testing.expect(!world.channels.contains("#rcu-desired"));
                     const stale = World.rcuMembershipGet(c, "#rcu-desired").?;
-                    try std.testing.expect(stale.contains(c.writer_participant, @bitCast(claimant)));
-                    try std.testing.expect(stale.contains(c.writer_participant, @bitCast(sibling)));
+                    try std.testing.expect(stale.contains(c.writer_participant, claimant));
+                    try std.testing.expect(stale.contains(c.writer_participant, sibling));
                     try std.testing.expectEqual(rcu_desired_oid, c.names.lookup(c.writer_participant, "#rcu-desired").?);
                     return error.OutOfMemory;
                 },
@@ -7647,7 +7640,7 @@ test "exact session nick owner transaction is unchanged on every allocation fail
             try std.testing.expect(world.nickOf(sibling) == null);
             try std.testing.expectEqualStrings("Foreign", world.nickOf(foreign).?);
             const rcu_owner = world.rcu_nicks.?.nicks.lookup(world.rcu_nicks.?.writer_participant, "uNiFiEd") orelse return error.TestUnexpectedResult;
-            try std.testing.expect(primary.eql(@as(ClientId, @bitCast(rcu_owner))));
+            try std.testing.expect(primary.eql(rcu_owner));
             world.deinit();
             break;
         } else |err| switch (err) {
@@ -7872,9 +7865,9 @@ fn compoundFixture(world: *World, divergent: bool) !void {
         try world.restoreMember("#RcuGap", compound_source, MemberModes.fromModes(&.{.op}));
         _ = world.channels.getPtr("#RcuGap").?.members.remove(compound_source);
         try world.restoreMember("#FallbackGap", compound_source, MemberModes.fromModes(&.{.op}));
-        try World.rcuMembershipGet(c, "#FallbackGap").?.remove(c.writer_participant, @bitCast(compound_source));
+        try World.rcuMembershipGet(c, "#FallbackGap").?.remove(c.writer_participant, compound_source);
         const n = world.rcu_nicks.?;
-        try n.nicks.set(n.writer_participant, "Ghost", @bitCast(compound_source));
+        try n.nicks.set(n.writer_participant, "Ghost", compound_source);
     }
 }
 
@@ -8759,7 +8752,7 @@ test "World compound departure secondary attachment removes its RCU aliases and 
     defer world.deinit();
     try world.registerNick("Shared", compound_keeper);
     const n = world.rcu_nicks.?;
-    try n.nicks.set(n.writer_participant, "Ghost", @bitCast(compound_source));
+    try n.nicks.set(n.writer_participant, "Ghost", compound_source);
     try world.restoreMember("#Secondary", compound_source, MemberModes.fromModes(&.{.voice}));
     var prepared = try world.preparePhysicalDeparture(.{ .source = compound_source, .keeper = compound_keeper, .exact_clients = &.{ compound_source, compound_keeper }, .nick = .{ .target = "Shared", .disposition = .{ .claim_exact = compound_keeper } } });
     defer prepared.abort();
@@ -8839,11 +8832,11 @@ test "World membership batch refuses RCU-only channel without modes" {
     const c = try world.ensureRcuChannels();
     try c.names.set(c.writer_participant, "#orphan", 91);
     const set = try world.rcuMembershipSet(c, "#orphan");
-    try set.add(c.writer_participant, @bitCast(client));
+    try set.add(c.writer_participant, client);
     const edit = [_]World.MembershipEdit{.{ .channel = "#orphan", .client = client, .desired = MemberModes.empty() }};
     try std.testing.expectError(error.InvalidGraph, world.prepareMembershipBatch(&edit));
     try std.testing.expect(c.names.lookup(c.writer_participant, "#orphan") != null);
-    try std.testing.expect(set.contains(c.writer_participant, @bitCast(client)));
+    try std.testing.expect(set.contains(c.writer_participant, client));
     try std.testing.expect(!world.channels.contains("#orphan"));
 }
 
@@ -8916,9 +8909,9 @@ test "World membership batch rebuilds missing mirror and rejects unknown RCU-onl
     try std.testing.expect(world.isMember("#repair", second));
     try std.testing.expectEqual(MemberModes.fromModes(&.{.op}).bits, world.memberModes("#repair", first).?.bits);
     const set = World.rcuMembershipGet(c, "#repair").?;
-    try set.add(c.writer_participant, @bitCast(ghost));
+    try set.add(c.writer_participant, ghost);
     try std.testing.expectError(error.InvalidGraph, world.prepareMembershipBatch(&edits));
-    try std.testing.expect(set.contains(c.writer_participant, @bitCast(ghost)));
+    try std.testing.expect(set.contains(c.writer_participant, ghost));
     try std.testing.expect(world.memberModes("#repair", ghost) == null);
 }
 
@@ -8977,4 +8970,47 @@ test "World explain throttle peek leaves counters timestamps and alerts unchange
     try std.testing.expect(!w.throttleWouldDeny("#peek", 20_000, 1, 5));
     try std.testing.expectEqual(explicit_count, channel.throttle_times.items.len);
     try std.testing.expectEqual(explicit_alert, channel.throttle_alert_ms);
+}
+
+test "World localNickCount is const/lock-free safe and prepareCloneTemplateWith honors ClonePolicy" {
+    var w = World.init(std.testing.allocator);
+    defer w.deinit();
+
+    // Const read on fresh World with rcu_nicks == null does not mutate or allocate RCU state.
+    const const_w: *const World = &w;
+    try std.testing.expectEqual(@as(usize, 0), const_w.localNickCount());
+    try std.testing.expect(w.rcu_nicks == null);
+
+    const founder = testClient(1001);
+    try w.registerNick("Alice", founder);
+    try std.testing.expectEqual(@as(usize, 1), const_w.localNickCount());
+    try std.testing.expect(w.rcu_nicks != null);
+    try std.testing.expect(rcuDomainIdle(&w.rcu_nicks.?.domain));
+
+    // Seed template with key, ban, and oper-only modes.
+    _ = try w.join("#src", founder);
+    try w.setChannelKey("#src", "topsecret");
+    _ = try w.setChannelFlag("#src", .oper_only, true);
+    _ = try w.setChannelFlag("#src", .admin_only, true);
+    _ = try w.setChannelExtFlag("#src", .registered, true);
+    _ = try w.setChannelExtFlag("#src", .service, true);
+    _ = try w.setChannelExtFlag("#src", .cloneable, true);
+    _ = try w.addBan("#src", "bad!*@*", "Alice", 10);
+
+    // Non-op/non-oper clone strips key, lists, and oper-only modes.
+    var stripped = (try w.prepareCloneTemplateWith("#src", "#dst-stripped", .{
+        .copy_key = false,
+        .copy_lists = false,
+        .copy_oper_modes = false,
+    })).?;
+    defer stripped.abort();
+    try stripped.commitSeated(testClient(1002), MemberModes.fromModes(&.{.founder}));
+    try std.testing.expect(w.channelKey("#dst-stripped") == null);
+    try std.testing.expectEqual(@as(usize, 0), w.channels.getPtr("#dst-stripped").?.bans.items.len);
+    try std.testing.expect(!w.channelHasFlag("#dst-stripped", .oper_only));
+    try std.testing.expect(!w.channelHasFlag("#dst-stripped", .admin_only));
+    try std.testing.expect(!w.channelHasExtFlag("#dst-stripped", .registered));
+    try std.testing.expect(!w.channelHasExtFlag("#dst-stripped", .service));
+    try std.testing.expect(w.channelHasExtFlag("#dst-stripped", .clone));
+    try std.testing.expect(!w.channelHasExtFlag("#dst-stripped", .cloneable));
 }

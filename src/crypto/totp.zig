@@ -46,13 +46,13 @@ pub fn totp(secret: []const u8, unix_time: i64, step: u64, t0: i64, digits: u8, 
     return hotpWithAlgorithm(secret, delta / step, digits, algo);
 }
 
-pub fn verify(secret: []const u8, code: []const u8, now: i64, window: u8) Error!bool {
-    if (code.len == 0 or code.len > max_digits) return error.InvalidDigits;
+pub fn verify(secret: []const u8, code: []const u8, now: i64, window: u8, digits: u8) Error!bool {
+    try validateDigits(digits);
+    if (code.len != digits) return false;
     for (code) |c| {
         if (c < '0' or c > '9') return false;
     }
 
-    const digits: u8 = @intCast(code.len);
     const skew: i64 = @intCast(window);
     var offset: i64 = -skew;
     while (offset <= skew) : (offset += 1) {
@@ -255,10 +255,21 @@ test "RFC 6238 TOTP SHA1 SHA256 SHA512 test vectors" {
 test "verify accepts codes inside skew window and rejects outside" {
     const secret = "12345678901234567890";
 
-    try std.testing.expect(try verify(secret, "755224", 0, 0));
-    try std.testing.expect(try verify(secret, "755224", 30, 1));
-    try std.testing.expect(!try verify(secret, "755224", 60, 1));
-    try std.testing.expect(!try verify(secret, "nototp", 0, 1));
+    try std.testing.expect(try verify(secret, "755224", 0, 0, 6));
+    try std.testing.expect(try verify(secret, "755224", 30, 1, 6));
+    try std.testing.expect(!try verify(secret, "755224", 60, 1, 6));
+    try std.testing.expect(!try verify(secret, "nototp", 0, 1, 6));
+}
+
+test "verify requires exact code length matching expected digits" {
+    const secret = "12345678901234567890";
+    // 6-digit code at t=0 is "755224"; truncated suffixes like "4" or "24" must never verify.
+    try std.testing.expect(!try verify(secret, "4", 0, 0, 6));
+    try std.testing.expect(!try verify(secret, "24", 0, 0, 6));
+    try std.testing.expect(!try verify(secret, "", 0, 0, 6));
+    try std.testing.expect(!try verify(secret, "84755224", 0, 0, 6));
+    try std.testing.expectError(error.InvalidDigits, verify(secret, "755224", 0, 0, 0));
+    try std.testing.expectError(error.InvalidDigits, verify(secret, "755224", 0, 0, 10));
 }
 
 test "base32 decode RFC 4648 padding and lowercase" {
@@ -300,7 +311,7 @@ test "digit truncation supports six and eight digit output" {
 
     try std.testing.expectEqual(@as(u32, 755224), try hotp(secret, 0, 6));
     try std.testing.expectEqual(@as(u32, 84755224), try hotp(secret, 0, 8));
-    try std.testing.expect(try verify(secret, "84755224", 0, 0));
+    try std.testing.expect(try verify(secret, "84755224", 0, 0, 8));
     try std.testing.expectError(error.InvalidDigits, hotp(secret, 0, 0));
     try std.testing.expectError(error.InvalidDigits, hotp(secret, 0, 10));
 }

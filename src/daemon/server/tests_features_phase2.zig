@@ -487,3 +487,264 @@ test "phase2 moderation_simulator, cloak_audit_cmd, media_sfu_planner, mesh_auto
     try ts.expectContains(prom.items, "onyx_mesh_rehearsals_total 3\n");
     try ts.expectContains(prom.items, "onyx_ircx_extended_ops_total 1\n");
 }
+
+test "audit-fix regressions: mesh trust roots fail closed, SHUN/WARD overflow safe, privacy & protocol gates" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer ts.clearCurrentReactor();
+    const allocator = std.testing.allocator;
+
+    // 1. Invalid mesh.trust_roots fails closed in LinuxServer.init even when relay_v2_activation_epoch == 0.
+    const bad_roots = [_][]const u8{"not-a-valid-key"};
+    try std.testing.expectError(error.InvalidMeshTrustRoot, srv.Server.init(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = std.testing.io,
+        .mesh_trust_roots = &bad_roots,
+    }));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try srv.services_mod.OroStore.open(allocator, std.testing.io, tmp.dir, "audit-reg.wal");
+    defer store.deinit();
+    var services = srv.services_mod.Services.init(&store, null);
+
+    const server = ts.createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = std.testing.io,
+        .account_services = &services,
+        .webhook_enabled = true,
+        .chanstats_dir = ".zig-cache/tmp",
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    ts.setCurrentReactor(&server.reactors[0]);
+    server.start();
+
+    const oper_id = try ts.addTestLocalClient(server, "OperOne", "operacct");
+    const alice_id = try ts.addTestLocalClient(server, "Alice", "aliceacct");
+    const bob_id = try ts.addTestLocalClient(server, "Bob", "bobacct");
+    const oper = server.connFor(oper_id).?;
+    const alice = server.connFor(alice_id).?;
+    const bob = server.connFor(bob_id).?;
+    oper.session.registration.registered = true;
+    alice.session.registration.registered = true;
+    bob.session.registration.registered = true;
+    oper.send_armed = true;
+    alice.send_armed = true;
+    bob.send_armed = true;
+    try ts.reconcileTestOper(&oper.session, srv.oper_mod.OperPrivileges.full, "admin", "Admin");
+    alice.ircx = true;
+    bob.ircx = true;
+    alice.session.addCap(.metadata_2);
+    bob.session.addCap(.metadata_2);
+    alice.session.addCap(.message_editing);
+    bob.session.addCap(.message_editing);
+    alice.session.addCap(.message_tags);
+    bob.session.addCap(.message_tags);
+
+    // 2. Overflowing SHUN and WARD durations are rejected cleanly without panic.
+    oper.send_len = 0;
+    const shun_ovf = try irc_line.parseLine("SHUN bad!*@example.org 999999999999999999 :overflow");
+    try server.handleShun(oper, &shun_ovf, true);
+    try ts.expectContains(oper.send_buf[0..oper.send_len], "SHUN: duration out of range");
+
+    oper.send_len = 0;
+    const ward_ovf = try irc_line.parseLine("WARD ADD mask bad!*@example.org node expel 999999999999999999 :overflow");
+    try server.handleWard(oper, &ward_ovf);
+    try ts.expectContains(oper.send_buf[0..oper.send_len], "WARD: duration out of range");
+
+    // 3. STATS p honors +H and USERS honors +i for non-opers.
+    _ = oper.session.setUmode(.hide_oper, true);
+    _ = alice.session.setUmode(.invisible, true);
+    bob.send_len = 0;
+    const statsp = try irc_line.parseLine("STATS p");
+    try server.handleStats(bob, &statsp);
+    try std.testing.expect(std.mem.indexOf(u8, bob.send_buf[0..bob.send_len], "OperOne") == null);
+
+    bob.send_len = 0;
+    try server.handleUsers(bob);
+    try std.testing.expect(std.mem.indexOf(u8, bob.send_buf[0..bob.send_len], "Alice") == null);
+
+    // 4. Concealed (+s) channel hides PROP/METADATA/MEDIA/CHANSTATS/WEBHOOK DELETE/sealed NAMES+WHO.
+    _ = try server.world.join("#hiddenroom", srv.worldIdFromClient(alice_id));
+    _ = try server.world.setChannelFlag("#hiddenroom", .secret, true);
+    _ = try server.world.setChannelKey("#hiddenroom", "roomkey");
+    const seal_line = try irc_line.parseLine("PROP #hiddenroom membership-visibility :sealed");
+    try server.handleProp(alice_id, alice, &seal_line);
+
+    // Non-member probing sealed+secret room gets bare 366/315 (never MEMBERSHIP_SEALED).
+    bob.send_len = 0;
+    const names_probe = try irc_line.parseLine("NAMES #hiddenroom");
+    try server.handleNames(bob, &names_probe);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], " 366 ");
+    try std.testing.expect(std.mem.indexOf(u8, bob.send_buf[0..bob.send_len], "MEMBERSHIP_SEALED") == null);
+
+    bob.send_len = 0;
+    const who_probe = try irc_line.parseLine("WHO #hiddenroom");
+    try server.handleWho(bob, &who_probe);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], " 315 ");
+    try std.testing.expect(std.mem.indexOf(u8, bob.send_buf[0..bob.send_len], "MEMBERSHIP_SEALED") == null);
+
+    // Non-member probing PROP (channel & member) / METADATA / MEDIA / badword PRIVMSG on secret channel gets 403.
+    bob.send_len = 0;
+    const prop_probe = try irc_line.parseLine("PROP #hiddenroom *");
+    try server.handleProp(bob_id, bob, &prop_probe);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], " 403 ");
+
+    bob.send_len = 0;
+    const member_prop_probe = try irc_line.parseLine("PROP #hiddenroom:Alice *");
+    try server.handleProp(bob_id, bob, &member_prop_probe);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], " 403 ");
+
+    _ = try services.chanBadwordAdd("#hiddenroom", "secretword");
+    bob.send_len = 0;
+    const badword_probe = try irc_line.parseLine("PRIVMSG #hiddenroom :contains secretword");
+    try server.handleMessage(bob_id, bob, &badword_probe, "PRIVMSG");
+    try ts.expectContains(bob.send_buf[0..bob.send_len], " 403 ");
+    try std.testing.expect(std.mem.indexOf(u8, bob.send_buf[0..bob.send_len], "ONYX_FILTERED") == null);
+
+    bob.send_len = 0;
+    const meta_probe = try irc_line.parseLine("METADATA #hiddenroom LIST");
+    try server.handleMetadata(bob_id, bob, &meta_probe);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], " 403 ");
+
+    bob.send_len = 0;
+    const media_probe = try irc_line.parseLine("MEDIA ROSTER #hiddenroom");
+    try server.handleMedia(bob_id, bob, &media_probe);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], " 403 ");
+
+    // WEBHOOK DELETE on unauthorized concealed channel emits identical "no such webhook id".
+    const wh = try server.webhook_store.create("#hiddenroom", "ci", "Alice", 1, server.nowMs(), .{}, @splat(0x11), @splat(0x22));
+    bob.send_len = 0;
+    var wh_del_buf: [128]u8 = undefined;
+    const wh_del_cmd = try std.fmt.bufPrint(&wh_del_buf, "WEBHOOK DELETE {s}", .{wh.id});
+    const wh_del_line = try irc_line.parseLine(wh_del_cmd);
+    try server.handleWebhook(bob_id, bob, &wh_del_line);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], "WEBHOOK: no such webhook id");
+    try std.testing.expect(std.mem.indexOf(u8, bob.send_buf[0..bob.send_len], "#hiddenroom") == null);
+
+    // 5. PROP #hiddenroom MEMBERKEY : clears +k and PROP MEMBER_OF honors +p.
+    alice.send_len = 0;
+    const clear_key = try irc_line.parseLine("PROP #hiddenroom MEMBERKEY :");
+    try server.handleProp(alice_id, alice, &clear_key);
+    try std.testing.expect(server.world.channelKey("#hiddenroom") == null);
+
+    _ = alice.session.setUmode(.hide_chans, true);
+    _ = try server.world.join("#pubroom", srv.worldIdFromClient(alice_id));
+    bob.send_len = 0;
+    const mem_of = try irc_line.parseLine("PROP Alice MEMBER_OF");
+    try server.handleProp(bob_id, bob, &mem_of);
+    try std.testing.expect(std.mem.indexOf(u8, bob.send_buf[0..bob.send_len], "#pubroom") == null);
+
+    // 6. MODE +k redacts secret in CHATHISTORY.
+    alice.send_len = 0;
+    const set_key = try irc_line.parseLine("MODE #pubroom +k supersecretkey");
+    try server.handleMode(alice_id, alice, &set_key);
+    var hist: [8]srv.lotus.Message = undefined;
+    const hrows = try server.history.latest("#pubroom", 8, &hist);
+    for (hrows) |row| {
+        try std.testing.expect(std.mem.indexOf(u8, row.text, "supersecretkey") == null);
+    }
+
+    // 7. Non-op CREATE clone of non-+d channel refused; +d clone strips key/oper modes.
+    bob.send_len = 0;
+    const clone_denied = try irc_line.parseLine("CREATE #bobclone +n #pubroom");
+    try server.handleCreate(bob_id, bob, &clone_denied);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], " 482 ");
+    try std.testing.expect(!server.world.channelExists("#bobclone"));
+
+    _ = try server.world.setChannelExtFlag("#pubroom", .cloneable, true);
+    _ = try server.world.setChannelFlag("#pubroom", .oper_only, true);
+    bob.send_len = 0;
+    const clone_ok = try irc_line.parseLine("CREATE #bobclone +n #pubroom");
+    try server.handleCreate(bob_id, bob, &clone_ok);
+    try std.testing.expect(server.world.channelExists("#bobclone"));
+    try std.testing.expect(server.world.channelKey("#bobclone") == null);
+    try std.testing.expect(!server.world.channelHasFlag("#bobclone", .oper_only));
+
+    // 8. +x auditorium hides regular members in WHO/WHOX and skips chanstats.
+    _ = try server.world.join("#audroom", srv.worldIdFromClient(alice_id));
+    _ = try server.world.setChannelExtFlag("#audroom", .auditorium, true);
+    _ = try server.world.join("#audroom", srv.worldIdFromClient(bob_id));
+    const carol_id = try ts.addTestLocalClient(server, "Carol", "carolacct");
+    _ = try server.world.join("#audroom", srv.worldIdFromClient(carol_id));
+    bob.send_len = 0;
+    const who_aud = try irc_line.parseLine("WHO #audroom");
+    try server.handleWho(bob, &who_aud);
+    try std.testing.expect(std.mem.indexOf(u8, bob.send_buf[0..bob.send_len], "Carol") == null);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], "Alice");
+    try std.testing.expect(server.chanstatsHiddenChannel("#audroom"));
+    try std.testing.expect(server.chanstatsHiddenChannel("#hiddenroom"));
+
+    // 9. PINS enforces propAccess even on no-op CLEAR; EVENT CHANGE allows CHANNEL/MEMBER/MEDIA only.
+    bob.send_len = 0;
+    const pins_clear = try irc_line.parseLine("PINS #audroom CLEAR");
+    try server.handlePins(bob_id, bob, &pins_clear);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], " 482 ");
+
+    const ev_add = try irc_line.parseLine("EVENT ADD CHANNEL #*");
+    try server.handleEvent(bob, &ev_add);
+    bob.send_len = 0;
+    const ev_chg = try irc_line.parseLine("EVENT CHANGE CHANNEL #aud*");
+    try server.handleEvent(bob, &ev_chg);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], " 825 ");
+
+    // 10. MEDIA ANSWER honors +m (media_tx_deny); AUDIT PROOF rejects oversized id cleanly.
+    _ = bob.session.setUmode(.media_tx_deny, true);
+    bob.send_len = 0;
+    const media_ans = try irc_line.parseLine("MEDIA ANSWER #audroom cadencevox");
+    try server.handleMedia(bob_id, bob, &media_ans);
+    try ts.expectContains(bob.send_buf[0..bob.send_len], "TX_DENIED");
+
+    oper.send_len = 0;
+    const big_id: [200]u8 = @splat('a');
+    var big_proof_buf: [256]u8 = undefined;
+    const big_proof = try std.fmt.bufPrint(&big_proof_buf, "AUDIT PROOF {s}", .{&big_id});
+    const big_proof_line = try irc_line.parseLine(big_proof);
+    try server.handleAudit(oper, &big_proof_line);
+    try ts.expectContains(oper.send_buf[0..oper.send_len], "AUDIT: invalid proof id");
+
+    // 11. Step-up auth on CERTADD & WEBAUTHN REGISTER and 1-arg SETPASS requires .external.
+    var reg_scratch: [512]u8 = undefined;
+    _ = try services.registerAccount("stepupacct", "correct-horse-battery-staple", &reg_scratch);
+    const step_id = try ts.addTestLocalClient(server, "StepUser", "stepupacct");
+    const step_conn = server.connFor(step_id).?;
+    step_conn.is_tls = true;
+    step_conn.session.auth_factor = .token;
+    const fp: [64]u8 = @splat('a');
+    step_conn.session.tls_certfp = &fp;
+    step_conn.send_len = 0;
+    const certadd_no_pw = try irc_line.parseLine("CERTADD");
+    try server.handleCertAdd(step_conn, &certadd_no_pw);
+    try ts.expectContains(step_conn.send_buf[0..step_conn.send_len], "STEPUP_REQUIRED");
+
+    // 12. sasl_account_known is only wired when account_services is configured
+    // (preserving static SASL while keeping OAUTHBEARER fail-closed in dispatch).
+    server.config.sasl_enabled = true;
+    step_conn.session.sasl_account_known = null;
+    server.injectSessionState(step_conn);
+    try std.testing.expect(step_conn.session.sasl_account_known != null);
+    const saved_services = server.account_services;
+    server.account_services = null;
+    defer server.account_services = saved_services;
+    step_conn.session.sasl_account_known = null;
+    server.injectSessionState(step_conn);
+    try std.testing.expect(step_conn.session.sasl_account_known == null);
+
+    // 13. Async OutboundWebhookWorker queue bounds and clean deinit.
+    server.outbound_webhook_force_async = true;
+    server.outbound_webhook_worker.stop_flag.store(true, .release);
+    var wh_url = "http://127.0.0.1:9/hook".*;
+    var wh_sec = "sec".*;
+    try std.testing.expect(!server.outbound_webhook_worker.enqueue(server, .{
+        .url = &wh_url,
+        .secret = &wh_sec,
+        .mask = .{},
+    }, "{}"));
+}

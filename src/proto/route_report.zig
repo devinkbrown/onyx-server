@@ -93,15 +93,22 @@ pub fn renderNickRoute(loc: NickLocation, route: ?RouteEntry, writer: anytype) !
     try writer.writeAll(" is on ");
     try writeClean(writer, loc.node);
     if (route) |r| {
-        if (r.distance == 0) {
+        if (!r.reachable) {
+            if (r.distance == 0) {
+                try writer.writeAll(" (unreachable)\n");
+            } else {
+                const hop = if (r.next_hop.len == 0) "-" else r.next_hop;
+                try writer.writeAll(" via ");
+                try writeClean(writer, hop);
+                try writer.print(" ({d} hop{s}, unreachable)\n", .{ r.distance, if (r.distance == 1) "" else "s" });
+            }
+        } else if (r.distance == 0) {
             try writer.writeAll(" (local)\n");
         } else {
             const hop = if (r.next_hop.len == 0) "-" else r.next_hop;
             try writer.writeAll(" via ");
             try writeClean(writer, hop);
-            try writer.print(" ({d} hop{s}", .{ r.distance, if (r.distance == 1) "" else "s" });
-            if (!r.reachable) try writer.writeAll(", unreachable");
-            try writer.writeAll(")\n");
+            try writer.print(" ({d} hop{s})\n", .{ r.distance, if (r.distance == 1) "" else "s" });
         }
     } else {
         try writer.writeAll(" (no route)\n");
@@ -208,6 +215,19 @@ test "renderNickRoute: singular hop wording and unreachable note" {
     try renderNickRoute(.{ .nick = "carol", .node = "node-b" }, RouteEntry{ .dest = "node-b", .next_hop = "node-b", .distance = 1, .reachable = false }, &w);
     const out = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, out, "(1 hop, unreachable)") != null);
+}
+
+test "renderNickRoute: unreachable zero-distance remote node emits (unreachable) not (local)" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try renderNickRoute(
+        .{ .nick = "dave", .node = "node-b" },
+        RouteEntry{ .dest = "node-b", .next_hop = "", .distance = 0, .reachable = false },
+        &w,
+    );
+    const out = w.buffered();
+    try std.testing.expectEqualStrings("ROUTE dave is on node-b (unreachable)\n", out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "(local)") == null);
 }
 
 test "renderChannelRoute: spread across three nodes, and empty" {

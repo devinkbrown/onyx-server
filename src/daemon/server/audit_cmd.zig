@@ -369,17 +369,21 @@ fn writeAuditEntryJson(w: *std.Io.Writer, entry: *const svc_operaudit.Entry) !vo
 pub fn appendAuditEntryJson(self: anytype, conn: *ConnState, entry: *const svc_operaudit.Entry) !void {
     var payload: [default_reply_bytes]u8 = undefined;
     var w = std.Io.Writer.fixed(&payload);
-    try writeAuditEntryJson(&w, entry);
+    writeAuditEntryJson(&w, entry) catch return;
     try appendAuditEventPayload(self, conn, w.buffered());
 }
 
 fn appendAuditProofJson(self: anytype, conn: *ConnState, proof_id: []const u8) !void {
+    if (proof_id.len == 0 or proof_id.len > 128) {
+        try self.noticeTo(conn, "AUDIT: invalid proof id");
+        return;
+    }
     const entry = self.oper_audit.findByProofId(proof_id) orelse {
         var payload: [512]u8 = undefined;
         var w = std.Io.Writer.fixed(&payload);
-        try w.writeAll("{\"type\":\"audit-proof\",\"found\":false,\"proof_id\":");
-        try server_mod.writeJsonEscaped(&w, proof_id);
-        try w.writeByte('}');
+        w.writeAll("{\"type\":\"audit-proof\",\"found\":false,\"proof_id\":") catch return self.noticeTo(conn, "AUDIT: invalid proof id");
+        server_mod.writeJsonEscaped(&w, proof_id) catch return self.noticeTo(conn, "AUDIT: invalid proof id");
+        w.writeByte('}') catch return self.noticeTo(conn, "AUDIT: invalid proof id");
         try appendAuditEventPayload(self, conn, w.buffered());
         return;
     };
@@ -425,6 +429,10 @@ fn appendAuditProofJson(self: anytype, conn: *ConnState, proof_id: []const u8) !
 }
 
 pub fn handleAuditProof(self: anytype, conn: *ConnState, proof_id: []const u8, json: bool) !void {
+    if (proof_id.len == 0 or proof_id.len > 128) {
+        try self.noticeTo(conn, "AUDIT: invalid proof id");
+        return;
+    }
     if (json) return appendAuditProofJson(self, conn, proof_id);
     const entry = self.oper_audit.findByProofId(proof_id) orelse {
         var buf: [default_reply_bytes]u8 = undefined;
