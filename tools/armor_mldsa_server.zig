@@ -15,6 +15,7 @@ const transport = @import("tls_transport");
 const registry_mod = @import("armor_mldsa_registry.zig");
 const crl_args = @import("armor_mldsa_crl_args.zig");
 const mixed_selection = @import("armor_mixed_selection.zig");
+const mixed_listener = @import("armor_mixed_listener.zig");
 
 const tls_server = onyx_server.crypto.tls_server;
 const tls_signature_scheme = onyx_server.proto.tls_signature_scheme;
@@ -258,6 +259,7 @@ const TrailingOptions = struct {
     crl: crl_args.Options,
     mixed: ?MixedOptions = null,
     scoped_crl: ?ScopedCrlOptions = null,
+    inherited_listener: ?mixed_listener.Options = null,
 };
 
 const ScopedCrlOptions = struct {
@@ -304,6 +306,7 @@ fn parseTrailingOptions(args: anytype) !TrailingOptions {
     var ed_values: [8][]const u8 = undefined;
     var ed_len: usize = 0;
     var mixed: ?MixedOptions = null;
+    var inherited_listener: ?mixed_listener.Options = null;
     var has_scoped_crl = false;
     var has_other_trailing = false;
 
@@ -322,6 +325,14 @@ fn parseTrailingOptions(args: anytype) !TrailingOptions {
                 .ed_leaf_path = ed_leaf_path,
                 .count = try parseMixedCount(count_text),
             };
+            continue;
+        }
+
+        if (std.mem.eql(u8, arg, "--mixed-listener-fd")) {
+            if (inherited_listener != null) return error.InvalidArguments;
+            const fd_text = args.next() orelse return error.InvalidArguments;
+            const port_text = args.next() orelse return error.InvalidArguments;
+            inherited_listener = try mixed_listener.Options.parse(fd_text, port_text);
             continue;
         }
 
@@ -356,12 +367,18 @@ fn parseTrailingOptions(args: anytype) !TrailingOptions {
             .crl = .{},
             .mixed = mixed,
             .scoped_crl = .{ .pq = pq, .ed = ed },
+            .inherited_listener = inherited_listener,
         };
     }
 
     if (mixed != null and has_other_trailing) return error.InvalidArguments;
+    if (inherited_listener != null and has_other_trailing) return error.InvalidArguments;
     var crl_iter = ArgSlice{ .values = crl_values[0..crl_len] };
-    return .{ .crl = try crl_args.Options.parse(&crl_iter), .mixed = mixed };
+    return .{
+        .crl = try crl_args.Options.parse(&crl_iter),
+        .mixed = mixed,
+        .inherited_listener = inherited_listener,
+    };
 }
 
 fn appendArg(values: anytype, len: *usize, value: []const u8) !void {
@@ -446,6 +463,15 @@ fn run(init: std.process.Init) !void {
         if (trailing.scoped_crl != null) return error.InvalidArguments;
         if ((action == .revoke) != (crl_options.refresh != null)) return error.InvalidArguments;
     }
+    if (trailing.inherited_listener != null) {
+        const mixed = trailing.mixed orelse return error.InvalidArguments;
+        const scoped = trailing.scoped_crl orelse return error.InvalidArguments;
+        const pq_state = scoped.pq.state orelse return error.InvalidArguments;
+        const ed_state = scoped.ed.state orelse return error.InvalidArguments;
+        if ((action != .stable and action != .revoke) or mixed.count != 1 or
+            pq_state.bootstrap or ed_state.bootstrap)
+            return error.InvalidArguments;
+    }
 
     const root_der = try readBoundedDer(gpa, io, root_path);
     defer gpa.free(root_der);
@@ -494,6 +520,14 @@ fn run(init: std.process.Init) !void {
         try mixed_selection.requireDistinctIssuerKeys(pq_root.spki_der, ed_root.spki_der);
     }
     const ed_registry_ptr: ?*registry_mod.Registry = if (trailing.mixed != null) &ed_registry else null;
+
+    var listener: net.Server = undefined;
+    var listener_initialized = false;
+    defer if (listener_initialized) listener.deinit(io);
+    if (trailing.inherited_listener) |handoff| {
+        listener = try mixed_listener.adopt(handoff);
+        listener_initialized = true;
+    }
 
     var durable_state: ?crl_args.DurableState = null;
     defer if (durable_state) |*state| state.close(io);
@@ -544,8 +578,10 @@ fn run(init: std.process.Init) !void {
     }
 
     const loopback = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
-    var listener = try loopback.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
+    if (!listener_initialized) {
+        listener = try loopback.listen(io, .{ .reuse_address = true });
+        listener_initialized = true;
+    }
     try writeStdout(io, "LISTENING 127.0.0.1:{d}\n", .{listener.socket.address.getPort()});
 
     const connection_count: usize = if (trailing.mixed) |mixed| mixed.count else if (action == .renew) 2 else 1;

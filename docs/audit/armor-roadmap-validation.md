@@ -408,7 +408,7 @@ The prefix on each option identifies the **leaf registry**. To enable this mode 
 | Incorrect target or unavailable refresh | Both errors stopped the exchange before HelloRetryRequest went on the wire. Only a failed acquisition for the correct target left a pending minimum. |
 | Startup | Four incomplete or misplaced configurations and seven store failures were refused. The latter covered shared, swapped, damaged, locked and absent storage plus incorrect file or directory permissions on the unused side. A common issuer key, an invalid secondary key and a missing required refresh also failed before listening. |
 
-With no scoped options the test server uses plain mixed selection. Unscoped CRL flags are rejected in mixed mode. An external policy must require the scoped options on every restart. These tests leave management of that policy, recovery from older host snapshots and concurrent process handoff open.
+With no scoped options the test server uses plain mixed selection. Unscoped CRL flags are rejected in mixed mode. An external policy must require the scoped options on every restart. Management of that policy and recovery from older host snapshots remain open.
 
 Both mixed drivers passed on Linux x86-64 in Debug and ReleaseSafe with OpenSSL 3.5.9, in ReleaseSafe with OpenSSL 4.1.1, and on Linux AArch64 ReleaseSafe under QEMU 11.0.5 with OpenSSL 3.5.9 on the host. In each build, both selection tests and all 15 registry tests passed. The registry count includes seven credential tests. The optional state store is Linux-only.
 
@@ -416,6 +416,30 @@ Both mixed drivers passed on Linux x86-64 in Debug and ReleaseSafe with OpenSSL 
 python3 -B tools/armor_mixed_crl_interop.py \
   --server .zig-cache/armor-mldsa-server --openssl /path/to/openssl
 ```
+
+### Linux listener handoff
+
+The [experimental server](../../tools/armor_mldsa_server.zig) accepts `--mixed-listener-fd FD PORT` only for a single connection in mixed `stable` or `revoke` mode. Both issuer stores must already exist. The [descriptor check](../../tools/armor_mixed_listener.zig) requires a blocking IPv4 TCP listening socket on exactly `127.0.0.1` and the specified nonzero port. It sets close-on-exec on the worker's descriptor. The worker cannot fall back to opening a new port. Both revocation decisions and both credentials must pass before it reports readiness.
+
+The [startup checks](../../tools/armor_mixed_listener_checks.py) queue a connection on a socket owned by the supervisor. Each candidate receives valid replacement credentials and newer lists, so any premature installation would be visible in the two saved records. The driver checks the exact refusal, unchanged records and blocking flags, and the presence of a queued connection. Finally the supervisor accepts the original client, checks its source endpoint and receives a byte from it.
+
+Run the [handoff driver](../../tools/armor_mixed_handoff.py) on Linux with the experimental server built above.
+
+```sh
+python3 -B tools/armor_mixed_handoff.py --server .zig-cache/armor-mldsa-server --openssl /path/to/openssl
+```
+
+Each run passed 31 startup refusals and six two-process transitions. The [retry fixture](../../tools/armor_mixed_hrr_gate.py) held the first worker's HelloRetryRequest while the next worker inherited the socket and a second client queued. Competitors sharing either issuer directory or both failed with `DirectoryBusy`. The supervisor supplied the successor's own credentials only after the first worker exited.
+
+| Predecessor | Successor | Verified result |
+| --- | --- | --- |
+| Retain preference for ML-DSA-65 or Ed25519 | Same preference, new credentials | The pending client saw the original certificate. The queued client saw the replacement. |
+| Prefer ML-DSA-65 or Ed25519 | Switch to the other preference | The pending handshake kept its original choice. The queued client saw the other algorithm. |
+| Revoke the selected ML-DSA-65 or Ed25519 leaf after retry | Use the replacement | The first worker reported `WithdrawnCredential` without sending a certificate or proof. The queued connection survived an intervening stale-list refusal and completed with the successor. |
+
+All four successful predecessor connections and all six successor connections required the exact certificate DER, peer signature, TLS 1.3 suite, hybrid group, ALPN, 32-byte echo and an incoming `close_notify`. A TCP reset occurred during one emulated run. The fixture accepts a reset or broken pipe during relay only when both peers succeed and OpenSSL verifies the server's closing alert. A refusal has no such exception. After each transition, the driver checks both saved issuer decisions and separately refuses each old list and each withdrawn credential with a current sibling.
+
+The matrix used native Linux x86-64 Debug and ReleaseSafe with OpenSSL 3.5.9, native ReleaseSafe with OpenSSL 4.1.1, and emulated Linux AArch64 ReleaseSafe with OpenSSL 3.5.9. Three additional AArch64 runs passed. This covers a trusted local supervisor draining one unfinished handshake and preserving the listening queue. Established sessions and traffic keys stay with their original process. Production Helix continuity requires separate acceptance.
 
 ### Experimental ML-DSA client handshakes
 
