@@ -88,6 +88,16 @@ const max_reassembled_handshake_bytes: usize = 64 * 1024;
 /// fits well under this.
 const max_reassembled_certificate_bytes: usize = 512 * 1024;
 
+/// Outbound TLS 1.2 per-key record budget. BCP 195 §4.4 recommends the TLS 1.3
+/// AES-GCM 2^24.5 CL for TLS 1.2 as well; use the conservative 2^24 project
+/// limit. ChaCha uses a conservative 2^32 operational cap, below sequence wrap.
+fn outboundRecordLimit12(suite: tls12.CipherSuite) u64 {
+    return switch (suite.aead()) {
+        .aes_128_gcm, .aes_256_gcm => tls_record.aes_gcm_record_limit,
+        .chacha20_poly1305 => tls_record.chacha_record_limit,
+    };
+}
+
 pub const Error = tls12.Error || ecdh_p256.EcdhError || ecdsa_p256.DerError ||
     ecdsa_p256.Sec1Error || rsa_verify.Error || x509.Error || x509_verify.Error ||
     tls_resumption.Error || Allocator.Error || error{
@@ -676,7 +686,12 @@ pub const Client = struct {
         const suite = self.selected_suite orelse return error.BadState;
         const limit = tls_record.recordContentLimit12(self.peer_record_size_limit);
         const count = @max(@as(usize, 1), appdata.len / limit + @intFromBool(appdata.len % limit != 0));
-        if (count > std.math.maxInt(u64) - self.app_write_seq) return error.SequenceExhausted;
+        try tls_record.checkRecordBudget(
+            self.app_write_seq,
+            @intCast(count),
+            outboundRecordLimit12(suite),
+            1,
+        );
         const overhead = 5 + suite.explicitNonceLen() + suite.tagLen();
         const extra = std.math.mul(usize, count, overhead) catch return error.PlaintextTooLong;
         const wire_len = std.math.add(usize, appdata.len, extra) catch return error.PlaintextTooLong;
@@ -710,6 +725,7 @@ pub const Client = struct {
         if (self.state == .connected or self.hs_write_seq != 0) {
             const suite = self.selected_suite orelse return null;
             const seq = if (self.state == .connected) self.app_write_seq else self.hs_write_seq;
+            tls_record.checkRecordBudget(seq, 1, outboundRecordLimit12(suite), 0) catch return null;
             _ = tls12.reserveAppSeq(seq) catch return null;
             const record = tls12.sealRecordAlloc(self.allocator, suite, &self.keys.client_write, seq, .alert, &body) catch return null;
             if (self.state == .connected) self.app_write_seq = seq + 1 else self.hs_write_seq = seq + 1;
@@ -730,6 +746,7 @@ pub const Client = struct {
     pub fn closeNotify(self: *Client) Error![]u8 {
         if (self.write_closed or self.alert_taken or self.state != .connected) return error.BadState;
         const suite = self.selected_suite orelse return error.BadState;
+        try tls_record.checkRecordBudget(self.app_write_seq, 1, outboundRecordLimit12(suite), 0);
         const seq = try tls12.reserveAppSeq(self.app_write_seq);
         const body = [_]u8{ @backingInt(tls_alert.AlertLevel.warning), @backingInt(tls_alert.AlertDescription.close_notify) };
         const record = try tls12.sealRecordAlloc(self.allocator, suite, &self.keys.client_write, seq, .alert, &body);
@@ -1230,6 +1247,7 @@ pub const Client = struct {
 
     fn buildClientFlight(self: *Client) Error![]u8 {
         const suite = self.selected_suite orelse return error.BadState;
+        try tls_record.checkRecordBudget(self.hs_write_seq, 1, outboundRecordLimit12(suite), 1);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.allocator);
 
@@ -1359,6 +1377,7 @@ pub const Client = struct {
     /// ServerHello[, NewSessionTicket], server Finished).
     fn buildResumedClientFlight(self: *Client) Error![]u8 {
         const suite = self.selected_suite orelse return error.BadState;
+        try tls_record.checkRecordBudget(self.hs_write_seq, 1, outboundRecordLimit12(suite), 1);
         const verify = try tls12.finishedVerifyData(suite, &self.master_secret, "client finished", self.transcript.items);
         var fin: std.ArrayList(u8) = .empty;
         defer fin.deinit(self.allocator);
@@ -2754,6 +2773,105 @@ fn recordLimitConnectedClient12(a: Allocator) !Client {
     client.peer_record_size_limit = 64;
     client.record_size_limit_negotiated = true;
     return client;
+}
+
+test "TLS 1.2 client outbound budget counts Finished, preflights batches and leaves final control" {
+    const a = std.testing.allocator;
+    const suites = [_]tls12.CipherSuite{
+        .tls_ecdhe_ecdsa_with_aes_128_gcm_sha256,
+        .tls_ecdhe_ecdsa_with_aes_256_gcm_sha384,
+        .tls_ecdhe_ecdsa_with_chacha20_poly1305_sha256,
+    };
+    const payload: [65]u8 = @splat(0x61);
+
+    for (suites) |suite| {
+        const budget = outboundRecordLimit12(suite);
+        var client = try recordLimitConnectedClient12(a);
+        defer client.deinit();
+        client.selected_suite = suite;
+
+        // Two data records fit when they leave exactly one final slot for close_notify.
+        client.app_write_seq = budget - 3;
+        const wire = try client.encrypt(&payload);
+        defer a.free(wire);
+        try std.testing.expectEqual(budget - 1, client.app_write_seq);
+        var off: usize = 0;
+        var record_count: u64 = 0;
+        while (off < wire.len) {
+            const record_len = 5 + @as(usize, std.mem.readInt(u16, wire[off..][3..5], .big));
+            const opened = try tls12.openRecordAlloc(
+                a,
+                suite,
+                &client.keys.client_write,
+                budget - 3 + record_count,
+                wire[off..][0..record_len],
+            );
+            defer a.free(opened.plaintext);
+            try std.testing.expectEqual(tls12.ContentType.application_data, opened.content_type);
+            record_count += 1;
+            off += record_len;
+        }
+        try std.testing.expectEqual(@as(u64, 2), record_count);
+        const close = try client.closeNotify();
+        defer a.free(close);
+        const opened_close = try tls12.openRecordAlloc(a, suite, &client.keys.client_write, budget - 1, close);
+        defer a.free(opened_close.plaintext);
+        try std.testing.expectEqual(tls12.ContentType.alert, opened_close.content_type);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 0 }, opened_close.plaintext);
+        try std.testing.expectEqual(budget, client.app_write_seq);
+
+        // A batch that cannot leave the close slot fails before sealing any part.
+        var atomic = try recordLimitConnectedClient12(a);
+        defer atomic.deinit();
+        atomic.selected_suite = suite;
+        atomic.app_write_seq = budget - 2;
+        try std.testing.expectError(error.SequenceExhausted, atomic.encrypt(&payload));
+        try std.testing.expectEqual(budget - 2, atomic.app_write_seq);
+        const one = try atomic.encrypt("one record remains");
+        defer a.free(one);
+        try std.testing.expectEqual(budget - 1, atomic.app_write_seq);
+        const final_close = try atomic.closeNotify();
+        defer a.free(final_close);
+        try std.testing.expectEqual(budget, atomic.app_write_seq);
+
+        var finished = try recordLimitConnectedClient12(a);
+        defer finished.deinit();
+        finished.selected_suite = suite;
+        finished.hs_write_seq = budget - 2;
+        const flight = try finished.buildResumedClientFlight();
+        defer a.free(flight);
+        try std.testing.expectEqual(budget - 1, finished.hs_write_seq);
+        finished.app_write_seq = finished.hs_write_seq;
+        const after_finished_close = try finished.closeNotify();
+        defer a.free(after_finished_close);
+        try std.testing.expectEqual(budget, finished.app_write_seq);
+
+        var finished_refused = try recordLimitConnectedClient12(a);
+        defer finished_refused.deinit();
+        finished_refused.selected_suite = suite;
+        finished_refused.hs_write_seq = budget - 1;
+        try std.testing.expectError(error.SequenceExhausted, finished_refused.buildResumedClientFlight());
+        try std.testing.expectEqual(budget - 1, finished_refused.hs_write_seq);
+        try std.testing.expectEqual(@as(usize, 0), finished_refused.transcript.items.len);
+
+        var exhausted = try recordLimitConnectedClient12(a);
+        defer exhausted.deinit();
+        exhausted.selected_suite = suite;
+        exhausted.app_write_seq = budget;
+        try std.testing.expectError(error.SequenceExhausted, exhausted.encrypt("too late"));
+        try std.testing.expectError(error.SequenceExhausted, exhausted.closeNotify());
+        try std.testing.expect(exhausted.takeAlert(error.BadRecord) == null);
+        try std.testing.expectEqual(budget, exhausted.app_write_seq);
+
+        var final_alert = try recordLimitConnectedClient12(a);
+        defer final_alert.deinit();
+        final_alert.selected_suite = suite;
+        final_alert.app_write_seq = budget - 1;
+        const alert = final_alert.takeAlert(error.BadRecord) orelse return error.TestUnexpectedResult;
+        defer a.free(alert);
+        try std.testing.expectEqual(budget, final_alert.app_write_seq);
+        try std.testing.expect(final_alert.takeAlert(error.BadRecord) == null);
+    }
 }
 
 test "TLS record limit: TLS12 client fragmented TX OOM and exhaustion are atomic" {

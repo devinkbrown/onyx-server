@@ -1,6 +1,6 @@
 # Armor TLS and post-quantum readiness review
 
-Reviewed on 20 December 2026. The comparison starts at `a0fb65cd`. The implementation and evidence sections cover the accompanying working tree. This is a local standards, functional correctness and interoperability review. It makes no production, formal assurance, certification or exhaustive defect claim.
+Reviewed on 20 December 2026. The comparison starts at `a0fb65cd`. The implementation and evidence below cover the first two local changes through `26138f14`. The [follow-up validation record](armor-roadmap-validation.md) supersedes the earlier status of issuer policy, record limits, diagnostics, flight measurements and transport tests. It also covers the [fourth TCP group](armor-roadmap-validation.md#p-256-hybrid-interoperability), added after this baseline. This is a local standards, functional correctness and interoperability review. It makes no production, formal assurance, certification or exhaustive defect claim.
 
 **Decision.** Continue offering hybrid key establishment first. Require it on managed endpoints after measuring compatibility. Use ML-DSA peer verification on explicitly configured X.509 paths. Keep server identities classical in this release. The [roadmap](../design/armor-post-quantum-roadmap.md) assigns follow-up work to the Armor library first and daemon integration second.
 

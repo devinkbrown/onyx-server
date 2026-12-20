@@ -102,45 +102,77 @@ pub const ControlBarrierPhase = enum(u8) {
 
 /// Exact nonmutating geometry used by producer reservations and hot validation.
 /// Empty deferred inputs are omitted. Preserve adapter max-record chunk splits.
-pub fn chunkWireCharge(engine: TlsConn.ResumeState.EngineState, bytes_len: usize) Error!u64 {
-    if (bytes_len == 0) return 0;
-    const peer: usize = switch (engine) {
-        inline else => |rs| rs.peer_record_size_limit_raw,
-    };
-    const limit: usize = switch (engine) {
-        .tls13 => tls_record.recordContentLimit(peer),
-        .tls12 => tls_record.recordContentLimit12(peer),
-    };
-    const overhead: u64 = switch (engine) {
-        .tls13 => 22,
-        .tls12 => |rs| blk: {
-            const suite = @import("../crypto/tls12.zig").CipherSuite.fromWire(rs.suite) catch return error.BadState;
-            break :blk if (suite.aead() == .chacha20_poly1305) 21 else 29;
-        },
-    };
-    var remaining = bytes_len;
-    var charge: u64 = 0;
-    while (remaining != 0) {
-        const n = @min(remaining, tls_record.max_plaintext_len);
-        const records = (n - 1) / limit + 1;
-        charge = std.math.add(u64, charge, std.math.add(u64, n, std.math.mul(u64, records, overhead) catch return error.PlaintextTooLong) catch return error.PlaintextTooLong) catch return error.PlaintextTooLong;
-        remaining -= n;
+const DeferredLayout = struct {
+    wire_bytes: u64 = 0,
+    records: u64 = 0,
+
+    fn addChunk(self: *@This(), engine: TlsConn.ResumeState.EngineState, bytes_len: usize) Error!void {
+        if (bytes_len == 0) return;
+        const peer: usize = switch (engine) {
+            inline else => |rs| rs.peer_record_size_limit_raw,
+        };
+        const record_limit: usize = switch (engine) {
+            .tls13 => tls_record.recordContentLimit(peer),
+            .tls12 => tls_record.recordContentLimit12(peer),
+        };
+        const overhead: u64 = switch (engine) {
+            .tls13 => 22,
+            .tls12 => |rs| blk: {
+                const suite = @import("../crypto/tls12.zig").CipherSuite.fromWire(rs.suite) catch return error.BadState;
+                break :blk if (suite.aead() == .chacha20_poly1305) 21 else 29;
+            },
+        };
+
+        // `prepareApplicationBatch` preserves every input boundary and splits
+        // an input at the adapter's 16KiB boundary before engine recordization.
+        var remaining = bytes_len;
+        while (remaining != 0) {
+            const n = @min(remaining, tls_record.max_plaintext_len);
+            const record_count: u64 = @intCast((n - 1) / record_limit + 1);
+            const overhead_bytes = std.math.mul(u64, record_count, overhead) catch return error.PlaintextTooLong;
+            self.wire_bytes = std.math.add(u64, self.wire_bytes, std.math.add(u64, n, overhead_bytes) catch return error.PlaintextTooLong) catch return error.PlaintextTooLong;
+            self.records = std.math.add(u64, self.records, record_count) catch return error.PlaintextTooLong;
+            remaining -= n;
+        }
     }
-    return charge;
+
+    fn addEncoded(self: *@This(), engine: TlsConn.ResumeState.EngineState, bytes: []const u8) Error!void {
+        var offset: usize = 0;
+        while (offset != bytes.len) {
+            if (bytes.len - offset < 4) return error.InvalidDeferred;
+            const len = std.mem.readInt(u32, bytes[offset..][0..4], .little);
+            offset += 4;
+            if (len == 0 or len > bytes.len - offset) return error.InvalidDeferred;
+            try self.addChunk(engine, len);
+            offset += len;
+        }
+    }
+
+    fn finish(self: @This(), engine: TlsConn.ResumeState.EngineState) Error!u64 {
+        var total = self.wire_bytes;
+        switch (engine) {
+            .tls13 => |rs| {
+                if (self.records == 0) return total;
+                const suite_limit = try tls_record.tls13RecordLimit(rs.suite);
+                if (try tls_record.needsKeyUpdate(rs.app_write_seq, self.records, suite_limit))
+                    total = std.math.add(u64, total, 27) catch return error.PlaintextTooLong;
+            },
+            .tls12 => {},
+        }
+        return total;
+    }
+};
+
+pub fn chunkWireCharge(engine: TlsConn.ResumeState.EngineState, bytes_len: usize) Error!u64 {
+    var layout: DeferredLayout = .{};
+    try layout.addChunk(engine, bytes_len);
+    return layout.wire_bytes;
 }
 
 pub fn deferredCiphertextCharge(engine: TlsConn.ResumeState.EngineState, bytes: []const u8) Error!u64 {
-    var offset: usize = 0;
-    var charge: u64 = 0;
-    while (offset != bytes.len) {
-        if (bytes.len - offset < 4) return error.InvalidDeferred;
-        const len = std.mem.readInt(u32, bytes[offset..][0..4], .little);
-        offset += 4;
-        if (len == 0 or len > bytes.len - offset) return error.InvalidDeferred;
-        charge = std.math.add(u64, charge, try chunkWireCharge(engine, len)) catch return error.PlaintextTooLong;
-        offset += len;
-    }
-    return charge;
+    var layout: DeferredLayout = .{};
+    try layout.addEncoded(engine, bytes);
+    return layout.finish(engine);
 }
 
 pub const TlsConn = struct {
@@ -161,7 +193,7 @@ pub const TlsConn = struct {
     /// dispatch. The selected engine still consumes the original wire records.
     version_detection: tls_handshake_reassembly.Reassembly = .{},
     version_detection_scanned: usize = 0,
-    pre_auth_records_seen: usize = 0,
+    version_detection_budget: tls_handshake_reassembly.ClientHelloBudget = .{},
     /// Already exposed ciphertext scratch, rebuilt per successful owner turn.
     send_buf: std.ArrayList(u8) = .empty,
     /// Owned engine flights whose bytes have not appeared in an Outcome. Slot
@@ -180,6 +212,9 @@ pub const TlsConn = struct {
     /// Set after a successful `enableKtlsTx`. `write()` must not userspace-AEAD
     /// the same bytes the kernel will encrypt.
     ktls_tx_offloaded: bool = false,
+    /// Conservative upper bound on records used under the current kernel TX
+    /// key. Never serialized. Helix captures the actual kernel sequence.
+    kernel_tx_upper: u64 = 0,
     ktls_rx_offloaded: bool = false,
     /// One graceful close_notify attempt per connection (`sendCloseNotify`).
     close_notify_attempted: bool = false,
@@ -195,6 +230,9 @@ pub const TlsConn = struct {
         ctx: *anyopaque,
         call: *const fn (*anyopaque, i32) void,
     } else void = if (builtin.is_test) null else {},
+    /// Deterministic EAGAIN seam for testing a resumed typed KU reply in the
+    /// live daemon activation path. Production builds carry no hook state.
+    test_kernel_reply_would_block: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     held_record_len: u32 = 0,
     control_turn_active: bool = false,
     /// RFC 8737 tls-alpn-01: the ACME challenge store this listener consults
@@ -420,6 +458,13 @@ pub const TlsConn = struct {
         if (comptime builtin.os.tag != .linux) return .dropped;
         const body = [_]u8{ 1, 0 }; // warning(1), close_notify(0)
         if (self.ktls_tx_offloaded) {
+            // The peer's authenticated close has already made the TLS engine
+            // read-failed. Its fresh-attach accessor must reject that state,
+            // while the live kTLS epoch is still writable for our one alert.
+            // Reserve the two typed alert bytes once before the syscall; a
+            // partial/failing send is terminal and can never be retried.
+            tls_record.checkRecordBudget(self.kernel_tx_upper, body.len, self.kernelTxLimit() catch return .dropped, 0) catch return .dropped;
+            self.kernel_tx_upper = std.math.add(u64, self.kernel_tx_upper, body.len) catch return .dropped;
             const accepted = ktls.sendControl(fd, .alert, &body) catch return .dropped;
             return if (accepted == body.len) .sent else .dropped;
         }
@@ -581,11 +626,26 @@ pub const TlsConn = struct {
     /// a (key, nonce) pair the kernel already consumed.
     fn markTxOffloaded(self: *TlsConn) void {
         self.ktls_tx_offloaded = true;
+        self.kernel_tx_upper = switch (self.engine) {
+            inline .tls13, .tls12 => |*s| s.app_write_seq,
+            .undecided => unreachable,
+        };
         switch (self.engine) {
             .tls13 => |*s| s.markTxOffloaded(),
             .tls12 => |*s| s.markTxOffloaded(),
             .undecided => {},
         }
+    }
+
+    fn kernelTxLimit(self: *const TlsConn) Error!u64 {
+        return switch (self.engine) {
+            .tls13 => |*s| tls_record.tls13RecordLimit(@backingInt(s.selected_suite orelse return error.BadState)),
+            .tls12 => |*s| switch ((s.selected_suite orelse return error.BadState).aead()) {
+                .aes_128_gcm, .aes_256_gcm => tls_record.aes_gcm_record_limit,
+                .chacha20_poly1305 => tls_record.chacha_record_limit,
+            },
+            .undecided => error.BadState,
+        };
     }
 
     /// Attach Linux kTLS RX offload to `fd`, so the kernel decrypts inbound
@@ -665,6 +725,8 @@ pub const TlsConn = struct {
 
     pub const KernelReadResult = union(enum) {
         progress,
+        /// A complete advisory TLS 1.3 user_canceled alert was consumed.
+        user_canceled,
         application: []u8,
         key_update: struct { requested: bool, software_reply: ?[]u8 },
     };
@@ -766,7 +828,23 @@ pub const TlsConn = struct {
                 }
                 // Record the kernel-delivered alert like the userspace path, so
                 // a peer close_notify is classified as a clean end of input.
-                engine.peer_alert = @import("../proto/tls_alert.zig").parse(&bytes) catch return error.BadRecord;
+                const alert = @import("../proto/tls_alert.zig").parse(&bytes) catch return error.BadRecord;
+                engine.peer_alert = alert;
+                switch (alert.tls13Disposition()) {
+                    .user_canceled => {
+                        // RFC 8446 §6.1: user_canceled is advisory after the
+                        // handshake. Consume the complete kernel alert without
+                        // poisoning the stream or retaining a partial prefix.
+                        self.rx_open_control_type = 0;
+                        self.alert_prefix_len = 0;
+                        self.alert_prefix_byte = 0;
+                        return .user_canceled;
+                    },
+                    .close_notify, .fatal => {},
+                }
+                self.rx_open_control_type = 0;
+                self.alert_prefix_len = 0;
+                self.alert_prefix_byte = 0;
                 self.terminal_error = error.TlsAlert;
                 engine.read_failed = true;
                 self.discardTerminalOutput();
@@ -870,6 +948,10 @@ pub const TlsConn = struct {
             self.terminal_error = err;
             return err;
         };
+        tls_record.checkRecordBudget(current, 5 - @as(u64, self.tx_ku_reply_sent), try self.kernelTxLimit(), 0) catch |err| {
+            self.terminal_error = err;
+            return err;
+        };
         engine.app_write_seq = current;
         var prepared = try engine.prepareKernelKeyUpdate(.tx);
         defer prepared.deinit();
@@ -877,6 +959,8 @@ pub const TlsConn = struct {
         defer self.control_turn_active = false;
         const body = [_]u8{ 24, 0, 0, 1, 0 };
         const len = @min(fragment_budget, 5 - @as(usize, self.tx_ku_reply_sent));
+        if (comptime builtin.is_test) if (self.test_kernel_reply_would_block)
+            return .{ .accepted = 0, .completed = false };
         const accepted = ktls.sendControl(fd, .handshake, body[self.tx_ku_reply_sent..][0..len]) catch |err| {
             if (err == error.WouldBlock) return .{ .accepted = 0, .completed = false };
             self.terminal_error = err;
@@ -900,6 +984,7 @@ pub const TlsConn = struct {
             return err;
         };
         prepared.commit();
+        self.kernel_tx_upper = 0;
         self.tx_ku_reply_pending = false;
         self.tx_ku_reply_sent = 0;
         return .{ .accepted = accepted, .completed = true };
@@ -923,6 +1008,7 @@ pub const TlsConn = struct {
             self.terminal_error = err;
             return err;
         };
+        try tls_record.checkRecordBudget(engine.app_write_seq, 5, try self.kernelTxLimit(), 0);
         var prepared = try engine.prepareKernelKeyUpdate(.tx);
         defer prepared.deinit();
         self.control_turn_active = true;
@@ -946,7 +1032,10 @@ pub const TlsConn = struct {
                 self.terminal_error = err;
                 return err;
             };
-            if (accepted == 0) return error.WouldBlock;
+            if (accepted == 0) {
+                if (sent != 0) self.terminal_error = error.SendFailed;
+                return if (sent == 0) error.WouldBlock else error.SendFailed;
+            }
             sent += accepted;
         }
         var buf: [ktls.max_crypto_info_len]u8 = undefined;
@@ -957,6 +1046,7 @@ pub const TlsConn = struct {
             return err;
         };
         prepared.commit();
+        self.kernel_tx_upper = 0;
     }
 
     fn freebsdKtlsCipher(cipher: tls_server.Server.KtlsCipher) i32 {
@@ -1075,7 +1165,6 @@ pub const TlsConn = struct {
     }
 
     const max_pre_auth_recv_buf_bytes: usize = 96 * 1024;
-    const max_pre_auth_records: usize = 64;
 
     fn onInboundCandidate(self: *TlsConn, socket_bytes: []const u8, allow_requested: bool) Error!Outcome {
         self.send_buf.clearRetainingCapacity();
@@ -1429,7 +1518,10 @@ pub const TlsConn = struct {
             .tls12 => |*value| return kernelSequence12(value, fd, direction),
             .undecided => return error.KtlsUnsupportedEngine,
         };
-        const params = (if (direction == .tx) engine.ktlsTxParams() else engine.ktlsRxParams()) orelse return error.KtlsUnsupportedEngine;
+        // Live tuple inspection can happen after peer close_notify has set
+        // read_failed and at the final old-key slot. That must not weaken the
+        // separate fresh-attach reserve enforced by ktlsTxParams().
+        const params = (if (direction == .tx) engine.ktlsTxEpochParams() else engine.ktlsRxParams()) orelse return error.KtlsUnsupportedEngine;
         var expected: [ktls.max_crypto_info_len]u8 = undefined;
         defer std.crypto.secureZero(u8, &expected);
         const encoded = try encodeKtlsCryptoInfo(params, &expected);
@@ -1460,6 +1552,27 @@ pub const TlsConn = struct {
         defer actual.wipe();
         try actual.validateTls12Epoch(cipher, encoded);
         return actual.sequence();
+    }
+
+    /// Called by the sole sender immediately before a non-empty kernel SEND.
+    /// Each nonempty record consumes at least one byte. Charge the full
+    /// submission even if it will block or complete partially. Reconcile this
+    /// overestimate only at an idle send boundary, using the verified tuple on
+    /// this exact socket. A failed refresh cannot grant additional sends.
+    pub fn reserveKernelWrite(self: *TlsConn, fd: i32, bytes: usize) (KtlsError || Error || ktls.ControlError)!void {
+        if (!self.ktls_tx_offloaded or self.tx_ku_reply_pending or self.control_turn_active or
+            self.hasPreparedWrite() or self.terminal_error != null or self.close_notify_attempted or
+            bytes == 0 or bytes > tls_record.max_plaintext_len) return error.BadState;
+        const limit = try self.kernelTxLimit();
+        // Allow even a fully fragmented KeyUpdate or a closing alert.
+        const reserve: u64 = if (self.engine == .tls13) 5 else 2;
+        var upper = self.kernel_tx_upper;
+        tls_record.checkRecordBudget(upper, bytes, limit, reserve) catch {
+            if (comptime builtin.os.tag != .linux) return error.SequenceExhausted;
+            upper = try self.kernelSequence(fd, .tx);
+            try tls_record.checkRecordBudget(upper, bytes, limit, reserve);
+        };
+        self.kernel_tx_upper = upper + bytes;
     }
 
     /// Read the current TX tuple on this exact fd and compare its key epoch.
@@ -1602,23 +1715,52 @@ pub const TlsConn = struct {
         return !self.ktls_tx_offloaded and self.control_phase != .none;
     }
 
-    pub fn applicationWireCharge(self: *const TlsConn, inputs: []const []const u8) Error!usize {
-        var state: ResumeState.EngineState = switch (self.engine) {
+    fn deferredChargeState(self: *const TlsConn) Error!ResumeState.EngineState {
+        return switch (self.engine) {
             .tls13 => |*engine| .{ .tls13 = (try engine.captureWithPending()).state },
             .tls12 => |*engine| .{ .tls12 = try engine.exportResume() },
-            .undecided => return error.BadState,
+            .undecided => error.BadState,
         };
-        defer switch (state) {
+    }
+
+    fn wipeDeferredChargeState(state: *ResumeState.EngineState) void {
+        switch (state.*) {
             .tls13 => |*rs| {
                 std.crypto.secureZero(u8, &rs.client_app_secret);
                 std.crypto.secureZero(u8, &rs.server_app_secret);
                 std.crypto.secureZero(u8, &rs.exporter_master_secret);
             },
             .tls12 => |*rs| rs.keys.wipe(),
-        };
-        var charge: u64 = 0;
-        for (inputs) |input| charge = std.math.add(u64, charge, try chunkWireCharge(state, input.len)) catch return error.PlaintextTooLong;
-        return std.math.cast(usize, charge) orelse error.PlaintextTooLong;
+        }
+    }
+
+    /// Additional queue liability for `chunks` appended to an already-retained
+    /// FIFO. The base and combined layouts use the same current TX epoch, so an
+    /// automatic TLS 1.3 KeyUpdate is charged exactly once across append turns.
+    pub fn deferredAppendCharge(self: *const TlsConn, existing_fifo: []const u8, chunks: []const []const u8) Error!usize {
+        var state = try self.deferredChargeState();
+        defer wipeDeferredChargeState(&state);
+        var existing: DeferredLayout = .{};
+        try existing.addEncoded(state, existing_fifo);
+        var combined = existing;
+        for (chunks) |chunk| try combined.addChunk(state, chunk.len);
+        const before = try existing.finish(state);
+        const after = try combined.finish(state);
+        if (after < before) return error.InvalidDeferred;
+        return std.math.cast(usize, after - before) orelse error.PlaintextTooLong;
+    }
+
+    /// Reprice the complete retained FIFO after a TX epoch change.
+    pub fn deferredWireCharge(self: *const TlsConn, existing_fifo: []const u8) Error!usize {
+        var state = try self.deferredChargeState();
+        defer wipeDeferredChargeState(&state);
+        var layout: DeferredLayout = .{};
+        try layout.addEncoded(state, existing_fifo);
+        return std.math.cast(usize, try layout.finish(state)) orelse error.PlaintextTooLong;
+    }
+
+    pub fn applicationWireCharge(self: *const TlsConn, inputs: []const []const u8) Error!usize {
+        return self.deferredAppendCharge(&.{}, inputs);
     }
 
     pub fn prepareWriteBatch(self: *TlsConn, inputs: []const []const u8) Error!PreparedWrite {
@@ -1736,13 +1878,18 @@ pub const TlsConn = struct {
         const buf = self.recv_buf.items;
         while (true) {
             const wire = try completeRecordLen(buf[pos..]) orelse return .need_more;
-            self.pre_auth_records_seen += 1;
-            if (self.pre_auth_records_seen > max_pre_auth_records) return error.BadRecord;
             const rec = buf[pos .. pos + wire];
-            if (rec[0] != @backingInt(tls_record.ContentType.handshake)) return error.BadRecord;
             const frag = rec[tls_record.record_header_len..];
+            if (rec[0] == @backingInt(tls_record.ContentType.change_cipher_spec)) {
+                if (!tls_record.isLegalCompatCcs(frag)) return error.BadRecord;
+                self.version_detection_budget.accountControl(wire) catch return error.BadRecord;
+                pos += wire;
+                self.version_detection_scanned = pos;
+                continue;
+            }
+            if (rec[0] != @backingInt(tls_record.ContentType.handshake)) return error.BadRecord;
             if (frag.len > tls_record.max_plaintext_len) return error.RecordOverflow;
-            try self.version_detection.appendCapped(self.allocator, frag, tls_handshake_reassembly.max_client_hello_len);
+            try self.version_detection_budget.appendFragment(self.allocator, &self.version_detection, frag);
             pos += wire;
             self.version_detection_scanned = pos;
             const message_len = self.version_detection.completeLen() orelse continue;
@@ -1759,6 +1906,7 @@ pub const TlsConn = struct {
             self.version_detection.deinit(self.allocator);
             self.version_detection = .{};
             self.version_detection_scanned = 0;
+            self.version_detection_budget.reset();
             return detected;
         }
     }
@@ -3419,7 +3567,23 @@ fn preparedOutputExhaustionProof(version: Version) !void {
     const a = std.testing.allocator;
     const pair = try PreparedOutputTestPair.create(version);
     defer pair.destroy();
-    const last = std.math.maxInt(u64) - 1;
+    const exhausted = std.math.maxInt(u64) - 1;
+    switch (pair.conn.engine) {
+        inline .tls12, .tls13 => |*engine| engine.app_write_seq = exhausted,
+        .undecided => unreachable,
+    }
+    var fault = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    pair.allocatorForWrite(fault.allocator());
+    defer pair.allocatorForWrite(a);
+    try std.testing.expectError(error.SequenceExhausted, pair.conn.prepareWriteBatch(&.{ "one", "two" }));
+    try std.testing.expectError(error.SequenceExhausted, pair.conn.prepareWriteBatch(&.{"one"}));
+    try std.testing.expectEqual(exhausted, pair.sequence());
+    try std.testing.expect(!pair.conn.hasPreparedWrite());
+    pair.allocatorForWrite(a);
+
+    // Exercise the last ordinary data slot at the actual per-suite limit.
+    // A final slot remains reserved for KeyUpdate (1.3) or close (1.2).
+    const last = try pair.conn.kernelTxLimit() - 2;
     switch (pair.conn.engine) {
         inline .tls12, .tls13 => |*engine| engine.app_write_seq = last,
         .undecided => unreachable,
@@ -3427,23 +3591,25 @@ fn preparedOutputExhaustionProof(version: Version) !void {
     switch (pair.client) {
         inline else => |*client| client.app_read_seq = last,
     }
-    var fault = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    pair.allocatorForWrite(fault.allocator());
-    defer pair.allocatorForWrite(a);
-    try std.testing.expectError(error.SequenceExhausted, pair.conn.prepareWriteBatch(&.{ "one", "two" }));
-    try std.testing.expectEqual(last, pair.sequence());
-    try std.testing.expect(!pair.conn.hasPreparedWrite());
-    pair.allocatorForWrite(a);
     var final = try pair.conn.prepareWriteBatch(&.{"last"});
     defer final.deinit();
     try std.testing.expectEqual(last, pair.sequence());
     final.commit();
-    try std.testing.expectEqual(std.math.maxInt(u64), pair.sequence());
+    try std.testing.expectEqual(last + 1, pair.sequence());
     const decoded = try pair.consume(final.bytes());
     defer a.free(decoded);
     try std.testing.expectEqualStrings("last", decoded);
-    try std.testing.expectError(error.SequenceExhausted, pair.conn.write("exhausted"));
-    try std.testing.expectEqual(std.math.maxInt(u64), pair.sequence());
+    if (version == .tls13) {
+        const rotated = try pair.conn.write("next");
+        try std.testing.expectEqual(27 + 22 + 4, rotated.len);
+        const clear = try pair.consume(rotated);
+        defer a.free(clear);
+        try std.testing.expectEqualStrings("next", clear);
+        try std.testing.expectEqual(1, pair.sequence());
+    } else {
+        try std.testing.expectError(error.SequenceExhausted, pair.conn.write("exhausted"));
+        try std.testing.expectEqual(last + 1, pair.sequence());
+    }
 }
 
 test "prepared application output TLS1.3 whole batch sequence exhaustion precedes allocation" {
@@ -3898,17 +4064,87 @@ test "version-dispatch: dual TlsConn rejects malformed ClientHello at shared han
     defer alloc.free(oversized_rec);
     try std.testing.expectError(error.BadHandshake, over_conn.onInbound(oversized_rec));
 
-    // > 64 pre-auth 1-byte records are rejected with BadRecord.
+    // A maximum incomplete ClientHello may use the full 96 KiB wire budget,
+    // including all TLS record headers. One additional 1-byte record is over
+    // budget and fails before it can extend the pending flight.
     var flood_conn = TlsConn.initDual(alloc, .{ .cert_chain = &.{} }, .{ .cert_chain = &.{cert}, .ecdsa_p256_signing_key = ec_key });
     defer flood_conn.deinit();
-    const hdr = [_]u8{ 0x01, 0x00, 0x02, 0x00 };
-    var idx: usize = 0;
-    while (idx < TlsConn.max_pre_auth_records) : (idx += 1) {
-        const one = [_]u8{ @backingInt(tls_record.ContentType.handshake), 0x03, 0x03, 0x00, 0x01, if (idx < 4) hdr[idx] else 0 };
-        _ = try flood_conn.onInbound(&one);
+    const incomplete_len = total_len - 2;
+    var incomplete: std.ArrayList(u8) = .empty;
+    defer incomplete.deinit(alloc);
+    try incomplete.ensureTotalCapacity(alloc, incomplete_len);
+    incomplete.appendAssumeCapacity(1);
+    std.mem.writeInt(u24, incomplete.allocatedSlice()[1..4], @intCast(total_len - 4), .big);
+    @memset(incomplete.allocatedSlice()[4..incomplete_len], 0);
+    incomplete.items.len = incomplete_len;
+    var flood_wire: std.ArrayList(u8) = .empty;
+    defer flood_wire.deinit(alloc);
+    var flood_offset: usize = 0;
+    while (flood_offset < incomplete_len) {
+        const fragment_len = @min(@as(usize, 10), incomplete_len - flood_offset);
+        flood_wire.appendSlice(alloc, &.{
+            @backingInt(tls_record.ContentType.handshake),
+            0x03,
+            0x03,
+            0,
+            @intCast(fragment_len),
+        }) catch return error.OutOfMemory;
+        try flood_wire.appendSlice(alloc, incomplete.items[flood_offset .. flood_offset + fragment_len]);
+        flood_offset += fragment_len;
     }
+    try std.testing.expectEqual(@as(usize, 96 * 1024), flood_wire.items.len);
+    const held = try flood_conn.onInbound(flood_wire.items);
+    try std.testing.expectEqual(@as(usize, 0), held.handshake_bytes.len);
+    try std.testing.expectEqual(@as(usize, 96 * 1024), flood_conn.version_detection_budget.wire_bytes);
+    try std.testing.expectEqual(incomplete_len, flood_conn.version_detection.bytes.items.len);
     const over_one = [_]u8{ @backingInt(tls_record.ContentType.handshake), 0x03, 0x03, 0x00, 0x01, 0x00 };
     try std.testing.expectError(error.BadRecord, flood_conn.onInbound(&over_one));
+}
+
+test "version-dispatch: valid one-byte ClientHello records coalesce or stream under shared budget" {
+    const alloc = std.testing.allocator;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x5d)));
+    var cert_buf: [1024]u8 = undefined;
+    const der = try makeLeaf(&cert_buf, kp);
+    const cfg = tls_server.Config{ .cert_chain = &.{der}, .signing_key = kp };
+    for ([_]bool{ false, true }) |streamed| {
+        var conn = try TlsConn.init(alloc, cfg);
+        defer conn.deinit();
+        var client = try tls_client.Client.init(alloc, .{ .server_name = "irc.test", .trust_anchors = &.{der} });
+        defer client.deinit();
+        const hello = try client.start();
+        defer alloc.free(hello);
+        const hello_wire_len = (try completeRecordLen(hello)) orelse return error.TestUnexpectedResult;
+        const fragment = hello[tls_record.record_header_len..hello_wire_len];
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(alloc);
+        if (!streamed) try bytes.appendSlice(alloc, &.{ 20, 0x03, 0x03, 0x00, 0x01, 0x01 });
+        for (fragment) |byte| try bytes.appendSlice(alloc, &.{ 22, 0x03, 0x03, 0x00, 0x01, byte });
+
+        var final_outcome: Outcome = .{};
+        if (streamed) {
+            var offset: usize = 0;
+            while (offset < bytes.items.len) : (offset += 6) {
+                final_outcome = try conn.onInbound(bytes.items[offset .. offset + 6]);
+                if (offset + 6 < bytes.items.len) try std.testing.expectEqual(@as(usize, 0), final_outcome.handshake_bytes.len);
+            }
+        } else {
+            final_outcome = try conn.onInbound(bytes.items);
+        }
+        try std.testing.expect(final_outcome.handshake_bytes.len != 0);
+        const client_finished = switch (try client.feed(final_outcome.handshake_bytes)) {
+            .bytes_to_send => |owned| owned,
+            .need_more => return error.TestUnexpectedResult,
+        };
+        defer alloc.free(client_finished);
+        _ = try conn.onInbound(client_finished);
+        try std.testing.expect(conn.handshakeDone());
+    }
+
+    var bad = try TlsConn.init(alloc, cfg);
+    defer bad.deinit();
+    const illegal_ccs = [_]u8{ 20, 0x03, 0x03, 0x00, 0x01, 0x00 };
+    try std.testing.expectError(error.BadRecord, bad.onInbound(&illegal_ccs));
 }
 
 fn padTls12ClientHello(allocator: Allocator, handshake: []const u8, padding_len: usize) Error![]u8 {
@@ -4840,6 +5076,7 @@ fn tls3AuthenticatedKernelProof(suite: u16, rx: bool, tx: bool, first: usize, ti
                         try tls3ExpectKernelTuple(suite, sockets.server, .rx, cipher, &old_rx_secret, old_rx_seq + 1);
                     }
                 },
+                .user_canceled => return error.TestUnexpectedResult,
                 .key_update => |ku| {
                     try std.testing.expect(ku.requested);
                     software_reply = ku.software_reply;
@@ -4934,22 +5171,190 @@ fn tls3KernelExpectKeyUpdate(pair: *PreparedOutputTestPair, sockets: Tls3TcpPair
                 try std.testing.expect(ku.software_reply == null);
                 return;
             },
+            .user_canceled => return error.TestUnexpectedResult,
             .application => return error.TestUnexpectedResult,
         }
     }
     return error.TestTimeout;
 }
 
-fn tls3KernelReplyFragment(pair: *PreparedOutputTestPair, sockets: Tls3TcpPair) !bool {
+fn tls3KernelReplyFragmentFor(conn: *TlsConn, client: *tls_client.Client, sockets: Tls3TcpPair) !bool {
     const a = std.testing.allocator;
-    const progress = try pair.conn.progressKernelReply(sockets.server, 1);
+    const progress = try conn.progressKernelReply(sockets.server, 1);
     try std.testing.expectEqual(@as(usize, 1), progress.accepted);
     const wire = try Tls3TcpPair.record(sockets.peer, a);
     defer a.free(wire);
-    const content = try pair.client.tls13.decrypt(wire);
+    const content = try client.decrypt(wire);
     defer a.free(content);
     try std.testing.expectEqual(@as(usize, 0), content.len);
     return progress.completed;
+}
+
+fn tls3KernelReplyFragment(pair: *PreparedOutputTestPair, sockets: Tls3TcpPair) !bool {
+    return tls3KernelReplyFragmentFor(&pair.conn, &pair.client.tls13, sockets);
+}
+
+fn expectPreparedPairCloseNotify(pair: *PreparedOutputTestPair, fd: i32) !void {
+    const a = std.testing.allocator;
+    const wire = try Tls3TcpPair.record(fd, a);
+    defer a.free(wire);
+    switch (pair.client) {
+        .tls13 => |*client| {
+            try std.testing.expectError(error.EndOfStream, client.decrypt(wire));
+            try std.testing.expectEqual(tls_alert_mod.AlertDescription.close_notify, client.last_alert.?.description);
+        },
+        .tls12 => |*client| try std.testing.expectError(error.EndOfStream, client.decrypt(wire)),
+    }
+}
+
+fn closeNotifyAfterKernelSend(pair: *PreparedOutputTestPair, sockets: Tls3TcpPair, rx: bool) !void {
+    const payload = "application before peer close";
+    try pair.conn.enableKtlsTx(sockets.server);
+    if (rx) try pair.conn.enableKtlsRx(sockets.server);
+    try pair.conn.reserveKernelWrite(sockets.server, payload.len);
+    try Tls3TcpPair.send(sockets.server, payload);
+    const app_wire = try Tls3TcpPair.record(sockets.peer, std.testing.allocator);
+    defer std.testing.allocator.free(app_wire);
+    const app_plain = switch (pair.client) {
+        .tls13 => |*client| try client.decrypt(app_wire),
+        .tls12 => |*client| try client.decrypt(app_wire),
+    };
+    defer std.testing.allocator.free(app_plain);
+    try std.testing.expectEqualStrings(payload, app_plain);
+
+    const bye = switch (pair.client) {
+        .tls13 => |*client| try client.closeNotify(),
+        .tls12 => |*client| try client.closeNotify(),
+    };
+    defer std.testing.allocator.free(bye);
+    if (rx) {
+        try Tls3TcpPair.send(sockets.peer, bye);
+        var control_buf: [128]u8 = undefined;
+        var closed = false;
+        for (0..8) |_| {
+            const received = pair.conn.readKernelControl(sockets.server, &control_buf) catch |err| {
+                if (err != error.TlsAlert) return err;
+                closed = true;
+                break;
+            };
+            switch (received) {
+                .progress => continue,
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try std.testing.expect(closed);
+    } else try std.testing.expectError(error.TlsAlert, pair.conn.onInbound(bye));
+
+    try std.testing.expect(pair.conn.peerSentCloseNotify());
+    try std.testing.expect(pair.conn.closeNotifyEligible());
+    try std.testing.expectEqual(TlsConn.CloseNotifyOutcome.sent, pair.conn.sendCloseNotify(sockets.server));
+    try expectPreparedPairCloseNotify(pair, sockets.peer);
+    try std.testing.expectEqual(TlsConn.CloseNotifyOutcome.not_applicable, pair.conn.sendCloseNotify(sockets.server));
+    var ready = [_]posix.pollfd{.{ .fd = sockets.peer, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 0), try posix.poll(&ready, 1));
+}
+
+test "close_notify: kTLS TX-only and full TX/RX answer one peer close after prior sends" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!ktls.probeUlpSupport()) return error.SkipZigTest;
+    const pair = try tls3SuitePair(0x1301);
+    defer pair.destroy();
+    const sockets = Tls3TcpPair.open() catch return error.SkipZigTest;
+    defer sockets.deinit();
+    closeNotifyAfterKernelSend(pair, sockets, false) catch |err| switch (err) {
+        error.KtlsUnsupportedEngine, error.KtlsUlpUnsupported, error.KtlsTxUnsupported, error.KtlsRxUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+
+    const full = try tls3SuitePair(0x1301);
+    defer full.destroy();
+    const full_sockets = Tls3TcpPair.open() catch return error.SkipZigTest;
+    defer full_sockets.deinit();
+    closeNotifyAfterKernelSend(full, full_sockets, true) catch |err| switch (err) {
+        error.KtlsUnsupportedEngine, error.KtlsUlpUnsupported, error.KtlsTxUnsupported, error.KtlsRxUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+
+    const tls12_pair = try PreparedOutputTestPair.create(.tls12);
+    defer tls12_pair.destroy();
+    const tls12_sockets = Tls3TcpPair.open() catch return error.SkipZigTest;
+    defer tls12_sockets.deinit();
+    closeNotifyAfterKernelSend(tls12_pair, tls12_sockets, true) catch |err| switch (err) {
+        error.KtlsUnsupportedEngine, error.KtlsUlpUnsupported, error.KtlsTxUnsupported, error.KtlsRxUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+}
+
+test "TLS3 kTLS final-slot capture resumes the fifth KeyUpdate byte" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!ktls.probeUlpSupport()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const tls_snapshot = @import("helix/tls_snapshot.zig");
+    const pair = try tls3SuitePair(0x1301);
+    defer pair.destroy();
+    const sockets = Tls3TcpPair.open() catch return error.SkipZigTest;
+    defer sockets.deinit();
+
+    const limit = try tls_record.tls13RecordLimit(0x1301);
+    const initial = limit - 5;
+    pair.conn.engine.tls13.app_write_seq = initial;
+    pair.conn.engine.tls13.app_read_seq = initial;
+    pair.client.tls13.app_read_seq = initial;
+    pair.client.tls13.app_write_seq = initial;
+    pair.conn.enableKtlsTx(sockets.server) catch return error.SkipZigTest;
+    pair.conn.enableKtlsRx(sockets.server) catch return error.SkipZigTest;
+
+    try pair.client.tls13.sendKeyUpdateFragmentsForTest(true, &.{5});
+    const request = (try pair.client.tls13.takePendingSend()).?;
+    defer a.free(request);
+    try Tls3TcpPair.send(sockets.peer, request);
+    try tls3KernelExpectKeyUpdate(pair, sockets, true);
+    try std.testing.expect(pair.conn.tx_ku_reply_pending);
+    for (0..4) |_| try std.testing.expect(!try tls3KernelReplyFragment(pair, sockets));
+    try std.testing.expectEqual(@as(u3, 4), pair.conn.tx_ku_reply_sent);
+
+    // Four of the five reply bytes consume the first four old-key slots. The
+    // snapshot must inspect the live final slot even though it is no longer a
+    // valid fresh kTLS attachment point.
+    var capture = try pair.conn.prepareCapture(a, .{
+        .fd = sockets.server,
+        .tx_offloaded = true,
+        .rx_offloaded = true,
+        .wire_chunks = &.{},
+        .deferred_plain = &.{},
+        .deferred_ciphertext_charge = 0,
+        .control_charge = 1,
+        .queue_cap = 4096,
+        .kernel_tx_prefix_remaining = 0,
+    });
+    defer capture.deinit();
+    try std.testing.expectEqual(limit - 1, capture.state.engine.tls13.app_write_seq);
+    try std.testing.expectEqual(@as(u3, 4), capture.state.tx_ku_reply_sent);
+    const encoded = try tls_snapshot.encode(a, .{
+        .fd = sockets.server,
+        .state = capture.state,
+        .pending_out = capture.pending_out,
+        .tx_offloaded = true,
+        .rx_offloaded = true,
+        .kernel_tx_prefix_remaining = 0,
+        .control_charge = 1,
+    });
+    defer a.free(encoded);
+    const decoded = try tls_snapshot.decodeCurrent(encoded);
+    var successor = try TlsConn.resumeFrom(a, pair.conn.cfg13, null, decoded.state);
+    defer successor.deinit();
+    try successor.restoreInheritedOffload(sockets.server, true, true);
+    try std.testing.expectEqual(@as(u3, 4), successor.tx_ku_reply_sent);
+    try std.testing.expect(try tls3KernelReplyFragmentFor(&successor, &pair.client.tls13, sockets));
+
+    const payload = "valid application under the new TX epoch";
+    try successor.reserveKernelWrite(sockets.server, payload.len);
+    try Tls3TcpPair.send(sockets.server, payload);
+    const wire = try Tls3TcpPair.record(sockets.peer, a);
+    defer a.free(wire);
+    const plaintext = try pair.client.tls13.decrypt(wire);
+    defer a.free(plaintext);
+    try std.testing.expectEqualStrings(payload, plaintext);
 }
 
 fn tls3KernelSendAndExpect(pair: *PreparedOutputTestPair, sockets: Tls3TcpPair, text: []const u8) !void {
@@ -5617,4 +6022,47 @@ test "RFC 8737 tls-alpn-01: only a live challenge overrides the listener's ALPN 
         }
         try std.testing.expect(!conn.isAcmeTlsAlpn01());
     }
+}
+
+test "TLS per-key send budget charges partial kernel submissions and cannot refresh from an invalid fd" {
+    for ([_]Version{ .tls13, .tls12 }) |version| {
+        const pair = try PreparedOutputTestPair.create(version);
+        defer pair.destroy();
+        const conn = &pair.conn;
+        try std.testing.expectError(error.BadState, conn.reserveKernelWrite(-1, 8));
+        conn.markTxOffloaded();
+        const initial = conn.kernel_tx_upper;
+        try conn.reserveKernelWrite(-1, 8);
+        // A short write followed by a second submission never double spends
+        // capacity, even if no accounting callback followed the first send.
+        try conn.reserveKernelWrite(-1, 3);
+        try std.testing.expectEqual(initial + 11, conn.kernel_tx_upper);
+        try std.testing.expectError(error.BadState, conn.reserveKernelWrite(-1, 0));
+        try std.testing.expectError(error.BadState, conn.reserveKernelWrite(-1, tls_record.max_plaintext_len + 1));
+        const reserve: u64 = if (version == .tls13) 5 else 2;
+        conn.kernel_tx_upper = try conn.kernelTxLimit() - reserve - 1;
+        try conn.reserveKernelWrite(-1, 1);
+        const before = conn.kernel_tx_upper;
+        if (conn.reserveKernelWrite(-1, 1)) |_| return error.TestUnexpectedResult else |err| {
+            try std.testing.expect(err == error.GetFailed or err == error.SequenceExhausted or err == error.Unsupported);
+        }
+        try std.testing.expectEqual(before, conn.kernel_tx_upper);
+    }
+}
+
+test "TLS per-key send budget reconciles Linux kernel TX before another write" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!ktls.probeUlpSupport()) return error.SkipZigTest;
+    const pair = try tls3SuitePair(0x1301);
+    defer pair.destroy();
+    const sockets = try Tls3TcpPair.open();
+    defer sockets.deinit();
+    try pair.conn.enableKtlsTx(sockets.server);
+    try pair.conn.reserveKernelWrite(sockets.server, 5);
+    try tls3KernelReceiveAndExpect(pair, sockets, "first");
+    pair.conn.kernel_tx_upper = try pair.conn.kernelTxLimit();
+    try pair.conn.reserveKernelWrite(sockets.server, 6);
+    try std.testing.expectEqual(7, pair.conn.kernel_tx_upper);
+    try tls3KernelReceiveAndExpect(pair, sockets, "second");
+    try std.testing.expectEqual(2, try pair.conn.kernelSequence(sockets.server, .tx));
 }

@@ -14,6 +14,14 @@ const Algorithm = struct {
     name: []const u8,
 };
 
+const CertificateReport = struct {
+    presented_count: u8,
+    leaf_not_after_unix: i64,
+    ocsp_stapled: bool,
+    backend: @TypeOf(@as(Client.VerifiedCertificate, undefined).backend),
+    issuer_signature_ids: []const ?u16,
+};
+
 fn suites(comptime version: tls.ProtocolVersion) []const Algorithm {
     comptime {
         @setEvalBranchQuota(10000);
@@ -74,6 +82,17 @@ pub fn checkedSession(client: *const Client) !Client.SessionInfo {
 
 pub fn writeSession(client: *const Client, out: *Writer) !void {
     const s = try checkedSession(client);
+    var certificate: ?CertificateReport = null;
+    if (s.certificate) |cert| {
+        if (cert.issuer_signature_count > cert.issuer_signature_ids.len) return error.BadCertificate;
+        certificate = .{
+            .presented_count = cert.presented_count,
+            .leaf_not_after_unix = cert.leaf_not_after_unix,
+            .ocsp_stapled = cert.ocsp_stapled,
+            .backend = cert.backend,
+            .issuer_signature_ids = cert.issuer_signature_ids[0..cert.issuer_signature_count],
+        };
+    }
     // ALPN names are opaque bytes. Preserve non-UTF-8 selections losslessly.
     const binary = if (s.alpn) |p| !std.unicode.utf8ValidateSlice(p) else false;
     var hex: [255 * 2]u8 = undefined;
@@ -84,7 +103,7 @@ pub fn writeSession(client: *const Client, out: *Writer) !void {
         .group = group(s.group),
         .peer_signature = scheme(s.peer_signature.?),
         .proof_source = s.proof_source,
-        .certificate = s.certificate,
+        .certificate = certificate,
         .certificate_compressed = s.certificate_compressed,
         .alpn = if (binary) null else s.alpn,
         .alpn_hex = if (binary) try std.fmt.bufPrint(&hex, "{x}", .{s.alpn.?}) else null,
@@ -95,7 +114,128 @@ pub fn writeSession(client: *const Client, out: *Writer) !void {
     });
 }
 
+/// Bounded operational diagnostics for `s_client -json`. Values in this
+/// contract are intentionally enums: they cannot include a host, path,
+/// certificate name, error string, or other caller/peer input.
+pub const DiagnosticStage = enum {
+    configuration,
+    input,
+    connect,
+    handshake,
+    verification,
+    report,
+};
+
+pub const DiagnosticClass = enum {
+    invalid_input,
+    resource,
+    transport,
+    peer_refusal,
+    protocol,
+    trust,
+    identity,
+    policy,
+    ech,
+    output,
+    internal,
+};
+
+pub fn writeFailure(out: *Writer, stage: DiagnosticStage, class: DiagnosticClass) !void {
+    try writeLine(out, .{
+        .schema_version = 1,
+        .status = "error",
+        .stage = stage,
+        .class = class,
+    });
+}
+
+/// Map implementation errors into a stable, privacy-safe diagnostic class.
+/// Error names are inspected only for classification and are never serialized.
+pub fn classifyFailure(stage: DiagnosticStage, err: anyerror) DiagnosticClass {
+    switch (err) {
+        error.OutOfMemory => return .resource,
+        error.WriteFailed => return if (stage == .report) .output else .transport,
+        error.EchNotUsable, error.EchRejected, error.EchInconsistent => return .ech,
+        error.TlsAlert => return .peer_refusal,
+        error.CertificateNameMismatch => return .identity,
+        error.IssuerSignaturePolicy,
+        error.BadGroupConfig,
+        error.UnsupportedGroup,
+        error.UnsupportedCipherSuite,
+        error.UnsupportedSignatureScheme,
+        error.ProtocolVersion,
+        error.NoApplicationProtocol,
+        => return .policy,
+        error.UnknownCa,
+        error.NotYetValid,
+        error.Expired,
+        error.CertificateRevoked,
+        error.BadCertificate,
+        error.BadSignature,
+        => return .trust,
+        error.ConnectionClosed,
+        error.ConnectionRefused,
+        error.ConnectionResetByPeer,
+        error.NetworkUnreachable,
+        error.HostUnreachable,
+        error.TimedOut,
+        error.EndOfStream,
+        => return .transport,
+        else => {},
+    }
+    return switch (stage) {
+        .configuration, .input => .invalid_input,
+        .connect => .transport,
+        .handshake => .protocol,
+        .verification => .trust,
+        .report => .output,
+    };
+}
+
+pub fn isVerificationFailure(err: anyerror) bool {
+    return switch (err) {
+        error.CertificateNameMismatch,
+        error.IssuerSignaturePolicy,
+        error.UnknownCa,
+        error.NotYetValid,
+        error.Expired,
+        error.CertificateRevoked,
+        error.BadCertificate,
+        error.BadSignature,
+        error.EmptyCertificateChain,
+        => true,
+        else => false,
+    };
+}
+
 fn writeLine(out: *Writer, data: anytype) !void {
     try std.json.Stringify.value(data, .{}, out);
     try out.writeByte('\n');
+}
+
+test "s_client diagnostic schema is stable and classifies issuer policy, peer, and output errors" {
+    const testing = std.testing;
+    try testing.expectEqual(DiagnosticClass.peer_refusal, classifyFailure(.handshake, error.TlsAlert));
+    try testing.expectEqual(DiagnosticClass.output, classifyFailure(.report, error.WriteFailed));
+    try testing.expectEqual(DiagnosticClass.transport, classifyFailure(.handshake, error.WriteFailed));
+    try testing.expectEqual(DiagnosticClass.identity, classifyFailure(.verification, error.CertificateNameMismatch));
+    try testing.expectEqual(DiagnosticClass.trust, classifyFailure(.verification, error.UnknownCa));
+    try testing.expectEqual(DiagnosticClass.policy, classifyFailure(.verification, error.IssuerSignaturePolicy));
+    try testing.expect(isVerificationFailure(error.CertificateNameMismatch));
+    try testing.expect(isVerificationFailure(error.UnknownCa));
+    try testing.expect(isVerificationFailure(error.IssuerSignaturePolicy));
+    try testing.expectEqual(DiagnosticClass.invalid_input, classifyFailure(.configuration, error.Usage));
+    try testing.expectEqual(DiagnosticClass.invalid_input, classifyFailure(.input, error.FileNotFound));
+    try testing.expectEqual(DiagnosticClass.transport, classifyFailure(.connect, error.ConnectionRefused));
+
+    var aw = Writer.Allocating.init(testing.allocator);
+    defer aw.deinit();
+    try writeFailure(&aw.writer, .handshake, .peer_refusal);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, aw.written(), .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 1), parsed.value.object.get("schema_version").?.integer);
+    try testing.expectEqualStrings("error", parsed.value.object.get("status").?.string);
+    try testing.expectEqualStrings("handshake", parsed.value.object.get("stage").?.string);
+    try testing.expectEqualStrings("peer_refusal", parsed.value.object.get("class").?.string);
+    try testing.expectEqual(@as(usize, 4), parsed.value.object.count());
 }

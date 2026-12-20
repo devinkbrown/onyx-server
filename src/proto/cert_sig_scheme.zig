@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Map an X.509 certificate's outer `signatureAlgorithm` OID to the TLS 1.3
-//! `SignatureScheme` code point it corresponds to (RFC 8446 §4.2.3), for
+//! Map an X.509 certificate's outer `signatureAlgorithm` AlgorithmIdentifier
+//! to the TLS `SignatureScheme` code point it corresponds to, for
 //! `signature_algorithms_cert` enforcement.
 //!
 //! `signature_algorithms_cert` constrains the algorithms used to sign the
@@ -12,12 +12,12 @@
 //! certificate's `signatureAlgorithm` OID must be classified as the TLS
 //! `SignatureScheme` a peer would name for it.
 //!
-//! This module is deliberately fail-closed: an OID it does not model maps to
-//! `null` ("unclassifiable"). A caller enforcing conformance must treat a
-//! `null`-classified (non-exempt) certificate as NON-conforming rather than
-//! guessing — better to refuse than to admit a chain signed with an algorithm
-//! the verifier cannot even name. The classical OIDs Onyx Server's own certificates
-//! use (Ed25519, ECDSA P-256/P-384, RSA PKCS#1) are all modeled.
+//! This module is deliberately fail-closed: an AlgorithmIdentifier it does not
+//! model, or whose parameters do not match the certificate profile, maps to
+//! `null` ("unclassifiable"). ECDSA and RSASSA-PSS need parsed parameters and issuer key
+//! information, so its classifier lives beside those parsers in x509_verify.zig.
+//! A caller enforcing conformance must treat an unclassifiable non-exempt
+//! certificate as NON-conforming rather than guessing.
 //!
 //! Pure logic: no I/O, no clock, no RNG, no allocation. Only `std` is imported.
 const std = @import("std");
@@ -31,6 +31,12 @@ pub const rsa_pkcs1_sha512: u16 = 0x0601;
 pub const ecdsa_secp256r1_sha256: u16 = 0x0403;
 pub const ecdsa_secp384r1_sha384: u16 = 0x0503;
 pub const ed25519: u16 = 0x0807;
+pub const rsa_pss_rsae_sha256: u16 = 0x0804;
+pub const rsa_pss_rsae_sha384: u16 = 0x0805;
+pub const rsa_pss_rsae_sha512: u16 = 0x0806;
+pub const mldsa44: u16 = 0x0904;
+pub const mldsa65: u16 = 0x0905;
+pub const mldsa87: u16 = 0x0906;
 
 // Certificate `signatureAlgorithm` OIDs (the outer AlgorithmIdentifier), as raw
 // DER OID bytes (tag/length stripped) — matching `x509.Certificate.signature_algorithm_oid`.
@@ -40,12 +46,51 @@ const oid_rsa_sha512 = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x
 const oid_ecdsa_sha256 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 }; // ecdsa-with-SHA256
 const oid_ecdsa_sha384 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03 }; // ecdsa-with-SHA384
 const oid_ed25519 = [_]u8{ 0x2B, 0x65, 0x70 }; // id-Ed25519
+const oid_mldsa44 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 };
+const oid_mldsa65 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };
+const oid_mldsa87 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13 };
+const der_null = [_]u8{ 0x05, 0x00 };
 
-/// Classify a certificate's outer `signatureAlgorithm` OID as the TLS
-/// `SignatureScheme` code point a peer would advertise for it, or `null` if the
-/// OID is not one this module models (RSASSA-PSS, PQ, and any unknown OID are
-/// intentionally unclassified — callers must fail closed on `null`).
+/// Classify an exact certificate signature AlgorithmIdentifier. `params` is
+/// the raw DER parameter TLV (including tag and length), or `null` when absent.
+/// ECDSA and RSASSA-PSS need issuer key information. x509_verify checks the
+/// named curve or the RSA key type together with the signature parameters.
+pub fn schemeForCertAlgorithm(oid: []const u8, params: ?[]const u8) ?u16 {
+    if (std.mem.eql(u8, oid, &oid_ed25519)) {
+        if (params != null) return null;
+        return ed25519;
+    }
+    if (std.mem.eql(u8, oid, &oid_rsa_sha256)) {
+        if (!hasNullOrAbsent(params)) return null;
+        return rsa_pkcs1_sha256;
+    }
+    if (std.mem.eql(u8, oid, &oid_rsa_sha384)) {
+        if (!hasNullOrAbsent(params)) return null;
+        return rsa_pkcs1_sha384;
+    }
+    if (std.mem.eql(u8, oid, &oid_rsa_sha512)) {
+        if (!hasNullOrAbsent(params)) return null;
+        return rsa_pkcs1_sha512;
+    }
+    if (params != null) return null;
+    if (std.mem.eql(u8, oid, &oid_mldsa44)) return mldsa44;
+    if (std.mem.eql(u8, oid, &oid_mldsa65)) return mldsa65;
+    if (std.mem.eql(u8, oid, &oid_mldsa87)) return mldsa87;
+    return null;
+}
+
+fn hasNullOrAbsent(params: ?[]const u8) bool {
+    const der = params orelse return true;
+    return std.mem.eql(u8, der, &der_null);
+}
+
+/// Legacy OID-only classifier. It cannot validate AlgorithmIdentifier
+/// parameters, so security-sensitive callers should use
+/// `schemeForCertAlgorithm` or x509_verify's issuer-aware classifier instead.
+/// ML-DSA and RSASSA-PSS deliberately remain unclassified here.
 pub fn schemeForCertOid(oid: []const u8) ?u16 {
+    // The old API has no parameter argument. Preserve its historical mappings
+    // for callers during migration; it is not suitable for an enforced policy.
     if (std.mem.eql(u8, oid, &oid_ed25519)) return ed25519;
     if (std.mem.eql(u8, oid, &oid_ecdsa_sha256)) return ecdsa_secp256r1_sha256;
     if (std.mem.eql(u8, oid, &oid_ecdsa_sha384)) return ecdsa_secp384r1_sha384;
@@ -80,4 +125,17 @@ test "tls signature_algorithms_cert: unmodeled OIDs (RSASSA-PSS, PQ, empty, garb
     try testing.expectEqual(@as(?u16, null), schemeForCertOid(&[_]u8{ 0x00, 0x01, 0x02 }));
     // A prefix of a real OID must NOT match (exact-equality only).
     try testing.expectEqual(@as(?u16, null), schemeForCertOid(oid_ed25519[0..2]));
+}
+
+test "tls signature_algorithms_cert: AlgorithmIdentifier parameters are exact" {
+    try testing.expectEqual(@as(?u16, null), schemeForCertAlgorithm(&oid_ed25519, &der_null));
+    try testing.expectEqual(@as(?u16, null), schemeForCertAlgorithm(&oid_ecdsa_sha256, &der_null));
+    try testing.expectEqual(@as(?u16, rsa_pkcs1_sha256), schemeForCertAlgorithm(&oid_rsa_sha256, null));
+    try testing.expectEqual(@as(?u16, rsa_pkcs1_sha256), schemeForCertAlgorithm(&oid_rsa_sha256, &der_null));
+    try testing.expectEqual(@as(?u16, null), schemeForCertAlgorithm(&oid_rsa_sha256, &[_]u8{ 0x05, 0x01, 0x00 }));
+
+    try testing.expectEqual(@as(?u16, mldsa44), schemeForCertAlgorithm(&oid_mldsa44, null));
+    try testing.expectEqual(@as(?u16, mldsa65), schemeForCertAlgorithm(&oid_mldsa65, null));
+    try testing.expectEqual(@as(?u16, mldsa87), schemeForCertAlgorithm(&oid_mldsa87, null));
+    try testing.expectEqual(@as(?u16, null), schemeForCertAlgorithm(&oid_mldsa44, &der_null));
 }

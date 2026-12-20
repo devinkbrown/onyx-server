@@ -1,0 +1,62 @@
+{
+  "certificate_verify_input": {
+    "contexts": {
+      "client": "TLS 1.3, client CertificateVerify",
+      "server": "TLS 1.3, server CertificateVerify"
+    },
+    "layout": "64 bytes 0x20 || role_context_ascii || 0x00 || digest(transcript.bin)",
+    "mldsa_context": "empty (OpenSSL pkeyopt context-string:)",
+    "raw_message_note": "The command has no -digest option. OpenSSL reports ML-DSA prehash mode as unsupported. The TLS transcript digest is already part of the raw CertificateVerify input.",
+    "transcript_hashes": [
+      "sha256",
+      "sha384"
+    ]
+  },
+  "command_path_variables": {
+    "$FIXTURES": "tools/fixtures/armor_mldsa_cv",
+    "$PRIVATE": "private TemporaryDirectory under .zig-cache; removed after verification"
+  },
+  "commands": [
+    "openssl genpkey -algorithm ML-DSA-44 -out \"$PRIVATE/mldsa44.key.pem\"",
+    "openssl pkey -in \"$PRIVATE/mldsa44.key.pem\" -pubout -outform DER -out \"$FIXTURES/mldsa44.spki.der\"",
+    "openssl genpkey -algorithm ML-DSA-65 -out \"$PRIVATE/mldsa65.key.pem\"",
+    "openssl pkey -in \"$PRIVATE/mldsa65.key.pem\" -pubout -outform DER -out \"$FIXTURES/mldsa65.spki.der\"",
+    "openssl genpkey -algorithm ML-DSA-87 -out \"$PRIVATE/mldsa87.key.pem\"",
+    "openssl pkey -in \"$PRIVATE/mldsa87.key.pem\" -pubout -outform DER -out \"$FIXTURES/mldsa87.spki.der\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa44.key.pem\" -in \"$PRIVATE/client.sha256.cv-input.bin\" -out \"$FIXTURES/mldsa44.client.sha256.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa44.spki.der\" -in \"$PRIVATE/client.sha256.cv-input.bin\" -sigfile \"$FIXTURES/mldsa44.client.sha256.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa65.key.pem\" -in \"$PRIVATE/client.sha256.cv-input.bin\" -out \"$FIXTURES/mldsa65.client.sha256.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa65.spki.der\" -in \"$PRIVATE/client.sha256.cv-input.bin\" -sigfile \"$FIXTURES/mldsa65.client.sha256.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa87.key.pem\" -in \"$PRIVATE/client.sha256.cv-input.bin\" -out \"$FIXTURES/mldsa87.client.sha256.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa87.spki.der\" -in \"$PRIVATE/client.sha256.cv-input.bin\" -sigfile \"$FIXTURES/mldsa87.client.sha256.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa44.key.pem\" -in \"$PRIVATE/client.sha384.cv-input.bin\" -out \"$FIXTURES/mldsa44.client.sha384.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa44.spki.der\" -in \"$PRIVATE/client.sha384.cv-input.bin\" -sigfile \"$FIXTURES/mldsa44.client.sha384.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa65.key.pem\" -in \"$PRIVATE/client.sha384.cv-input.bin\" -out \"$FIXTURES/mldsa65.client.sha384.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa65.spki.der\" -in \"$PRIVATE/client.sha384.cv-input.bin\" -sigfile \"$FIXTURES/mldsa65.client.sha384.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa87.key.pem\" -in \"$PRIVATE/client.sha384.cv-input.bin\" -out \"$FIXTURES/mldsa87.client.sha384.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa87.spki.der\" -in \"$PRIVATE/client.sha384.cv-input.bin\" -sigfile \"$FIXTURES/mldsa87.client.sha384.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa44.key.pem\" -in \"$PRIVATE/server.sha256.cv-input.bin\" -out \"$FIXTURES/mldsa44.server.sha256.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa44.spki.der\" -in \"$PRIVATE/server.sha256.cv-input.bin\" -sigfile \"$FIXTURES/mldsa44.server.sha256.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa65.key.pem\" -in \"$PRIVATE/server.sha256.cv-input.bin\" -out \"$FIXTURES/mldsa65.server.sha256.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa65.spki.der\" -in \"$PRIVATE/server.sha256.cv-input.bin\" -sigfile \"$FIXTURES/mldsa65.server.sha256.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa87.key.pem\" -in \"$PRIVATE/server.sha256.cv-input.bin\" -out \"$FIXTURES/mldsa87.server.sha256.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa87.spki.der\" -in \"$PRIVATE/server.sha256.cv-input.bin\" -sigfile \"$FIXTURES/mldsa87.server.sha256.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa44.key.pem\" -in \"$PRIVATE/server.sha384.cv-input.bin\" -out \"$FIXTURES/mldsa44.server.sha384.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa44.spki.der\" -in \"$PRIVATE/server.sha384.cv-input.bin\" -sigfile \"$FIXTURES/mldsa44.server.sha384.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa65.key.pem\" -in \"$PRIVATE/server.sha384.cv-input.bin\" -out \"$FIXTURES/mldsa65.server.sha384.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa65.spki.der\" -in \"$PRIVATE/server.sha384.cv-input.bin\" -sigfile \"$FIXTURES/mldsa65.server.sha384.sig\"",
+    "openssl pkeyutl -sign -rawin -pkeyopt context-string: -inkey \"$PRIVATE/mldsa87.key.pem\" -in \"$PRIVATE/server.sha384.cv-input.bin\" -out \"$FIXTURES/mldsa87.server.sha384.sig\"",
+    "openssl pkeyutl -verify -rawin -pkeyopt context-string: -pubin -keyform DER -inkey \"$FIXTURES/mldsa87.spki.der\" -in \"$PRIVATE/server.sha384.cv-input.bin\" -sigfile \"$FIXTURES/mldsa87.server.sha384.sig\""
+  ],
+  "openssl_provider": "default provider (stock OpenSSL)",
+  "openssl_version": "OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026)",
+  "private_key_handling": "Private key files were generated in a mode-0700 TemporaryDirectory under .zig-cache and deleted after all 12 OpenSSL verification commands succeeded.",
+  "transcript_ascii": "Onyx Server Armor ML-DSA CertificateVerify public fixture v1",
+  "transcript_file": "transcript.bin",
+  "transcript_hex": "4f6e7978205365727665722041726d6f72204d4c2d445341204365727469666963617465566572696679207075626c69632066697874757265207631",
+  "variants": [
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87"
+  ]
+}

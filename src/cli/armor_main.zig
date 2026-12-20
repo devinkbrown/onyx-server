@@ -95,7 +95,13 @@ fn dispatch(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const [
     }
     if (std.mem.eql(u8, cmd, "s_client")) {
         if (wantsHelp(args)) return cli.s_client_cmd.usage(out);
-        return cli.s_client_cmd.run(gpa, io, try cli.s_client_cmd.parseArgs(args), out);
+        const opts = cli.s_client_cmd.parseArgs(args) catch |err| {
+            if (err == error.Usage and cli.s_client_cmd.requestsJsonOutput(args)) {
+                cli.s_client_cmd.writeUsageDiagnostic(io);
+            }
+            return err;
+        };
+        return cli.s_client_cmd.run(gpa, io, opts, out);
     }
     if (std.mem.eql(u8, cmd, "s_server")) {
         if (wantsHelp(args)) return cli.s_server_cmd.usage(out);
@@ -146,7 +152,7 @@ pub fn main(init: std.process.Init) !void {
         var fw = std.Io.File.stdout().writerStreaming(io, &sbuf);
         dispatch(gpa, io, cmd, rest.items, &fw.interface) catch |err| {
             fw.interface.flush() catch {};
-            fail(gpa, io, cmd, err);
+            fail(gpa, io, cmd, rest.items, err);
         };
         try fw.interface.flush();
         return;
@@ -162,7 +168,7 @@ pub fn main(init: std.process.Init) !void {
         // Flush whatever the subcommand produced (stub notices, partial help).
         std.Io.File.stdout().writeStreamingAll(io, aw.written()) catch {};
         wipeAllocating(&aw);
-        fail(gpa, io, cmd, err);
+        fail(gpa, io, cmd, rest.items, err);
     };
     try std.Io.File.stdout().writeStreamingAll(io, aw.written());
 }
@@ -175,9 +181,11 @@ fn isStreaming(cmd: []const u8) bool {
     return std.mem.eql(u8, cmd, "s_client") or std.mem.eql(u8, cmd, "s_server");
 }
 
-fn fail(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, err: anyerror) noreturn {
+fn fail(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []const u8, err: anyerror) noreturn {
+    const json_s_client = std.mem.eql(u8, cmd, "s_client") and cli.s_client_cmd.requestsJsonOutput(args);
     switch (err) {
         error.Usage => {
+            if (json_s_client) std.process.exit(2);
             var uw = Writer.Allocating.init(gpa);
             defer uw.deinit();
             usageFor(cmd, &uw.writer) catch {};
@@ -186,7 +194,7 @@ fn fail(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, err: anyerror) nore
         },
         error.NotImplemented => std.process.exit(3),
         else => {
-            std.debug.print("armor {s}: {s}\n", .{ cmd, @errorName(err) });
+            if (!json_s_client) std.debug.print("armor {s}: {s}\n", .{ cmd, @errorName(err) });
             std.process.exit(1);
         },
     }
@@ -239,6 +247,7 @@ test "armor dispatch routes ciphers and rejects unknown commands" {
     defer aw.deinit();
     try dispatch(testing.allocator, std.testing.io, "ciphers", &.{}, &aw.writer);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "x25519mlkem768") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "SecP256r1MLKEM768") == null);
 
     aw.clearRetainingCapacity();
     try testing.expectError(error.Usage, dispatch(testing.allocator, std.testing.io, "nonsense", &.{}, &aw.writer));

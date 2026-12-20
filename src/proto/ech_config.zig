@@ -128,13 +128,14 @@ pub const Config = struct {
     /// extensions block.
     pub fn hasUnsupportedMandatoryExtension(self: Config) Error!bool {
         var r = Reader{ .b = self.extensions };
+        var unsupported = false;
         while (!r.atEnd()) {
             const ext_type = try r.readU16();
             _ = try r.readVec16(); // ext_data — bounds-checked, contents ignored
             // RFC 9xxx: the high bit of the extension type marks it mandatory.
-            if (ext_type & 0x8000 != 0) return true;
+            if (ext_type & 0x8000 != 0) unsupported = true;
         }
-        return false;
+        return unsupported;
     }
 };
 
@@ -186,6 +187,16 @@ const Reader = struct {
         return self.take(n);
     }
 };
+
+/// Validate the framing of every nested ECHConfig extension. Parsing the
+/// enclosing extensions<0..2^16-1> vector alone does not validate its entries.
+fn validateExtensions(body: []const u8) Error!void {
+    var r = Reader{ .b = body };
+    while (!r.atEnd()) {
+        _ = try r.readU16();
+        _ = try r.readVec16();
+    }
+}
 
 /// One entry from an ECHConfigList: its version, the full entry bytes, and the
 /// (still unparsed) contents body. Unknown-version entries are yielded so the
@@ -241,6 +252,7 @@ pub fn parse(entry: RawEntry) Error!Config {
     const public_name = try r.readVec8();
     if (public_name.len == 0) return error.Malformed; // public_name<1..255>
     const extensions = try r.readVec16();
+    try validateExtensions(extensions);
     if (!r.atEnd()) return error.Malformed; // contents length must match exactly
 
     return .{
@@ -272,7 +284,7 @@ pub fn validateList(list_bytes: []const u8) Error!void {
     if (count == 0) return error.Malformed;
 }
 
-test "validateList accepts well-formed lists and rejects empty or broken ones" {
+test "ECH validateList accepts well-formed lists and rejects empty or broken ones" {
     // version 0xfe0d entry: config_id 1, kem 0x0020, pk(1)=0xaa, suites(4),
     // max_name 0, public_name "a", no extensions.
     const fixed = [_]u8{
@@ -295,6 +307,17 @@ test "validateList accepts well-formed lists and rejects empty or broken ones" {
     var broken = fixed;
     broken[10] = 0x00; // public_key length 0: an illegal empty key
     try std.testing.expectError(error.Malformed, validateList(&broken));
+
+    // The extension vector length is valid. Its first entry is mandatory and
+    // well-framed, but a malformed trailing extension still invalidates the
+    // known-version config and retry_configs list.
+    var malformed_nested: [fixed.len + 5]u8 = undefined;
+    @memcpy(malformed_nested[0..fixed.len], &fixed);
+    std.mem.writeInt(u16, malformed_nested[0..2], @intCast(malformed_nested.len - 2), .big);
+    std.mem.writeInt(u16, malformed_nested[4..6], @intCast(std.mem.readInt(u16, fixed[4..6], .big) + 5), .big);
+    std.mem.writeInt(u16, malformed_nested[21..23], 5, .big);
+    @memcpy(malformed_nested[fixed.len..], &[_]u8{ 0x80, 0x01, 0x00, 0x00, 0xff });
+    try std.testing.expectError(error.Malformed, validateList(&malformed_nested));
 }
 
 /// Select the first usable ECHConfig from a list: a `0xfe0d` entry whose
@@ -326,6 +349,42 @@ pub fn selectSupported(
         if (try cfg.hasUnsupportedMandatoryExtension()) continue;
         if (!isValidPublicName(cfg.public_name)) continue;
         return cfg;
+    }
+    return null;
+}
+
+/// The first supported config and the locally selected AEAD for that entry.
+/// The config-list order is authoritative: an earlier AES-only config is
+/// selected before a later ChaCha config, while `select_aead` can retain a
+/// preferred suite when one config advertises more than one.
+pub const AeadSelection = struct {
+    config: Config,
+    aead_id: u16,
+};
+
+/// Select a config in one ordered ECHConfigList traversal. This applies the
+/// same version, KEM, mandatory-extension, and public-name checks as
+/// `selectSupported`, and also requires the exact public-key length expected by
+/// the caller's KEM implementation.
+pub fn selectSupportedAead(
+    list_bytes: []const u8,
+    kem_id: u16,
+    kdf_id: u16,
+    public_key_len: usize,
+    select_aead: *const fn (Config) ?u16,
+) Error!?AeadSelection {
+    var list = try List.init(list_bytes);
+    while (try list.next()) |entry| {
+        if (entry.version != version_draft13) continue;
+        const cfg = parse(entry) catch |e| switch (e) {
+            error.Malformed => return error.Malformed,
+        };
+        if (cfg.kem_id != kem_id or cfg.public_key.len != public_key_len) continue;
+        if (try cfg.hasUnsupportedMandatoryExtension()) continue;
+        if (!isValidPublicName(cfg.public_name)) continue;
+        const aead_id = select_aead(cfg) orelse continue;
+        if (!cfg.supportsSuite(kdf_id, aead_id)) continue;
+        return .{ .config = cfg, .aead_id = aead_id };
     }
     return null;
 }
@@ -603,6 +662,78 @@ test "selectSupported picks the first matching entry across mixed versions" {
     try testing.expect(sel != null);
     try testing.expectEqual(@as(u8, 9), sel.?.config_id);
     try testing.expectEqualSlices(u8, "b.example", sel.?.public_name);
+}
+
+test "ECH config selection traverses in list order and keeps the preferred AEAD in a dual config" {
+    const pk: [32]u8 = @splat(0x77);
+    var aes_buf: [600]u8 = undefined;
+    const aes_entry = buildList(&aes_buf, 4, 0x0020, &pk, 0x0001, 0x0001, 64, "aes.example")[2..];
+    var chacha_buf: [600]u8 = undefined;
+    const chacha_entry = buildList(&chacha_buf, 5, 0x0020, &pk, 0x0001, 0x0003, 64, "chacha.example")[2..];
+
+    var list_buf: [1200]u8 = undefined;
+    const total = aes_entry.len + chacha_entry.len;
+    std.mem.writeInt(u16, list_buf[0..2], @intCast(total), .big);
+    @memcpy(list_buf[2..][0..aes_entry.len], aes_entry);
+    @memcpy(list_buf[2 + aes_entry.len ..][0..chacha_entry.len], chacha_entry);
+    const list = list_buf[0 .. total + 2];
+
+    const selection = (try selectSupportedAead(list, 0x0020, 0x0001, 32, selectTestAead)).?;
+    try testing.expectEqual(@as(u8, 4), selection.config.config_id);
+    try testing.expectEqual(@as(u16, 0x0001), selection.aead_id);
+
+    var dual_buf: [600]u8 = undefined;
+    const dual_entry = buildDualSuiteList(&dual_buf, &pk)[2..];
+    std.mem.writeInt(u16, list_buf[0..2], @intCast(dual_entry.len), .big);
+    @memcpy(list_buf[2..][0..dual_entry.len], dual_entry);
+    const dual = (try selectSupportedAead(list_buf[0 .. dual_entry.len + 2], 0x0020, 0x0001, 32, selectTestAead)).?;
+    try testing.expectEqual(@as(u16, 0x0003), dual.aead_id);
+}
+
+fn selectTestAead(cfg: Config) ?u16 {
+    if (cfg.supportsSuite(0x0001, 0x0003)) return 0x0003;
+    if (cfg.supportsSuite(0x0001, 0x0001)) return 0x0001;
+    return null;
+}
+
+fn buildDualSuiteList(buf: []u8, pk: []const u8) []const u8 {
+    var contents: [512]u8 = undefined;
+    var n: usize = 0;
+    contents[n] = 6;
+    n += 1;
+    std.mem.writeInt(u16, contents[n..][0..2], 0x0020, .big);
+    n += 2;
+    std.mem.writeInt(u16, contents[n..][0..2], @intCast(pk.len), .big);
+    n += 2;
+    @memcpy(contents[n..][0..pk.len], pk);
+    n += pk.len;
+    std.mem.writeInt(u16, contents[n..][0..2], 8, .big);
+    n += 2;
+    std.mem.writeInt(u16, contents[n..][0..2], 0x0001, .big);
+    n += 2;
+    std.mem.writeInt(u16, contents[n..][0..2], 0x0001, .big);
+    n += 2;
+    std.mem.writeInt(u16, contents[n..][0..2], 0x0001, .big);
+    n += 2;
+    std.mem.writeInt(u16, contents[n..][0..2], 0x0003, .big);
+    n += 2;
+    contents[n] = 64;
+    n += 1;
+    contents[n] = 12;
+    n += 1;
+    @memcpy(contents[n..][0..12], "dual.example");
+    n += 12;
+    std.mem.writeInt(u16, contents[n..][0..2], 0, .big);
+    n += 2;
+
+    var entry: [560]u8 = undefined;
+    std.mem.writeInt(u16, entry[0..2], version_draft13, .big);
+    std.mem.writeInt(u16, entry[2..4], @intCast(n), .big);
+    @memcpy(entry[4..][0..n], contents[0..n]);
+    const entry_len = n + 4;
+    std.mem.writeInt(u16, buf[0..2], @intCast(entry_len), .big);
+    @memcpy(buf[2..][0..entry_len], entry[0..entry_len]);
+    return buf[0 .. entry_len + 2];
 }
 
 test "public_name validation" {

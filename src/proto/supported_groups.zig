@@ -43,6 +43,8 @@ pub const NamedGroup = enum(u16) {
     x448 = 0x001e,
     /// FFDHE group with 2048-bit safe prime (RFC 7919).
     ffdhe2048 = 0x0100,
+    /// SecP256r1MLKEM768 post-quantum hybrid (RFC 10024).
+    secp256r1mlkem768 = 0x11eb,
     /// X25519MLKEM768 post-quantum hybrid (RFC 10024).
     x25519mlkem768 = 0x11ec,
     _,
@@ -385,4 +387,6 @@ test "NamedGroup enum values match their wire codes" {
     try testing.expectEqual(@as(u16, 0x001d), NamedGroup.x25519.toInt());
     try testing.expectEqual(@as(u16, 0x001e), NamedGroup.x448.toInt());
     try testing.expectEqual(@as(u16, 0x0100), NamedGroup.ffdhe2048.toInt());
+    try testing.expectEqual(@as(u16, 0x11eb), NamedGroup.secp256r1mlkem768.toInt());
+    try testing.expectEqual(@as(u16, 0x11ec), NamedGroup.x25519mlkem768.toInt());
 }

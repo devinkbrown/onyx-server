@@ -63,7 +63,7 @@ pub fn usage(w: *Writer) Writer.Error!void {
         \\  -accept [host:]port       listen address (default host 0.0.0.0)
         \\  -cert <chain.pem>         leaf-first certificate chain (PEM or DER)
         \\  -key <key.pem>            leaf private key (Ed25519, P-256 or RSA)
-        \\  -groups g1:g2             ordered groups from X25519MLKEM768, X25519, P-256
+        \\  -groups g1:g2             ordered groups from X25519MLKEM768, SecP256r1MLKEM768, X25519, P-256
         \\  -alpn p1,p2               preferred protocols, reject disjoint offers
         \\  -request-client-cert      request an optional X.509 client proof
         \\  -allow-mldsa-client-cert  allow ML-DSA with -request-client-cert
@@ -367,7 +367,8 @@ fn flushPending(gpa: Allocator, io: std.Io, stream: net.Stream, engine: *tls_ser
 pub fn writeServerSession(engine: *const tls_server.Server, out: *Writer) !void {
     try out.writeAll("Protocol  : TLSv1.3\n");
     try out.print("Cipher    : {s}\n", .{engine.cipherName() orelse "(none)"});
-    try out.print("Group     : {s}\n", .{transport.groupName(@backingInt(engine.selected_group))});
+    const group = @backingInt(engine.selected_group);
+    try out.print("Group     : {s} (0x{x:0>4})\n", .{ transport.groupName(group), group });
     if (engine.clientSignatureScheme()) |scheme| try out.print("Client proof: {s}\n", .{@tagName(scheme)});
     try common.writeDisplayLine(out, "ALPN      : ", engine.selectedAlpn() orelse "(none)");
     try out.print("ECH       : {s}\n", .{if (engine.ech_accepted) "accepted" else "not accepted"});
@@ -381,6 +382,12 @@ test "armorcli s_server parseArgs requires accept, cert, key and paired options"
     const strict = try parseArgs(&.{ "-accept", "4433", "-cert", "c", "-key", "k", "-groups", "X25519MLKEM768" });
     try testing.expectEqualSlices(onyx_server.proto.supported_groups.NamedGroup, &.{.x25519mlkem768}, strict.groups.?.slice());
     try testing.expectError(error.Usage, parseArgs(&.{ "-accept", "4433", "-cert", "c", "-key", "k", "-groups", "X25519", "-groups", "P256" }));
+    const all_groups = try parseArgs(&.{
+        "-accept", "4433",                                              "-cert", "c", "-key", "k",
+        "-groups", "X25519MLKEM768:X25519:secp256r1:SECP256R1MLKEM768",
+    });
+    try testing.expectEqual(@as(usize, 4), all_groups.groups.?.count);
+    try testing.expectEqual(onyx_server.proto.supported_groups.NamedGroup.secp256r1mlkem768, all_groups.groups.?.slice()[3]);
     try testing.expectError(error.Usage, parseArgs(&.{ "-accept", "4433", "-cert", "c.pem" }));
     try testing.expectError(error.Usage, parseArgs(&.{ "-accept", "4433", "-cert", "c", "-key", "k", "-ech-config", "e" }));
     try testing.expectError(error.Usage, parseArgs(&.{ "-accept", "4433", "-cert", "c", "-key", "k", "-dc", "d" }));

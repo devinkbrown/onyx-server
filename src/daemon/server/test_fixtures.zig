@@ -2954,7 +2954,17 @@ pub const NativeCloakPolicy = struct {
         // 001 can arrive before the pipelined commands have run. Fence those
         // commands on their own socket before sending the observer markers.
         // A denied connection has already reached EOF at the caller.
-        if (subject) |client| try nativeCloakPing(client, "policy-pipeline-processed");
+        if (subject) |client| {
+            try nativeCloakPing(client, "policy-pipeline-processed");
+            recvUntil(remote, "PRIVMSG PolicyObserverA :policy-pipelined-remote\r\n", 300) catch |err| {
+                std.debug.print("native moderation accepted-subject remote PRIVMSG barrier failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+            recvUntil(local, "PRIVMSG PolicyObserverB :policy-pipelined-local\r\n", 300) catch |err| {
+                std.debug.print("native moderation accepted-subject local PRIVMSG barrier failed: {s}\n", .{@errorName(err)});
+                return err;
+            };
+        }
         try command(author, "NOTICE PolicyObserverA :policy-probe-remote-barrier\r\nNOTICE PolicyObserverB :policy-probe-local-barrier\r\nPING :policy-probe-owner-alive\r\n", "PONG");
         try recvUntil(remote, "NOTICE PolicyObserverA :policy-probe-remote-barrier", 300);
         try recvUntil(local, "NOTICE PolicyObserverB :policy-probe-local-barrier", 300);
@@ -3788,6 +3798,48 @@ pub const RetirementTlsPeer = struct {
         defer self.server.world.unlockWrite();
         try self.server.driveWs(self.id, self.server.connFor(self.id).?, encoded);
     }
+
+    fn closeRetryable(err: anyerror) bool {
+        return err == error.PendingMembership or err == error.OutputBarrierPending;
+    }
+
+    fn logRetirementFailure(self: *@This(), operation: []const u8, err: anyerror) void {
+        if (self.server.connFor(self.id)) |conn| {
+            std.debug.print("retirement fixture {s} failed id={d}:{d}:{d} error={s} fd={d} closing={} send={} zc={} cancel={} len={} off={} overflow={} tls={} tx={} rx={} control={} deferred={} ku_pending={} ku_sent={} prefix={}\n", .{
+                operation,
+                self.id.shard,
+                self.id.slot,
+                self.id.gen,
+                @errorName(err),
+                conn.fd,
+                conn.closing,
+                conn.send_armed,
+                conn.send_zc_armed,
+                conn.send_cancel_pending,
+                conn.send_len,
+                conn.send_offset,
+                conn.send_overflow.items.len,
+                conn.tls != null,
+                conn.tls_tx_offloaded,
+                conn.tls_rx_offloaded,
+                conn.tls_control_charge,
+                conn.tls_deferred_charge,
+                if (conn.tls) |t| t.tx_ku_reply_pending else false,
+                if (conn.tls) |t| t.tx_ku_reply_sent else @as(u3, 0),
+                conn.tls_kernel_prefix_remaining,
+            });
+        } else {
+            std.debug.print("retirement fixture {s} failed id={d}:{d}:{d} error={s} row=retired peer_fd={d}\n", .{
+                operation,
+                self.id.shard,
+                self.id.slot,
+                self.id.gen,
+                @errorName(err),
+                self.peer_fd,
+            });
+        }
+    }
+
     fn driveKernelSends(self: *@This()) !void {
         try std.testing.expect(self.owner.server_open and self.server.reactors.len == 1);
         server_mod.current_reactor = &self.server.reactors[0];
@@ -3806,7 +3858,9 @@ pub const RetirementTlsPeer = struct {
                         continue;
                     }
                     if (conn.closing and !Server.kernelOwnsConnStorage(conn)) {
-                        self.server.closeConn(conn.token, conn.close_reason) catch {};
+                        self.server.closeConn(conn.token, conn.close_reason) catch |err| {
+                            if (!closeRetryable(err)) return err;
+                        };
                         continue;
                     }
                     try self.server.armSendIfNeeded(conn);
@@ -3816,26 +3870,46 @@ pub const RetirementTlsPeer = struct {
             };
             self.server.world.unlockWrite();
             if (!armed) return;
+            if (deadline.untilNow(std.testing.io).raw.nanoseconds >= 0) {
+                self.logRetirementFailure("drive-kernel-sends", error.TestTimeout);
+                return error.TestTimeout;
+            }
             _ = try self.server.rx().ring.submit();
             var handler = CompletionHandler{ .server = self.server };
             var cqes: [ringlane.max_cqe_batch]reactor_backend.CompletionBuffer = undefined;
             _ = try self.server.rx().ring.reapCompletions(cqes[0..], 0, &handler);
-            if (handler.err) |err| return err;
-            if (deadline.untilNow(std.testing.io).raw.nanoseconds >= 0) return error.TestTimeout;
+            if (handler.err) |err| {
+                self.logRetirementFailure("reap-kernel-sends", err);
+                return err;
+            }
             std.Thread.yield() catch {};
         }
     }
     pub fn closeOwnedConnection(self: *@This()) !void {
         if (!self.owner.server_open) return;
         const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromSeconds(2) });
-        while (self.server.connFor(self.id) != null) {
+        while (true) {
+            const live = self.server.connFor(self.id) orelse return;
             server_mod.current_reactor = &self.server.reactors[0];
             self.server.world.lockWrite();
-            self.server.closeConn(tokenFromId(self.id) catch unreachable, "packet fixture close") catch {};
+            var close_failure: ?anyerror = null;
+            self.server.closeConn(live.token, "packet fixture close") catch |err| {
+                close_failure = err;
+            };
             self.server.world.unlockWrite();
-            try self.driveKernelSends();
+            if (close_failure) |err| if (!closeRetryable(err)) {
+                self.logRetirementFailure("close-owned-connection", err);
+                return err;
+            };
+            self.driveKernelSends() catch |err| {
+                self.logRetirementFailure("close-owned-drive", err);
+                return err;
+            };
             if (self.server.connFor(self.id) == null) return;
-            if (deadline.untilNow(std.testing.io).raw.nanoseconds >= 0) return error.TestTimeout;
+            if (deadline.untilNow(std.testing.io).raw.nanoseconds >= 0) {
+                self.logRetirementFailure("close-owned-connection", error.TestTimeout);
+                return error.TestTimeout;
+            }
             std.Thread.yield() catch {};
         }
     }
@@ -3857,21 +3931,55 @@ pub const RetirementTlsPeer = struct {
         try std.testing.expect(cipher.items.len != 0);
         // Completion plus stream exhaustion yields complete real TLS records;
         // decode verifies every record with the original paired client keys.
-        return self.pair.decode(cipher.items);
+        return if (self.server.connFor(self.id) == null)
+            self.pair.decodeClosed(cipher.items)
+        else
+            self.pair.decode(cipher.items);
     }
     pub fn drain(self: *@This()) !void {
         if (!self.owner.server_open) return;
         try self.driveKernelSends();
-        var ready = [_]posix.pollfd{.{ .fd = self.peer_fd, .events = posix.POLL.IN, .revents = 0 }};
-        if (try posix.poll(&ready, 0) == 0) return;
-        const text = try self.plaintext();
+        // Drains are optional after a peer has already been closed. A stream
+        // socket reports EOF as readable, with no ciphertext left to decode.
+        // Keep plaintext() strict for required payload assertions; only this
+        // cleanup path accepts an empty EOF after the server retired the row.
+        const allocator = std.testing.allocator;
+        var cipher: std.ArrayList(u8) = .empty;
+        defer cipher.deinit(allocator);
+        var bytes: [4096]u8 = undefined;
+        var peer_eof = false;
+        while (true) {
+            var ready = [_]posix.pollfd{.{ .fd = self.peer_fd, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&ready, 0) == 0) break;
+            const count = try readFd(self.peer_fd, &bytes);
+            if (count == 0) {
+                peer_eof = true;
+                break;
+            }
+            try cipher.appendSlice(allocator, bytes[0..count]);
+        }
+        if (cipher.items.len == 0) {
+            if (peer_eof and self.server.connFor(self.id) == null) return;
+            if (peer_eof) return error.TestUnexpectedResult;
+            return;
+        }
+        const text = if (self.server.connFor(self.id) == null)
+            try self.pair.decodeClosed(cipher.items)
+        else
+            try self.pair.decode(cipher.items);
         defer {
             std.crypto.secureZero(u8, text);
             std.testing.allocator.free(text);
         }
     }
     pub fn deinit(self: *@This()) void {
-        self.closeOwnedConnection() catch @panic("retirement fixture retained exact kernel ownership");
+        self.closeOwnedConnection() catch |err| {
+            self.logRetirementFailure("deinit-release", err);
+            // A deferred cleanup must not mask the test's original error or
+            // free an adapter still referenced by a live kernel send. Retire
+            // the whole owning Server as the safe fallback before pair release.
+            if (self.server.connFor(self.id) != null and self.owner.server_open) self.owner.closeServer();
+        };
         closeFd(self.peer_fd);
         self.pair.destroy();
     }

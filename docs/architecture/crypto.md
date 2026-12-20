@@ -45,10 +45,36 @@ implemented.
 | Which parameters did both sides agree on? | `version`, `cipher`, `group`, `alpn`, `hello_retry_request` | A retry reports the final choice. The group can be hybrid even with a classical signer. |
 | What authenticated this handshake? | `proof_source`, `peer_signature` | The proof source is `x509`, `delegated_credential`, `raw_public_key` or `resumed_psk`. A resumed PSK has no fresh peer signature. |
 | What did the certificate verifier check? | `certificate`, `certificate_compressed` | Certificate details require a fresh path and name check. The backend is `native` or `native_and_windows`. The count is the number presented on the wire. `ocsp_stapled` records a successful leaf staple check. Time checks depend on the caller's clock. |
-| Which name did ECH authenticate? | `ech_accepted` | `null` means ECH was absent. On acceptance the inner name applies. Rejection authenticates only the cover identity. The CLI aborts without a success report. |
+| Which signatures validated the path? | `certificate.issuer_signature_ids[0..certificate.issuer_signature_count]` | Leaf first, excluding the anchor's own signature and unrelated certificates. Unknown TLS mappings appear as `null`. Directly trusting a leaf produces an empty list. |
+| Which name did ECH authenticate? | `ech_accepted` | `null` means ECH was absent. On acceptance the inner name applies. Rejection yields no session summary. |
 | Did a ticket or early data participate? | `resumed`, `early_data_accepted` | Resumption can negotiate a fresh group. An absent early-data offer produces `null`. A rejected offer produces `false`. |
 
-The verified summary retains no certificate or OCSP buffers. The interactive display reads the first certificate flight for subject and issuer names. A later client certificate cannot replace that flight. [`s_client -json`](../reference/armor-cli.md#json-output) requires a fresh X.509 path and live proof and prints no relay data.
+The verified summary retains no certificate or OCSP buffers. The interactive display reads the first certificate flight for subject and issuer names. A later client certificate cannot replace that flight. [`s_client -json`](../reference/armor-cli.md#json-output) requires a fresh X.509 path and live proof and prints no relay data. It reports a bounded failure stage and class on stderr when it can.
+
+### Negotiation and trust policy
+
+`Options.groups` is the complete list of permitted TLS 1.3 exchanges. `initial_share_count` selects how many entries at the start of that list receive shares in the first ClientHello. A value of zero invites a retry. The default sends all shares. Set the list itself to `&tls.hybrid_only_groups` when classical exchange must be excluded.
+
+The [TCP policy](../../src/crypto/tls.zig) separates `implemented_groups` from `default_groups`. The former includes the explicit `.secp256r1mlkem768` option. The latter retains X25519MLKEM768, X25519 and P-256. The existing `hybrid_only_groups` constant still contains only X25519MLKEM768. An application that wants to accept both hybrid groups must list both. The [CLI parser](../../src/cli/tls_transport.zig) recognizes the additional group independently from the [daemon parser](../../src/daemon/config_format.zig).
+
+[RFC 10024 §4](https://www.rfc-editor.org/rfc/rfc10024.html#section-4) specifies distinct layouts. The client and server sizes below exclude the four-byte KeyShareEntry header.
+
+| TCP group | Client share | Server share | Order in the 64-byte shared input |
+| --- | ---: | ---: | --- |
+| X25519MLKEM768 | 1,216 bytes | 1,120 bytes | ML-KEM-768 followed by X25519 |
+| SecP256r1MLKEM768 | 1,249 bytes | 1,153 bytes | P-256 followed by ML-KEM-768 |
+
+`cert_signature_schemes` advertises acceptable issuer signatures. Setting `enforce_cert_signature_schemes` also requires the native path builder to find an allowed nonempty path. It can continue to another trusted issuer when the first path fails policy. The [path result](../../src/crypto/x509_verify.zig) includes the leaf certificate's signature algorithm and parameters. The TLS proof uses the leaf public key separately. An issuer using RSA-PSS needs supported parameters and issuer key type. ECDSA needs a matching issuer curve and hash. ML-DSA identifiers require absent parameters.
+
+For outbound HTTP, [request options](../../src/daemon/http_fetch/contracts.zig) expose `require_tls13`, `require_hybrid_kex`, `require_mldsa` and `require_mldsa_issuers`. Each is independent. Any of them or a required SCT policy excludes plaintext, skipped certificate verification and TLS 1.2 fallback. Address pinning preserves the original reference name. These are caller options, independent of the inbound listener settings.
+
+Live [HTTP](../../src/daemon/http_fetch/tls_exchange.zig), [ACME](../../src/daemon/acme_runner.zig) and [SMTP](../../src/daemon/mail_sender/core.zig) clients require a positive Unix time for peer verification. The ACME client also checks the clock before minting a temporary TLS-ALPN-01 certificate. A successful clock read alone cannot establish that the host is synchronized. [Outbound counters](../../src/daemon/outbound_tls_stats.zig) record the service and proof source after a verified TLS 1.3 handshake. See [TLS metrics](../reference/config.md#tls-metrics) for the labels and their scope.
+
+When the service name must stay private, set `Options.require_ech` and provide an authenticated, usable ECHConfigList. The CLI does this for `-ech`. A missing or unusable list fails before the driver sends a ClientHello. The default library option permits a normal hello if it cannot construct an ECH offer.
+
+An ECH-aware driver must write every `bytes_to_send` flight returned by `feed`, including the final client Finished. Use `transportHandshakeDone()` to end that loop. If `echRejectionReady()` is true, send the one-shot batch from `takeAlert(error.EchRejected)`, release its storage and close the transport. A caller that needs an authenticated replacement list can copy `echRetryConfigs()` before destroying the client. Never use a cover handshake to send the private request. Only `handshakeDone()` permits application traffic.
+
+See [the account of sending keys and record limits](../audit/armor-roadmap-validation.md#sender-record-accounting) for the application batch, control and Linux kernel rules. QUIC applies its own packet protection policy.
 
 ## Primitive inventory
 
@@ -59,7 +85,7 @@ The verified summary retains no certificate or OCSP buffers. The interactive dis
 | Mooring handshake payload AEAD | Handshake payloads are sealed/opened with ChaCha20-Poly1305. Keys are derived with HKDF-SHA256 over the X-Wing secret and a BLAKE3 salt over label/AAD. | `src/crypto/mooring_handshake.zig` |
 | TLS listener AEADs | TLS 1.3 server supports `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256`; TLS 1.2 policy allows only ECDHE AEAD suites. | `src/crypto/tls_server.zig`, `src/crypto/tls.zig` |
 | Secret(T) | Fixed-size and runtime-length byte-secret wrappers require explicit `expose`/`declassify`, compare without data-dependent early exit, format as redacted, and wipe wrapped bytes. Compile-time checks reject non-byte wrappers or non-mutable storage for wipe. | `src/crypto/secret.zig` |
-| HPKE | Base mode DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305. | `src/crypto/hpke.zig` |
+| HPKE | Base mode DHKEM(X25519, HKDF-SHA256) and HKDF-SHA256. ECH supports ChaCha20-Poly1305 and AES-128-GCM. | `src/crypto/hpke.zig`, `src/crypto/ech_seal.zig` |
 | TreeKEM-style group root | MLS-like left-balanced tree; leaves are X25519 member keys and parent/path secrets use HKDF-SHA256. | `src/crypto/treekem.zig` |
 | Session reclaim | Canonical length-prefixed fields with trailing HMAC-SHA256 tag. | `src/proto/session_reclaim_mesh.zig` |
 | CoilPack | Canonical self-describing binary atoms and a canonical value layer for stable signing. | `src/proto/coilpack.zig`, `src/proto/coilpack_value.zig` |
@@ -382,11 +408,11 @@ step, `zig build test-cli` (`build.zig`).
 | Listener type | Separate implicit-TLS client listener; no STARTTLS. | `src/main.zig`, `src/daemon/server.zig` |
 | Certificate material | Loads PEM/DER leaf-first chains and Ed25519, ECDSA-P256, or RSA private keys when cert/key paths are set. If enabled without paths, bootstraps a self-signed Ed25519 leaf for TLS 1.3; the hardened TLS 1.2 bootstrap mints an ECDSA-P256 leaf. | `src/daemon/tls_certs.zig` |
 | Server state machine | Socketless TLS 1.3 server state machine; `TlsConn` can route a first ClientHello to either TLS 1.3 or the optional hardened TLS 1.2 server. | `src/crypto/tls_server.zig`, `src/daemon/tls_conn.zig` |
-| Key exchange | Armor prefers X25519MLKEM768, X25519, then P-256 among available client shares by default. With no usable share it can request an advertised, configured group via HelloRetryRequest. The client and server accept ordered group lists. QUIC implements only the first two groups. The daemon can require hybrid exchange. | `src/crypto/tls.zig`, `src/crypto/tls_server.zig`, `src/proto/quic_handshake.zig` |
-| HelloRetryRequest hardening | Only one HRR is ever issued (`hrr_sent` guard). The second ClientHello is pinned to the HRR commitments (RFC 8446 §4.1.2/§4.1.4): the cipher suite must equal the `hrr_suite` stamped when the HRR was sent, the `key_share` must supply exactly the requested `hrr_group` (shares for any other group are dropped, and no remaining share is fatal), and a peer that keeps `early_data` after HRR is rejected — 0-RTT is not permitted after a retry. | `src/crypto/tls_server.zig` |
+| Key exchange | Armor prefers X25519MLKEM768, X25519, then P-256 among available client shares by default. The TCP library and CLI can explicitly allow SecP256r1MLKEM768. The daemon can require X25519MLKEM768. QUIC implements X25519MLKEM768 and X25519. | `src/crypto/tls.zig`, `src/crypto/tls_server.zig`, `src/proto/quic_handshake.zig` |
+| HelloRetryRequest | If there is no matching share, the server can request an advertised, permitted group once. The selected suite must stay the same. The second ClientHello must supply exactly one share for the requested group and omit early data. A missing, additional or mismatched share ends the handshake. See [RFC 9846 §4.2.2](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.2.2). | `src/crypto/tls_server.zig` |
 | 0-RTT early data | Opt-in via `[tls] early_data_max_size` (default 0 = off); wired through `TlsConn`. Acceptance requires a non-zero current and sealed limit, a binder not seen before, a configured clock, and sealed issue time, age-add, and lifetime. The reported age must fit `early_data_age_skew_ms` (default 10 s; a `tls_server.Config` field, not a TOML key, so operators cannot change it). Missing freshness evidence refuses early data before consuming a replay slot; eligible tickets may still resume at 1-RTT under the separate lifetime policy. Freshness alone does not prevent replay across nodes. HRR forecloses early data entirely. | `src/crypto/tls_server.zig` (`handleClientHello`, `tryAcceptPsk`, `ticketAgeWithinWindow`), `src/crypto/tls_resumption.zig`, `src/daemon/config_format.zig`, `src/main.zig` |
-| ECH (Encrypted Client Hello) | The daemon loads ECH keys and the merged retry list at startup and supports reload on supported platforms. Only an offered, declined ECH gets retry configurations. Acceptance works for the initial flight and authenticated HelloRetryRequest. Final [RFC 9849](https://www.rfc-editor.org/rfc/rfc9849.html) interoperability remains a separate verification task. | `src/crypto/tls_server.zig`, `src/main.zig`, `src/daemon/server.zig` |
-| TLS 1.3 PQ hybrid | X25519MLKEM768 client share is `ml-kem_ek || x25519_pk`; the server encapsulates ML-KEM-768, does X25519 ECDH, emits `ml-kem_ct || x25519_pk`, and feeds the raw concatenation `mlkem_ss || x25519_ss` to the TLS key schedule. | `src/crypto/tls_server.zig` |
+| ECH (Encrypted Client Hello) | The daemon loads ECH keys and the merged retry list at startup and supports reload on supported platforms. Only an offered, declined ECH gets retry configurations. [OpenSSL interoperability](../audit/armor-roadmap-validation.md#encrypted-client-hello) covers direct acceptance, a retry and authenticated rejection under [RFC 9849](https://www.rfc-editor.org/rfc/rfc9849.html). | `src/crypto/tls_server.zig`, `src/main.zig`, `src/daemon/server.zig` |
+| TLS 1.3 PQ hybrid | X25519MLKEM768 places ML-KEM first in both key shares and in the input to the TLS key schedule. [RFC 10024 §4](https://www.rfc-editor.org/rfc/rfc10024.html#section-4) defines the component order and lengths for each group separately. | `src/crypto/tls_client.zig`, `src/crypto/tls_server.zig` |
 | CertificateVerify | Server signs `CertificateVerify` with the active Ed25519, ECDSA-P256, RSA-PSS, or delegated-credential key. | `src/crypto/tls_server.zig` |
 | Hardened TLS 1.2 | Optional fallback is TLS 1.2 only, secp256r1 ECDHE, ECDSA-P256/RSA authentication, null compression, and AEAD suites; RSA key exchange, CBC/RC4/export/NULL suites, TLS 1.0/1.1, compression, and renegotiation are outside policy. | `src/crypto/tls12_server.zig`, `src/crypto/tls.zig` |
 | TLS 1.2 Extended Master Secret | RFC 7627 EMS is REQUIRED by default on both the TLS 1.2 server and client (`require_extended_master_secret = true`): a ServerHello that fails to echo the (empty) `extended_master_secret` extension aborts with `EmsRequired`, and the master secret derives from the session hash rather than the raw randoms. The policy flag can be relaxed only for legacy interop; even then EMS is still negotiated and used whenever the peer offers it, and resumption tickets carry an `EM12` tag so resumed sessions prove the original handshake was EMS. | `src/crypto/tls12_server.zig`, `src/crypto/tls12_client.zig`, `src/crypto/tls12.zig` |
@@ -416,12 +442,13 @@ handshake, master, traffic, exporter, and Finished secrets over typed
 types, maps auth failure to an explicit error, and provides counter nonces that
 refuse to wrap before reuse (`src/crypto/hkdf_tls13.zig`, `src/crypto/aead.zig`).
 
-Linux kTLS support is TLS 1.3-only in the daemon adapter. `ktls.zig` encodes
-kernel `crypto_info` for AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305,
-probes the TLS ULP, and attaches TX/RX via `setsockopt`. `TlsConn` only exports
-kTLS state for completed TLS 1.3 sessions; TLS 1.2 returns
-`KtlsUnsupportedEngine`, and RX KeyUpdate re-installs the kernel RX key or
-closes fail-safe on error (`src/daemon/ktls.zig`, `src/daemon/tls_conn.zig`).
+The [Linux kTLS adapter](../../src/daemon/tls_conn.zig) can export keys for
+completed TLS 1.3 and eligible TLS 1.2 AEAD sessions. The [kernel interface](../../src/daemon/ktls.zig)
+probes the TLS ULP and encodes the version-specific parameters for AES-128-GCM,
+AES-256-GCM or ChaCha20-Poly1305. The transmit and receive paths can have
+different owners. A TLS 1.3 KeyUpdate changes the corresponding direction.
+An installation failure closes the connection. TLS 1.2 requires a new
+connection at the sending limit. See the [record budgets and handoff tests](../audit/armor-roadmap-validation.md#sender-record-accounting).
 
 ### X.509, OCSP, SCT, and CRL parsing
 
@@ -468,7 +495,7 @@ structures. Examples:
 | Codec | Role | Source |
 | --- | --- | --- |
 | `tls_extension.zig` | Zero-allocation extension-list envelope codec; contents parsed by sibling modules. | `src/proto/tls_extension.zig` |
-| `tls_keyshare.zig` | TLS 1.3 key_share inner codec. Defines X25519, secp256r1, and X25519MLKEM768 group ids; the TLS server selects the X25519MLKEM768 PQ hybrid when offered, otherwise X25519, otherwise secp256r1. | `src/proto/tls_keyshare.zig`, `src/crypto/tls_server.zig` |
+| `tls_keyshare.zig` | TLS 1.3 key_share codec. The TCP server chooses among usable shares in configured order. The default order is X25519MLKEM768, X25519, then secp256r1. A missing share for a mutually supported group can require a retry. | `src/proto/tls_keyshare.zig`, `src/crypto/tls_server.zig` |
 | `tls_signature_scheme.zig` | SignatureAlgorithms codec including Ed25519, ECDSA P-256/P-384, RSA-PSS, and RSA-PKCS1-SHA256. | `src/proto/tls_signature_scheme.zig` |
 | `tls_finished.zig` | TLS 1.3 Finished MAC using HKDF-Expand-Label and HMAC over transcript hash. | `src/proto/tls_finished.zig` |
 | `tls_key_update.zig` | KeyUpdate codec plus `"traffic upd"` application-secret ratchet helper. | `src/proto/tls_key_update.zig` |

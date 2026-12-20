@@ -154,7 +154,7 @@ pub fn connect(io: std.Io, host: []const u8, port: u16) !net.Stream {
 /// Value storage keeps parsed Options movable. The server borrows its slice
 /// for the lifetime of the listener, while the client copies at init.
 pub const Groups = struct {
-    values: [policy.default_groups.len]NamedGroup = policy.default_groups,
+    values: [policy.max_groups]NamedGroup = policy.implemented_groups,
     count: usize = policy.default_groups.len,
 
     pub fn slice(self: *const Groups) []const NamedGroup {
@@ -166,13 +166,21 @@ pub const Groups = struct {
         var it = std.mem.splitScalar(u8, text, ':');
         while (it.next()) |name| {
             if (result.count == result.values.len) return error.Usage;
-            result.values[result.count] = policy.groupFromName(name) orelse return error.Usage;
+            result.values[result.count] = groupFromName(name) orelse return error.Usage;
             result.count += 1;
         }
         policy.validateGroups(result.slice()) catch return error.Usage;
         return result;
     }
 };
+
+/// CLI-only case-insensitive NamedGroup vocabulary. The daemon's [tls].groups
+/// parser continues to use `tls_server.groupFromName` and keeps its historical
+/// accepted names unchanged.
+pub fn groupFromName(name: []const u8) ?NamedGroup {
+    if (std.ascii.eqlIgnoreCase(name, "SecP256r1MLKEM768")) return .secp256r1mlkem768;
+    return policy.groupFromName(name);
+}
 
 test "armorcli TLS groups preserve order and reject empty or duplicate options" {
     const defaults = Groups{};
@@ -181,6 +189,15 @@ test "armorcli TLS groups preserve order and reject empty or duplicate options" 
     try std.testing.expectEqualSlices(NamedGroup, &.{ .secp256r1, .x25519mlkem768, .x25519 }, list.slice());
     for ([_][]const u8{ "", ":", "X25519:", ":P256", "P-256:secp256r1", "x25519::P256", "X448", "P256:X25519:X25519MLKEM768:P256" }) |bad|
         try std.testing.expectError(error.Usage, Groups.parse(bad));
+}
+
+test "armorcli group name accepts G5 case-insensitively and prints canonical IANA name" {
+    const list = try Groups.parse("x25519mlkem768:x25519:secp256r1:secp256r1mlkem768");
+    try std.testing.expectEqual(@as(usize, 4), list.count);
+    try std.testing.expectEqual(NamedGroup.secp256r1mlkem768, list.slice()[3]);
+    try std.testing.expectEqualStrings("SecP256r1MLKEM768", groupName(list.slice()[3].toInt()));
+    try std.testing.expectEqual(NamedGroup.secp256r1mlkem768, groupFromName("SECP256R1MLKEM768").?);
+    try std.testing.expectError(error.Usage, Groups.parse("X25519:X25519MLKEM768:P256:SecP256r1MLKEM768:X25519"));
 }
 
 pub const max_alpn = 8;
@@ -199,13 +216,14 @@ pub fn splitAlpn(text: []const u8, storage: *[max_alpn][]const u8) error{Usage}!
 }
 
 /// Display name for a TLS NamedGroup code point (RFC 8446 §4.2.7, RFC 8422,
-/// RFC 10024 for the hybrid).
+/// RFC 10024 for the hybrid groups).
 pub fn groupName(code: u16) []const u8 {
     return switch (code) {
         0x001d => "X25519",
         0x0017 => "secp256r1",
         0x0018 => "secp384r1",
         0x0019 => "secp521r1",
+        0x11eb => "SecP256r1MLKEM768",
         0x11ec => "X25519MLKEM768",
         else => "unknown",
     };

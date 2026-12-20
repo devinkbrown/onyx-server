@@ -45,6 +45,7 @@ pub const Error = error{
 pub const NamedGroup = enum(u16) {
     x25519 = 0x001d,
     secp256r1 = 0x0017,
+    secp256r1mlkem768 = 0x11eb,
     x25519mlkem768 = 0x11ec,
     _,
 
@@ -199,6 +200,18 @@ test "server share round-trip" {
     try testing.expectEqualSlices(u8, &ke, decoded.key_exchange);
     // The decoded slice aliases the source buffer rather than copying.
     try testing.expectEqual(wire.ptr + entry_header_len, decoded.key_exchange.ptr);
+}
+
+test "RFC 10024 SecP256r1MLKEM768 key share preserves code point 0x11eb" {
+    const ke = [_]u8{ 0x01, 0x02, 0x03 };
+    const entry = Entry{ .group = .secp256r1mlkem768, .key_exchange = &ke };
+    var buf: [32]u8 = undefined;
+
+    const wire = try buildServerShare(&buf, entry);
+    try testing.expectEqual(@as(u16, 0x11eb), mem.readInt(u16, wire[0..2], .big));
+    const decoded = try parseServerShare(wire);
+    try testing.expectEqual(NamedGroup.secp256r1mlkem768, decoded.group);
+    try testing.expectEqual(@as(u16, 0x11eb), decoded.group.toInt());
 }
 
 test "truncated inputs yield error.Truncated" {

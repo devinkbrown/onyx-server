@@ -4,7 +4,9 @@
 
 **First deliverable.** A managed TLS 1.3 client can require hybrid key agreement and a fresh ML-DSA server signature, verify the server against an explicitly trusted CA, then report what actually happened. A managed Onyx listener can independently require hybrid key agreement and accept ML-DSA client proofs. The listener still presents a classical server identity. These two roles need different interoperability peers.
 
-Read the [readiness review and measurements](../audit/armor-post-quantum-2026-12-20.md) for the source baseline, implemented changes and test scope. The plan below distinguishes capabilities in the tree from proposed engineering work. It does not represent a scheduled release or a fleet change.
+The [readiness review](../audit/armor-post-quantum-2026-12-20.md) establishes the source baseline. The [implementation and validation record](../audit/armor-roadmap-validation.md) maps the current policy, sending limits, peer matrix and local results to the source. Release and fleet acceptance remain separate decisions.
+
+**What works together today.** A new IRC connection can negotiate hybrid TLS 1.3, present an ML-DSA client proof and use the enrolled certificate for SASL EXTERNAL. A browser can use hybrid WSS without receiving a certificate request. A different client can require both ML-DSA server proof and ML-DSA issuer signatures when connecting to an external signer. A resumed connection can demonstrate a fresh hybrid exchange but cannot supply a fresh certificate proof. Choose the corresponding [policy](#11-keep-the-api-understandable) before measuring coverage.
 
 ## Decisions for the next release
 
@@ -24,13 +26,13 @@ Costs are estimates for planning. **S** is a bounded configuration, fixture, tes
 | Order | Outcome | Status | Cost | Exit evidence |
 | --- | --- | --- | --- | --- |
 | 0 | Independent policy for key exchange, proof and issuer signatures | Landed | S | Group, issuer, proof and default-policy tests, plus external peers |
-| 1 | TLS 1.3 standards traceability and record/key lifetime accounting | Next | M–L | Requirement matrix and boundary tests on each record owner |
-| 2 | Mixed-chain trust policy and service identity coverage | Next | M | Root, name, time, usage, backend and issuer matrix |
-| 3 | Large-flight and resumption interoperability | Next | M | Two independent stacks, measured bytes and peak memory, full and resumed runs |
-| 4 | ECH, delegated credentials, CT, revocation and issuance lifecycle | Next | M–L | Staging rotation and recovery with accurate diagnostics |
-| 5 | Conditional adoption of additional hybrid groups | Watch | M | Interoperable peer requirement, standard provider, vectors and size budgets |
+| 1 | TLS 1.3 standards traceability and record/key lifetime accounting | Local implementation | M–L | [Sender rules and tests](../audit/armor-roadmap-validation.md#sender-record-accounting) with platform acceptance still required |
+| 2 | Mixed-chain trust policy and service identity coverage | Native policy landed | M | Alternate paths, issuer-key metadata and mixed proof tests. Repeat on platform trust backends. |
+| 3 | Large-flight and resumption interoperability | Local measurements and ticket checks in both roles | M | [Paired OpenSSL measurements](../audit/armor-roadmap-validation.md#full-and-resumed-traffic) and [390 verified client/server pairs per build mode](../audit/armor-roadmap-validation.md#concurrent-handshake-memory). Measure service traffic with larger chains and on shaped networks. |
+| 4 | ECH, delegated credentials, CT, revocation and issuance lifecycle | Local peer and renewal tests | M–L | [ECH acceptance and rejection](../audit/armor-roadmap-validation.md#encrypted-client-hello), [local CA recovery](../audit/armor-roadmap-validation.md#local-ca-rehearsal). Staging issuer, revocation and publication checks remain. |
+| 5 | Conditional adoption of additional hybrid groups | Group 4587 landed for TCP, 4589 on watch | M | [Both TCP roles with OpenSSL and SunJSSE](../audit/armor-roadmap-validation.md#p-256-hybrid-interoperability) and [first-flight costs](../audit/armor-roadmap-validation.md#first-flight-over-loopback). Keep the default offer unchanged. |
 | 6 | PQ signing for TLS endpoints | Future major version | L | Independent generation and signing vectors, custody, issuance, rollover and rollback |
-| 7 | Managed Onyx rollout and verification of all dependent services | Next after Armor evidence | M–L | Canary measurements, continuity, rollback and two-node acceptance |
+| 7 | Managed Onyx rollout and verification of all dependent services | Local integration tested, fleet work open | M–L | [Local handoff](../audit/armor-roadmap-validation.md#applications-and-handoff) and [mesh delivery](../audit/armor-roadmap-validation.md#local-mesh-delivery). Canary measurements, rollback and live two-node acceptance remain. |
 
 ### Low-cost sequence
 
@@ -70,18 +72,20 @@ A caller should be able to answer four questions before connecting. Which versio
 | --- | --- | --- |
 | Ordinary Armor TLS 1.3 | Default `Options.groups` and `require_mldsa = false` | Hybrid preferred among compatible available shares. Classical authentication is permitted. |
 | Require hybrid exchange | `Options.groups = &tls.hybrid_only_groups` or `-groups X25519MLKEM768` | No classical-only negotiation, including retries. |
+| Allow either hybrid on TCP | `Options.groups = &.{ .x25519mlkem768, .secp256r1mlkem768 }` or `-groups X25519MLKEM768:SecP256r1MLKEM768` | Only groups 4588 and 4587 are eligible. To require group 4587, list it alone. |
 | Require ML-DSA proof | `Options.require_mldsa = true` or `-require-mldsa` | A fresh X.509 ML-DSA server proof is required. Group selection follows its own policy. |
 | Require both | Apply both controls and supply the right anchors, expected name and trusted time. | Both the hybrid group and ML-DSA proof are reported after completion. An issuer may be classical. |
 | Optional client proof | `request_client_cert` and `allow_mldsa_client_cert` on a TLS 1.3 server | A client may present a supported classical or ML-DSA X.509 proof or decline. |
-| Full PQ chain | No dedicated end-to-end profile | Require a future validated-path policy and managed trust anchors. No current toggle implies this guarantee. |
+| Require ML-DSA issuers | `cert_signature_schemes = &tls.mldsa_schemes` and `enforce_cert_signature_schemes = true`, or `-require-mldsa-issuers` | Require one or more non-anchor certificates and an allowed issuer signature on every selected link. The leaf's handshake proof remains independent. |
+| Managed hybrid and ML-DSA profile | Combine the hybrid group, fresh ML-DSA proof and ML-DSA issuer requirements with a managed trust store. | Check all three outcomes. Provisioning the anchor, issuance, revocation and rollback still belong to the operator. |
 
 **Landed.** [`Client.sessionInfo()`](../architecture/crypto.md#tls-client-session-information) exposes completed client negotiations, including the identity backend, proof source, retry, resumption and optional early-data decision. A resumed PSK reports no fresh certificate or signature. The hybrid ECH tests cover both direct and retried delegated credentials.
 
 **Landed.** [`armor s_client -json` and `armor ciphers -json`](../reference/armor-cli.md#json-output) separate one verified session from the local capability list. Both provide schema version 1 with registry IDs and names. The CLI requires a fresh X.509 proof, checks the expected identity and writes no success record on rejection.
 
-**Next, S.** Keep the major schema stable for existing consumers. Add a documented mapping of operational failures into stable diagnostic classes. Include the failed stage, avoid private input values and retain the current exit codes. Test unknown future fields and distinguish failure to write a report from a peer refusal.
+**Landed.** [Failure reports](../reference/armor-cli.md#failure-reports) carry a stage and stable diagnostic class on stderr. Exit codes remain authoritative. The peer harness checks forward-compatible readers and distinguishes an unwritable output from a peer refusal.
 
-**Next, M.** Audit every caller that retries using a new connection. Carry the original minimum policy and identity through each attempt. A caller requiring hybrid exchange must never enter a TLS 1.2 compatibility retry. Retain the current outbound behavior until each service has an explicit configuration and test.
+**Landed for HTTP.** [Request options](../../src/daemon/http_fetch/contracts.zig) carry minimum version, group, proof and issuer requirements through address selection. Strict requests exclude the TLS 1.2 retry. Existing services retain their own settings. Review every service's anchors, clock, retry and certificate policy before changing its defaults.
 
 ### 1.2 Group policy and first-flight cost
 
@@ -90,17 +94,21 @@ The existing implementation can send multiple shares. One 1,216-byte hybrid key 
 | Work item | Cost | Acceptance |
 | --- | --- | --- |
 | G1. Freeze the configured order through HelloRetryRequest | Landed | First and second hellos respect the policy. No disabled group reappears. A retry is single-shot. |
-| G2. Compare all shares, hybrid-first single share and hybrid plus X25519 | M | Report ClientHello bytes, records, packets, HRR frequency and completion latency with each independent peer. Preserve strict singletons. |
-| G3. Test ECH inner and outer policy across direct and retried handshakes | M | The selected group comes from the authenticated final negotiation. ECH refusal obeys the caller's privacy requirement. |
-| G4. Check independent ephemeral key generation across connections | S | Tests exercise new connections, a valid retry and ticket reuse with independent connection state. No persistent key-share cache. |
-| G5. Review additional RFC 10024 groups | M | Require a concrete peer or compliance need and a supported pure-Zig provider. Use separate layouts for SecP256r1MLKEM768 and SecP384r1MLKEM1024. Include cross-implementation vectors. |
+| G2. Compare all shares, hybrid-first single share and hybrid plus X25519 | Local check landed | [Two-peer results](../audit/armor-roadmap-validation.md#first-flight-over-loopback) cover byte counts, records, loopback segments, retries and CLI measurements. Routed packet counts and service latency need separate runs. |
+| G3. Test ECH inner and outer policy across direct and retried handshakes | Independent local check | [OpenSSL 4.1.1](../audit/armor-roadmap-validation.md#encrypted-client-hello) accepted both HPKE suites and both proof profiles. A rejected outer handshake carries no private application traffic. |
+| G4. Check independent ephemeral key generation across connections | Landed | Tests exercise new connections, a valid retry and ticket reuse with independent connection state. No persistent key-share cache. |
+| G5. Review additional RFC 10024 groups | Opt-in TCP for 4587 | [Fourteen peer checks](../audit/armor-roadmap-validation.md#p-256-hybrid-interoperability) cover group 4587 in both roles. Group 4589 requires a separate provider and integration decision. |
 | G6. Track standalone ML-KEM | Watch | Revisit the [TLS ML-KEM draft](https://datatracker.ietf.org/doc/draft-ietf-tls-mlkem/) at publication. A standalone group cannot silently satisfy a hybrid-only policy. |
 
 Preserve a narrow permission boundary for configuration. Adding a group to the built-in capability set must never widen a saved strict profile. Continue checking duplicate names after alias normalization, unknown entries, empty lists and QUIC compatibility.
 
+**Scope of the second hybrid group.** [RFC 10024 §7.2](https://www.rfc-editor.org/rfc/rfc10024.html#section-7.2) assigns SecP256r1MLKEM768 the value 4587 and marks it `Recommended: N`. The TCP library and CLI offer it explicitly. It uses the existing [P-256 ECDH provider](../../src/crypto/ecdh_p256.zig) and Zig's ML-KEM-768 implementation. The default list and the daemon's startup policy remain unchanged. The two hybrid groups have [different share sizes and component order](../architecture/crypto.md#negotiation-and-trust-policy). Shipping all four TCP shares added 1,255 bytes to the first client flight on the measured profile.
+
+Group 4589 needs an ECDH path for P-384, ML-KEM-1024 integration, 1,665-byte shares in both directions and an 80-byte shared input under [RFC 10024 §4](https://www.rfc-editor.org/rfc/rfc10024.html#section-4). Armor currently uses P-384 to verify ECDSA signatures. That capability alone does not supply an ephemeral P-384 TLS key agreement implementation. Revisit when a deployment profile requires it and the provider, size and peer checks are available.
+
 ## 2. TLS 1.3 state machine and record protection
 
-Start with [RFC 9846 §§1.2 and 1.4](https://www.rfc-editor.org/rfc/rfc9846.html#section-1.2). Maintain a traceability table with columns for normative requirement, role, applicable transports, code location, test, exception, reviewer and last passing build. An older test name referring to RFC 8446 can remain if it exercises the current requirement.
+Start with [RFC 9846 §§1.2 and 1.4](https://www.rfc-editor.org/rfc/rfc9846.html#section-1.2). Use the [requirements map](../audit/armor-roadmap-validation.md#standards-and-test-map) and [handshake states](../audit/armor-roadmap-validation.md#tls-13-handshake-states) to identify the code, transport, applicable roles and tests. At release, record each exception, reviewer and last passing build. An older test name referring to RFC 8446 can remain if it exercises the current requirement.
 
 ### 2.1 Handshake state
 
@@ -160,16 +168,16 @@ The native path logic, the platform backend, certificate selection and the TLS p
 | Credential type | X.509 leaf, delegated credential, pinned raw key and resumption | Preserve distinct identity semantics and avoid presenting these as equivalent authentication events. |
 | Backends | Native Zig and supported platform trust backends over the same frozen fixtures | Identify differences in trust roots, algorithm support and validation outcomes. Preserve the selected trust policy on backend errors. |
 
-**Next, M.** Define a validated-path result with the signature scheme of each non-anchor certificate and the exact leaf algorithm. Add a separate optional issuer policy. Decide how locally installed anchors are treated when self-signatures are outside the validated path. Test an alternate chain that reaches the same key under a different issuer.
+**Landed.** [ValidatedPath](../../src/crypto/x509_verify.zig) records the actual non-anchor signatures from the leaf up and retains the leaf certificate's signature AlgorithmIdentifier. The path builder applies the optional issuer policy while choosing a path. An unsuitable candidate does not preclude a valid alternate path. The trust anchor's own signature is outside the list.
 
-**Next, M.** Extend [certificate signature classification](../../src/proto/cert_sig_scheme.zig) only with complete metadata. Check absent parameters where required by RFC 9881. RSA-PSS classification needs its parameters and issuer key information. Preserve refusal for unsupported enforced combinations. Apply the same decision to SNI and default chains.
+**Landed.** [Certificate signature classification](../../src/proto/cert_sig_scheme.zig) checks ML-DSA parameter absence, ECDSA issuer curve and hash, and RSA-PSS parameters and issuer key information. Unclassified signatures fail enforced selection. Retain this behavior for default and SNI chains when extending issuer support.
 
 ### 3.2 Verification-only ML-DSA
 
 - Pin ML-DSA-44, -65 and -87 to their own SPKI and TLS scheme. Keep opaque unknown registry values round-trippable in codecs. The verifier must still recognize the exact scheme before accepting a proof.
-- Retain ACVP verification vectors and the independent TLS interoperability lane. Add a small deterministic, public, independently generated CertificateVerify fixture for each role and parameter set. Preserve the exact TLS input construction and empty ML-DSA context.
+- Retain ACVP verification vectors, [twelve fixed public proofs](../audit/armor-roadmap-validation.md#fixed-certificateverify-inputs) and the independent TLS interoperability tests. Preserve the exact TLS input construction and empty ML-DSA context.
 - Cover both roles across AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, including both transcript hashes. Test certificate fragmentation, compression, HRR, optional authentication decline and allocator failures.
-- Keep the nine client-proof/suite combinations in the Armor harness and extend the real IRC daemon lane from -65 to -44 and -87. Prove account login still requires an enrolled CertFP. Check credential withdrawal, renewal and simultaneous active attachments.
+- Keep the nine client-proof/suite combinations in the Armor harness. The real IRC daemon accepts all three ML-DSA proofs when enabled and denies SASL EXTERNAL without enrollment. [The ML-DSA-65 exercise](../audit/armor-roadmap-validation.md#applications-and-handoff) also covers enrollment, successful login and withdrawal. Check replacement while multiple attachments remain active separately.
 - Check native and platform-backed path verification with a mixed chain before treating support for one algorithm as full interoperability. Keep a typed reason for unavailable algorithms on a platform.
 - Use SLH-DSA for certificate verification only within supported profiles. Require independent evidence for any new TLS signature scheme, handshake size and peer demand.
 
@@ -194,7 +202,7 @@ Do not create synthetic certificate formats to bridge missing ecosystem support.
 
 ### 4.1 Automated issuance and continuity
 
-**Existing.** The server can load a default identity and SNI material, install ECH configuration, rotate delegated credentials in memory and serve an ACME TLS-ALPN-01 challenge. Distinguish an available module from an enabled service. See [configuration details](../reference/config.md).
+**Local implementation.** The server can load a default identity and SNI material, install ECH configuration, rotate delegated credentials in memory and respond to ACME TLS-ALPN-01, HTTP-01 and DNS-01 challenges. The [local CA rehearsal](../audit/armor-roadmap-validation.md#local-ca-rehearsal) records exactly which profiles were exercised. See [configuration details](../reference/config.md).
 
 | Work | Required evidence before adoption |
 | --- | --- |
@@ -210,6 +218,8 @@ Do not create synthetic certificate formats to bridge missing ecosystem support.
 ### 4.2 Encrypted Client Hello
 
 ECH protects a different part of the connection from key establishment. [The ECH implementation](../../src/crypto/ech_seal.zig) identifies its HPKE suite independently from the TLS key share. A hybrid TLS connection can still use X25519 HPKE for ECH. Include the privacy mechanism explicitly in any long-term confidentiality claim.
+
+**Local implementation.** The [client driver contract](../architecture/crypto.md#negotiation-and-trust-policy) separates an authenticated rejection from a usable session. A required ECH offer cannot silently send the private name in a normal ClientHello. The CLI leaves replacement and retry to the caller. A future DNS integration must provide an authenticated list and expiry policy.
 
 1. Map outer/inner construction, compression, padding, GREASE, copied extensions, transcript handling and acceptance confirmation to the final [RFC 9849](https://www.rfc-editor.org/rfc/rfc9849.html).
 2. Exercise old and new configuration IDs during overlap, a direct handshake, a retry, a declined offer, an optional GREASE offer and a server with no ECH configuration. Confirm ordinary connections receive no retry list.
@@ -239,7 +249,7 @@ Define a repeatable environment first. Pin CPU architecture, OS, Zig mode, peer 
 
 - Test negotiated receive limits including 64, an intermediate size and the maximum. Independently vary the size advertised by each direction. Include a handshake header split across records, a certificate split across many records and post-handshake messages sharing a record.
 - Exercise TLS 1.3 certificate compression only when negotiated. Keep the present zlib path bounded. Check the declared uncompressed size, actual output, transcript and cleanup on cancellation. Add Brotli or Zstandard only with pure-Zig support and measured benefit on representative chains.
-- Record a per-connection budget for pre-authentication input, retained certificate chains, temporary decompression, stored peer keys and queued writes. The limits in [tls_server.zig](../../src/crypto/tls_server.zig) include multiple independent caps. Demonstrate the interaction between the record-count limit and a legal large credential before adjusting either.
+- Measure per-connection memory for pre-authentication input, retained certificate chains, temporary decompression, stored peer keys and queued writes. Use the [size limits by owner](../audit/armor-roadmap-validation.md#certificate-and-handshake-size-limits) to distinguish the message being reassembled from the receive buffer. Demonstrate the interaction between the record-count limit and a legal large credential before adjusting either.
 - Report the maximum credential material that completes under each advertised receive limit. Include client-auth flights, compression, status extensions, certificate requests and multiple signatures. Measure memory under constrained allocators. Avoid multiplying default buffers across every idle IRC connection.
 - Preserve transcript semantics when sending compressed certificates or using HRR. Check independently verified handshakes on either side of the size at which compression stops paying for its own overhead.
 
@@ -250,11 +260,11 @@ QUIC uses the TLS handshake but supplies transport protection, reassembly and ke
 | Work | Cost | Acceptance |
 | --- | --- | --- |
 | Q1. Project allowed groups | Landed | An ordered TLS policy maps to the supported QUIC subset. A hybrid-only list maps to one group and an enabled listener with no possible group is refused. |
-| Q2. Observe the group independently | S | Bounded QUIC counters distinguish full and resumed handshakes. Neither path increments the TCP series. |
-| Q3. Prove CRYPTO stream continuity | M | Complete a hybrid exchange with reordered CRYPTO frames, large certificates and packet loss. Account for all retained ranges and cleanup. |
-| Q4. Validate address and byte limits | M | Before address validation, the server sends no more than three times the received bytes under [RFC 9000 §8.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1). Test Retry and validated paths. For one 1,200-byte input the initial allowance is 3,600 bytes, below the sample 8,915-byte message pair. |
-| Q5. Prove ticket handling and packet key updates | M | The stricter group policy is applied on resumption. No early payload is accepted under the hybrid-only profile. Exercise packet key phase changes independently from TLS KeyUpdate. |
-| Q6. Verify a real application | M | A browser and a separate QUIC peer establish WebTransport and exchange IRC data. Record negotiated group, ALPN, transport parameters, version, retries and teardown. |
+| Q2. Observe the group independently | Implemented | The listener records full and resumed handshakes separately and skips inherited established connections. Neither path increments the TCP series. |
+| Q3. Prove CRYPTO stream continuity | Local checks | The opt-in hybrid client completes with reordered Initial fragments and a lost packet recovered after a probe timeout. Repeat with larger certificate chains. |
+| Q4. Validate address and byte limits | Local checks | The fragmented hybrid exchange checks positive server output within the limit of three times the bytes received before validation under [RFC 9000 §8.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1). Independent HTTP/3 peers also completed with Retry. |
+| Q5. Prove ticket handling and packet key updates | Local checks | The hybrid resumption test checks SHA-384, absence of early data, acknowledgment of the new key phase and byte-exact stream delivery. |
+| Q6. Verify a real application | Two local peers | Chromium and [webtransport-go v0.7.0](../audit/armor-roadmap-validation.md#webtransport-client-compatibility) exchanged IRC messages. A newer Go client did not advertise the expected setting. [HTTP/3 checks](../audit/armor-roadmap-validation.md#http3-transfer-progress) cover transfers, multiplexing and Retry. |
 
 The [browser WebTransport test](../../tools/quic_interop_browser.sh) can run with
 `ONYX_SMOKE_HYBRID_ONLY=1`. It installs a one-group policy on the test
@@ -272,8 +282,13 @@ Use the existing [QUIC harness](../../tools/quic_interop.sh) and [browser harnes
 | --- | --- | --- |
 | Independent primitive vectors | `zig build test-tls` | Record exact provenance, parameter coverage and positive/negative counts separately for each primitive. Include verification in both optimization modes. |
 | TLS engine loopback | `zig build test-tls` | Require policy assertions at handshake completion, after HRR, resumed with a fresh group, and under failure or allocation cancellation. |
+| Concurrent engine memory | [Socketless memory probe](../../tools/armor_handshake_memory.zig) | Compare requested heap bytes with [the short-chain results](../audit/armor-roadmap-validation.md#concurrent-handshake-memory) for one, four and eight live pairs. Add longer verified chains and measure the daemon separately. |
+| Second TCP hybrid group | `python3 -B tools/armor_p256_hybrid_interop.py zig-out/bin/armor --mldsa-peer` | Check both roles, retries, disjoint offers, verified application traffic and strict peer credentials. Keep the [daemon profile](../guide/tls.md#requiring-hybrid-key-exchange) unchanged. |
+| First-flight comparison | `python3 -B tools/armor_flight_measure.py zig-out/bin/armor` | See [the measured cases](../audit/armor-roadmap-validation.md#first-flight-over-loopback). Repeat with the same peer versions and workload before comparing results. |
+| Client ticket interoperability | `python3 -B tools/armor_resume_interop.py` | Repeat with ticket rotation and a change of credential generation. The [current check](../audit/armor-roadmap-validation.md#applications-and-handoff) uses a real ticket and in-memory storage. |
 | CLI behavior | `zig build test-cli` | Stable command help, invalid combinations, DNS checks, trust roots, JSON and text output, exit status and clean shutdown. |
 | Post-quantum peer | `python3 -B tools/armor_pq_interop.py zig-out/bin/armor --sizes` | Extend the current three-by-three verification matrix in both roles to compressed multi-certificate flights and a second peer family. |
+| ECH peer | `python3 -B tools/armor_ech_interop.py zig-out/bin/armor --openssl /path/to/openssl` | Repeat the [OpenSSL 4 checks](../audit/armor-roadmap-validation.md#encrypted-client-hello) during an ECH key rotation. |
 | Onyx daemon peer | `ONYX_INTEROP_STRICT=1 bash tools/openssl_interop.sh zig-out/bin/onyx-server` | Keep default ALPN refusal and compatibility opt-out distinct. Assert the IRC application result and exact failure reason. |
 | Independent conformance | [Pinned BoGo harness](../../tools/bogo.sh) | Reproduce the versioned baseline, classify each skip and record any supported profile changes. Never promote a historical count into new evidence. |
 | Browser | [Browser TLS smoke](../../tools/browser_tls_smoke.py) | Verify WSS registration, group and the absence of a CertificateRequest, including after an IRC client-auth configuration change. |
@@ -309,7 +324,7 @@ Each entry includes the initiating role, explicit trust source, peer version, ex
 | WebTransport | QUIC policy uses the supported group subset. Early data is independently gated. | Browser stream and datagram echo, then IRC-over-WebTransport and a real daemon listener with packet observations and independent metrics. |
 | History HTTPS | Config digest pins the listener's inputs. Material and runtime policy have separate ownership. | Test unchanged-policy handoff and policy-change refusal on native hosts. Do not infer acceptance from a synthetic digest comparison alone. |
 | ACME and TLS-ALPN-01 | Validation identity has a narrowly scoped ALPN and no client-certificate request. | Verify issuance, a scheduled renewal, old challenge withdrawal and a validator's supported groups. |
-| Outbound HTTP, ACME, feeds, Web Push and revocation | Existing callers retain their own trust and retry policies. | Inventory critical destinations, required trust store, allowed TLS versions and peer support. Per-service migration avoids turning an unrelated outbound dependency into an outage. |
+| Outbound HTTP, ACME, SMTP, feeds, Web Push and revocation | HTTP has per-request minimums. ACME uses TLS 1.3 on both the platform HTTP adapter and the native TLS path. ACME, SMTP and HTTP share a checked verification clock. | Inventory critical destinations, trust stores and required versions. Record successful proof sources separately from application results. |
 | STARTTLS and plaintext | Onyx uses separate listeners. A strict TLS policy does not disable plaintext. | Record which listeners are reachable in each deployment. Review explicit operator choices and any external TLS termination independently. |
 | Undertow and Mooring | Mesh identity and reusable sessions have their own protocols. | Track mesh key and trust migration independently. Verify exactly-once acceptance and origin preservation through every TLS-related maintenance action. |
 | Media and DTLS | Separate protocol, identity pinning and key lifecycle | Plan independent review of DTLS version, SRTP keying, fingerprint distribution and peer support. Exclude these sessions from the TLS adoption denominator. |
@@ -390,11 +405,21 @@ Run each line separately. Connect failures to application registration rates and
 - A missing signer on resumption is expected. A missing signer following a successful strict full client handshake is a correctness failure.
 - Avoid SNI, literal certificate identities, fingerprints, addresses, usernames and ticket IDs in metric labels. Introduce only finite enumerations with explicit unknown values.
 
-**Next, S.** Add separate fixed-label QUIC group observations and a proof-source counter. Count one terminal outcome per handshake. Test empty traffic, concurrent handshakes, denied authentication, resumed connections and inherited transports. Decide whether listener labels are necessary before increasing cardinality.
+For QUIC use `onyx_quic_handshake_group_total` and `onyx_quic_resumed_handshake_group_total` with the fixed `group` values `x25519mlkem768` and `x25519`. Keep their denominator separate from TCP. A restored connection must never count as another handshake.
+
+For authenticated outbound TLS 1.3 use `onyx_tls_outbound_handshakes_total`. The fixed service names are `http`, `acme` and `smtp`. The proof categories match the [session report](../architecture/crypto.md#tls-client-session-information). A proof category identifies how TLS authenticated the peer. It does not identify the signature algorithm or count successful HTTP or SMTP operations. These process counters exclude unverified, failed and TLS 1.2 handshakes.
+
+```promql
+sum by (service, proof_source) (rate(onyx_tls_outbound_handshakes_total[30m]))
+```
 
 ### 7.4 Upgrades and operational continuity
 
 The new settings are startup policy. Re-reading certificate files is a different operation. Validate a prospective configuration with `onyx-server --check-config` and review changes against the active file. Keep the intended profile explicit through upgrades and any downgrade to a binary that predates these keys.
+
+**QUIC handoff condition.** The current Helix snapshot carries the stream's highest sent offset. It cannot express a separate retransmission position or an unsent probe that a timeout has scheduled. Capture returns `RetryPending` for either condition. Keep the current process serving, let the retransmission or probe drain and retry the upgrade. Normal capture preserves the existing format. The [QUIC connection tests](../../src/proto/quic_conn.zig) compare the next packet byte for byte after that drain.
+
+**Upgrading a previous QUIC sender.** Check the predecessor's flow-control accounting during preflight. Builds that charged retransmissions twice can export a connection total above the sum of stream high-water marks even after all traffic is acknowledged. For example, sending eight bytes twice can produce a total of sixteen against a stream offset of eight. Such a snapshot fails validation. Waiting for retransmission to drain cannot repair this discrepancy. Leave that process serving the affected connections until they finish or arrange an authorized maintenance window. Never edit the snapshot, reset its credit or discard an attachment to force an upgrade.
 
 1. Record the existing listener policy, group distribution, ticket behavior, active offload modes and attachment counts without storing secrets. Identify policy changes that affect inherited listener digests.
 2. Rehearse an unchanged-policy handoff first. Keep the same physical connections, export state, record owner and sequence, application session tokens, channel membership and delivery order. An adopted session contributes no fresh TLS negotiation.

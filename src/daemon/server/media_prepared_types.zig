@@ -192,7 +192,7 @@ pub const PreparedMediaOutput = struct {
             }
             break :blk .{ .kernel = try sendq.prepareAppend(conn, wire_plaintext.len) };
         } else if (t.applicationOutputDeferred() or conn.tls_deferred_plain.items.len != 0) blk: {
-            const charge = try t.applicationWireCharge(plaintext_chunks);
+            const charge = try t.deferredAppendCharge(conn.tls_deferred_plain.items, plaintext_chunks);
             if (holding and conn.tls_control_charge == 0 and charge != 0) {
                 var credit = try sendq.prepareControlReservation(conn, 27);
                 credit.commit();
@@ -239,7 +239,7 @@ pub const PreparedMediaOutput = struct {
                 try tls_conn.validateKernelTxPrefix(true, self.adapter.control_phase, self.adapter.tx_ku_reply_pending, @intCast(self.conn.tls_control_charge), self.conn.tls_kernel_prefix_remaining, sendq.wireBacklog(self.conn));
             },
             .deferred => |*prepared| {
-                if (self.adapter.hasPreparedWrite() or try self.adapter.applicationWireCharge(self.chunks()) != prepared.charge) return error.BadState;
+                if (self.adapter.hasPreparedWrite() or try self.adapter.deferredAppendCharge(self.conn.tls_deferred_plain.items, self.chunks()) != prepared.charge) return error.BadState;
             },
         }
     }

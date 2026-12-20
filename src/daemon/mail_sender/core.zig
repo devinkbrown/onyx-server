@@ -9,6 +9,7 @@ const linux = std.os.linux;
 const posix = std.posix;
 const smtp_client = @import("../../proto/smtp_client.zig");
 const tls_client = @import("../../crypto/tls_client.zig");
+const outbound_tls_stats = @import("../outbound_tls_stats.zig");
 const tls_client_failure = @import("../tls_client_failure.zig");
 const os_runtime = @import("../os_runtime.zig");
 const platform = @import("../../substrate/platform.zig");
@@ -816,12 +817,14 @@ pub const Sender = struct {
     /// Cert verification uses `trust_anchors`. It is skipped only when
     /// `insecure_skip_verify` is set.
     fn handshake(self: *Sender, fd: Socket, job_start: i64) !*tls_client.Client {
+        const now_unix_seconds = wallClockSeconds();
+        if (now_unix_seconds == 0) return error.BadCertificate;
         const tc = try self.allocator.create(tls_client.Client);
         errdefer self.allocator.destroy(tc);
         tc.* = try tls_client.Client.init(self.allocator, .{
             .server_name = self.config.relay_host,
             .trust_anchors = self.config.trust_anchors,
-            .now_unix_seconds = wallClockSeconds(),
+            .now_unix_seconds = now_unix_seconds,
             .grease = outbound_grease,
             .ech_grease = outbound_ech_grease,
         });
@@ -847,6 +850,7 @@ pub const Sender = struct {
                 },
             }
         }
+        outbound_tls_stats.observe(.smtp, tc);
         return tc;
     }
 };

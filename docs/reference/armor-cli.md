@@ -23,7 +23,7 @@ The [dispatcher](../../src/cli/armor_main.zig) and [CLI root](../../src/cli/root
 | [`asn1parse`](../../src/cli/asn1parse_cmd.zig) | Inspect ASN.1 structures. | `[-in path] [-inform pem\|der] [-label name]` |
 | [`ocsp`](../../src/cli/ocsp_cmd.zig) | Read and verify a response offline or fetch one from an OCSP responder. | `[-in path] [-inform pem\|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex] [-at epoch]` or `-fetch -cert path [-issuer path] [-url url] [-CAfile bundle] [-out path] [-at epoch] [-text]` |
 | [`crl`](../../src/cli/crl_cmd.zig) | Inspect or authenticate a CRL and check a certificate serial. | `[-in path] [-inform pem\|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex] [-at epoch]` |
-| [`s_client`](../../src/cli/s_client_cmd.zig) | Verify a TLS 1.3 server and report the session or relay data. | `-connect host:port -CAfile bundle [-servername dns] [-name dns] [-alpn proto] [-groups list] [-require-mldsa] [-ech file] [-dc] [-brief] [-json] [-ign_eof]` |
+| [`s_client`](../../src/cli/s_client_cmd.zig) | Verify a TLS 1.3 server and report the session or relay data. | `-connect host:port -CAfile bundle [-servername dns] [-name dns] [-alpn proto] [-groups list] [-initial-shares N] [-require-mldsa] [-require-mldsa-issuers] [-ech file] [-dc] [-brief] [-json] [-ign_eof]` |
 | [`s_server`](../../src/cli/s_server_cmd.zig) | Start a TLS 1.3 echo server. | `-accept [host:]port -cert path -key path [-groups list] [-request-client-cert] [-allow-mldsa-client-cert] [-alpn proto] [-status_file path] [-ech-config path -ech-key path] [-dc path -dc-key path] [-naccept n]` |
 | [`enc`](../../src/cli/enc_cmd.zig) | Encrypt or decrypt an ARMORENC v1 file using Argon2id and authenticated encryption. Supply the passphrase in a file. | `[-e\|-d] -passfile path [-in path] [-out path] [-cipher aead]` |
 | [`ech-gen`](../../src/cli/ech_gen_cmd.zig) | Generate an X25519 key and ECHConfigList for the server. | `-public-name dns -config-out path -key-out path` |
@@ -77,12 +77,31 @@ The following fields are an excerpt from a successful check, formatted for reada
 | `cipher`, `group`, `peer_signature` | Each has a decimal TLS registry `id` and a `name`. Only `group` describes key exchange. The signature is the live CertificateVerify scheme. |
 | `proof_source` | `x509` means the leaf key signed the handshake. `delegated_credential` means the peer used a validated delegated key. |
 | `certificate` | `presented_count` counts peer entries. `leaf_not_after_unix` is the leaf expiry in Unix seconds. `ocsp_stapled` records a verified response for the leaf. `backend` identifies the path verifier. |
+| `certificate.issuer_signature_ids` | TLS scheme IDs for the validated path, leaf first. The anchor's own signature is excluded. An empty array indicates direct trust of the leaf. A `null` entry means the signature has no recognized TLS mapping. |
 | `alpn`, `alpn_hex` | A UTF-8 protocol name appears in `alpn`. A binary name that fails UTF-8 validation appears as lowercase hex in `alpn_hex`. Both are `null` when the peer selected no protocol. |
 | `certificate_compressed`, `hello_retry_request` | Whether the connection used certificate compression or a retry, respectively. |
 | `ech_accepted` | `true` for accepted ECH, `null` when ECH was absent. The command aborts on ECH rejection. |
 | `resumed`, `early_data_accepted` | This command performs a fresh authenticated handshake. These values are `false` and `null`. [Library callers](../architecture/crypto.md#tls-client-session-information) can also observe resumed sessions. |
 
 `armor ciphers -json` lists `tls13_suites`, `tls12_suites`, `tls13_groups`, `default_signature_schemes` and `mldsa_verification_schemes`. Each entry has the same `id` and `name` fields as the session. The default signature offer includes schemes for certificate issuers. The ML-DSA list describes opt-in verification. Neither list identifies the server's signing key.
+
+### Failure reports
+
+With `s_client -json`, a failed verification can produce the following single stderr line and exit status 1.
+
+```json
+{"schema_version":1,"status":"error","stage":"verification","class":"identity"}
+```
+
+| Stage | Interpretation |
+| --- | --- |
+| `configuration`, `input` | Invalid arguments, missing files or unusable input. Usage errors exit with status 2. |
+| `connect` | Network connection failed before TLS negotiation. |
+| `handshake` | A peer alert gives `peer_refusal`. A protocol or transport failure has its own class. |
+| `verification` | Check name matching for `identity`, the certificate path and validity for `trust`, and local requirements for `policy`. |
+| `report` | An `output` failure means the destination did not accept the report. Discard any partial stdout. |
+
+The v1 classes are `invalid_input`, `resource`, `transport`, `peer_refusal`, `protocol`, `trust`, `identity`, `policy`, `ech`, `output` and `internal`. Consumers should ignore additional fields, require a supported schema version and treat unknown error values as failures. Keep the process exit status authoritative if stderr itself cannot be written.
 
 ### ECH and delegated credentials
 
@@ -95,12 +114,41 @@ armor s_client -connect 127.0.0.1:4433 -servername localhost \
 
 With a matching ECH configuration and a compatible delegated credential, expect `ech_accepted` to be `true` and `proof_source` to be `delegated_credential`. The peer signature identifies the delegated key's scheme. Keep ECH client configuration files separate from the server's private key.
 
+The file for `-ech` is a binary ECHConfigList. Obtain it through a trusted channel. The client selects the first compatible configuration in list order. For X25519 with HKDF-SHA256 it accepts either ChaCha20-Poly1305 or AES-128-GCM and prefers ChaCha20-Poly1305 within a configuration that offers both. This encryption protects the inner ClientHello. The `group` and `cipher` fields describe the resulting TLS connection.
+
+If the server declines ECH and the client authenticates the public name and Finished, the client sends `ech_required` and closes. In JSON mode this yields exit 1, empty stdout and a `handshake` error of class `ech` on stderr. Refresh the configuration from the trusted source before trying again. The CLI never reconnects automatically with the private name exposed.
+
+Use the [ECH interoperability test](../../tools/armor_ech_interop.py) with an ECH-capable OpenSSL 4 build to verify both roles. The test creates disposable credentials, checks direct and retried hybrid handshakes and requires the cover server to receive alert 121 for a stale configuration.
+
+```sh
+python3 -B tools/armor_ech_interop.py zig-out/bin/armor --openssl /path/to/openssl
+```
+
 ## Hybrid key exchange and ML-DSA
 
 Both TLS commands accept an ordered, colon-separated `-groups` list with one
-to three distinct names. The default is `X25519MLKEM768:X25519:secp256r1`.
-A single hybrid name excludes classical fallback. The group printed by
+to four distinct names. The default is `X25519MLKEM768:X25519:secp256r1`.
+The `tls13_groups` field in `armor ciphers -json` lists that default offer.
+To use the additional [RFC 10024 §7.2](https://www.rfc-editor.org/rfc/rfc10024.html#section-7.2)
+group, include `SecP256r1MLKEM768` explicitly. The group printed by
 `s_client` comes from the completed handshake, including after a retry.
+
+| TCP command option | Permitted exchange |
+| --- | --- |
+| `-groups X25519MLKEM768` | X25519 and ML-KEM-768, group 4588 |
+| `-groups SecP256r1MLKEM768` | P-256 and ML-KEM-768, group 4587 |
+| `-groups X25519MLKEM768:SecP256r1MLKEM768` | Either hybrid group |
+| `-groups P-256` | Classical P-256 alone |
+
+The additional group is an opt-in for the Armor TCP API and CLI. The daemon's
+`[tls].groups` configuration and QUIC group list keep their existing names.
+The daemon's `require_hybrid_kex` setting continues to require group 4588.
+
+Use `-initial-shares N` to send shares for the first N configured groups.
+The default sends all. Zero requests a retry and the upper bound is the group
+count. Four requires four explicit groups. The full list remains eligible for negotiation. With the default list,
+`-initial-shares 1` can still negotiate X25519 on retry. For mandatory
+hybrid exchange use `-groups X25519MLKEM768`.
 
 ```sh
 armor s_client -connect 127.0.0.1:4433 -servername localhost -CAfile ca.pem \
@@ -111,6 +159,13 @@ This example needs a peer that **signs** with ML-DSA-44, -65 or -87.
 `-require-mldsa` requires an X.509 leaf and a live ML-DSA CertificateVerify.
 It excludes delegated credentials. An issuer may still sign that leaf with a
 classical algorithm. The normal trust anchor, DNS identity and time checks apply.
+
+To require ML-DSA signatures on **every non-anchor certificate** as well,
+add `-require-mldsa-issuers`. This requires at least one issuer signature.
+A directly trusted leaf cannot satisfy it. The flag also works on its own
+when a classical leaf key has a verified ML-DSA issuer. A peer that has no
+matching chain can refuse during negotiation. If it sends a different chain,
+Armor checks the path locally and refuses a policy mismatch.
 
 ```sh
 armor s_server -accept 127.0.0.1:4433 -cert server.pem -key server.key \

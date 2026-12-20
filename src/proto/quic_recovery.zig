@@ -222,6 +222,18 @@ pub const SentRegistry = struct {
         return earliest;
     }
 
+    /// Earliest in-flight packet which is below a peer-acknowledged packet in
+    /// this packet-number space. Only these packets are candidates for the loss
+    /// timer; packets with no acknowledged successor wait for PTO.
+    fn earliestLossCandidateSent(self: *const SentRegistry, largest_acked: u64) ?u64 {
+        var earliest: ?u64 = null;
+        for (self.packets.items) |p| {
+            if (p.retired or !p.in_flight or p.packet_number >= largest_acked) continue;
+            if (earliest == null or p.time_sent_ns < earliest.?) earliest = p.time_sent_ns;
+        }
+        return earliest;
+    }
+
     /// Remove all retired packets, compacting the list. Called after each
     /// ACK/loss pass so the registry stays bounded by the in-flight window.
     pub fn compact(self: *SentRegistry) void {
@@ -525,6 +537,82 @@ pub const Recovery = struct {
         max_sent: usize = default_max_sent,
     };
 
+    /// A no-allocation checkpoint for one sendDatagramsAt call. New packet
+    /// records are only appended while this checkpoint is active; if a later
+    /// output allocation fails, rollback removes those records and restores the
+    /// congestion and timer bookkeeping exactly as it was before the call.
+    /// At most `max_transaction_evictions` old entries are retained inline.
+    /// A send batch pauses once that journal fills, so the bounded sent registry
+    /// continues making forward progress across ordinary send calls.
+    pub const SendCheckpoint = struct {
+        pub const max_transaction_evictions: usize = 16;
+
+        next_packet_number: [3]u64,
+        evicted_len: [3]usize = .{ 0, 0, 0 },
+        evicted: [3][max_transaction_evictions]SentPacket = undefined,
+        largest_sent_ack_eliciting: [3]?u64,
+        last_ack_eliciting_sent_ns: [3]?u64,
+        bytes_in_flight: u64,
+
+        pub fn init(recovery: *const Recovery, next_packet_number: [3]u64) SendCheckpoint {
+            return .{
+                .next_packet_number = next_packet_number,
+                .largest_sent_ack_eliciting = .{
+                    recovery.sent[0].largest_sent_ack_eliciting,
+                    recovery.sent[1].largest_sent_ack_eliciting,
+                    recovery.sent[2].largest_sent_ack_eliciting,
+                },
+                .last_ack_eliciting_sent_ns = .{
+                    recovery.sent[0].last_ack_eliciting_sent_ns,
+                    recovery.sent[1].last_ack_eliciting_sent_ns,
+                    recovery.sent[2].last_ack_eliciting_sent_ns,
+                },
+                .bytes_in_flight = recovery.cc.bytes_in_flight,
+            };
+        }
+
+        pub fn canRecord(self: *const SendCheckpoint, recovery: *const Recovery, level: EncryptionLevel) bool {
+            const index = @backingInt(spaceIndex(level));
+            const reg = &recovery.sent[index];
+            if (reg.packets.items.len < reg.max_sent) return true;
+            const oldest = reg.packets.items[0];
+            // Do not replace a packet recorded earlier in this same send
+            // attempt. Its STREAM/FIN descriptor is the only retry source until
+            // the call commits. A later send call gets a fresh floor and may
+            // evict this now-pre-existing entry in the usual bounded way.
+            return oldest.packet_number < self.next_packet_number[index] and
+                self.evicted_len[index] < max_transaction_evictions;
+        }
+
+        pub fn rollback(self: *const SendCheckpoint, recovery: *Recovery) void {
+            inline for (.{ EncryptionLevel.initial, EncryptionLevel.handshake, EncryptionLevel.application }) |level| {
+                const index = @backingInt(spaceIndex(level));
+                const reg = recovery.registry(level);
+                while (reg.packets.items.len > 0 and
+                    reg.packets.items[reg.packets.items.len - 1].packet_number >= self.next_packet_number[index])
+                {
+                    reg.packets.items.len -= 1;
+                }
+
+                const evicted_len = self.evicted_len[index];
+                if (evicted_len > 0) {
+                    const current_len = reg.packets.items.len;
+                    const restored_len = current_len + evicted_len;
+                    reg.packets.items.len = restored_len;
+                    std.mem.copyBackwards(
+                        SentPacket,
+                        reg.packets.items[evicted_len..restored_len],
+                        reg.packets.items[0..current_len],
+                    );
+                    @memcpy(reg.packets.items[0..evicted_len], self.evicted[index][0..evicted_len]);
+                }
+                reg.largest_sent_ack_eliciting = self.largest_sent_ack_eliciting[index];
+                reg.last_ack_eliciting_sent_ns = self.last_ack_eliciting_sent_ns[index];
+            }
+            recovery.cc.bytes_in_flight = self.bytes_in_flight;
+        }
+    };
+
     pub fn init(allocator: Allocator, opts: Options) Recovery {
         return .{
             .allocator = allocator,
@@ -583,6 +671,30 @@ pub const Recovery = struct {
 
     pub fn onPacketSent(self: *Recovery, level: EncryptionLevel, p: SentPacket) Allocator.Error!void {
         try self.registry(level).record(self.allocator, p);
+        if (p.in_flight) self.cc.onPacketSent(p.sent_bytes);
+    }
+
+    /// Transactional variant used while a connection builds a send batch.
+    /// When the registry is full it journals old entries before evicting them,
+    /// so a failed output append can restore the exact prior order without
+    /// allocating. `canRecord` pauses the batch before a new entry could evict
+    /// a descriptor created earlier in that same batch.
+    pub fn onPacketSentTransactional(self: *Recovery, checkpoint: *SendCheckpoint, level: EncryptionLevel, p: SentPacket) Allocator.Error!void {
+        const index = @backingInt(spaceIndex(level));
+        if (p.packet_number < checkpoint.next_packet_number[index]) return error.OutOfMemory;
+        if (!checkpoint.canRecord(self, level)) return error.OutOfMemory;
+        const reg = self.registry(level);
+        const evicted = if (reg.packets.items.len >= reg.max_sent)
+            reg.packets.items[0]
+        else
+            null;
+        try reg.record(self.allocator, p);
+        if (evicted) |oldest| {
+            if (oldest.packet_number < checkpoint.next_packet_number[index]) {
+                checkpoint.evicted[index][checkpoint.evicted_len[index]] = oldest;
+                checkpoint.evicted_len[index] += 1;
+            }
+        }
         if (p.in_flight) self.cc.onPacketSent(p.sent_bytes);
     }
 
@@ -764,26 +876,22 @@ pub const Recovery = struct {
         return std.math.mul(u64, pto, factor) catch std.math.maxInt(u64);
     }
 
-    /// Compute the next timer to arm (§6.1.2 vs §6.2.1). Returns the loss timer
-    /// when a packet is still in doubt under the time threshold, otherwise the
-    /// PTO when ack-eliciting data is in flight (or, before handshake completion,
-    /// unconditionally so a lost first flight is recovered).
-    pub fn nextTimer(self: *Recovery, now_ns: u64) Timer {
-        // Loss timer: earliest send time across spaces + loss_delay.
+    /// Compute the next timer to arm (§6.1.2 vs §6.2.1). A loss timer requires
+    /// an acknowledged higher packet in the same packet-number space; without
+    /// that gap, in-flight packets are watched by PTO only.
+    pub fn nextTimer(self: *Recovery, now_ns: u64, largest_acked_by_space: [3]?u64) Timer {
         var earliest_loss: ?u64 = null;
-        for (&self.sent) |*reg| {
-            // The loss timer only applies once we have an acked packet to compare
-            // against; but the earliest-in-flight send time is a sound, slightly
-            // conservative basis here (the driver re-runs detectLost on its fire).
-            if (reg.earliestInFlightSent()) |t| {
+        for (&self.sent, 0..) |*reg, i| {
+            const largest_acked = largest_acked_by_space[i] orelse continue;
+            if (reg.earliestLossCandidateSent(largest_acked)) |t| {
                 if (earliest_loss == null or t < earliest_loss.?) earliest_loss = t;
             }
         }
 
         const loss_delay = self.rtt.lossDelay();
-        if (self.hasLossCandidate()) {
+        if (self.hasLossCandidate(largest_acked_by_space)) {
             if (earliest_loss) |t| {
-                return .{ .kind = .loss, .deadline_ns = t + loss_delay };
+                return .{ .kind = .loss, .deadline_ns = t +| loss_delay };
             }
         }
 
@@ -805,13 +913,12 @@ pub const Recovery = struct {
         return false;
     }
 
-    /// Whether any space holds a packet that could be declared lost by the time
-    /// threshold (i.e. there is something still outstanding to watch).
-    fn hasLossCandidate(self: *Recovery) bool {
-        for (&self.sent) |*reg| {
-            for (reg.packets.items) |p| {
-                if (!p.retired and p.in_flight) return true;
-            }
+    /// Whether any in-flight packet is below a peer-acknowledged packet in its
+    /// own packet-number space.
+    fn hasLossCandidate(self: *Recovery, largest_acked_by_space: [3]?u64) bool {
+        for (&self.sent, 0..) |*reg, i| {
+            const largest_acked = largest_acked_by_space[i] orelse continue;
+            if (reg.earliestLossCandidateSent(largest_acked) != null) return true;
         }
         return false;
     }
@@ -830,30 +937,22 @@ pub const Recovery = struct {
         return earliest;
     }
 
-    /// Run the loss-detection timeout (§6.1.2): re-detect losses at `now_ns`
-    /// against the highest acked PN per space. Returns lost frames to re-queue.
-    pub fn onLossDetectionTimeout(self: *Recovery, now_ns: u64) Allocator.Error![]const LostFrame {
+    /// Run the loss-detection timeout (§6.1.2) against the packet-number-space
+    /// ACK frontiers maintained by the engine. A sent packet number is not an
+    /// acknowledgement and must never be used as the loss boundary.
+    pub fn onLossDetectionTimeout(
+        self: *Recovery,
+        now_ns: u64,
+        largest_acked_by_space: [3]?u64,
+    ) Allocator.Error![]const LostFrame {
         self.lost_scratch.clearRetainingCapacity();
-        for (&self.sent) |*reg| {
-            // Largest acked is implicit in the registry: any packet ≤ a retired
-            // (acked/lost) higher one. We use the largest unretired-below logic by
-            // passing the largest packet number known so the time threshold drives
-            // detection. The driver typically only fires this when a real ACK gap
-            // exists; the time threshold handles the rest.
-            const largest = self.largestTrackedPn(reg);
-            try self.detectLost(reg, largest, now_ns);
-            reg.compact();
+        for (&self.sent, 0..) |*reg, i| {
+            if (largest_acked_by_space[i]) |largest_acked| {
+                try self.detectLost(reg, largest_acked, now_ns);
+                reg.compact();
+            }
         }
         return self.lost_scratch.items;
-    }
-
-    fn largestTrackedPn(self: *Recovery, reg: *SentRegistry) u64 {
-        _ = self;
-        var hi: u64 = 0;
-        for (reg.packets.items) |p| {
-            if (p.packet_number > hi) hi = p.packet_number;
-        }
-        return hi;
     }
 
     /// Run the PTO expiry (§6.2.1): increment the backoff counter. The driver
@@ -1337,6 +1436,58 @@ test "recovery loss — time threshold declares an old packet lost (§6.1.2)" {
     try testing.expect(out.lost_frames[0] == .ping);
 }
 
+test "recovery timers — no ACK arms PTO; an actual ACK gap arms loss detection" {
+    const alloc = testing.allocator;
+    var rec = Recovery.init(alloc, .{ .max_datagram = 1252 });
+    defer rec.deinit();
+    rec.rtt.update(100 * ms, 0, default_max_ack_delay_ns, false);
+    try rec.onPacketSent(.application, .{
+        .packet_number = 0,
+        .time_sent_ns = 10 * ms,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 1200,
+    });
+
+    const no_ack = rec.nextTimer(20 * ms, .{ null, null, null });
+    try testing.expectEqual(TimerKind.pto, no_ack.kind);
+    const with_gap = rec.nextTimer(20 * ms, .{ null, null, 1 });
+    try testing.expectEqual(TimerKind.loss, with_gap.kind);
+    try testing.expectEqual(10 * ms + rec.rtt.lossDelay(), with_gap.deadline_ns);
+}
+
+test "recovery loss timeout compares with engine ACK frontier, not largest sent" {
+    const alloc = testing.allocator;
+    var rec = Recovery.init(alloc, .{ .max_datagram = 1252 });
+    defer rec.deinit();
+    rec.rtt.update(100 * ms, 0, default_max_ack_delay_ns, false);
+
+    var old_frames = FrameList{};
+    old_frames.append(.ping);
+    try rec.onPacketSent(.application, .{
+        .packet_number = 0,
+        .time_sent_ns = 0,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 200,
+        .frames = old_frames,
+    });
+    var beyond_ack_frames = FrameList{};
+    beyond_ack_frames.append(.{ .stream = .{ .stream_id = 4, .offset = 0, .len = 1, .fin = false } });
+    try rec.onPacketSent(.application, .{
+        .packet_number = 2,
+        .time_sent_ns = 0,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 200,
+        .frames = beyond_ack_frames,
+    });
+
+    const lost = try rec.onLossDetectionTimeout(200 * ms, .{ null, null, 1 });
+    try testing.expectEqual(@as(usize, 1), lost.len);
+    try testing.expect(lost[0] == .ping);
+}
+
 test "recovery NewReno — slow start grows window by acked bytes (§7.3.1)" {
     var cc = Congestion.init(1252);
     const w0 = cc.congestion_window;
@@ -1537,6 +1688,61 @@ test "recovery — sent registry bounds and drops oldest on overflow" {
     try testing.expectEqual(@as(u64, 5), reg.packets.items[3].packet_number);
 }
 
+test "recovery send checkpoint restores full one- and two-slot registries without allocation" {
+    const alloc = testing.allocator;
+    for ([_]usize{ 1, 2 }) |max_sent| {
+        var rec = Recovery.init(alloc, .{ .max_datagram = 1252, .max_sent = max_sent });
+        defer rec.deinit();
+
+        for (0..max_sent) |i| {
+            var frames = FrameList{};
+            frames.append(.ping);
+            try rec.onPacketSent(.application, .{
+                .packet_number = @intCast(i),
+                .time_sent_ns = @intCast(i + 10),
+                .in_flight = true,
+                .ack_eliciting = true,
+                .sent_bytes = 100 + @as(u64, @intCast(i)),
+                .frames = frames,
+            });
+        }
+
+        const largest_before = rec.sent[2].largest_sent_ack_eliciting;
+        const last_before = rec.sent[2].last_ack_eliciting_sent_ns;
+        const flight_before = rec.cc.bytes_in_flight;
+        var checkpoint = Recovery.SendCheckpoint.init(&rec, .{ 0, 0, @intCast(max_sent) });
+        // Fill the batch registry once, then stop before a later packet can
+        // evict an earlier entry from this same send attempt.
+        for (0..max_sent) |i| {
+            var frames = FrameList{};
+            frames.append(.{ .stream = .{ .stream_id = 7, .offset = @intCast(i), .len = 1, .fin = false } });
+            try rec.onPacketSentTransactional(&checkpoint, .application, .{
+                .packet_number = @intCast(max_sent + i),
+                .time_sent_ns = @intCast(100 + i),
+                .in_flight = true,
+                .ack_eliciting = true,
+                .sent_bytes = 200,
+                .frames = frames,
+            });
+        }
+
+        try testing.expect(rec.cc.bytes_in_flight > flight_before);
+        try testing.expect(!checkpoint.canRecord(&rec, .application));
+        checkpoint.rollback(&rec);
+        try testing.expectEqual(flight_before, rec.cc.bytes_in_flight);
+        try testing.expectEqual(largest_before, rec.sent[2].largest_sent_ack_eliciting);
+        try testing.expectEqual(last_before, rec.sent[2].last_ack_eliciting_sent_ns);
+        try testing.expectEqual(max_sent, rec.sent[2].packets.items.len);
+        for (rec.sent[2].packets.items, 0..) |packet, i| {
+            try testing.expectEqual(@as(u64, @intCast(i)), packet.packet_number);
+            try testing.expectEqual(@as(u64, @intCast(i + 10)), packet.time_sent_ns);
+            try testing.expectEqual(@as(u64, 100 + @as(u64, @intCast(i))), packet.sent_bytes);
+            try testing.expectEqual(@as(u8, 1), packet.frames.len);
+            try testing.expect(packet.frames.items[0] == .ping);
+        }
+    }
+}
+
 fn snapshotFixture(allocator: Allocator) !Recovery {
     var rec = Recovery.init(allocator, .{ .max_datagram = 1252 });
     errdefer rec.deinit();
@@ -1585,7 +1791,10 @@ test "Recovery snapshot preserves retransmission, timers, congestion and canonic
     var recaptured = try restored.captureSnapshot(allocator);
     defer recaptured.deinit(allocator);
     try testing.expectEqualDeep(snapshot, recaptured);
-    try testing.expectEqualDeep(source.nextTimer(130 * ms), restored.nextTimer(130 * ms));
+    try testing.expectEqualDeep(
+        source.nextTimer(130 * ms, .{ null, null, null }),
+        restored.nextTimer(130 * ms, .{ null, null, null }),
+    );
 
     const expected = try source.onAckReceived(.application, &.{4}, 4, 0, 150 * ms);
     const actual = try restored.onAckReceived(.application, &.{4}, 4, 0, 150 * ms);

@@ -1,0 +1,357 @@
+# Armor TLS implementation and validation record
+
+20 December 2026 · Local engineering evidence for the [Armor roadmap](../design/armor-post-quantum-roadmap.md)
+
+The immediate deployment question is whether a particular connection can meet the operator's requirements. Four observations answer it separately.
+
+| Property | Enforcement | Evidence after Finished |
+| --- | --- | --- |
+| Fresh hybrid exchange | Restrict the group list to X25519MLKEM768. Keep early data off. | Group 4588 on full and PSK handshakes. A reduced initial share count only changes the first flight. |
+| Fresh ML-DSA proof | Require ML-DSA on the client and verify the expected name and chain. | A fresh X.509 CertificateVerify and its exact scheme. Resumption cannot supply that evidence. |
+| ML-DSA certificate signatures | Enable the validated-path policy with the three ML-DSA schemes. | At least one non-anchor signature, with a recognized allowed scheme for every link. A directly trusted leaf cannot demonstrate this property. |
+| IRC account | Apply the normal CertFP and account rules after TLS. | Application authentication succeeds separately. A supplied certificate, accepted proof or IRC welcome alone establishes no account membership. |
+
+The Onyx listener still signs with a classical identity. A managed client that requires all three TLS properties needs a different test peer with ML-DSA signing support. The [CLI reference](../reference/armor-cli.md) covers the independent controls and the success and error JSON formats.
+
+## Local acceptance results
+
+The final Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the rows together.
+
+| Selection | Passed | Skipped | Failed |
+| --- | ---: | ---: | ---: |
+| Full Debug suite, three test binaries | 12,574 | 313 | 0 |
+| TLS and CLI, Debug | 1,458 | 19 | 0 |
+| TLS and CLI, ReleaseSafe | 1,458 | 19 | 0 |
+| Strict OpenSSL daemon checks | 64 | 0 | 0 |
+| Pinned BoGo selection | 207 | 3 | 0 |
+
+The full Debug runner accounted for all 12,887 discovered tests and reported zero leaks and zero log errors. A first attempt exposed a test helper that assumed both default clients had allocated the optional group 4587 key pair. The corrected default test asserts its absence. The four-group test requires both allocations and compares the public shares. Both focused tests and the complete rerun passed. The final ReleaseSafe result above covers TLS and CLI. An earlier full ReleaseSafe run preceded the last group and early-data changes.
+
+These results cover local development builds. Windows and FreeBSD received compile checks. Native platform runs, a staging issuer, live fleet acceptance, an independent external security assessment and module validation remain outside this evidence.
+
+## Standards and test map
+
+This is a map of the implemented requirements. Each row names the source owner and a reproducible test or harness. The [release gates](../design/armor-post-quantum-roadmap.md#before-release) also require independent review and platform evidence.
+
+| Requirement | Roles and code | Evidence and boundaries |
+| --- | --- | --- |
+| [RFC 9846 §4.2.4](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.2.4) and [§4.3.8](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.8) | [Client](../../src/crypto/tls_client.zig) and [server](../../src/crypto/tls_server.zig) on TCP | The two `initial shares` tests compare independent shares and complete direct and retried handshakes with and without ECH. The two-peer measurement below checks permitted retries and disjoint groups. |
+| [RFC 9846 §4.3.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.3) and [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html) | [Signature classification](../../src/proto/cert_sig_scheme.zig), [native path builder](../../src/crypto/x509_verify.zig), both TLS 1.3 roles | `validated path metadata`, `TLS certificate scheme selection` and `issuer signature enforcement` tests cover issuer-key binding, alternate paths, explicit trust and evidence retained after Finished. |
+| [RFC 9846 §4.3.11](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.11) | TCP client and server PSK processing | `GAP-K8` checks the retry transcript. `suite policy HRR` covers hash choice. `v5 ticket` covers SNI and ALPN. A strict fresh-proof or issuer-policy client declines a stored ticket before connecting. |
+| [RFC 9846 §4.5](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.5) and [RFC 9345](https://www.rfc-editor.org/rfc/rfc9345.html) | Full handshake, optional client authentication and delegated credentials | [OpenSSL peer matrix](../../tools/armor_pq_interop.py) verifies ML-DSA-44, -65 and -87 as peer proofs for each of the three TLS 1.3 suites in both roles. The ECH and delegated-credential combination has a separate case. |
+| [RFC 9849 §§6.1.6–7](https://www.rfc-editor.org/rfc/rfc9849.html#section-6.1.6) | TLS client, CLI, SNI and ECH reload | The client authenticates the public name and checks Finished before exposing any retry list. A rejected offer yields no usable session. Send the final handshake flight and then the engine's `ech_required` alert. The caller controls any new connection. |
+| [RFC 9846 §6](https://www.rfc-editor.org/rfc/rfc9846.html#section-6) | [Alert codec](../../src/proto/tls_alert.zig), both TLS 1.3 roles and kernel RX | `user_canceled` is advisory. Only `close_notify` signals authenticated shutdown. Error alerts, including `general_error` and unknown descriptions, remain fatal independent of level. The TLS 1.2 code retains separate rules. |
+| [RFC 9846 §4.7.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.3), [§5.5](https://www.rfc-editor.org/rfc/rfc9846.html#section-5.5) and [RFC 8449](https://www.rfc-editor.org/rfc/rfc8449.html) | TLS record writers, [adapter](../../src/daemon/tls_conn.zig) and [send path](../../src/daemon/server.zig) | `per-key send budget`, `outbound budget`, `TLS TX accounting` and `TLS record limit` cover batch sizing, queue ownership, short writes and allocation failure. See the per-owner rules below. |
+| [RFC 9000 §8.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1) and [RFC 9001 §6](https://www.rfc-editor.org/rfc/rfc9001.html#section-6) | [QUIC connections](../../src/proto/quic_conn.zig) and [WebTransport](../../src/daemon/webtransport_listener.zig) | `quic amplification` checks the pre-validation bound, later validation and the token path. QUIC has separate packet numbers, key phases, counters and tests. |
+
+## TLS 1.3 handshake states
+
+The [TCP client](../../src/crypto/tls_client.zig) starts in `idle` and enters `wait_server_hello` after it emits the first flight. The [server](../../src/crypto/tls_server.zig) starts a connection in `wait_client_hello`. The table follows the state names in those engines. In particular, the client's ability to produce the last flight and the server's receipt of that flight are separate events.
+
+| Path | Required steps | What the application can use |
+| --- | --- | --- |
+| Direct full handshake | ServerHello selects a permitted group and suite. The client consumes EncryptedExtensions, Certificate or negotiated CompressedCertificate, CertificateVerify and Finished in that order. | A successful client can report the selected parameters and the verified peer proof. The driver still owes the final client flight to the transport. |
+| HelloRetryRequest | Server enters `wait_second_client_hello`. The retry transcript replaces the first hello with its message hash, then includes the retry and second hello. The client remains in `wait_server_hello` until a real selection. | No application session at the retry. Initial share count does not change the permitted groups. |
+| Optional client certificate | A single CertificateRequest can precede the server certificate. The server waits for the client's Certificate. An empty list advances to Finished. A nonempty list requires CertificateVerify first. | A declined certificate supplies no fingerprint. A successful proof still requires account enrollment to use SASL EXTERNAL. |
+| Accepted ticket | The server validates the binder. After EncryptedExtensions the client waits for Finished, skipping the fresh certificate and proof states. A strict hybrid profile still requires a new hybrid share. | The proof source is `resumed_psk`. The certificate and peer signature fields are absent. Any early-data result is separate. |
+| Delegated credential | The client checks the credential against the authenticated parent and verifies the live proof with the delegated key. | The proof source is `delegated_credential`. An offered credential alone does not establish its use. |
+| ECH | An accepted offer uses the inner handshake. On authenticated rejection the cover handshake advances to `ech_rejected` after Finished. Send the final flight and one `ech_required` alert, then close. | Only acceptance gives the application a session for the private name. A caller may copy authenticated retry configurations before it releases the rejected connection. |
+| Server completion | In `wait_client_finished` the server verifies Finished and the end of the handshake epoch, advances the transcript and derives the resumption state. | The server may enter `connected` and issue a ticket. A failed verification cannot authenticate a client. |
+
+The client returns no `sessionInfo()` before `handshakeDone()` or after a terminal read error. A completed peer `user_canceled` is advisory. [RFC 9846 §6.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-6.1) requires the sender to follow it with `close_notify`. An EOF alone leaves the peer's shutdown unconfirmed.
+
+### Early data before and after a retry
+
+The optional socketless TLS client used to send EndOfEarlyData with its initial application records. [RFC 9846 §4.6](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.6) requires the client to wait until it verifies the server Finished and knows the server accepted early data. The client now reserves a record in the early key budget, seals EndOfEarlyData under that key on acceptance, then seals Finished under the handshake key. The two counters advance when the entire output is ready. The receiver accepts these records together or in separate reads.
+
+After a HelloRetryRequest the client omits `early_data` from the second hello and keeps the PSK offer and updated binder. EndOfEarlyData is absent. The server discards leading records already in flight only for a first hello that offered early data. It stops discarding as soon as the second hello starts and charges full wire bytes to its existing 16 KiB rejection limit. See [RFC 9846 §4.3.10](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.10).
+
+The group 4587 test sends one early application byte in a 23-byte record. Both coalesced and split input led to a resumed handshake with no early delivery or consumed replay entry. Fresh application traffic then worked in both directions. The Onyx hybrid-only configuration continues to require early data off.
+
+## Sender record accounting
+
+The [record layer](../../src/crypto/tls_record.zig) applies an operational limit of **16,777,216 records per sending key** for AES-128-GCM and AES-256-GCM. That leaves about 29% below the full-size record figure in [RFC 9846 §5.5](https://www.rfc-editor.org/rfc/rfc9846.html#section-5.5). ChaCha20-Poly1305 uses **4,294,967,296 records** as a local limit. [BCP 195 §4.5](https://www.rfc-editor.org/rfc/rfc9325.html#section-4.4) recommends the same AES-GCM limit for TLS 1.2 as TLS 1.3. These limits govern local sends. Receive sequence bounds and authentication checks remain independent.
+
+| Owner | Counter and margin | Action at the boundary |
+| --- | --- | --- |
+| TLS 1.3 application data in userspace | Count all fragments of the entire write at the peer's record limit. Reserve one record under the old key. | Seal a KeyUpdate with the old key and the entire new batch with the next key. Commit after output preparation succeeds. Allocation failure leaves the current state available for retry. |
+| TLS 1.3 handshake, tickets, control and early data | Count records within each traffic generation. Include pending reply bytes before later application data. | Early keys cannot rotate. Reject an oversized batch before output. A final alert may consume the last slot. |
+| TLS 1.2 userspace | Include the encrypted Finished and subsequent application fragments in the same sending sequence. Leave one slot for a final control. | Refuse further application writes at the boundary. A new connection is needed to obtain a fresh key. |
+| Linux kernel TX | Initialize from the attached sequence. Charge each submitted byte as a possible record, including any partial completion. Reserve five slots on TLS 1.3 or two on TLS 1.2 for fragmented controls. | Before a conservative estimate blocks a send, reconcile with the verified kernel tuple on the idle socket. Refuse an unverifiable or exhausted submission. A successful TLS 1.3 key installation starts a new generation. |
+| Helix and kernel RX | Preserve independent directional sequences, epochs and queued bytes. Read offloaded sequences from the bound socket at capture. | Adopt the actual connection state. A process upgrade alone gives no additional record budget. |
+
+The Linux estimate intentionally overcounts short or blocked sends. It avoids a kernel query for each normal write and never assumes one submission produces one record. Tests start sequences near the production limits or select a small test-only TLS 1.3 budget. No production configuration lowers or raises these limits.
+
+### Send and handoff cases checked during review
+
+1. **Peer shutdown.** Reading a peer close can disable export of fresh kernel parameters before the reciprocal close is sent. Use the already reserved kernel TX allowance for the one closing alert and retire the completed read hold. Tests deliver a real application record first, require a clean peer close and refuse a second reply.
+2. **Deferred data.** A software write may cross the rotation threshold while the receiver processes a kernel control. Price the entire queued batch including a single 27-byte encrypted KeyUpdate when needed. Recalculate after a requested reply rotates the key. The send queue and snapshot decoder must agree on the resulting byte count. The test covers failed allocation and retry.
+3. **A partially sent reply.** The kernel can have one slot left after accepting four bytes of a five-byte KeyUpdate. Capture and inspect the active epoch independently of the reserve needed to attach a new sender. Restore the exact remaining charge of one byte. The adoption test forces the fifth byte to block on the successor's first activation. Once writable, the successor finishes the reply and resumes reading. A new-key PING/PONG checks both directions.
+4. **Advisory alert.** On a complete `user_canceled`, release the read hold and the credit reserved for a possible KeyUpdate response. With no further peer bytes, a new server write must still reach the peer. The regression uses kernel RX with software TX and then kernel TX. It checks PING/PONG once the previous send completes and the server resumes reading.
+5. **No further kernel credit.** If a send is denied while the attachment spool owns the delivery lock, mark the affected physical connection for retirement. Retire it after releasing the lock. Tests cover active and idle receive paths, a blocked queue behind an existing send, and deferred activation. The denied connection retires once. The reactor and another connection continue to serve.
+6. **Queued ciphertext before shutdown.** Once a software record enters the send queue its sequence has been consumed. Preserve the sealed prefix through an authenticated peer close, including a KeyUpdate in the queue. The peer must decrypt the prefix before receiving a single clean EOF.
+7. **Queued plaintext before shutdown.** With kernel encryption, a submitted prefix can still belong to an outstanding send. Wait for that operation to release its storage, then discard the unsubmitted plaintext suffix. The peer receives the accepted prefix, one reciprocal close alert and EOF.
+
+### QUIC packet protection
+
+The [QUIC sender](../../src/proto/quic_conn.zig) uses a separate 1-RTT packet count. [RFC 9001 §6.6](https://www.rfc-editor.org/rfc/rfc9001.html#section-6.6) sets the AES-GCM limit at 8,388,608 encrypted packets per key. The implementation also uses this operational threshold for ChaCha20-Poly1305. This is a local choice for ChaCha20-Poly1305.
+
+Before consuming the final slot for application traffic, rotate the key if the handshake is confirmed and no previous local update awaits confirmation. Otherwise reserve that slot for a close with `AEAD_LIMIT_REACHED`. An exhausted generation produces no further protected packet. Account for a packet as soon as sealing succeeds, including a path probe or a packet withheld after sealing. The `quic conn AEAD limit` tests exercise these boundaries. A separate SHA-384 test captures and restores the connection across an automatic key update. This evidence covers 1-RTT sends. Long-header traffic and connection-wide receive limits have different accounting.
+
+## Fragmented ClientHello
+
+The pinned [BoGo baseline](../../tools/bogo/expected-baseline.txt) initially returned 194 passes, 3 skips and 13 failures. Three representative failures also reproduced on `26138f14`. The common case was a valid ClientHello split over many small TLS records. The former count of 64 records could reject a short, steadily progressing handshake.
+
+The [shared budget](../../src/crypto/tls_handshake_reassembly.zig) caps a reassembled ClientHello at 65,536 bytes including its handshake header. A second limit charges 98,304 wire bytes including every five-byte record header. Each progressing record must carry at least one byte, so at most 16,384 such records fit. Non-progress controls also have a 64-record ceiling and retain any stricter individual rule. The server scans coalesced fragments once before compacting the consumed prefix. The two TLS engines and dual-version dispatch use the same accounting.
+
+The focused selection passed 84 ClientHello tests. Separate boundary checks exercise the exact limit and the next byte or control. With BoringSSL pinned at `5ac7567c234514157a504ff3fbedc0f5eddbf678`, BoGo then passed 207 cases with its original three skips and zero failures. The unchanged skip identities are `SendFallbackSCSV`, `ClientCertificateTypes` and `CheckClientCertificateTypes`. This result applies to the checked-in selection.
+
+The later group changes made a retry with the wrong curve return `IllegalParameter` (alert 47). BoGo observed the alert in `SecondClientHelloWrongCurve-TLS13`, but the [shim configuration](../../tools/bogo/config.json) still expected the older Zig error name. The mapping for `:WRONG_CURVE:` now accepts `IllegalParameter` and `UnsupportedGroup` and drops the generic `BadHandshake`. The rerun matched the same 207 pass and three skip identities. No test was disabled or removed.
+
+## Certificate and handshake size limits
+
+The limits apply at different points in a connection. A declared message body, an incomplete handshake, a receive buffer and a transcript can contain overlapping data. Adding the limits together would give a misleading estimate of per-connection memory.
+
+| Owner | Limit | What it counts |
+| --- | ---: | --- |
+| [TLS server](../../src/crypto/tls_server.zig) | 96 KiB | Buffered wire input before authentication. This is separate from the reassembled ClientHello. |
+| TLS server | 256 KiB | Both the declared client Certificate body and the buffered client flight have this ceiling. The buffer also contains the handshake header and can contain the start of the next message. |
+| TLS server | 64 KiB | Declared body for the other client flight messages, including CertificateVerify and Finished. |
+| [TLS client](../../src/crypto/tls_client.zig) | 512 KiB | Declared server Certificate or CompressedCertificate body. Reassembly permits one additional 16 KiB plaintext record for coalesced input. |
+| TLS client | 64 KiB | Other protected server handshake message bodies during negotiation. |
+| [Certificate inflater](../../src/proto/cert_compression.zig) | 64 KiB | Maximum declared output. The inflated byte count must match the declaration exactly. |
+| TLS client | 2 MiB | Retained transcript. This is distinct from the size of the certificate message. |
+
+The [record layer](../../src/crypto/tls_record.zig) counts the encrypted inner content type and padding against the negotiated receive limit. At a limit of 64 bytes an unpadded record carries at most 63 content bytes. The `TLS record limit` tests include mutual authentication with that limit in both directions, split ticket and key-update messages, and application data. The [concurrency measurement](#concurrent-handshake-memory) covers the combined heap costs of a short-chain handshake.
+
+### When certificate compression saves bytes
+
+Under [RFC 8879 §4](https://www.rfc-editor.org/rfc/rfc8879.html#section-4), a peer that offers compression can still receive a plain Certificate. Armor now considers the complete encoded Certificate body before running zlib. Bodies larger than 65,536 bytes stay uncompressed. For a smaller body, the compressed payload must save at least nine bytes because the algorithm and two length fields take eight. Both alternatives have a four-byte handshake header.
+
+The writer tests use synthetic payloads to check the boundary separately from X.509 trust. A 65,536-byte body compressed and inflated to the original length. A 65,537-byte body stayed plain. In each case the transcript matched the emitted message. Separate tests check savings of seven, eight and nine bytes and a full compressed handshake with an explicitly trusted Ed25519 certificate. The receiver maps a failed zlib decode or an inflated length outside the allowed bounds to fatal `bad_certificate` (42). The receive ceiling stays unchanged.
+
+### Concurrent handshake memory
+
+The [socketless measurement tool](../../tools/armor_handshake_memory.zig) uses a shared, explicitly trusted Ed25519 certificate and a fixed verification time. Each worker creates a new client and server. Both must complete the handshake, agree on the expected group and retry count, negotiate `irc` and exchange application bytes in both directions. The client must report a verified X.509 path and Ed25519 proof.
+
+Each batch runs one profile at one concurrency. Five profiles, two handshake paths, three rounds, and batches of one, four and eight pairs give 390 connections. An empty initial share list forces a retry. GREASE is enabled throughout. Each pair generates two measurement rows, one per role. Its elapsed time and verified count appear on both rows. Count each pair once.
+
+The allocator records requested heap bytes. Peak usage includes temporary handshake and echo buffers. For the retained measurement all workers release those buffers and wait with their connections open. The client and server have separate 8 MiB limits on live requested bytes. The allocator tests check cumulative charges and failed growth at a smaller limit. The run fails if any charge remains after teardown. Neither measure includes allocator overhead, thread stacks, the engine objects themselves or socket buffers.
+
+Debug and ReleaseSafe on Linux x86-64 each completed 390 verified pairs with zero residual bytes. The ReleaseSafe engine objects occupied 19,520 bytes for a client and 3,712 for a server. The table gives the largest observed heap byte counts for each direct handshake profile. The last column sums both roles while eight pairs remained live. Per-role peaks can occur at different times.
+
+| Client group policy | Client peak | Client retained | Server peak | Server retained | Eight pairs retained |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| X25519 only | 5,059 | 3,147 | 4,130 | 2,223 | 42,960 |
+| X25519MLKEM768 only | 11,192 | 9,374 | 14,362 | 8,738 | 144,896 |
+| SecP256r1MLKEM768 only | 25,292 | 9,571 | 14,675 | 8,936 | 148,056 |
+| Default three groups | 11,464 | 9,537 | 14,852 | 9,228 | 150,120 |
+| Four groups with a group 4587 server | 29,286 | 12,013 | 21,110 | 15,371 | 219,072 |
+
+The probe initially measured 24,901 retained client bytes with only group 4587 enabled. Releasing the optional key pair after the final ServerHello reduced that by 15,330 bytes. The pair remains available during a retry. With the same single-group policy and a retry, the client retained 9,749 bytes and eight pairs together retained 150,784 bytes. These are engine measurements for one short certificate. They do not predict daemon capacity or the cost of a large chain.
+
+## Independent implementation checks
+
+The [hybrid fixtures](../../src/crypto/x25519mlkem768_kat.zig) use OpenSSL 3.5.9 values for client share, decapsulation and server encapsulation. The [ML-DSA-65 tests](../../src/crypto/ml_dsa_kat.zig) and [ML-DSA-44 and -87 tests](../../src/crypto/ml_dsa_variants_kat.zig) load the checked-in NIST ACVP FIPS 204 signature verification data. Each parameter set has 6 accept and 24 reject cases, for 90 independent verdicts. The [SLH-DSA tests](../../src/crypto/slh_dsa_kat.zig) cover 27 accept and 24 reject cases over 12 parameter sets. The source headers identify the groups and case IDs. These checks establish implementation behavior for the tested vectors. They confer no module validation or local signing capability.
+
+### Fixed CertificateVerify inputs
+
+The [public fixtures](../../tools/fixtures/armor_mldsa_cv/README.md) use one public key per ML-DSA parameter set, two TLS roles and two transcript hashes. The 12 signatures come from OpenSSL 3.5.9. OpenSSL 4.1.1 independently verified all 12 after reconstructing each input from the public transcript. These are two versions of the same implementation family.
+
+The [Zig tests](../../tools/armor_mldsa_cv.zig) exercise the TLS proof adapter. They use the role-specific context in the signed input specified by [RFC 9846 §4.5.2](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.5.2). The separate ML-DSA context is empty. In Debug and ReleaseSafe the adapter verified all 12 signatures and rejected the wrong role, altered transcript hash, truncated signature and mismatched scheme. These fixtures isolate signature verification. Live peer handshakes test the engines' own transcript construction and certificate selection.
+
+### Hybrid peer availability
+
+An OpenSSL 3.5.9 client connected separately to OpenSSL 3.5.9 and [SunJSSE in OpenJDK 25](../../tools/ArmorJssePeer.java). Each server was restricted to one [RFC 10024 group](https://www.rfc-editor.org/rfc/rfc10024.html) per run. All six combinations negotiated the requested group with TLS 1.3, verified the private CA and matched the `localhost` identity. This establishes that the test environment has two peer implementations for each group. Armor took no part in these six connections.
+
+| Group | Registry ID | OpenSSL peer | SunJSSE peer |
+| --- | ---: | --- | --- |
+| X25519MLKEM768 | 4588 | Verified | Verified |
+| SecP256r1MLKEM768 | 4587 | Verified | Verified |
+| SecP384r1MLKEM1024 | 4589 | Verified | Verified |
+
+### P-256 hybrid interoperability
+
+The [TCP interoperability driver](../../tools/armor_p256_hybrid_interop.py) ran 14 checks with Armor, OpenSSL 3.5.9 and OpenJDK 25.0.5.0.3. The successful runs used a disposable CA and checked the `localhost` identity. The test restricted Armor to SecP256r1MLKEM768 where group 4587 was required.
+
+| Role | Checks | Result |
+| --- | ---: | --- |
+| Armor client to OpenSSL and SunJSSE | 8 | Each peer completed a direct and a retried handshake. Both refused a client restricted to X25519 or to X25519MLKEM768. |
+| Armor server with OpenSSL and SunJSSE clients | 3 | Both clients verified the server, selected ALPN `irc` and received the exact application echo. OpenSSL also completed a retry with two ClientHello and two ServerHello messages. |
+| Armor server with a disjoint OpenSSL client | 2 | An X25519-only client and an X25519MLKEM768-only client both failed before any successful application exchange. |
+| Armor client to OpenSSL with ML-DSA | 1 | Verified both the ML-DSA-65 CertificateVerify and the signature of the issuing CA under the strict policies. |
+
+The [client](../../src/crypto/tls_client.zig) allocates a separate P-256 and ML-KEM key pair only when group 4587 is enabled. The four-share test also includes a GREASE entry. The [server loopback tests](../../src/crypto/tls_server.zig) check the preference order of both hybrid groups, a retry under ECH and a separate PSK-DHE retry with application traffic. The daemon, QUIC and the saved X25519MLKEM768-only profile retain their prior group choices. Group 4589 remains a peer capability only.
+
+### Encrypted Client Hello
+
+Testing Armor against OpenSSL exposed two interoperability gaps. Armor skipped an AES-128-GCM-only configuration as a client. As a server it could not reconstruct an inner hello when the client referenced outer extensions. [RFC 9849 §5.1](https://www.rfc-editor.org/rfc/rfc9849.html#section-5.1) lets the encoded inner hello omit a contiguous group of extensions present in the outer hello. The server must restore them in the specified order before interpreting the resulting handshake. This matters for the large hybrid key share.
+
+The local run used OpenSSL 4.1.1 and disposable keys. [OpenSSL's ECH command](https://docs.openssl.org/master/man1/openssl-ech/) generated separate configurations for X25519 and HKDF-SHA256 with each supported HPKE AEAD. The [driver](../../tools/armor_ech_interop.py) ran the same 11 cases first with X25519MLKEM768 and then with SecP256r1MLKEM768. It required ALPN `irc` and the selected TLS group on success. All 22 outcomes matched.
+
+| Connecting peer | Cases per group | Observation |
+| --- | ---: | --- |
+| Armor client | 8 | Both AES-128-GCM and ChaCha20-Poly1305 completed directly and after HelloRetryRequest with either Ed25519 or ML-DSA-65. The ML-DSA runs required both the live proof and the issuer signature. |
+| OpenSSL client | 2 | With hybrid only and with X25519 listed before hybrid, the client verified `localhost` and received the exact application echo. Armor reported ECH acceptance and the specified hybrid group. |
+| Armor client with a stale configuration | 1 | The server presented a certificate for the public name. Armor returned exit 1 and a single ECH diagnostic with empty stdout. OpenSSL received alert 121. |
+
+These runs used explicitly supplied configurations. They do not test DNS publication, automatic refresh or overlapping production keys. Both HPKE suites use classical X25519 even when the inner TLS session selects hybrid exchange.
+
+The focused ECH tests also cover cases that the successful peer handshakes cannot demonstrate. Once the server has decrypted an inner hello, a malformed inner message ends the handshake. An accepted retry must preserve the original random and restored session ID. Nested extension lengths are checked throughout each recognized ECH configuration before the client publishes any replacement list. The test for a malformed nested extension checks that no retry configuration becomes available.
+
+### First flight over loopback
+
+The [manifest](../../tools/armor_flight_cases.json) fixes an Ed25519 identity, AES-128-GCM, four server groups and seven client policies. [The driver](../../tools/armor_flight_measure.py) checks version, proof, group, cipher, retry and fresh authentication after every success. [SunJSSE](../../tools/ArmorJssePeer.java) and OpenSSL run independently. The driver keeps counts and TLS record headers during forwarding and deletes the disposable PKI on exit.
+
+The Linux x86-64 Debug run used Zig 0.17.0, OpenSSL 3.5.9 and OpenJDK 25.0.5.0.3. Each of the 32 compatible cases completed one warmup and three measured handshakes. All 24 disjoint cases refused. The initial client flight occupied one TLS record and one receive-side TCP data segment on this loopback path.
+
+| Allowed groups | Shares sent initially | Initial wire bytes | When a retry was needed |
+| --- | --- | ---: | --- |
+| Default | All three | 1,509 | None |
+| Default | X25519MLKEM768 | 1,404 | X25519 or P-256 peer |
+| Default | X25519MLKEM768 and X25519 | 1,440 | P-256 peer |
+| X25519MLKEM768 only | X25519MLKEM768 | 1,400 | None |
+| X25519MLKEM768 only | Empty | 180 | Every compatible peer |
+| Default plus SecP256r1MLKEM768 | All four | 2,764 | None |
+| SecP256r1MLKEM768 only | SecP256r1MLKEM768 | 1,433 | None |
+
+The default offer contains X25519MLKEM768, X25519 and P-256. Adding group 4587 costs 1,255 bytes in this first flight. That includes the 1,249-byte share, a four-byte entry header and a two-byte supported group identifier. The smallest hello required an extra round trip and a second, larger hello. TCP offload and coalescing affect the segment counter. These observations do not predict packet counts on a routed network. The driver also reports the CLI process's wall time, CPU and peak RSS. Sampling overlapped builds and includes startup and shutdown. Establish service latency and memory targets separately under controlled load.
+
+### Full and resumed traffic
+
+The [ticket driver](../../tools/armor_resume_interop.py) completed two warmup pairs and ten measured pairs against OpenSSL 3.5.9 on Linux x86-64 with a ReleaseSafe Zig 0.17.0 client. Each pair used a new process, a full handshake and the resulting in-memory ticket. Both connections selected X25519MLKEM768 and returned a body with HTTP 200. Both strict policies separately refused the ticket before connecting.
+
+| Median of ten observations | Full | Resumed |
+| --- | ---: | ---: |
+| First client flight | 1,418 bytes | 1,711 bytes |
+| Handshake bytes written, including first flight | 1,492 | 1,785 |
+| Handshake bytes read | 1,928 | 1,344 |
+| TCP connect through final handshake write | 1.91 ms | 1.08 ms |
+| TCP connect through first HTTP 200 body bytes | 2.26 ms | 1.38 ms |
+
+Resumption increased the initial client flight by 293 bytes and reduced the median incoming handshake by 584 bytes. The [client](../../tools/armor_resume_client.zig) counts socket bytes and subtracts buffered post-handshake input, which was zero in these samples. The monotonic clock starts after client initialization and ticket installation, immediately before opening the socket. The timing excludes those setup costs. The loopback path and concurrent builds limit comparisons. At this sample size the reported nearest-rank p95 and p99 both select the largest sample.
+
+### Applications and handoff
+
+The [strict daemon harness](../../tools/openssl_interop.sh) passed 64 checks with OpenSSL 3.5.9. There were no skips or failures. The harness drives TLS clients and servers separately. The table also includes browser, upgrade and cross-implementation tests outside that count.
+
+| Check | Observation | Scope |
+| --- | --- | --- |
+| [Armor client tickets](../../tools/armor_resume_interop.py) | The first TLS 1.3 exchange verified the X.509 path and hostname. A second connection used the in-memory ticket and negotiated group 4588 again. The resumed session reported `resumed_psk` with no certificate or signature. Both returned HTTP 200 with a body. | Local OpenSSL 3.5.9 server. The strict fresh-proof and issuer policies each refused the same ticket before a new connection. |
+| TLS 1.3 tickets on the strict IRC listener | OpenSSL completed a new and then a reused session with group 4588, ALPN `irc` and a fresh IRC welcome. The resumed flight had no server CertificateVerify. Offering only X25519 with the ticket failed. | Same disposable listener and credential generation. A fleet ticket rotation is a separate exercise. |
+| ML-DSA-65 certificate enrollment | On three fresh hybrid connections, a temporary account first registered, bound its certificate with `CERTADD` and confirmed the exact SHA-256 fingerprint with `CERTLIST`. The next login received account-specific 900 and 903 through SASL EXTERNAL, then removed the binding with `CERTDEL`. The third received 904 and registered as a guest with 001. | The same client certificate and one private account store were used throughout. Removal affects future logins. No claim about terminating an existing authenticated attachment follows from this test. |
+| [Setup](../../tools/setup_tls_smoke.py) | The generated private configuration passed validation from a different working directory. The pinned certificate and hostname worked for IRC registration and PING/PONG. A wrong name failed while the first connection kept working. | Local Linux account, temporary directory, loopback listeners, file permissions and hashes checked. |
+| Per-request HTTP minimums | A TLS 1.2-only listener saw two TCP connections from the compatibility profile and one from each of the four strict profiles. All four strict requests failed before HTTP. | The counter measures accepted TCP connections without making its own readiness connection. |
+| Chromium 156 WSS | Both default and mandatory hybrid profiles registered and completed PING/PONG. The Chromium session log recorded TLS 1.3 and group 4588. | The harness pins a throwaway leaf. The OpenSSL test separately checks for absence of CertificateRequest. |
+| Chromium WebTransport | Both profiles echoed a bidirectional stream and a datagram byte for byte. The hybrid-only IRC bridge registered, joined and sent a message to a real local daemon. | The bridge uses one private loopback IRC leg. |
+| Native WebTransport continuity | A local browser and TCP peers held the same streams and TLS session token through two Linux Helix upgrades after the on-disk certificate was replaced. The test checked channel deliveries at each step. | One local process with successive generations. This does not establish cross-node acceptance. |
+| Multi-shard upgrade | The two local shards sealed seven and six clients. The successor adopted both listeners. TLS PING/PONG, a WSS PING split across the upgrade, the reusable token and channel membership survived. | The predecessor and successor were two development builds from this change. The test used private accounts and ports. |
+| QUIC peer | OpenSSL completed four TLS 1.3 handshakes with ALPN `h3`, covering X25519 and X25519MLKEM768, directly and with Retry. | The local test ran with a disposable pinned certificate and verified `localhost`. HTTP response checks used a separate quic-go peer. |
+
+### WebTransport client compatibility
+
+The second IRC client used [webtransport-go v0.7.0](https://github.com/quic-go/webtransport-go/blob/v0.7.0/client.go) with quic-go v0.42.0 and Go 1.27.5. The private test used the same [bridge](../../tools/quic_interop_wt_server.zig) as Chromium. Set `ONYX_WT_BRIDGE_PORT` to the daemon's private IRC port and `ONYX_SMOKE_HYBRID_ONLY=1`. Without the port variable the fixture echoes arbitrary bytes, which cannot demonstrate IRC delivery.
+
+The client pinned the fixture's announced leaf hash, verified the IP SAN and required TLS 1.3, `h3` and X25519MLKEM768. Extended CONNECT returned 200. One bidirectional stream carried NICK, USER, JOIN, PRIVMSG and PING. The client observed 001, 366 and the matching PONG. A separate TCP client already in the channel received the expected message from the WebTransport nick.
+
+That result is specific to the negotiated profile. [webtransport-go v0.10.0](https://github.com/quic-go/webtransport-go/blob/v0.10.0/client.go) sent the datagram setting without the WebTransport setting recognized by this listener. Its CONNECT returned 501. The [draft-02 negotiation](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-02.html#section-3.1) expects the WebTransport setting from both sides. A newer wire profile needs its own settings, stream semantics and peer tests. Removing the current check would leave the peers without a common advertised profile.
+
+### Outbound services and certificate lifecycle
+
+The [live TLS clock](../../src/daemon/tls_clock.zig) converts the platform's checked time to positive Unix seconds. HTTP, ACME and SMTP stop certificate processing if it cannot supply a time. ACME checks the same condition before generating a challenge certificate. The Windows ACME adapter requests TLS 1.3 explicitly so its retry policy matches the native ACME client.
+
+The focused HTTP, ACME, SMTP, OCSP, SCT, ECH configuration, certificate reload, clock and metrics selection ran 120 cases in each of Debug and ReleaseSafe. Each run passed 102 cases with zero leaks, log errors or failures. The 18 skipped cases all target Windows. The x86-64 Windows and FreeBSD daemon compile checks succeeded. These checks leave native OS trust, socket and key-store behavior unverified on those hosts.
+
+### Local CA rehearsal
+
+The [ACME client](../../src/daemon/acme_runner.zig) now sends one `User-Agent: onyx-server` field and preserves the URL authority, including an explicit port, in `Host`. TLS verification and DNS still use the host alone. The Windows and Unix transports use the same request builder. These requirements follow [RFC 8555 §6.1](https://www.rfc-editor.org/rfc/rfc8555.html#section-6.1) and [RFC 9112 §3.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2).
+
+The [local test](../../tools/armor_acme_interop.py) used [Pebble 2.10.3](https://github.com/letsencrypt/pebble/blob/v2.10.3/README.md), a private loopback management interface and a test directory URL with a non-default port. The daemon trusted a disposable certificate for the directory. The client used the separate test issuance root to verify the new serving chain for `localhost`. The listener required X25519MLKEM768 and ALPN `irc`.
+
+1. Begin with a two-day self-signed identity and a 30-day renewal threshold. The test CA issues a 45-day certificate. Compare the leaf on disk with the certificate actually served. Verify a fresh session with group 4588 and an X.509 proof. A subsequent offer of `acme-tls/1` must fail once the challenge ends.
+2. Restart the daemon with a 60-day threshold. Require a second issuance using the saved account key, a new leaf key and a new certificate. Both private files must remain inaccessible to group and other users.
+3. Stop the test CA and restart the daemon again. Require an observed renewal failure, unchanged account and serving files, and a verified handshake with the most recently issued leaf.
+
+The second threshold deliberately keeps the new leaf eligible for renewal. With a three-second test interval, one run observed different serving files at the start of the outage check. The driver now uses a 12-second interval, requires exactly one issuance per successful daemon run and checks the saved bytes immediately after each shutdown. The outage check then compares against that verified state.
+
+TLS-ALPN-01, HTTP-01 and DNS-01 all passed this sequence. Across the six orders the daemon recorded 11 completed outbound TLS 1.3 X.509 handshakes per TLS-ALPN-01 order and 10 per HTTP-01 or DNS-01 order. Those observations belong to this CA and its settings. A different issuer, polling schedule or retry response can change them.
+
+On Linux the first DNS-01 run failed to start the hook. Opening `/dev/null` for both reading and writing conflicted with the daemon's filesystem sandbox. The hook now receives EOF through a closed input pipe. The parent discards stdout in bounded reads, checks a monotonic deadline and reaps the child. No sandbox permissions changed. Tests cover EOF, two MiB of output, an indefinitely writing child, a sleeping child, failure and a missing executable. Each successful DNS order recorded exactly one add and one delete against the local challenge server.
+
+The test uses a working ACME account throughout. Recovery from loss of the account key, public DNS publication and a production issuer's policy remain separate operational tests.
+
+### Local mesh delivery
+
+Two independent Linux daemon processes used loopback addresses, distinct node IDs and verified TLS certificates with a private test CA. Both listeners required hybrid exchange. The [chat probe](../../tools/mesh_chat_smoke.py) used two guest clients and checked distinct server welcomes. The tests checked the secured link log, established links, connected peers and zero partitions on each node. Counters update asynchronously, so wait for both edge nodes to publish the expected counts.
+
+With an explicit active MESSAGE_V2 roster, three successive two-node runs each delivered one message in each direction. A separate three-node line delivered between its edges via the middle node. The link counts were 1, 2 and 1. Only the two edges recorded hybrid TLS handshakes. The mesh connection itself uses Mooring.
+
+The ReleaseSafe mesh suite first failed a separate WARD test while counting a pipelined message. The [fixture](../../src/daemon/server/test_fixtures.zig) now waits for both observers to see the accepted subject's exact messages before sending the administrator's notices. The notices come from another connection and cannot establish delivery order for the subject. The exact counts, refusal and scope checks still run. The corrected mesh suite passed 1,125 tests with 19 skips.
+
+The compatibility profile needs separate attention. With no staged roster the probe sometimes missed the first A-to-B message immediately after both local JOINs. This also occurred on `26138f14` and with plaintext clients. In three additional TLS trials both clients first confirmed the other's membership through JOIN or NAMES. Each trial then delivered exactly one copy to each receiver within the observation window. These later runs leave the original immediate-send result unresolved. No deployment or change to mesh authorization follows from this test.
+
+### HTTP/3 transfer progress
+
+The [quic-go example client](https://github.com/quic-go/quic-go/blob/v0.67.0/example/client/main.go) at v0.67.0, built with Go 1.27.5, reproduced a stalled 1 MiB transfer after the server sent a 200 status. The client received the same stream offsets repeatedly. The sender was charging retransmissions against the connection limit. [RFC 9000 §4.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.1) accounts for the data on each stream by its highest offset. [RFC 9002 §6](https://www.rfc-editor.org/rfc/rfc9002.html#section-6) distinguishes a loss timer from a probe timeout.
+
+The corrected sender keeps a separate retransmit position and charges only the extension of a stream's high-water mark. Packet recovery uses actual acknowledgments to decide when a gap exists. The test served each size three times directly and three times with Retry. All six transfers of each size produced the same body digest.
+
+If local output allocation fails after sealing, the [connection](../../src/proto/quic_conn.zig) preserves the caller's previous datagrams and schedules the undelivered stream bytes and FIN for retry. Packet numbers, encryption counts and unique stream credit remain consumed. The [recovery checkpoint](../../src/proto/quic_recovery.zig) restores the prior outstanding packets, congestion credit and timer state. A small registry must defer a later packet before it evicts one staged in the same call. Tests leave one byte of congestion window open and exercise recovery registration, final output growth, a deferred path probe and one- and two-slot registries.
+
+The Helix snapshot format cannot represent the temporary retransmission position or a pending timeout probe. The sender reports `RetryPending` until those obligations drain. A predecessor that already overcharged stream credit has a different problem. Read the [handoff conditions](../design/armor-post-quantum-roadmap.md#74-upgrades-and-operational-continuity) before planning an upgrade.
+
+| Path | Status | Bytes | SHA-256 |
+| --- | ---: | ---: | --- |
+| `/big?n=262144` | 200 | 262,144 | `826f742c3ff67c06f8829ffaef5fc498374201d9240cc2c1777ccbcfab0f9869` |
+| `/big?n=1048576` | 200 | 1,048,576 | `9e5709631525fbf99965dda483e8005ac2457e817d9c8583d67f4e1e9846e958` |
+
+The system curl lacked HTTP/3. An isolated [HTTP/3 build of curl](https://curl.se/docs/http3.html) 8.24.0 with OpenSSL 3.5.10, ngtcp2 1.22.1 and nghttp3 1.15.0 passed both repository scripts. The deep check covered a 256 KiB body digest, a 1 MiB body length, Retry and four responses on one connection. The scripts accept a disposable self-signed certificate. They check the transport and response, without verifying the serving identity.
+
+A separate curl 8.24.0 build with GnuTLS 3.8.14 verified the pinned `localhost` certificate, HTTP/3 status and both body digests directly and through Retry. The GnuTLS builds of curl 8.23.0 and 8.24.0 returned curl error 27 with the scripts' `--write-out` option. The independent check read the HTTP headers and body from files instead. The cause of the reporting failure remains unconfirmed.
+
+To repeat, build `zig build quic-interop-server` and run `zig-out/bin/quic_interop_server` on a private test host. Read its ephemeral `PORT`. Pin the disposable fixture certificate for that process and use `https://localhost:PORT` as the origin. Fetch each path above with the example client, then pass `/`, `/big?n=65536`, `/nonexistent` and `/big?n=131072` together to exercise concurrent requests. Expect three 200 responses and one 404. Restart the fixture with `--retry`, repin its new certificate and repeat. Use only the body bytes for hashing. Keep the last newline in the deterministic body.
+
+### Reproduction
+
+Run these commands from the repository root with the pinned Zig compiler, OpenSSL 3.5, a Java 25 JDK, Python, Node and Chromium available. The Java peer, Go conformance runner and OpenSSL binaries are test tools. They add no runtime dependency to Armor or the daemon.
+
+```sh
+zig build check install --summary all
+zig build test-tls test-cli --summary all
+zig build test-tls test-cli -Doptimize=safe --summary all
+zig build test-mod -Dtest-filter=daemon.acme_runner -Dtest-filter=daemon.mail_sender \
+  -Dtest-filter=daemon.http_fetch -Dtest-filter=daemon.outbound_tls_stats \
+  -Dtest-filter=daemon.tls_clock -Dtest-filter=daemon.ocsp_staple \
+  -Dtest-filter=verifyScts -Dtest-filter='ECH keys transactionally' \
+  -Dtest-filter=proto.ech_config --summary all
+python3 -B tools/armor_pq_interop.py zig-out/bin/armor --sizes
+python3 -B tools/armor_p256_hybrid_interop.py zig-out/bin/armor --mldsa-peer
+(cd tools/fixtures/armor_mldsa_cv && sha256sum --check --strict SHA256SUMS)
+zig test --dep onyx_server -Mroot=tools/armor_mldsa_cv.zig -Monyx_server=src/root.zig
+zig test -OReleaseSafe --dep onyx_server -Mroot=tools/armor_mldsa_cv.zig -Monyx_server=src/root.zig
+zig test -OReleaseSafe --dep onyx_server -Mroot=tools/armor_handshake_memory.zig -Monyx_server=src/root.zig
+zig run -OReleaseSafe --dep onyx_server -Mroot=tools/armor_handshake_memory.zig -Monyx_server=src/root.zig
+python3 -B tools/armor_ech_interop.py zig-out/bin/armor --openssl /path/to/openssl-4
+python3 -B tools/armor_ech_interop.py zig-out/bin/armor --openssl /path/to/openssl-4 \
+  --group SecP256r1MLKEM768
+python3 -B tools/armor_resume_interop.py
+python3 -B tools/armor_resume_interop.py --samples 10 --warmups 2
+python3 -B tools/armor_acme_interop.py zig-out/bin/onyx-server zig-out/bin/armor \
+  --pebble /path/to/pebble --challtestsrv /path/to/pebble-challtestsrv
+python3 -B tools/armor_flight_measure.py zig-out/bin/armor \
+  --repeat 3 --warmup 1 --build-mode debug > .zig-cache/armor-flights.json
+python3 -B tools/setup_tls_smoke.py --binary zig-out/bin/onyx-server
+TMPDIR="$PWD/.zig-cache" ONYX_INTEROP_STRICT=1 bash tools/openssl_interop.sh zig-out/bin/onyx-server
+python3 -B tools/browser_tls_smoke.py zig-out/bin/onyx-server
+ONYX_SMOKE_HYBRID_ONLY=1 python3 -B tools/browser_tls_smoke.py zig-out/bin/onyx-server
+bash tools/quic_interop.sh
+bash tools/quic_interop_deep.sh
+bash tools/quic_interop_browser.sh
+ONYX_SMOKE_HYBRID_ONLY=1 bash tools/quic_interop_browser.sh
+ONYX_SMOKE_HYBRID_ONLY=1 bash tools/quic_interop_irc_browser.sh
+python3 -B tools/linux_helix_webtransport_smoke.py zig-out/bin/onyx-server --rotate-certificate
+bash tools/bogo.sh
+zig build test --summary all
+```
+
+Keep fixture credentials, ticket files, transcripts and browser network logs private and ephemeral. The flight JSON contains the manifest and binary hashes, environment, peer versions, sample counts and aggregate measurements. Confirm actual test counts and skip reasons. A harness can exit successfully after skipping a missing peer.

@@ -37,7 +37,7 @@ pub fn get(
     opts: Options,
 ) Error![]u8 {
     if (opts.connect_established) |connected| connected.* = false;
-    if (opts.windows_chain_policy and (!tls or opts.insecure_skip_verify)) return error.BadCertificate;
+    try opts.validateTransport(tls);
     const lookup_host = endpointHost(host);
     const addr: net.IpAddress = if (comptime builtin.os.tag == .windows) blk: {
         // The Windows system resolver can have an AAAA answer with no A
@@ -86,7 +86,7 @@ pub fn getAtAddress(
     opts: Options,
 ) Error![]u8 {
     if (opts.connect_established) |connected| connected.* = false;
-    if (opts.windows_chain_policy and (!tls or opts.insecure_skip_verify)) return error.BadCertificate;
+    try opts.validateTransport(tls);
     const selected_port = switch (addr) {
         .ip4 => |a| a.port,
         .ip6 => |a| a.port,
@@ -121,7 +121,7 @@ pub fn getAtAddress(
         if (getTls(allocator, fd, endpointHost(host), request_bytes, opts, &application_phase)) |resp| {
             return resp;
         } else |err| {
-            if (application_phase or err == error.ResponseTooLarge or tlsTrustFailure(err) or opts.require_sct > 0 or opts.enforce_sct) return err;
+            if (application_phase or err == error.ResponseTooLarge or tlsTrustFailure(err) or opts.requiresTls13()) return err;
         }
     }
     const fd2 = try connectAddr(addr, opts.connect_timeout_ms);
@@ -134,6 +134,7 @@ fn tlsTrustFailure(err: anyerror) bool {
     return switch (err) {
         error.UnknownCa,
         error.CertificateNameMismatch,
+        error.IssuerSignaturePolicy,
         error.CertificateRevoked,
         error.BadCertificate,
         error.Expired,

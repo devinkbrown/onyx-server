@@ -19,16 +19,31 @@ pub const default_signature_schemes = [_]SignatureScheme{
 /// ClientHello and from the server's signing capabilities.
 pub const mldsa_schemes = [_]SignatureScheme{ .mldsa65, .mldsa44, .mldsa87 };
 
-/// Implemented TLS 1.3 groups, in default preference order for both roles.
-/// RFC 10024 defines X25519MLKEM768. TLS 1.2 has its own group policy.
+/// Implemented TLS 1.3 groups. The CLI may opt into the second RFC 10024
+/// hybrid; daemon defaults deliberately retain their existing three entries.
+pub const implemented_groups = [_]supported_groups.NamedGroup{
+    .x25519mlkem768,
+    .x25519,
+    .secp256r1,
+    .secp256r1mlkem768,
+};
+
+/// Maximum configured/advertised implemented TLS 1.3 groups. Keep storage
+/// sizing tied to the single source of truth above.
+pub const max_groups = implemented_groups.len;
+
+/// Default TLS 1.3 groups, in unchanged preference order for both roles.
+/// TLS 1.2 has its own group policy.
 pub const default_groups = [_]supported_groups.NamedGroup{ .x25519mlkem768, .x25519, .secp256r1 };
 pub const hybrid_only_groups = [_]supported_groups.NamedGroup{.x25519mlkem768};
 
-/// Both engines and their configuration loaders accept the same bounded list.
+/// Validate a bounded list of implemented groups. Name parsing is deliberately
+/// separate: the daemon-facing `groupFromName` below remains limited to its
+/// established configuration vocabulary while the TCP CLI has its own parser.
 pub fn validateGroups(groups: []const supported_groups.NamedGroup) error{BadGroupConfig}!void {
-    if (groups.len == 0 or groups.len > default_groups.len) return error.BadGroupConfig;
+    if (groups.len == 0 or groups.len > max_groups) return error.BadGroupConfig;
     for (groups, 0..) |group, i| {
-        if (std.mem.indexOfScalar(supported_groups.NamedGroup, &default_groups, group) == null or
+        if (std.mem.indexOfScalar(supported_groups.NamedGroup, &implemented_groups, group) == null or
             std.mem.indexOfScalar(supported_groups.NamedGroup, groups[0..i], group) != null)
             return error.BadGroupConfig;
     }
@@ -450,6 +465,31 @@ test "policy allows only hardened TLS 1.2 ECDHE AEAD suites" {
     try std.testing.expect(isAllowed(.tls12, .tls_ecdhe_rsa_with_aes_256_gcm_sha384));
     try std.testing.expect(isAllowed(.tls12, .tls_ecdhe_ecdsa_with_chacha20_poly1305_sha256));
     try std.testing.expect(isAllowed(.tls12, .tls_ecdhe_rsa_with_chacha20_poly1305_sha256));
+}
+
+test "TLS 1.3 group policy admits four implemented groups without widening daemon names" {
+    try std.testing.expectEqual(@as(usize, 4), max_groups);
+    try std.testing.expectEqualSlices(supported_groups.NamedGroup, &.{ .x25519mlkem768, .x25519, .secp256r1 }, &default_groups);
+    try std.testing.expectEqualSlices(supported_groups.NamedGroup, &.{.x25519mlkem768}, &hybrid_only_groups);
+
+    const all = [_]supported_groups.NamedGroup{
+        .x25519mlkem768,
+        .x25519,
+        .secp256r1,
+        .secp256r1mlkem768,
+    };
+    try validateGroups(&all);
+    try std.testing.expectError(error.BadGroupConfig, validateGroups(&.{}));
+    try std.testing.expectError(error.BadGroupConfig, validateGroups(&.{ .x25519, .x25519 }));
+    try std.testing.expectError(error.BadGroupConfig, validateGroups(&.{
+        .x25519mlkem768,
+        .x25519,
+        .secp256r1,
+        .secp256r1mlkem768,
+        .secp256r1mlkem768,
+    }));
+    try std.testing.expect(groupFromName("SecP256r1MLKEM768") == null);
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .x25519mlkem768), groupFromName("x25519mlkem768"));
 }
 
 test "policy rejects CBC RC4 RSA-kex export NULL and old TLS versions" {

@@ -787,7 +787,7 @@ With `challenge = "dns-01"` the daemon runs the hook directly through `execve`. 
 
 - `<txt-value>` is `base64url(SHA-256(key authorization))` (RFC 8555 §8.4): exactly 43 characters from `A-Z a-z 0-9 - _`. It can start with `-`, so read the arguments by position and never parse them as options.
 - The daemon checks the record name against strict hostname syntax before it spawns the hook.
-- The hook's stdin and stdout are `/dev/null`. Its stderr goes to the daemon log.
+- The hook receives EOF on stdin. The daemon drains and discards stdout in bounded chunks. Keep stderr free of credentials and TXT values because it goes to the daemon log.
 - The hook's environment contains only `PATH`. Read DNS API credentials from a file the hook owns.
 - A non-zero exit or a timeout aborts the issuance before the CA is asked to validate.
 - `del` runs for every record that `add` attempted, whether the issuance succeeds or fails. A failed `del` is logged so you can remove the record by hand.
@@ -988,10 +988,11 @@ A successful configuration check cannot establish what a peer will negotiate. [C
 
 ### TLS metrics
 
-When `[metrics] listen` is set, `/metrics` carries these series for the client
-TLS listeners (`src/daemon/server_stats.zig`, `src/daemon/server.zig`). Every
-label set is fixed, so unknown suites, groups and errors fold into `other`.
-Counters reset when the process image changes (restart or Helix).
+When `[metrics] listen` is set, `/metrics` reports TCP listener, WebTransport
+and outbound TLS activity separately. TCP handshakes with unknown suites,
+groups or error classes use `other`. Counters reset when the process image
+changes during a restart or Helix upgrade. Adopting an established connection
+does not count as completing a new handshake.
 
 | Series | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -1000,6 +1001,7 @@ Counters reset when the process image changes (restart or Helix).
 | `onyx_tls_handshake_cipher_total` | counter | `suite`: IANA suite name or `other` | Completed handshakes by cipher suite. |
 | `onyx_tls_handshake_group_total` | counter | `group`: `x25519mlkem768`, `x25519`, `secp256r1`, `other` | Full (non-resumed) TLS 1.3 handshakes by key-exchange group. |
 | `onyx_tls_resumed_handshake_group_total` | counter | `group` as above | Resumed TLS 1.3 handshakes by fresh key-exchange group. Separate from the full-handshake counts and QUIC metrics. |
+| `onyx_tls_outbound_handshakes_total` | counter | `service` (`http`, `acme`, `smtp`) and `proof_source` (`x509`, `delegated_credential`, `raw_public_key`, `resumed_psk`) | Authenticated outbound TLS 1.3 handshakes. A success here can precede an HTTP or SMTP error. No host, certificate or account label is recorded. |
 | `onyx_tls_resumptions_total` | counter | `version` | Handshakes that resumed a session ticket. |
 | `onyx_tls_early_data_total` | counter | `result`: `accepted`, `rejected` | TLS 1.3 0-RTT offers by outcome. |
 | `onyx_tls_ktls_offloads_total` | counter | `direction`: `tx`, `rx` | Connections whose record crypto moved into the kernel. |
@@ -1007,6 +1009,8 @@ Counters reset when the process image changes (restart or Helix).
 | `onyx_tls_ktls12_active` | gauge | none | The TLS 1.2 subset of `onyx_tls_ktls_active`. |
 | `onyx_tls_delegated_credential_expiry_seconds` | gauge | none | Seconds until the presented delegated credential expires; `0` when none is presented. |
 | `onyx_quic_resumptions_total` | counter | none | QUIC handshakes completed with PSK resumption. |
+| `onyx_quic_handshake_group_total` | counter | `group` (`x25519mlkem768`, `x25519`) | Full QUIC handshakes by key-exchange group. |
+| `onyx_quic_resumed_handshake_group_total` | counter | `group` as above | Resumed QUIC handshakes by fresh key-exchange group. |
 | `onyx_quic_early_data_accepted_total` | counter | none | QUIC handshakes whose 0-RTT was accepted. |
 | `onyx_quic_early_data_rejected_total` | counter | none | QUIC handshakes whose offered 0-RTT was rejected. |
 | `onyx_quic_stateless_resets_sent_total` | counter | none | QUIC Stateless Reset datagrams sent. |

@@ -11981,12 +11981,13 @@ fn actualRetirementPackets(leg: RetirementPacketProof.Leg, cut: RetirementPacket
     const target = try native_media_mod.TransportAddress.fromBytes(&.{ 127, 0, 0, 1 }, if (leg == .native) server.native_media.port else server.media_plane.port);
     try server.media_plane.startPreparedLegacyWorker();
     try server.native_media.startPreparedLegacyWorker();
-    defer {
+    var workers_joined = false;
+    defer if (!workers_joined) {
         server.native_media.requestStopAndWake();
-        server.native_media.joinLegacyAfterStop() catch @panic("native retirement worker retained");
+        server.native_media.joinLegacyAfterStop() catch |err| std.debug.print("retirement worker cleanup native error={s} id={d}:{d}:{d}\n", .{ @errorName(err), a.id.shard, a.id.slot, a.id.gen });
         server.media_plane.requestStopAndWake();
-        server.media_plane.joinLegacyAfterStop() catch @panic("RTC retirement worker retained");
-    }
+        server.media_plane.joinLegacyAfterStop() catch |err| std.debug.print("retirement worker cleanup RTC error={s} id={d}:{d}:{d}\n", .{ @errorName(err), a.id.shard, a.id.slot, a.id.gen });
+    };
     try RetirementPacketProof.warm(server, &primary_sockets, &primary, target, leg);
     try RetirementPacketProof.warm(server, &other_sockets, &other, target, leg);
     std.debug.print("retirement-cut leg={s} cut={s} phase=warm-positive-complete admin_live={any}\n", .{ @tagName(leg), @tagName(cut), server.connFor(owner.actor_id) != null });
@@ -12037,6 +12038,28 @@ fn actualRetirementPackets(leg: RetirementPacketProof.Leg, cut: RetirementPacket
     try RetirementPacketProof.send(&other_sockets[1], target, &other[1], leg, 3);
     try RetirementPacketProof.receive(&other_sockets[2], &other[2], &other[1], leg);
     std.debug.print("retirement-cut leg={s} cut={s} phase=packet-and-survivor-checks-complete\n", .{ @tagName(leg), @tagName(cut) });
+
+    // Stop and join both packet workers before any final physical teardown.
+    // Then drain real TLS output before each close so notifications emitted by
+    // one owner's departure are observed by every still-live peer.
+    server.native_media.requestStopAndWake();
+    try server.native_media.joinLegacyAfterStop();
+    server.media_plane.requestStopAndWake();
+    try server.media_plane.joinLegacyAfterStop();
+    workers_joined = true;
+
+    try c.drain();
+    try b.drain();
+    try a.drain();
+    try c.closeOwnedConnection();
+    try c.drain();
+    try b.drain();
+    try a.drain();
+    try b.closeOwnedConnection();
+    try b.drain();
+    try a.drain();
+    try a.closeOwnedConnection();
+    try a.drain();
 }
 
 test "retirement packets: actual native MAC workers obey PART KICK CLEAR AKICK MEDIA-LEAVE QUIT and close local cuts" {

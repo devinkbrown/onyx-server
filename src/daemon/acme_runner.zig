@@ -30,10 +30,12 @@ const pem = @import("../proto/pem.zig");
 const dns_address_lookup = @import("dns_address_lookup.zig");
 const toml = @import("../proto/toml.zig");
 const http_fetch = @import("http_fetch.zig");
+const outbound_tls_stats = @import("outbound_tls_stats.zig");
 const os_runtime = @import("os_runtime.zig");
 const ec_pkcs = @import("../proto/ec_pkcs.zig");
 const acme_challenge = @import("../proto/acme_challenge.zig");
 const platform = @import("../substrate/platform.zig");
+const tls_clock = @import("tls_clock.zig");
 
 const Allocator = std.mem.Allocator;
 const linux = std.os.linux;
@@ -93,6 +95,10 @@ pub const Url = struct {
     host: []const u8,
     port: u16,
     path: []const u8,
+    /// Borrowed authority as it appeared in the input URL. Keeping this
+    /// separate from `host` preserves an explicitly written default port in
+    /// the HTTP Host field while TLS and DNS continue to use the bare host.
+    authority: []const u8 = "",
 
     /// Parse `https://host[:port]/path`. Slices borrow `url`.
     pub fn parse(url: []const u8) Error!Url {
@@ -115,9 +121,34 @@ pub const Url = struct {
             }
         }
         if (host.len == 0) return error.InvalidUrl;
-        return .{ .host = host, .port = port, .path = path };
+        return .{ .host = host, .port = port, .path = path, .authority = authority };
     }
 };
+
+/// Build the one-shot ACME wire request once for both transports. A hand-built
+/// Url can omit `authority`; in that case include a non-default port explicitly.
+fn buildAcmeRequest(
+    out: []u8,
+    method: []const u8,
+    url: Url,
+    extra_headers: []const http1.Header,
+    body: []const u8,
+) Error![]const u8 {
+    var authority_buf: [512]u8 = undefined;
+    const authority = if (url.authority.len != 0) url.authority else if (url.port == 443) url.host else std.fmt.bufPrint(&authority_buf, "{s}:{d}", .{ url.host, url.port }) catch return error.InvalidUrl;
+
+    var headers: [64]http1.Header = undefined;
+    var header_count: usize = 0;
+    for (extra_headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "User-Agent")) continue;
+        if (header_count >= headers.len - 1) return http1.Error.TooManyHeaders;
+        headers[header_count] = header;
+        header_count += 1;
+    }
+    headers[header_count] = .{ .name = "User-Agent", .value = "onyx-server" };
+    header_count += 1;
+    return http1.buildRequest(out, method, authority, url.path, headers[0..header_count], body);
+}
 
 // ---------------------------------------------------------------------------
 // Blocking one-shot HTTPS request over the clean-room TLS 1.3 client
@@ -137,28 +168,31 @@ pub fn httpsRequest(
     max_response_bytes: usize,
 ) Error![]u8 {
     const addr = resolver.resolve(url.host, url.port) catch return error.ConnectFailed;
+    var request_buf: [16 * 1024]u8 = undefined;
+    const request = try buildAcmeRequest(&request_buf, method, url, extra_headers, body);
     if (comptime builtin.os.tag == .windows) {
         // Reuse the native Winsock transport: it pins this resolved address,
         // verifies the CA certificate and bounds connect/read/write waits.
-        // The request bytes are constructed here so ACME's nonce and JWS
-        // headers reach the CA unchanged.
-        var req_buf: [16 * 1024]u8 = undefined;
-        const request = try http1.buildRequest(&req_buf, method, url.host, url.path, extra_headers, body);
-        return http_fetch.getAtAddress(allocator, url.host, url.port, true, request, addr, .{
-            .trust_anchors = trust_anchors,
-            .connect_timeout_ms = 5000,
-            .recv_timeout_ms = 10000,
-            .max_response_bytes = max_response_bytes,
-        });
+        // The request is shared with the TLS socket path below.
+        return http_fetch.getAtAddress(
+            allocator,
+            url.host,
+            url.port,
+            true,
+            request,
+            addr,
+            windowsHttpsOptions(trust_anchors, max_response_bytes),
+        );
     }
     const fd = try connectAddr(addr);
     defer closeFd(fd);
+    const now_unix_seconds = tls_clock.realtimeUnixSeconds() orelse return error.BadCertificate;
 
     var tc = try tls_client.Client.init(allocator, .{
         .server_name = url.host,
         .trust_anchors = trust_anchors,
         .alpn_protocols = &.{"http/1.1"},
-        .now_unix_seconds = wallClockSeconds(),
+        .now_unix_seconds = now_unix_seconds,
         .grease = outbound_grease,
         .ech_grease = outbound_ech_grease,
         // ACME directory TLS stays fail-open on CRL/CT (no CDP or pinned-log
@@ -190,12 +224,11 @@ pub fn httpsRequest(
             },
         }
     }
+    outbound_tls_stats.observe(.acme, &tc);
 
     // --- Build + send the (encrypted) request ---
     {
-        var req_buf: [16 * 1024]u8 = undefined;
-        const req = try http1.buildRequest(&req_buf, method, url.host, url.path, extra_headers, body);
-        const record = try tc.encrypt(req);
+        const record = try tc.encrypt(request);
         defer allocator.free(record);
         try writeAll(fd, record);
     }
@@ -252,6 +285,28 @@ pub fn httpsRequest(
     }
 
     return plaintext.toOwnedSlice(allocator);
+}
+
+fn windowsHttpsOptions(trust_anchors: []const []const u8, max_response_bytes: usize) http_fetch.Options {
+    return .{
+        .require_tls13 = true,
+        .proof_service = .acme,
+        .trust_anchors = trust_anchors,
+        .connect_timeout_ms = 5000,
+        .recv_timeout_ms = 10000,
+        .max_response_bytes = max_response_bytes,
+    };
+}
+
+test "ACME Windows HTTPS keeps pinned TLS 1.3 request settings" {
+    const anchors = [_][]const u8{"test trust anchor"};
+    const options = windowsHttpsOptions(&anchors, 321);
+    try std.testing.expect(options.require_tls13);
+    try std.testing.expectEqual(@as(@TypeOf(options.proof_service), .acme), options.proof_service);
+    try std.testing.expectEqualStrings("test trust anchor", options.trust_anchors[0]);
+    try std.testing.expectEqual(@as(u31, 5000), options.connect_timeout_ms);
+    try std.testing.expectEqual(@as(u31, 10000), options.recv_timeout_ms);
+    try std.testing.expectEqual(@as(usize, 321), options.max_response_bytes);
 }
 
 /// Escaped, bounded preview of a remote-controlled response body for logs.
@@ -725,9 +780,10 @@ pub const HookError = error{
 /// to execve directly — no shell, no interpolation — and both values are
 /// validated before spawn: the name is LDH (never starts with `-`), the TXT
 /// value is exactly 43 base64url characters (it MAY start with `-`, so hooks
-/// must read their arguments positionally, never as options). stdin/stdout are /dev/null, stderr is inherited
-/// (hook diagnostics land in the daemon log), and the environment is only
-/// `PATH`; hooks read credentials from their own files.
+/// must read their arguments positionally, never as options). stdin is closed
+/// immediately, stdout is drained and discarded, stderr is inherited (hook
+/// diagnostics land in the daemon log), and the environment is only `PATH`;
+/// hooks read credentials from their own files.
 pub const DnsHook = struct {
     path: []const u8,
     timeout_ms: u32 = default_dns_hook_timeout_ms,
@@ -748,33 +804,132 @@ pub const DnsHook = struct {
         var child = std.process.spawn(io, .{
             .argv = &argv,
             .environ_map = &env,
-            .stdin = .ignore,
-            .stdout = .ignore,
+            .stdin = .pipe,
+            .stdout = .pipe,
             .stderr = .inherit,
         }) catch return error.HookSpawnFailed;
         // Idempotent after `wait`; on any early return it SIGKILLs and reaps.
         defer child.kill(io);
 
+        // Avoid /dev/null, which the daemon's filesystem sandbox intentionally
+        // denies. Close the pipe writer so hooks receive EOF and cannot read
+        // daemon input. The output pipe is nonblocking and drained below so a
+        // hook cannot deadlock itself by filling it.
+        const stdin = child.stdin orelse return error.HookSpawnFailed;
+        stdin.close(io);
+        child.stdin = null;
+        const stdout = child.stdout orelse return error.HookSpawnFailed;
+        os_runtime.setNonblocking(stdout.handle) catch return error.HookFailed;
+
         const pid = child.id orelse return error.HookSpawnFailed;
         const deadline = platform.monotonicMillis() +| @as(i64, self.timeout_ms);
         while (true) {
-            var status: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
-            switch (posix.errno(linux.waitid(.PID, pid, &status, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null))) {
-                .SUCCESS => if (status.fields.common.first.piduid.pid != 0) break,
-                .INTR => continue,
-                else => return error.HookFailed,
-            }
+            const exit_status = try hookExitStatus(pid);
             const now = platform.monotonicMillis();
-            if (now >= deadline) {
-                _ = linux.kill(pid, .KILL);
-                return error.HookTimeout;
+            const decision = hookDeadlineDecision(exit_status, now, deadline);
+            switch (decision) {
+                .exited => break,
+                .timed_out => {
+                    // Recheck after observing the deadline to accept a child
+                    // that exited during the last poll or status read.
+                    if (try hookExitStatus(pid) == .exited) break;
+                    return hookTimeout(pid);
+                },
+                .waiting => {},
             }
-            std.Io.sleep(io, .fromMilliseconds(@min(deadline - now, 10)), .awake) catch return error.HookFailed;
+            if (exit_status == .interrupted) {
+                std.Io.sleep(io, .fromMilliseconds(@min(deadline - now, 1)), .awake) catch return error.HookFailed;
+                continue;
+            }
+            const wait_ms: i32 = @intCast(@min(deadline - now, 10));
+            const drained = try drainHookStdout(io, &child, 16, wait_ms);
+            if (drained == .budget_exhausted) {
+                // An always-chatty hook must not turn the wait loop into a
+                // busy-spin. Yield briefly, then resume draining at the next
+                // waitid iteration while the absolute deadline still applies.
+                const after_drain = platform.monotonicMillis();
+                if (after_drain < deadline)
+                    std.Io.sleep(io, .fromMilliseconds(@min(deadline - after_drain, 1)), .awake) catch return error.HookFailed;
+            } else if (drained == .closed) {
+                // EOF can precede process exit when a hook closes stdout early.
+                // Retain a bounded wait for waitid without polling a closed fd.
+                const after_drain = platform.monotonicMillis();
+                if (after_drain < deadline)
+                    std.Io.sleep(io, .fromMilliseconds(@min(deadline - after_drain, 10)), .awake) catch return error.HookFailed;
+            }
         }
         const term = child.wait(io) catch return error.HookFailed;
         if (!term.success()) return error.HookFailed;
     }
 };
+
+fn hookTimeout(pid: linux.pid_t) HookError {
+    _ = linux.kill(pid, .KILL);
+    return error.HookTimeout;
+}
+
+const HookExitStatus = enum { running, exited, interrupted };
+const HookDeadlineDecision = enum { waiting, exited, timed_out };
+
+fn hookDeadlineDecision(exit_status: HookExitStatus, now: i64, deadline: i64) HookDeadlineDecision {
+    if (exit_status == .exited) return .exited;
+    if (now >= deadline) return .timed_out;
+    return .waiting;
+}
+
+fn hookExitStatus(pid: linux.pid_t) HookError!HookExitStatus {
+    var status: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
+    return switch (posix.errno(linux.waitid(.PID, pid, &status, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null))) {
+        .SUCCESS => if (status.fields.common.first.piduid.pid != 0) .exited else .running,
+        .INTR => .interrupted,
+        else => error.HookFailed,
+    };
+}
+
+const HookDrain = enum { idle, budget_exhausted, closed };
+
+/// Discard at most `max_chunks` fixed-size chunks from hook stdout. The first
+/// poll waits for readable data or HUP, bounded by the absolute hook deadline.
+/// Later reads are nonblocking so one waitid iteration has finite work.
+fn drainHookStdout(io: std.Io, child: *std.process.Child, max_chunks: usize, wait_ms: i32) HookError!HookDrain {
+    const stdout = child.stdout orelse return .closed;
+    var chunk: [4096]u8 = undefined;
+    var chunks: usize = 0;
+    var attempts: usize = 0;
+    const max_attempts = max_chunks * 2;
+    var first_poll = true;
+    while (chunks < max_chunks and attempts < max_attempts) {
+        attempts += 1;
+        var ready = [_]linux.pollfd{.{ .fd = stdout.handle, .events = linux.POLL.IN, .revents = 0 }};
+        const poll_rc = linux.poll(&ready, 1, if (first_poll) wait_ms else 0);
+        first_poll = false;
+        switch (posix.errno(poll_rc)) {
+            .SUCCESS => {
+                if (poll_rc == 0) return .idle;
+            },
+            .INTR => continue,
+            else => return error.HookFailed,
+        }
+        if (ready[0].revents & (linux.POLL.ERR | linux.POLL.NVAL) != 0) return error.HookFailed;
+        if (ready[0].revents & (linux.POLL.IN | linux.POLL.HUP) == 0) return .idle;
+
+        const read_rc = linux.read(stdout.handle, &chunk, chunk.len);
+        switch (posix.errno(read_rc)) {
+            .SUCCESS => {
+                if (read_rc == 0) {
+                    stdout.close(io);
+                    child.stdout = null;
+                    return .closed;
+                }
+                chunks += 1;
+            },
+            .INTR => continue,
+            .AGAIN => return .idle,
+            else => return error.HookFailed,
+        }
+    }
+    return .budget_exhausted;
+}
 
 /// Publish/remove a dns-01 TXT record. Production uses `DnsHook`; tests inject.
 pub const Dns01Provisioner = struct {
@@ -1008,7 +1163,7 @@ pub const EffectSink = struct {
             .provision_tls_alpn01 => |c| {
                 const store = self.tls_alpn01 orelse return error.TlsAlpn01Unavailable;
                 var cert_buf: [acme_challenge.max_tls_alpn01_cert_len]u8 = undefined;
-                var minted = try mintTlsAlpn01(self.io, &cert_buf, c.domain, c.key_authorization, wallClockSeconds());
+                var minted = try mintTlsAlpn01(self.io, &cert_buf, c.domain, c.key_authorization, tls_clock.realtimeUnixSeconds() orelse return error.BadCertificate);
                 defer ecdsa_p256.wipeKeyPair(&minted.key_pair);
                 try self.alpn_names.add(c.domain);
                 try store.put(c.domain, minted.der, minted.key_pair);
@@ -1230,14 +1385,6 @@ fn frameRecordLen(buf: []const u8) ?usize {
     return total;
 }
 
-/// Wall-clock time in Unix seconds, used to reject expired ACME server certs.
-fn wallClockSeconds() i64 {
-    if (comptime builtin.os.tag != .linux) return @divTrunc(@import("../substrate/platform.zig").realtimeMillis(), 1000);
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(linux.CLOCK.REALTIME, &ts);
-    return @intCast(ts.sec);
-}
-
 fn consumePrefix(list: *std.ArrayList(u8), n: usize) void {
     const remain = list.items.len - n;
     std.mem.copyForwards(u8, list.items[0..remain], list.items[n..]);
@@ -1351,16 +1498,58 @@ test "Url.parse extracts host, default port, and path" {
     try std.testing.expectEqualStrings("acme-v02.api.letsencrypt.org", u.host);
     try std.testing.expectEqual(@as(u16, 443), u.port);
     try std.testing.expectEqualStrings("/directory", u.path);
+    try std.testing.expectEqualStrings("acme-v02.api.letsencrypt.org", u.authority);
 }
 
 test "Url.parse honors explicit port and bare authority" {
     const a = try Url.parse("https://example.com:8443/acme/new-order");
     try std.testing.expectEqual(@as(u16, 8443), a.port);
     try std.testing.expectEqualStrings("/acme/new-order", a.path);
+    try std.testing.expectEqualStrings("example.com:8443", a.authority);
 
-    const b = try Url.parse("https://example.com");
+    const b = try Url.parse("https://example.com:443");
     try std.testing.expectEqualStrings("example.com", b.host);
     try std.testing.expectEqualStrings("/", b.path);
+    try std.testing.expectEqualStrings("example.com:443", b.authority);
+}
+
+test "ACME request wire preserves authority and sends exactly one User-Agent on GET and JWS POST" {
+    var request_buf: [2048]u8 = undefined;
+
+    const implicit_url = try Url.parse("https://example.com/directory");
+    const get = try buildAcmeRequest(&request_buf, "GET", implicit_url, &.{}, "");
+    try std.testing.expect(std.mem.startsWith(u8, get, "GET /directory HTTP/1.1\r\nHost: example.com\r\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, get, "User-Agent:"));
+    try std.testing.expect(std.mem.indexOf(u8, get, "User-Agent: onyx-server\r\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, get, "Host:"));
+
+    const explicit_default = try Url.parse("https://example.com:443/new-order");
+    const jws_headers = [_]http1.Header{
+        .{ .name = "Content-Type", .value = "application/jose+json" },
+        .{ .name = "User-Agent", .value = "caller-value" },
+        .{ .name = "uSeR-aGeNt", .value = "duplicate-caller-value" },
+        .{ .name = "Connection", .value = "close" },
+    };
+    const jws = "{\"protected\":\"nonce\"}";
+    const post_default = try buildAcmeRequest(&request_buf, "POST", explicit_default, &jws_headers, jws);
+    try std.testing.expect(std.mem.startsWith(u8, post_default, "POST /new-order HTTP/1.1\r\nHost: example.com:443\r\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, post_default, "User-Agent:"));
+    try std.testing.expect(std.mem.indexOf(u8, post_default, "User-Agent: onyx-server\r\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, post_default, "Content-Type:"));
+    try std.testing.expect(std.mem.indexOf(u8, post_default, "Content-Type: application/jose+json\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, post_default, "\r\n\r\n" ++ jws));
+
+    const explicit_alt = try Url.parse("https://example.com:8443/acme/order");
+    const post_alt = try buildAcmeRequest(&request_buf, "POST", explicit_alt, &jws_headers, jws);
+    try std.testing.expect(std.mem.startsWith(u8, post_alt, "POST /acme/order HTTP/1.1\r\nHost: example.com:8443\r\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, post_alt, "User-Agent:"));
+
+    // Some in-process callers construct Url directly instead of parsing an
+    // absolute URL; preserve their actual non-default listener port as well.
+    const manual = Url{ .host = "127.0.0.1", .port = 8443, .path = "/new-order" };
+    const post_manual = try buildAcmeRequest(&request_buf, "POST", manual, &jws_headers, jws);
+    try std.testing.expect(std.mem.startsWith(u8, post_manual, "POST /new-order HTTP/1.1\r\nHost: 127.0.0.1:8443\r\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, post_manual, "User-Agent:"));
 }
 
 test "Url.parse rejects non-https and empty authority" {
@@ -1464,6 +1653,7 @@ test "Windows ACME HTTPS sends JWS request to pinned loopback and verifies CA" {
     };
     const Worker = struct {
         listener: usize,
+        port: u16,
         chain: []const []const u8,
         key_pair: std.crypto.sign.Ed25519.KeyPair,
         expect_http: bool,
@@ -1547,7 +1737,12 @@ test "Windows ACME HTTPS sends JWS request to pinned loopback and verifies CA" {
             }
             const request = try engine.decrypt(try record(fd, &buffer));
             defer std.heap.page_allocator.free(request);
-            self.request_seen = std.mem.startsWith(u8, request, "POST /new-order HTTP/1.1\r\nHost: 127.0.0.1\r\n") and
+            var host_header_buf: [64]u8 = undefined;
+            const host_header = try std.fmt.bufPrint(&host_header_buf, "Host: 127.0.0.1:{d}\r\n", .{self.port});
+            self.request_seen = std.mem.startsWith(u8, request, "POST /new-order HTTP/1.1\r\n") and
+                std.mem.indexOf(u8, request, host_header) != null and
+                std.mem.indexOf(u8, request, "User-Agent: onyx-server\r\n") != null and
+                std.mem.count(u8, request, "User-Agent:") == 1 and
                 std.mem.indexOf(u8, request, "Content-Type: application/jose+json\r\n") != null and
                 std.mem.endsWith(u8, request, "\r\n\r\n{\"protected\":\"nonce\"}");
             const response = try engine.encrypt("HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nOK");
@@ -1584,7 +1779,7 @@ test "Windows ACME HTTPS sends JWS request to pinned loopback and verifies CA" {
     const headers = [_]http1.Header{.{ .name = "Content-Type", .value = "application/jose+json" }};
     const body = "{\"protected\":\"nonce\"}";
 
-    var trusted_worker = Worker{ .listener = listener.listen_fd, .chain = &chain, .key_pair = key_pair, .expect_http = true };
+    var trusted_worker = Worker{ .listener = listener.listen_fd, .port = listener.port, .chain = &chain, .key_pair = key_pair, .expect_http = true };
     const trusted_thread = try std.Thread.spawn(.{}, Worker.run, .{&trusted_worker});
     var trusted_joined = false;
     defer if (!trusted_joined) trusted_thread.join();
@@ -1596,7 +1791,7 @@ test "Windows ACME HTTPS sends JWS request to pinned loopback and verifies CA" {
     try std.testing.expect(trusted_worker.request_seen);
     try std.testing.expectEqualStrings("HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nOK", try trusted);
 
-    var untrusted_worker = Worker{ .listener = listener.listen_fd, .chain = &chain, .key_pair = key_pair, .expect_http = false };
+    var untrusted_worker = Worker{ .listener = listener.listen_fd, .port = listener.port, .chain = &chain, .key_pair = key_pair, .expect_http = false };
     const untrusted_thread = try std.Thread.spawn(.{}, Worker.run, .{&untrusted_worker});
     var untrusted_joined = false;
     defer if (!untrusted_joined) untrusted_thread.join();
@@ -1852,6 +2047,12 @@ test "Windows TLS ACME loopback issuance serves HTTP-01 and publishes a private 
                 "POST /order/1 HTTP/1.1\r\n",    "POST /cert/1 HTTP/1.1\r\n",
             };
             if (!std.mem.startsWith(u8, request, paths[step])) return error.TestUnexpectedResult;
+            var host_header_buf: [64]u8 = undefined;
+            const host_header = try std.fmt.bufPrint(&host_header_buf, "Host: 127.0.0.1:{d}\r\n", .{self.port});
+            if (std.mem.indexOf(u8, request, host_header) == null or
+                std.mem.indexOf(u8, request, "User-Agent: onyx-server\r\n") == null or
+                std.mem.count(u8, request, "User-Agent:") != 1)
+                return error.TestUnexpectedResult;
             if (step != 0) {
                 if (std.mem.indexOf(u8, request, "Content-Type: application/jose+json\r\n") == null)
                     return error.TestUnexpectedResult;
@@ -2286,6 +2487,33 @@ test "dns hook is exec'd with argv [path, add|del, fqdn, txt] and a PATH-only en
     );
 }
 
+test "dns hook stdin reaches EOF and stdout larger than a pipe is discarded" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const txt = "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0";
+
+    var eof = try TestHookDir.init("if IFS= read -r input; then exit 1; fi");
+    defer eof.deinit();
+    var eof_path: [512]u8 = undefined;
+    try (DnsHook{ .path = try eof.hookPath(&eof_path), .timeout_ms = 1_000 }).run(a, io, .add, "a.test", txt);
+
+    // The old implementation let the hook inherit an unbounded output pipe
+    // and could hang once it filled. This writes 2 MiB while the daemon
+    // discards in fixed-size chunks.
+    var chatty = try TestHookDir.init("exec head -c 2097152 /dev/zero");
+    defer chatty.deinit();
+    var chatty_path: [512]u8 = undefined;
+    try (DnsHook{ .path = try chatty.hookPath(&chatty_path), .timeout_ms = 10_000 }).run(a, io, .add, "a.test", txt);
+}
+
+test "dns hook exit observed at deadline wins over timeout and a live child times out" {
+    try std.testing.expectEqual(.exited, hookDeadlineDecision(.exited, 10, 10));
+    try std.testing.expectEqual(.timed_out, hookDeadlineDecision(.running, 10, 10));
+    try std.testing.expectEqual(.timed_out, hookDeadlineDecision(.interrupted, 10, 10));
+    try std.testing.expectEqual(.waiting, hookDeadlineDecision(.running, 9, 10));
+}
+
 test "dns hook rejects relative paths and unsafe arguments without spawning" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     const io = std.testing.io;
@@ -2324,6 +2552,15 @@ test "dns hook non-zero exit, missing executable, and timeout fail closed" {
     const elapsed = platform.monotonicMillis() - start;
     try std.testing.expect(elapsed >= 200);
     try std.testing.expect(elapsed < 5_000); // killed, not waited out
+
+    var chatty = try TestHookDir.init("exec yes x");
+    defer chatty.deinit();
+    var p3: [512]u8 = undefined;
+    const chatty_start = platform.monotonicMillis();
+    try std.testing.expectError(error.HookTimeout, (DnsHook{ .path = try chatty.hookPath(&p3), .timeout_ms = 200 }).run(a, io, .add, "a.test", txt));
+    const chatty_elapsed = platform.monotonicMillis() - chatty_start;
+    try std.testing.expect(chatty_elapsed >= 200);
+    try std.testing.expect(chatty_elapsed < 5_000); // bounded drain still honors timeout
 }
 
 test "waitForPropagation polls the probe and times out closed" {

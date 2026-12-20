@@ -12753,13 +12753,30 @@ test "ECH keys make the TLS listener send retry_configs to a client holding a st
     defer allocator.free(ch);
     try std.testing.expect(client.echOffered());
     const flight = try conn.onInbound(ch);
-    if (client.feed(flight.handshake_bytes)) |result| switch (result) {
-        .bytes_to_send => |b| allocator.free(b),
-        .need_more => {},
-    } else |_| {}
+    const cover_finished = switch (try client.feed(flight.handshake_bytes)) {
+        .bytes_to_send => |bytes| bytes,
+        .need_more => return error.TestUnexpectedResult,
+    };
+    defer allocator.free(cover_finished);
     try std.testing.expectEqual(@as(?bool, false), client.echAccepted());
+    try std.testing.expect(client.transportHandshakeDone());
+    try std.testing.expect(client.echRejectionReady());
+    try std.testing.expect(!client.handshakeDone());
+    try std.testing.expect(client.sessionInfo() == null);
     const got = client.echRetryConfigs() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualSlices(u8, server_list, got);
+
+    // The cover Finished was verified and is sent before the client can emit
+    // the authenticated ECH rejection alert. The server remains a real TLS
+    // endpoint throughout this exchange.
+    _ = try conn.onInbound(cover_finished);
+    try std.testing.expect(conn.handshakeDone());
+    const rejection = client.takeAlert(error.EchRejected) orelse return error.TestUnexpectedResult;
+    defer allocator.free(rejection);
+    try std.testing.expectError(error.TlsAlert, conn.onInbound(rejection));
+    const peer_alert = conn.engine.tls13.peer_alert orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 121), @backingInt(peer_alert.description));
+    try std.testing.expectEqual(@import("../../proto/tls_alert.zig").AlertDescription.ech_required, peer_alert.description);
 }
 
 test "REHASH reloads SNI certificates and ECH keys transactionally with the default certificate" {

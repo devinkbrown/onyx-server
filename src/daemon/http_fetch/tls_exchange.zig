@@ -4,14 +4,14 @@
 //! Bounded HTTP response collection and TLS record exchange.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const sys = if (builtin.os.tag == .windows) std.os.linux else std.posix.system;
-const posix = std.posix;
 const tls_client = @import("../../crypto/tls_client.zig");
+const tls_policy = @import("../../crypto/tls.zig");
+const outbound_tls_stats = @import("../outbound_tls_stats.zig");
 const tls_client_failure = @import("../tls_client_failure.zig");
 const tls12_client = @import("../../crypto/tls12_client.zig");
 const http1 = @import("../../proto/http1_client.zig");
 const platform = @import("../../substrate/platform.zig");
+const tls_clock = @import("../tls_clock.zig");
 const Error = @import("contracts.zig").Error;
 const Options = @import("contracts.zig").Options;
 const Socket = @import("native_io.zig").Socket;
@@ -38,13 +38,17 @@ pub fn getTls12(
     request_bytes: []const u8,
     opts: Options,
 ) Error![]u8 {
+    try opts.validateTransport(true);
+    if (opts.requiresTls13()) return error.ProtocolVersion;
+    const now = wallClockSeconds();
+    if (now == 0) return error.BadCertificate;
     var tc = try tls12_client.Client.init(allocator, .{
         .server_name = host,
         .trust_anchors = opts.trust_anchors,
         .disallowed_certs = opts.disallowed_certs,
         .windows_chain_policy = opts.windows_chain_policy,
         .alpn_protocols = &.{"http/1.1"},
-        .now_unix_seconds = wallClockSeconds(),
+        .now_unix_seconds = now,
         .crl = opts.crl,
         .require_crl = opts.require_crl,
         .fallback_from_tls13 = true,
@@ -144,13 +148,20 @@ pub fn getTls(
     opts: Options,
     application_phase: *bool,
 ) Error![]u8 {
+    try opts.validateTransport(true);
+    const now = wallClockSeconds();
+    if (now == 0) return error.BadCertificate;
     var tc = try tls_client.Client.init(allocator, .{
         .server_name = host,
+        .groups = if (opts.require_hybrid_kex) &tls_policy.hybrid_only_groups else &tls_policy.default_groups,
+        .require_mldsa = opts.require_mldsa,
+        .cert_signature_schemes = if (opts.require_mldsa_issuers) &tls_policy.mldsa_schemes else null,
+        .enforce_cert_signature_schemes = opts.require_mldsa_issuers,
         .trust_anchors = opts.trust_anchors,
         .disallowed_certs = opts.disallowed_certs,
         .windows_chain_policy = opts.windows_chain_policy,
         .alpn_protocols = &.{"http/1.1"},
-        .now_unix_seconds = wallClockSeconds(),
+        .now_unix_seconds = now,
         .crl = opts.crl,
         .require_crl = opts.require_crl,
         .ct_logs = opts.ct_logs,
@@ -188,6 +199,7 @@ pub fn getTls(
             },
         }
     }
+    outbound_tls_stats.observe(opts.proof_service, &tc);
     application_phase.* = true;
     {
         const record = try tc.encrypt(request_bytes);
@@ -362,13 +374,7 @@ pub fn sendFatal(fd: Socket, client: anytype, failure: anytype) void {
 
 /// Wall-clock time in Unix seconds, used to reject expired server certificates.
 pub fn wallClockSeconds() i64 {
-    if (comptime builtin.os.tag == .windows) {
-        const millis = @import("../../substrate/platform.zig").realtimeMillisChecked() orelse return 0;
-        return @divTrunc(millis, 1000);
-    }
-    var ts: sys.timespec = undefined;
-    if (posix.errno(sys.clock_gettime(posix.CLOCK.REALTIME, &ts)) != .SUCCESS) return 0;
-    return @intCast(ts.sec);
+    return tls_clock.realtimeUnixSeconds() orelse 0;
 }
 
 // ---- TLS record framing (mirrors acme_runner) -------------------------------

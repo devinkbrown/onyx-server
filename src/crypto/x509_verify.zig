@@ -7,7 +7,8 @@
 //! CERTFP values, checks parsed validity windows, and verifies certificate
 //! chains. Chain verification is cryptographic, not merely structural: each
 //! certificate's signature is checked against its issuer's public key using the
-//! project's own signature primitives (RSA PKCS#1 v1.5, ECDSA P-256, Ed25519).
+//! project's own signature primitives (RSA PKCS#1 v1.5/PSS, ECDSA P-256/P-384,
+//! Ed25519, ML-DSA, and SLH-DSA).
 //!
 //! ## Trust-anchor stance
 //!
@@ -37,6 +38,7 @@ const ecdsa_p256 = @import("ecdsa_p256.zig");
 const ed25519 = @import("sign.zig");
 const ml_dsa = @import("ml_dsa.zig");
 const slh_dsa = @import("slh_dsa.zig");
+const cert_sig_scheme = @import("../proto/cert_sig_scheme.zig");
 
 /// std ECDSA over P-384 with SHA-384. Used only for the ecdsa-with-SHA384 chain
 /// branch, whose P-384 issuer key is parsed straight from the SPKI (see
@@ -46,6 +48,9 @@ const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
 
 /// id-ecPublicKey (1.2.840.10045.2.1) — the SPKI algorithm OID for EC keys.
 const oid_ec_public_key = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 };
+/// rsaEncryption (1.2.840.113549.1.1.1) — issuer SPKI OID for `rsa_pss_rsae_*`.
+const oid_rsa_encryption = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 };
+const der_null = [_]u8{ 0x05, 0x00 };
 /// secp384r1 / ansip384r1 (1.3.132.0.34) — the EC named-curve parameter OID.
 const oid_secp384r1 = [_]u8{ 0x2B, 0x81, 0x04, 0x00, 0x22 };
 
@@ -143,7 +148,8 @@ pub const LinkInfo = struct {
     sig_alg_oid: []const u8,
     /// The raw AlgorithmIdentifier `parameters` TLV that follows the OID in the
     /// outer signatureAlgorithm, or `null` when absent. Required for RSASSA-PSS,
-    /// whose hash/MGF/salt are carried here rather than in the OID.
+    /// whose hash/MGF/salt are carried here rather than in the OID. ML-DSA
+    /// signatures require this field to be absent.
     sig_alg_params: ?[]const u8,
     /// This certificate's own SubjectPublicKeyInfo (the full SEQUENCE).
     spki_der: []const u8,
@@ -412,7 +418,8 @@ pub const max_path_certs: usize = 10;
 /// search; exhaustion ends the search (no path found → `UnknownCa`).
 pub const max_path_work: usize = 96;
 
-pub const PathError = Error || error{UnknownCa};
+pub const DefaultPathError = Error || error{UnknownCa};
+pub const PathError = DefaultPathError || error{IssuerSignaturePolicy};
 
 /// A validated certification path. `certs[0]` is the leaf; `certs[len-1]` is
 /// either the configured anchor itself (when the anchor certificate, or a
@@ -434,6 +441,102 @@ pub const TrustedPath = struct {
         return if (self.len > 1) self.certs[1] else self.anchor;
     }
 };
+
+/// Exact metadata for one certificate's outer signature AlgorithmIdentifier.
+/// `scheme` is null when the identifier is unsupported or not classifiable
+/// under the TLS certificate-signature rules. The raw OID and parameter TLV
+/// preserve absent-versus-present and let diagnostics retain the exact leaf
+/// algorithm without guessing from the OID alone.
+pub const CertificateSignature = struct {
+    scheme: ?u16,
+    algorithm_oid: []const u8,
+    algorithm_parameters: ?[]const u8,
+};
+
+/// A trusted path plus the signature metadata relevant to TLS certificate
+/// algorithm policy. `signatures[0]` is for the leaf and entries proceed
+/// toward the trust anchor. The configured anchor's own self-signature is not
+/// in the slice. `leaf_signature` is also retained when the leaf itself is the
+/// configured anchor, so callers still have its exact AlgorithmIdentifier.
+pub const ValidatedPath = struct {
+    path: TrustedPath,
+    signatures: [max_path_certs]CertificateSignature = undefined,
+    signature_count: usize = 0,
+    leaf_signature: CertificateSignature,
+
+    pub fn signatureSlice(self: *const ValidatedPath) []const CertificateSignature {
+        return self.signatures[0..self.signature_count];
+    }
+};
+
+/// Classify one certificate's signature algorithm with optional issuer-key
+/// information. This returns metadata only; it does not verify the signature
+/// or establish that the issuer is trusted. ECDSA requires the issuer's
+/// named curve to match the TLS scheme. RSASSA-PSS requires `issuer_der`
+/// because TLS distinguishes rsaEncryption and id-RSASSA-PSS issuer keys.
+/// The current verifier supports only rsaEncryption RSA keys, so a PSS-only
+/// issuer key is deliberately unclassifiable here.
+pub fn classifyCertificateSignature(cert_der: []const u8, issuer_der: ?[]const u8) Error!CertificateSignature {
+    const child = try linkInfo(cert_der);
+    const issuer_spki = if (issuer_der) |der| (try linkInfo(der)).spki_der else null;
+    return classifyLinkSignature(child, issuer_spki);
+}
+
+fn classifyLinkSignature(child: LinkInfo, issuer_spki: ?[]const u8) CertificateSignature {
+    var result = CertificateSignature{
+        .scheme = cert_sig_scheme.schemeForCertAlgorithm(child.sig_alg_oid, child.sig_alg_params),
+        .algorithm_oid = child.sig_alg_oid,
+        .algorithm_parameters = child.sig_alg_params,
+    };
+    if (result.scheme != null) return result;
+    if (std.mem.eql(u8, child.sig_alg_oid, &SigOid.ecdsa_sha256)) {
+        if (child.sig_alg_params != null) return result;
+        const key = x509.extractPublicKey(issuer_spki orelse return result) catch return result;
+        if (key == .ecdsa_p256) result.scheme = cert_sig_scheme.ecdsa_secp256r1_sha256;
+        return result;
+    }
+    if (std.mem.eql(u8, child.sig_alg_oid, &SigOid.ecdsa_sha384)) {
+        if (child.sig_alg_params != null) return result;
+        const point = ecP384PointFromSpki(issuer_spki orelse return result) catch return result;
+        if (point.len == 97 and point[0] == 4) result.scheme = cert_sig_scheme.ecdsa_secp384r1_sha384;
+        return result;
+    }
+    if (!std.mem.eql(u8, child.sig_alg_oid, &SigOid.rsassa_pss)) return result;
+    const params_der = child.sig_alg_params orelse return result;
+    const issuer_key = issuer_spki orelse return result;
+    const pss = parsePssParams(params_der) catch return result;
+    // TLS PSS SignatureSchemes require saltLength equal to the digest length.
+    // The certificate signature verifier accepts other capped salts for its
+    // general X.509 contract, but those cannot be represented by a TLS scheme.
+    if (pss.salt_len != pss.hash.digestLen()) return result;
+    if (!rsaEncryptionSpkiHasNullParameters(issuer_key)) return result;
+    const key = x509.extractPublicKey(issuer_key) catch return result;
+    if (key != .rsa) return result;
+    result.scheme = switch (pss.hash) {
+        .sha256 => cert_sig_scheme.rsa_pss_rsae_sha256,
+        .sha384 => cert_sig_scheme.rsa_pss_rsae_sha384,
+        .sha512 => cert_sig_scheme.rsa_pss_rsae_sha512,
+    };
+    return result;
+}
+
+fn rsaEncryptionSpkiHasNullParameters(spki_der: []const u8) bool {
+    var top = x509.DerReader.init(spki_der);
+    const seq = top.readExpected(x509.Tag.sequence) catch return false;
+    top.expectEmpty() catch return false;
+    var spki = top.child(seq) catch return false;
+    const alg_seq = spki.readExpected(x509.Tag.sequence) catch return false;
+    _ = spki.readExpected(x509.Tag.bit_string) catch return false;
+    spki.expectEmpty() catch return false;
+
+    var alg = spki.child(alg_seq) catch return false;
+    const oid = alg.readExpected(x509.Tag.oid) catch return false;
+    if (!std.mem.eql(u8, oid.value, &oid_rsa_encryption)) return false;
+    const params = alg.readTlv() catch return false;
+    if (!std.mem.eql(u8, params.raw, &der_null)) return false;
+    alg.expectEmpty() catch return false;
+    return true;
+}
 
 /// RFC 5280 §6.1 policy applied to one candidate path, shared by the TLS 1.3
 /// and TLS 1.2 clients. The leaf's own checks (hostname, validity, EKU, KU)
@@ -472,7 +575,35 @@ pub fn validateServerPath(path: []const []const u8, anchor_der: []const u8, serv
 /// the caller) to one of `anchors`. Returns the first path that passes
 /// `validateServerPath`; otherwise the first validation error seen, or
 /// `UnknownCa` when no candidate reached an anchor.
-pub fn buildServerPath(chain: []const []const u8, anchors: []const []const u8, server_name: ?[]const u8, now: ?i64) PathError!TrustedPath {
+pub fn buildServerPath(
+    chain: []const []const u8,
+    anchors: []const []const u8,
+    server_name: ?[]const u8,
+    now: ?i64,
+) DefaultPathError!TrustedPath {
+    const validated = buildServerPathWithIssuerPolicy(chain, anchors, server_name, now, null) catch |err| switch (err) {
+        error.IssuerSignaturePolicy => unreachable,
+        else => |e| return e,
+    };
+    return validated.path;
+}
+
+/// Build and validate a trusted path, optionally requiring every non-anchor
+/// certificate signature to use a scheme in `allowed_issuer_schemes`. A
+/// candidate that fails this policy is skipped so another cross-sign or
+/// intermediate route may still succeed. Passing `null` preserves the
+/// historical first-valid-path behavior.
+///
+/// An enforced list requires at least one certificate signature that was
+/// actually validated by an issuer key. A pinned leaf that is itself the
+/// trust anchor does not demonstrate an issuer algorithm and fails the policy.
+pub fn buildServerPathWithIssuerPolicy(
+    chain: []const []const u8,
+    anchors: []const []const u8,
+    server_name: ?[]const u8,
+    now: ?i64,
+    allowed_issuer_schemes: ?[]const u16,
+) PathError!ValidatedPath {
     if (chain.len == 0) return error.EmptyChain;
     // Byte-identical repeats add no candidate paths, so they are collapsed;
     // more than `max_presented_certs` DISTINCT certificates fail closed
@@ -494,6 +625,7 @@ pub fn buildServerPath(chain: []const []const u8, anchors: []const []const u8, s
         .anchors = anchors,
         .server_name = server_name,
         .now = now,
+        .allowed_issuer_schemes = allowed_issuer_schemes,
     };
     search.infos[0] = try linkInfo(chain[0]);
     for (search.chain[1..], 1..) |der, idx| {
@@ -504,7 +636,7 @@ pub fn buildServerPath(chain: []const []const u8, anchors: []const []const u8, s
     search.used[0] = true;
     search.path.certs[0] = chain[0];
     search.path.len = 1;
-    if (search.visit(0)) return search.path;
+    if (search.visit(0)) return search.result.?;
     return search.first_err orelse error.UnknownCa;
 }
 
@@ -664,9 +796,11 @@ const PathSearch = struct {
     anchors: []const []const u8,
     server_name: ?[]const u8,
     now: ?i64,
+    allowed_issuer_schemes: ?[]const u16,
     infos: [max_presented_certs]?LinkInfo = @splat(null),
     used: [max_presented_certs]bool = @splat(false),
     path: TrustedPath = .{},
+    result: ?ValidatedPath = null,
     work: usize = max_path_work,
     first_err: ?PathError = null,
 
@@ -691,8 +825,37 @@ const PathSearch = struct {
             if (self.first_err == null or self.first_err.? == error.UnknownCa) self.first_err = err;
             return false;
         };
-        self.path.anchor = anchor_der;
+        var candidate = self.path;
+        candidate.anchor = anchor_der;
+        const metadata = validatedPathMetadata(candidate) catch |err| {
+            if (self.first_err == null) self.first_err = err;
+            return false;
+        };
+        if (self.allowed_issuer_schemes) |allowed| {
+            if (metadata.signature_count == 0) {
+                self.recordIssuerPolicyError();
+                return false;
+            }
+            for (metadata.signatureSlice()) |signature| {
+                const scheme = signature.scheme orelse {
+                    self.recordIssuerPolicyError();
+                    return false;
+                };
+                if (!containsScheme(allowed, scheme)) {
+                    self.recordIssuerPolicyError();
+                    return false;
+                }
+            }
+        }
+        self.path = candidate;
+        self.result = metadata;
         return true;
+    }
+
+    fn recordIssuerPolicyError(self: *PathSearch) void {
+        if (self.first_err == null or self.first_err.? == error.UnknownCa) {
+            self.first_err = error.IssuerSignaturePolicy;
+        }
     }
 
     /// `path` currently ends with `chain[cur]`.
@@ -736,6 +899,36 @@ const PathSearch = struct {
         return false;
     }
 };
+
+fn containsScheme(schemes: []const u16, target: u16) bool {
+    for (schemes) |scheme| if (scheme == target) return true;
+    return false;
+}
+
+fn validatedPathMetadata(path: TrustedPath) Error!ValidatedPath {
+    if (path.len == 0) return error.EmptyChain;
+    const includes_anchor = std.mem.eql(u8, path.certs[path.len - 1], path.anchor);
+    var result = ValidatedPath{
+        .path = path,
+        .signature_count = path.len - @as(usize, @intFromBool(includes_anchor)),
+        .leaf_signature = undefined,
+    };
+    // Walk down from the configured anchor. The issuing key is always
+    // available and each certificate needs to be parsed only once.
+    var issuer = try linkInfo(path.anchor);
+    var remaining = result.signature_count;
+    while (remaining != 0) {
+        remaining -= 1;
+        const child = try linkInfo(path.certs[remaining]);
+        result.signatures[remaining] = classifyLinkSignature(child, issuer.spki_der);
+        issuer = child;
+    }
+    result.leaf_signature = if (result.signature_count != 0)
+        result.signatures[0]
+    else
+        classifyLinkSignature(issuer, null);
+    return result;
+}
 
 /// Enforce an issuing CA's NameConstraints (dNSName) against the subject's SAN
 /// dNSNames (RFC 5280 §4.2.1.10). Each name must match no excluded subtree
@@ -1103,9 +1296,9 @@ fn signatureBytes(tlv: x509.Tlv) x509.Error![]const u8 {
 ///   * id-Ed25519                       → Ed25519 (signs the TBS directly)
 ///
 /// `sig_alg_params` is the raw AlgorithmIdentifier `parameters` TLV from the
-/// outer signatureAlgorithm (see `LinkInfo.sig_alg_params`); it is only consumed
-/// by the PSS branch, which fails closed (`BadSignature`) when it is absent or
-/// does not parse to a supported {hash, MGF1-same-hash, capped salt}.
+/// outer signatureAlgorithm (see `LinkInfo.sig_alg_params`). The PSS branch
+/// fails closed when it is absent or does not parse to a supported {hash,
+/// MGF1-same-hash, capped salt}; the ML-DSA branches reject any present params.
 ///
 /// The issuer's key family must be compatible with the signature scheme (an
 /// RSA OID requires an RSA issuer key, etc.); a mismatch is `BadSignature`. Any
@@ -1125,16 +1318,19 @@ pub fn verifyCertSignature(
     // length is pinned to its parameter set, so a signatureAlgorithm/SPKI-OID
     // mismatch fails closed as UnsupportedKey rather than mis-verifying.
     if (std.mem.eql(u8, sig_alg_oid, &SigOid.ml_dsa_44)) {
+        if (sig_alg_params != null) return error.UnsupportedSigAlg;
         const pk = try x509.extractMlDsa44PublicKey(issuer_spki);
         if (!ml_dsa.verify44(pk, cert_tbs, &.{}, sig_value)) return error.BadSignature;
         return;
     }
     if (std.mem.eql(u8, sig_alg_oid, &SigOid.ml_dsa_65)) {
+        if (sig_alg_params != null) return error.UnsupportedSigAlg;
         const pk = try x509.extractMlDsa65PublicKey(issuer_spki);
         if (!ml_dsa.verify65(pk, cert_tbs, &.{}, sig_value)) return error.BadSignature;
         return;
     }
     if (std.mem.eql(u8, sig_alg_oid, &SigOid.ml_dsa_87)) {
+        if (sig_alg_params != null) return error.UnsupportedSigAlg;
         const pk = try x509.extractMlDsa87PublicKey(issuer_spki);
         if (!ml_dsa.verify87(pk, cert_tbs, &.{}, sig_value)) return error.BadSignature;
         return;
@@ -2065,6 +2261,14 @@ test "unsupported signature algorithm is rejected with UnsupportedSigAlg" {
     );
 }
 
+test "verifyCertSignature rejects ML-DSA certificate signatures with present parameters" {
+    const null_params = [_]u8{ 0x05, 0x00 };
+    try std.testing.expectError(
+        error.UnsupportedSigAlg,
+        verifyCertSignature("tbs", &.{}, &SigOid.ml_dsa_65, &null_params, &.{}),
+    );
+}
+
 test "exploit: sha1WithRSAEncryption certificate signatures are rejected" {
     const fixture = try testDer();
     defer fixture.deinit();
@@ -2570,6 +2774,71 @@ const PbFixture = struct {
     }
 };
 
+fn writeAlgPss(w: *W, params: []const u8) void {
+    var body: [300]u8 = undefined;
+    var b = W.init(&body);
+    b.tlv(0x06, &SigOid.rsassa_pss);
+    b.raw(params);
+    w.tlv(0x30, b.bytes());
+}
+
+/// Build a CA certificate signed by the test RSA key using the TLS-compatible
+/// RSASSA-PSS/SHA-256 profile. `subject_spki` controls the certified key; the
+/// helper is used for both a PSS RSA anchor and an alternate cross-sign of the
+/// same Ed25519 issuer key as the ordinary path fixture.
+fn pbPssSignedCa(out: []u8, issuer_cn: []const u8, subject_cn: []const u8, subject_spki: []const u8, serial: u8) ![]const u8 {
+    var params_buf: [256]u8 = undefined;
+    const params = testBuildPssParams(&params_buf, .{
+        .hash_oid = &PssHashOid.sha256,
+        .mgf_hash_oid = &PssHashOid.sha256,
+        .salt_content = &[_]u8{32},
+    });
+
+    var tbs_body: [1536]u8 = undefined;
+    var tb = W.init(&tbs_body);
+    var version_body: [5]u8 = undefined;
+    var vw = W.init(&version_body);
+    vw.tlv(0x02, &[_]u8{0x02});
+    tb.tlv(0xa0, vw.bytes());
+    tb.tlv(0x02, &[_]u8{serial});
+    writeAlgPss(&tb, params);
+    writeNameCn(&tb, issuer_cn);
+    writeValidity(&tb, pb_nb, pb_na);
+    writeNameCn(&tb, subject_cn);
+    tb.raw(subject_spki);
+
+    var ext_seq_body: [128]u8 = undefined;
+    var esb = W.init(&ext_seq_body);
+    writeBasicConstraintsExt(&esb, null);
+    var ext_seq: [144]u8 = undefined;
+    var es = W.init(&ext_seq);
+    es.tlv(0x30, esb.bytes());
+    tb.tlv(0xa3, es.bytes());
+
+    var tbs_buf: [1700]u8 = undefined;
+    var tw = W.init(&tbs_buf);
+    tw.tlv(0x30, tb.bytes());
+    const tbs = tw.bytes();
+
+    var digest: [32]u8 = undefined;
+    testHash(.sha256, tbs, &digest);
+    const salt: [32]u8 = @splat(0x6d);
+    var signature: [test_rsa_n.len]u8 = undefined;
+    try testSignPss(&signature, &test_rsa_n, &test_rsa_d, .sha256, &digest, &salt);
+
+    var cert_body: [2100]u8 = undefined;
+    var cb = W.init(&cert_body);
+    cb.raw(tbs);
+    writeAlgPss(&cb, params);
+    var bit_string: [test_rsa_n.len + 1]u8 = undefined;
+    bit_string[0] = 0;
+    @memcpy(bit_string[1..], &signature);
+    cb.tlv(0x03, &bit_string);
+    var cert = W.init(out);
+    cert.tlv(0x30, cb.bytes());
+    return cert.bytes();
+}
+
 fn expectPath(got: TrustedPath, want: []const []const u8, anchor: []const u8) !void {
     try std.testing.expectEqual(want.len, got.len);
     for (want, got.slice()) |w, g| try std.testing.expectEqualSlices(u8, w, g);
@@ -2630,6 +2899,67 @@ test "path building: intermediate-only and out-of-order chains" {
     const mid2 = try pbCert(&b[1], "PB I1", "PB I2", 0xb2, 0xb1, pb_na, .{ .is_ca = true });
     const leaf2 = try pbCert(&b[2], "PB I2", "path.test", 0xb3, 0xb2, pb_na, .{ .dns_names = &.{"path.test"} });
     try expectPath(try buildServerPath(&.{ leaf2, mid1, mid2 }, &.{f.root_r}, "path.test", pb_now), &.{ leaf2, mid2, mid1 }, f.root_r);
+}
+
+test "validated path metadata preserves exact leaf algorithm and skips policy-incompatible paths" {
+    var f: PbFixture = .{};
+    try f.init();
+    const ordinary = try buildServerPathWithIssuerPolicy(&.{ f.leaf, f.inter }, &.{f.root_r}, "path.test", pb_now, null);
+    try expectPath(ordinary.path, &.{ f.leaf, f.inter }, f.root_r);
+    try std.testing.expectEqual(@as(usize, 2), ordinary.signature_count);
+    try std.testing.expectEqual(@as(?u16, cert_sig_scheme.ed25519), ordinary.leaf_signature.scheme);
+    try std.testing.expectEqualSlices(u8, &SigOid.ed25519, ordinary.leaf_signature.algorithm_oid);
+    try std.testing.expect(ordinary.leaf_signature.algorithm_parameters == null);
+    try std.testing.expectEqual(@as(?u16, cert_sig_scheme.ed25519), ordinary.signatures[1].scheme);
+    const classified = try classifyCertificateSignature(f.leaf, f.inter);
+    try std.testing.expectEqual(@as(?u16, cert_sig_scheme.ed25519), classified.scheme);
+    try std.testing.expect(classified.algorithm_parameters == null);
+
+    // The same issuer key appears in two cross-signs: one signed with PSS by
+    // an RSA anchor and one signed with Ed25519 by an Ed25519 anchor. The RSA
+    // route is considered first but excluded by the Ed25519-only list; search
+    // continues and accepts the compatible alternate.
+    var rsa_spki_buf: [700]u8 = undefined;
+    const rsa_spki = testBuildRsaSpki(&rsa_spki_buf, &test_rsa_n, &test_rsa_e);
+    var rsa_root_buf: [2300]u8 = undefined;
+    const rsa_root = try pbPssSignedCa(&rsa_root_buf, "PB Root X", "PB Root X", rsa_spki, 0x71);
+    const r_key = try ed25519KpFromSeed(0xa1);
+    var r_spki_buf: [128]u8 = undefined;
+    var r_spki = W.init(&r_spki_buf);
+    writeSpkiEd25519(&r_spki, r_key.public_key.toBytes());
+    var r_by_rsa_buf: [2300]u8 = undefined;
+    const r_by_rsa = try pbPssSignedCa(&r_by_rsa_buf, "PB Root X", "PB Root R", r_spki.bytes(), 0x72);
+
+    const chain = [_][]const u8{ f.leaf, f.inter, r_by_rsa, f.r_by_x };
+    const anchors = [_][]const u8{ rsa_root, f.root_x };
+    const allowed = [_]u16{cert_sig_scheme.ed25519};
+    const alternate = try buildServerPathWithIssuerPolicy(&chain, &anchors, "path.test", pb_now, &allowed);
+    try expectPath(alternate.path, &.{ f.leaf, f.inter, f.r_by_x }, f.root_x);
+    try std.testing.expectEqual(@as(usize, 3), alternate.signature_count);
+    try std.testing.expectEqual(@as(?u16, cert_sig_scheme.ed25519), alternate.signatures[0].scheme);
+    try std.testing.expectEqual(@as(?u16, cert_sig_scheme.ed25519), alternate.signatures[1].scheme);
+    try std.testing.expectEqual(@as(?u16, cert_sig_scheme.ed25519), alternate.signatures[2].scheme);
+    try std.testing.expectEqual(
+        @as(?u16, null),
+        (try classifyCertificateSignature(r_by_rsa, null)).scheme,
+    );
+    try std.testing.expectEqual(
+        @as(?u16, cert_sig_scheme.rsa_pss_rsae_sha256),
+        (try classifyCertificateSignature(r_by_rsa, rsa_root)).scheme,
+    );
+    var malformed_rsa_spki: [700]u8 = undefined;
+    @memcpy(malformed_rsa_spki[0..rsa_spki.len], rsa_spki);
+    const null_offset = std.mem.indexOf(u8, rsa_spki, &der_null) orelse return error.TestUnexpectedResult;
+    malformed_rsa_spki[null_offset] = 0x04; // An OCTET STRING is not valid rsaEncryption parameters.
+    const pss_info = try linkInfo(r_by_rsa);
+    try std.testing.expectEqual(
+        @as(?u16, null),
+        classifyLinkSignature(pss_info, malformed_rsa_spki[0..rsa_spki.len]).scheme,
+    );
+    try std.testing.expectError(
+        error.IssuerSignaturePolicy,
+        buildServerPathWithIssuerPolicy(&chain, &anchors, "path.test", pb_now, &[_]u16{cert_sig_scheme.rsa_pss_rsae_sha256}),
+    );
 }
 
 test "path building: an expired trailing cert or stale duplicate does not mask the valid path" {
@@ -2784,4 +3114,30 @@ test "RFC 5280 §7.1 path building chains a UTF8String issuer to a PrintableStri
     const bad = try pbCert(&bad_buf, "Onyx Name CB", "path.test", 0xb2, 0xb1, pb_na, .{ .dns_names = &.{"path.test"} });
     try std.testing.expectError(error.UnknownCa, buildServerPath(&.{bad}, &.{root}, "path.test", pb_now));
     try std.testing.expectError(error.IssuerMismatch, verifySimpleChain(&.{ bad, root }));
+}
+
+test "TLS certificate scheme selection requires both ECDSA issuer curve and hash" {
+    const spki256 = [_]u8{
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    } ++ std.crypto.ecc.P256.basePoint.toUncompressedSec1();
+    const spki384 = [_]u8{
+        0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+    } ++ std.crypto.ecc.P384.basePoint.toUncompressedSec1();
+    var child = LinkInfo{
+        .sig_alg_oid = &SigOid.ecdsa_sha256,
+        .sig_alg_params = null,
+        .spki_der = &.{},
+        .subject_der = &.{},
+        .issuer_der = &.{},
+        .signature_der = &.{},
+        .tbs_der = &.{},
+    };
+    try std.testing.expectEqual(@as(?u16, 0x0403), classifyLinkSignature(child, &spki256).scheme);
+    try std.testing.expect(classifyLinkSignature(child, &spki384).scheme == null);
+    try std.testing.expect(classifyLinkSignature(child, null).scheme == null);
+    child.sig_alg_oid = &SigOid.ecdsa_sha384;
+    try std.testing.expectEqual(@as(?u16, 0x0503), classifyLinkSignature(child, &spki384).scheme);
+    try std.testing.expect(classifyLinkSignature(child, &spki256).scheme == null);
 }

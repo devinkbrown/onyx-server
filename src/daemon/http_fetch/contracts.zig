@@ -8,6 +8,7 @@ const posix = std.posix;
 const tls_client = @import("../../crypto/tls_client.zig");
 const tls12_client = @import("../../crypto/tls12_client.zig");
 const sct = @import("../../crypto/sct.zig");
+const outbound_tls_stats = @import("../outbound_tls_stats.zig");
 
 pub const Error = error{
     BadUrl,
@@ -23,6 +24,14 @@ pub const Error = error{
 } || std.mem.Allocator.Error || tls_client.Error || tls12_client.Error;
 
 pub const Options = struct {
+    /// Per-origin minimums. Each one requires verified HTTPS and precludes a
+    /// second connection using TLS 1.2. Unrelated services keep their defaults.
+    require_tls13: bool = false,
+    require_hybrid_kex: bool = false,
+    require_mldsa: bool = false,
+    require_mldsa_issuers: bool = false,
+    /// Service label for successful, verified TLS 1.3 handshakes.
+    proof_service: outbound_tls_stats.Service = .http,
     /// Trust anchors (DER certs) for TLS verification; required when `url.tls`
     /// unless `insecure_skip_verify` is set.
     trust_anchors: []const []const u8 = &.{},
@@ -50,10 +59,22 @@ pub const Options = struct {
     require_crl: bool = false,
     /// Optional pinned CT logs for the TLS 1.3 client. Empty (default) skips
     /// the SCT path so ACME/HTTPS stay byte-identical. TLS 1.2 has no SCT
-    /// wire; these fields are ignored on the 1.2 fallback.
+    /// wire. Required CT verification also rules out a TLS 1.2 retry.
     ct_logs: []const sct.CtLog = &.{},
     enforce_sct: bool = false,
     require_sct: u8 = 0,
+
+    pub fn requiresTls13(self: Options) bool {
+        return self.require_tls13 or self.require_hybrid_kex or self.require_mldsa or
+            self.require_mldsa_issuers or self.require_sct != 0 or self.enforce_sct;
+    }
+
+    pub fn validateTransport(self: Options, tls: bool) Error!void {
+        if ((self.windows_chain_policy or self.requiresTls13()) and (!tls or self.insecure_skip_verify))
+            return error.BadCertificate;
+        if (self.require_sct > self.ct_logs.len or (self.enforce_sct and self.ct_logs.len == 0))
+            return error.InsufficientScts;
+    }
 };
 
 /// Both address families for `host`, from one wait per nameserver. IPv4 and

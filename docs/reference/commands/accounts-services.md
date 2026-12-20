@@ -267,14 +267,13 @@ handlers in `server.zig`, and [the living session contract](../../design/session
 
 ## CERTADD
 
-- Syntax: `CERTADD`
-- Description: Binds the TLS client-certificate fingerprint presented on this connection to the logged-in account for future SASL EXTERNAL use.
-- Privileges: Registered client logged in to an account with client certificate.
-- Parameters: None.
-- Replies: Server notice confirming fingerprint binding.
-- Errors: `FAIL CERTADD TEMPORARILY_UNAVAILABLE`, `NOT_LOGGED_IN`, `NO_CLIENT_CERT`, `CERT_ADD_FAILED`.
-- Example: `CERTADD`
-- Sources: `src/daemon/modules/accounts.zig`, `src/daemon/server.zig`, `src/daemon/services.zig`
+`CERTADD [<current-password> [<2fa-code>]]` binds the TLS client certificate on the current connection to the logged-in account for future SASL EXTERNAL logins. The server obtains the fingerprint from TLS. The command takes no fingerprint argument.
+
+Use a private client interface over verified TLS. A password login requires the current password again at enrollment and a current TOTP code if enabled. A session authenticated with a passkey or with a certificate already bound to this account can send `CERTADD` alone. Passkey-only accounts and accounts subject to operator step-up require that stronger session. Keep passwords and authentication codes out of command history and logs.
+
+On success the server sends a notice identifying the fingerprint and account. Use `CERTLIST` to confirm the binding. `NO_CLIENT_CERT` means the connection has no eligible certificate. `STEPUP_REQUIRED` indicates missing enrollment credentials or a policy requiring a stronger session. The server can also refuse an unavailable or blocked account, a failed credential check or a failed binding.
+
+See [the enrollment checks and command handlers](../../../src/daemon/server/account_services_cmd.zig).
 
 ## CERTLIST
 
@@ -295,7 +294,7 @@ handlers in `server.zig`, and [the living session contract](../../design/session
 - Parameters: Certificate fingerprint.
 - Replies: Server notice confirming removal.
 - Errors: `FAIL CERTDEL TEMPORARILY_UNAVAILABLE`, `NOT_LOGGED_IN`, `NEED_MORE_PARAMS`, `CERT_NOT_OWNED`, `CERT_NOT_FOUND`, `CERT_DEL_FAILED`.
-- Example: `CERTDEL SHA256:...`
+- Copy the fingerprint exactly as returned by `CERTLIST` when sending `CERTDEL <fingerprint>`. Confirm removal with a second `CERTLIST`. A new SASL EXTERNAL login using that certificate can no longer use the removed binding.
 - Sources: `src/daemon/modules/accounts.zig`, `src/daemon/server.zig`
 
 ## KEYTRANS

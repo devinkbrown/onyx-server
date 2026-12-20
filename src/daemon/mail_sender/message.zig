@@ -4,10 +4,9 @@
 //! Bounded RFC 5322 message assembly and header validation.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const linux = std.os.linux;
 const smtp_client = @import("../../proto/smtp_client.zig");
 const platform = @import("../../substrate/platform.zig");
+const tls_clock = @import("../tls_clock.zig");
 const Config = @import("config.zig").Config;
 const max_message_len = @import("limits.zig").max_message_len;
 const max_body_len = @import("limits.zig").max_body_len;
@@ -34,10 +33,7 @@ pub fn buildMessage(out: *[max_message_len]u8, config: Config, job: Job) []const
 }
 
 pub fn wallClockSeconds() i64 {
-    if (comptime @import("builtin").os.tag != .linux) return @divTrunc(platform.realtimeMillis(), 1000);
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(linux.CLOCK.REALTIME, &ts);
-    return @intCast(ts.sec);
+    return tls_clock.realtimeUnixSeconds() orelse 0;
 }
 
 /// True if `s` carries a raw CR or LF — the bytes an attacker would use to splice

@@ -98,7 +98,7 @@
     ":TOO_MANY_EMPTY_FRAGMENTS:": ["BadRecord"],
     ":UNSUPPORTED_PROTOCOL:": ["ProtocolVersion"],
     ":NO_SHARED_CIPHER:": ["UnsupportedCipherSuite", "UnsupportedGroup", "NoCommonSignatureAlgorithms"],
-    ":WRONG_CURVE:": ["UnsupportedGroup", "BadHandshake"],
+    ":WRONG_CURVE:": ["UnsupportedGroup", "IllegalParameter"],
     ":DIGEST_CHECK_FAILED:": ["FinishedMismatch", "PskBinderMismatch"],
     ":DECRYPTION_FAILED_OR_BAD_RECORD_MAC:": ["BadRecord"],
     ":CERTIFICATE_VERIFY_FAILED:": ["BadSignature"],

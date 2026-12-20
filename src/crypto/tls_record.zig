@@ -198,10 +198,61 @@ pub const Error = aead.Error || error{
     OutputTooSmall,
     PlaintextTooLong,
     RecordOverflow,
-    /// The application-traffic sequence is `2^64 - 1`. Emitting it would make
-    /// the next increment wrap and reuse nonce 0 under the same key.
+    /// Insufficient records left under this traffic key, or sequence wrap.
     SequenceExhausted,
 };
+
+/// Outbound, per key and direction. Count even short records at full cost.
+/// RFC 9846 §5.5 permits 2^24.5 full AES-GCM records. The ChaCha limit is
+/// an operational rotation policy well before sequence wrap. Do not apply
+/// these local send thresholds to a peer's receive stream.
+pub const aes_gcm_record_limit: u64 = 1 << 24;
+pub const chacha_record_limit: u64 = 1 << 32;
+
+/// Reserve a complete batch plus space for a control record where needed.
+/// Subtract only after bounding each operand, including imported sequences.
+pub fn checkRecordBudget(seq: u64, count: u64, limit: u64, reserve: u64) error{SequenceExhausted}!void {
+    if (seq > limit or reserve > limit - seq or count > limit - seq - reserve)
+        return error.SequenceExhausted;
+}
+
+pub fn tls13RecordLimit(suite: u16) Error!u64 {
+    return switch (suite) {
+        0x1301, 0x1302 => aes_gcm_record_limit,
+        0x1303 => chacha_record_limit,
+        else => error.BadRecordHeader,
+    };
+}
+
+/// An application batch must fit wholly under one traffic key. A rotation
+/// uses the last reserved slot of the old key, never the first of the new.
+pub fn needsKeyUpdate(seq: u64, count: u64, limit: u64) error{SequenceExhausted}!bool {
+    if (count == 0) return false;
+    try checkRecordBudget(0, count, limit, 1);
+    try checkRecordBudget(seq, 1, limit, 0);
+    return count > limit - seq - 1;
+}
+
+test "per-key send budget charges entire records, control reserve and imported counters" {
+    const max = std.math.maxInt(u64);
+    try std.testing.expectEqual(aes_gcm_record_limit, try tls13RecordLimit(0x1301));
+    try std.testing.expectEqual(aes_gcm_record_limit, try tls13RecordLimit(0x1302));
+    try std.testing.expectEqual(chacha_record_limit, try tls13RecordLimit(0x1303));
+    try std.testing.expectError(error.BadRecordHeader, tls13RecordLimit(0));
+    try std.testing.expect(!try needsKeyUpdate(1, 2, 4));
+    try std.testing.expect(try needsKeyUpdate(2, 2, 4));
+    try std.testing.expect(try needsKeyUpdate(3, 1, 4));
+    try std.testing.expectError(error.SequenceExhausted, needsKeyUpdate(4, 1, 4));
+    try std.testing.expectError(error.SequenceExhausted, needsKeyUpdate(0, 4, 4));
+    try checkRecordBudget(1, 2, 4, 1);
+    try checkRecordBudget(3, 1, 4, 0);
+    try checkRecordBudget(4, 0, 4, 0);
+    try std.testing.expectError(error.SequenceExhausted, checkRecordBudget(1, 3, 4, 1));
+    try std.testing.expectError(error.SequenceExhausted, checkRecordBudget(4, 1, 4, 0));
+    try std.testing.expectError(error.SequenceExhausted, checkRecordBudget(max, 0, 4, 0));
+    try std.testing.expectError(error.SequenceExhausted, checkRecordBudget(0, max, max, 1));
+    try std.testing.expectError(error.SequenceExhausted, checkRecordBudget(1, 0, max, max));
+}
 
 /// Refuse sequence `2^64 - 1`. Callers increment only after a successful seal
 /// or open, so the counter never wraps to nonce 0 under one traffic key.
@@ -949,6 +1000,12 @@ test {
 pub fn fatalAlertBytes(failure: anyerror) ?[2]u8 {
     const description: u8 = switch (failure) {
         error.OutOfMemory, error.BadState, error.NeedMore, error.TlsAlert => return null,
+        error.InternalError => 80,
+        // RFC 8879 §6: an invalid compressed certificate, a declared/actual
+        // length mismatch, or the certificate bomb guard is bad_certificate.
+        error.CertBomb, error.DecompressFailed => 42,
+        error.EchRejected => 121,
+        error.DecodeError => 50,
         error.RecordAuthenticationFailed, error.AeadAuthFailed => 20,
         error.RecordOverflow, error.CiphertextTooLong => 22,
         error.InvalidRecordSizeLimit => 47,
@@ -970,10 +1027,15 @@ test "fatalAlertBytes maps ECH inconsistency to illegal_parameter and protocol-s
     // draft-ietf-tls-esni §6.1.4 / §6.1.6: inconsistent ECH acceptance.
     try std.testing.expectEqual([2]u8{ 2, 47 }, fatalAlertBytes(error.EchInconsistent).?);
     try std.testing.expectEqual([2]u8{ 2, 47 }, fatalAlertBytes(error.IllegalParameter).?);
+    try std.testing.expectEqual([2]u8{ 2, 80 }, fatalAlertBytes(error.InternalError).?);
+    try std.testing.expectEqual([2]u8{ 2, 42 }, fatalAlertBytes(error.CertBomb).?);
+    try std.testing.expectEqual([2]u8{ 2, 42 }, fatalAlertBytes(error.DecompressFailed).?);
     // RFC 8446 §6.2 codes.
     try std.testing.expectEqual([2]u8{ 2, 10 }, fatalAlertBytes(error.UnexpectedMessage).?);
     try std.testing.expectEqual([2]u8{ 2, 109 }, fatalAlertBytes(error.MissingExtension).?);
     try std.testing.expectEqual([2]u8{ 2, 120 }, fatalAlertBytes(error.NoApplicationProtocol).?);
+    try std.testing.expectEqual([2]u8{ 2, 121 }, fatalAlertBytes(error.EchRejected).?);
+    try std.testing.expectEqual([2]u8{ 2, 50 }, fatalAlertBytes(error.DecodeError).?);
     // Unchanged mappings.
     try std.testing.expectEqual([2]u8{ 2, 50 }, fatalAlertBytes(error.BadHandshake).?);
     try std.testing.expect(fatalAlertBytes(error.TlsAlert) == null);

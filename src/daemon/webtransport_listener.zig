@@ -158,6 +158,10 @@ const quic_early_data_skew_ms: u32 = 10_000;
 /// Process-wide QUIC handshake counters for `/metrics`. Globals (like the
 /// replay guard) so listener copies across Helix never split or double count.
 pub const QuicStats = struct {
+    /// Completed full handshakes by the fresh QUIC key-exchange group.
+    groups: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
+    /// Completed PSK-resumed handshakes by their fresh key-exchange group.
+    resumed_groups: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
     /// Handshakes that completed with a PSK (RFC 8446 §2.2).
     resumptions: std.atomic.Value(u64) = .init(0),
     /// Completed handshakes whose 0-RTT offer was accepted / refused.
@@ -166,13 +170,51 @@ pub const QuicStats = struct {
     /// Stateless Reset datagrams actually sent (RFC 9000 §10.3).
     stateless_resets_sent: std.atomic.Value(u64) = .init(0),
 
-    fn onEstablished(self: *QuicStats, resumed: bool, early_offered: bool, early_accepted: bool) void {
+    fn onEstablished(
+        self: *QuicStats,
+        group: quic_handshake.KeyExchangeGroup,
+        resumed: bool,
+        early_offered: bool,
+        early_accepted: bool,
+    ) void {
+        const group_index: usize = switch (group) {
+            .x25519mlkem768 => 0,
+            .x25519 => 1,
+        };
+        const groups = if (resumed) &self.resumed_groups else &self.groups;
+        _ = groups[group_index].fetchAdd(1, .monotonic);
         if (resumed) _ = self.resumptions.fetchAdd(1, .monotonic);
         if (early_accepted) {
             _ = self.early_data_accepted.fetchAdd(1, .monotonic);
         } else if (early_offered) {
             _ = self.early_data_rejected.fetchAdd(1, .monotonic);
         }
+    }
+
+    /// Render every QUIC series, including zero-valued group labels, without
+    /// allocating internally. Keep the established names and labels stable.
+    pub fn writePrometheus(self: *const QuicStats, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        try writeQuicCounterHeader(allocator, out, "onyx_quic_handshake_group_total", "Completed full QUIC handshakes by key exchange group");
+        inline for (.{ "x25519mlkem768", "x25519" }, 0..) |name, index| {
+            try out.print(allocator, "onyx_quic_handshake_group_total{{group=\"{s}\"}} {d}\n", .{ name, self.groups[index].load(.acquire) });
+        }
+        try writeQuicCounterHeader(allocator, out, "onyx_quic_resumed_handshake_group_total", "Completed resumed QUIC handshakes by fresh key exchange group");
+        inline for (.{ "x25519mlkem768", "x25519" }, 0..) |name, index| {
+            try out.print(allocator, "onyx_quic_resumed_handshake_group_total{{group=\"{s}\"}} {d}\n", .{ name, self.resumed_groups[index].load(.acquire) });
+        }
+        try writeQuicCounter(allocator, out, "onyx_quic_resumptions_total", "QUIC handshakes completed with PSK resumption", self.resumptions.load(.acquire));
+        try writeQuicCounter(allocator, out, "onyx_quic_early_data_accepted_total", "QUIC handshakes whose 0-RTT was accepted", self.early_data_accepted.load(.acquire));
+        try writeQuicCounter(allocator, out, "onyx_quic_early_data_rejected_total", "QUIC handshakes whose offered 0-RTT was rejected", self.early_data_rejected.load(.acquire));
+        try writeQuicCounter(allocator, out, "onyx_quic_stateless_resets_sent_total", "QUIC Stateless Reset datagrams sent", self.stateless_resets_sent.load(.acquire));
+    }
+
+    fn writeQuicCounterHeader(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, help: []const u8) !void {
+        try out.print(allocator, "# HELP {s} {s}\n# TYPE {s} counter\n", .{ name, help, name });
+    }
+
+    fn writeQuicCounter(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, help: []const u8, value: u64) !void {
+        try writeQuicCounterHeader(allocator, out, name, help);
+        try out.print(allocator, "{s} {d}\n", .{ name, value });
     }
 };
 pub var quic_stats: QuicStats = .{};
@@ -915,6 +957,9 @@ pub const WebTransportListener = struct {
             .irc_fd = null,
             .wt_stream_id = row.wt_stream_id,
             .have_wt_stream = row.have_wt_stream,
+            // An established handshake in an adopted active snapshot is not a
+            // new terminal outcome in this process generation.
+            .handshake_counted = true,
         };
         errdefer conn.pending_irc_write.deinit(self.allocator);
         try conn.pending_irc_write.appendSlice(self.allocator, row.pending_irc_write);
@@ -1323,7 +1368,7 @@ pub const WebTransportListener = struct {
             .server => |*server| server,
             else => return,
         };
-        quic_stats.onEstablished(hs.isResumed(), hs.early_data_offered, hs.earlyDataAccepted());
+        quic_stats.onEstablished(hs.keyExchangeGroup(), hs.isResumed(), hs.early_data_offered, hs.earlyDataAccepted());
     }
 
     /// Run H3 service + event handling + bridge pump + flush for one connection.
@@ -1338,11 +1383,11 @@ pub const WebTransportListener = struct {
         self.drainEvents(conn); // never tears down (only opens/closes the bridge)
         if (self.echo_wt_datagrams) self.pumpDatagramEcho(conn);
         if (!self.pumpBridge(conn)) return; // may tear down on a TCP/WT fault
-        self.flush(conn);
+        self.flush(conn, now);
 
         // Drive idle / PTO timers.
         if (conn.conn.onTimeout(now)) |owed| {
-            if (owed) self.flush(conn);
+            if (owed) self.flush(conn, now);
         } else |err| {
             // Idle timeout (or fatal) → close the connection.
             dbg("serviceConnection: onTimeout error {s} → teardown", .{@errorName(err)});
@@ -1593,13 +1638,13 @@ pub const WebTransportListener = struct {
     /// is a path-validation probe (a PATH_CHALLENGE, RFC 9000 §8.2.1) bound for a
     /// candidate (not-yet-migrated) address, so it is routed there instead. App
     /// data thus keeps flowing to the old path while the new one is validated.
-    fn flush(self: *WebTransportListener, conn: *Connection) void {
+    fn flush(self: *WebTransportListener, conn: *Connection, now: u64) void {
         var out: std.ArrayList(quic_conn.OutDatagram) = .empty;
         defer {
             for (out.items) |d| self.allocator.free(d.bytes);
             out.deinit(self.allocator);
         }
-        _ = conn.conn.sendDatagrams(&out) catch |err| {
+        _ = conn.conn.sendDatagramsAt(&out, now) catch |err| {
             dbg("sendDatagrams error: {s}", .{@errorName(err)});
             return;
         };
@@ -3221,16 +3266,28 @@ test "QUIC policy — two listeners never share a ticket key (a foreign-node tic
     try testing.expect(!std.mem.eql(u8, &a.lst.quic_ticket_key.?, &b.lst.quic_ticket_key.?));
 }
 
-test "QUIC stats — handshake verdicts and sent stateless resets are counted" {
+test "WebTransport QUIC stats — handshake verdicts and sent stateless resets are counted" {
     const before = quic_stats.resumptions.load(.monotonic);
     const accepted_before = quic_stats.early_data_accepted.load(.monotonic);
     const rejected_before = quic_stats.early_data_rejected.load(.monotonic);
-    quic_stats.onEstablished(true, true, true);
-    quic_stats.onEstablished(true, true, false);
-    quic_stats.onEstablished(false, false, false);
+    const full_hybrid_before = quic_stats.groups[0].load(.monotonic);
+    const resumed_classic_before = quic_stats.resumed_groups[1].load(.monotonic);
+    quic_stats.onEstablished(.x25519mlkem768, true, true, true);
+    quic_stats.onEstablished(.x25519, true, true, false);
+    quic_stats.onEstablished(.x25519mlkem768, false, false, false);
     try testing.expectEqual(before + 2, quic_stats.resumptions.load(.monotonic));
     try testing.expectEqual(accepted_before + 1, quic_stats.early_data_accepted.load(.monotonic));
     try testing.expectEqual(rejected_before + 1, quic_stats.early_data_rejected.load(.monotonic));
+    try testing.expectEqual(full_hybrid_before + 1, quic_stats.groups[0].load(.monotonic));
+    try testing.expectEqual(resumed_classic_before + 1, quic_stats.resumed_groups[1].load(.monotonic));
+
+    var rendered: std.ArrayList(u8) = .empty;
+    defer rendered.deinit(testing.allocator);
+    try quic_stats.writePrometheus(testing.allocator, &rendered);
+    try testing.expect(std.mem.indexOf(u8, rendered.items, "onyx_quic_handshake_group_total{group=\"x25519mlkem768\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered.items, "onyx_quic_resumed_handshake_group_total{group=\"x25519\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered.items, "onyx_quic_early_data_accepted_total ") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered.items, "onyx_quic_stateless_resets_sent_total ") != null);
 
     var fx: PolicyFixture = undefined;
     try fx.init(.never);
@@ -4333,6 +4390,7 @@ fn testLinuxActiveRestore(allocator: std.mem.Allocator, active: *const ActiveSna
     var candidate = try WebTransportListener.initInherited(allocator, tls, @intCast(duplicate), null, &active.base);
     defer candidate.deinit();
     try candidate.prepareActiveConnectionsInherited(active, bridges);
+    try testing.expect(candidate.conns.items[active.connections[0].slot].?.handshake_counted);
     var restored = try candidate.captureUnstartedActive(allocator);
     defer restored.deinit(allocator);
     try testing.expectEqualDeep(active.connections[0].quic, restored.connections[0].quic);

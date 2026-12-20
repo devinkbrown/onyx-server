@@ -164,6 +164,7 @@ pub const default_idle_timeout_ns: u64 = 30 * std.time.ns_per_s;
 /// CONNECTION_CLOSE application/transport error codes we emit.
 pub const transport_error_no_error: u64 = 0x00;
 pub const transport_error_internal: u64 = 0x01;
+pub const transport_error_aead_limit_reached: u64 = 0x0f;
 
 /// A peer UDP address (the connection's "path", RFC 9000 §9). This is a minimal
 /// socketless mirror of the daemon's `TransportAddress` (16-byte IP slot + len +
@@ -344,6 +345,11 @@ pub const ClientConfig = struct {
     initial_dcid: []const u8,
     engine: quic_conn_state.Config = .{},
     x25519_seed: ?[32]u8 = null,
+    /// Opt in to the X25519MLKEM768 ClientHello share. The default remains the
+    /// existing X25519-only ClientHello.
+    offer_hybrid: bool = false,
+    /// Deterministic hybrid ephemeral seed for tests.
+    hybrid_seed: ?[kx.HybridKx.seed_len]u8 = null,
     client_random: ?[32]u8 = null,
     /// Offered cipher suites and an optional session to resume (passed to
     /// `quic_handshake.ClientConfig`). This driver does not send 0-RTT.
@@ -375,10 +381,13 @@ const PendingStream = struct {
 const StreamSender = struct {
     /// Absolute stream offset of `buf[0]` — the first byte not yet acknowledged.
     acked_offset: u64 = 0,
-    /// Absolute offset of the next byte to put on the wire. Bytes in
-    /// `[acked_offset, send_offset)` are in flight (sent, unacked); bytes in
-    /// `[send_offset, acked_offset + buf.items.len)` are queued but unsent.
+    /// Highest absolute stream offset ever put on the wire. This is the stable
+    /// snapshot field and the stream's flow-control high-water mark.
     send_offset: u64 = 0,
+    /// Next offset in a conservative retransmission run. This cursor is
+    /// transient: snapshots keep `send_offset` as the high-water mark and adopt
+    /// by regenerating outstanding bytes from `acked_offset`.
+    rewind_cursor: ?u64 = null,
     /// Retained bytes from `acked_offset` onward (unacked + unsent). Freed from
     /// the front as ACKs advance `acked_offset`.
     buf: std.ArrayListUnmanaged(u8) = .empty,
@@ -398,20 +407,81 @@ const StreamSender = struct {
         return self.acked_offset + self.buf.items.len;
     }
 
-    /// Bytes queued but not yet put on the wire.
-    fn unsent(self: *const StreamSender) u64 {
-        return self.queuedEnd() - self.send_offset;
+    /// The next offset to encode, either the start of a retry run or the
+    /// high-water mark where new bytes begin.
+    fn cursor(self: *const StreamSender) u64 {
+        return self.rewind_cursor orelse self.send_offset;
+    }
+
+    fn valid(self: *const StreamSender) bool {
+        const queued_end = self.queuedEnd();
+        const send_cursor = self.cursor();
+        return self.acked_offset <= send_cursor and send_cursor <= self.send_offset and self.send_offset <= queued_end;
     }
 
     /// Whether there is anything left to send: unsent bytes, or a FIN that has
     /// not yet ridden a STREAM frame.
     fn hasSendable(self: *const StreamSender) bool {
-        if (self.unsent() > 0) return true;
+        if (self.cursor() < self.queuedEnd()) return true;
         if (self.fin_offset) |fo| {
             // A pure-FIN (zero-length tail) is sendable once all data is sent.
             if (!self.fin_sent and self.send_offset >= fo) return true;
         }
         return false;
+    }
+};
+
+/// Sender state captured before one packet is assembled. A failed packet copy
+/// or recovery registration restores the retry cursor and FIN state; when the
+/// AEAD seal already succeeded, its packet number, key-use count, flow-control
+/// high-water mark and byte charge stay consumed.
+const StreamSendTransaction = struct {
+    const Checkpoint = struct {
+        stream_id: u64,
+        send_offset: u64,
+        rewind_cursor: ?u64,
+        fin_sent: bool,
+    };
+
+    checkpoints: [quic_recovery.FrameList.cap]Checkpoint = undefined,
+    len: usize = 0,
+    fc_data_sent: u64,
+
+    fn init(conn: *const Conn) StreamSendTransaction {
+        return .{ .fc_data_sent = conn.fc_data_sent };
+    }
+
+    fn checkpoint(self: *StreamSendTransaction, stream_id: u64, sender: *const StreamSender) void {
+        for (self.checkpoints[0..self.len]) |saved| if (saved.stream_id == stream_id) return;
+        if (self.len == self.checkpoints.len) return;
+        self.checkpoints[self.len] = .{
+            .stream_id = stream_id,
+            .send_offset = sender.send_offset,
+            .rewind_cursor = sender.rewind_cursor,
+            .fin_sent = sender.fin_sent,
+        };
+        self.len += 1;
+    }
+
+    fn rollback(self: *const StreamSendTransaction, conn: *Conn, sealed: bool) void {
+        for (self.checkpoints[0..self.len]) |saved| {
+            const sender = conn.stream_senders.getPtr(saved.stream_id) orelse continue;
+            if (sealed) {
+                // Bytes covered by a successful seal have consumed flow credit.
+                // Retry the range from its original cursor without charging it
+                // again, and let the peer receive the FIN on that retry.
+                sender.rewind_cursor = if (sender.send_offset > saved.send_offset)
+                    (saved.rewind_cursor orelse saved.send_offset)
+                else
+                    saved.rewind_cursor;
+                sender.fin_sent = saved.fin_sent;
+            } else {
+                sender.send_offset = saved.send_offset;
+                sender.rewind_cursor = saved.rewind_cursor;
+                sender.fin_sent = saved.fin_sent;
+            }
+        }
+        if (!sealed) conn.fc_data_sent = self.fc_data_sent;
     }
 };
 
@@ -431,6 +501,45 @@ const PendingDatagram = struct {
 pub const OutDatagram = struct {
     bytes: []u8,
     dest: ?PathAddress = null,
+};
+
+/// Mutable send-side accounting captured before one `sendDatagramsAt` attempt.
+/// Packet numbers and key-use counts intentionally stay monotone after rollback;
+/// records, congestion credit, ACK obligations, path budget and timers return to
+/// their pre-attempt values when the caller receives an allocation error.
+const SendAttemptCheckpoint = struct {
+    recovery: quic_recovery.Recovery.SendCheckpoint,
+    bytes_sent_unvalidated: u64,
+    path_bytes_sent: u64,
+    path_challenge_pending: bool,
+    ack_pending: [3]bool,
+    pto_probe_pending: bool,
+    close_pending: bool,
+    timer_kind: quic_recovery.TimerKind,
+    timer_deadline_ns: ?u64,
+
+    fn init(conn: *Conn) SendAttemptCheckpoint {
+        const next_packet_number = .{
+            conn.engine.space(.initial).next_outbound,
+            conn.engine.space(.handshake).next_outbound,
+            conn.engine.space(.application).next_outbound,
+        };
+        return .{
+            .recovery = quic_recovery.Recovery.SendCheckpoint.init(&conn.recovery, next_packet_number),
+            .bytes_sent_unvalidated = conn.bytes_sent_unvalidated,
+            .path_bytes_sent = conn.path_validation.bytes_sent,
+            .path_challenge_pending = conn.path_validation.challenge_pending,
+            .ack_pending = .{
+                conn.engine.space(.initial).ack_eliciting_pending,
+                conn.engine.space(.handshake).ack_eliciting_pending,
+                conn.engine.space(.application).ack_eliciting_pending,
+            },
+            .pto_probe_pending = conn.pto_probe_pending,
+            .close_pending = conn.close_pending,
+            .timer_kind = conn.timer_kind,
+            .timer_deadline_ns = conn.timer_deadline_ns,
+        };
+    }
 };
 
 /// Per-level send-side CRYPTO buffers (Initial / Handshake) and the largest
@@ -554,7 +663,7 @@ pub const snapshot_max_stream_senders: usize = 4096;
 pub const snapshot_max_flow_entries: usize = 4096;
 pub const snapshot_max_datagrams: usize = 1024;
 pub const snapshot_max_handshake_bytes: usize = 4 * 1024 * 1024;
-pub const SnapshotError = error{ InvalidSnapshot, SnapshotTooLarge, ConfigMismatch } || Allocator.Error;
+pub const SnapshotError = error{ InvalidSnapshot, SnapshotTooLarge, ConfigMismatch, RetryPending } || Allocator.Error;
 const snapshot_max_varint: u64 = (1 << 62) - 1;
 
 fn logServerSnapshotFailure(comptime stage: []const u8, err: anyerror) void {
@@ -820,14 +929,20 @@ pub const ConnSnapshot = struct {
             if (packet.bytes.len == 0 or packet.bytes.len > 2048) return invalidServerSnapshot("buffered packet validation");
             try snapshotAddBytes(&total, packet.bytes.len);
         }
+        var accounted_stream_bytes: u64 = 0;
         for (self.senders, 0..) |sender, i| {
             if (sender.id > snapshot_max_varint or sender.acked_offset > snapshot_max_varint or
                 sender.bytes.len > snapshot_max_varint - sender.acked_offset or
                 sender.send_offset < sender.acked_offset or
                 sender.send_offset > sender.acked_offset + sender.bytes.len or
                 (sender.fin_offset != null and sender.fin_offset.? > snapshot_max_varint) or
-                (sender.fin_sent and sender.fin_offset == null)) return invalidServerSnapshot("sender validation");
+                (sender.fin_offset != null and sender.fin_offset.? > sender.acked_offset + sender.bytes.len) or
+                (sender.fin_sent and sender.fin_offset == null) or
+                (sender.fin_sent and sender.fin_offset.? > sender.send_offset)) return invalidServerSnapshot("sender validation");
             if (i > 0 and self.senders[i - 1].id >= sender.id) return invalidServerSnapshot("sender order");
+            if (sender.send_offset > snapshot_max_varint - accounted_stream_bytes)
+                return invalidServerSnapshot("sender flow accounting overflow");
+            accounted_stream_bytes += sender.send_offset;
             try snapshotAddBytes(&total, sender.bytes.len);
         }
         for (self.pending_datagrams) |bytes| {
@@ -847,7 +962,7 @@ pub const ConnSnapshot = struct {
                 (i > 0 and self.peer_max_stream_data[i - 1].id >= entry.id)) return invalidServerSnapshot("peer stream flow validation");
         }
         if (self.peer_max_data) |limit| if (limit > snapshot_max_varint) return invalidServerSnapshot("peer flow limit");
-        if (self.fc_data_sent > snapshot_max_varint or
+        if (self.fc_data_sent > snapshot_max_varint or self.fc_data_sent != accounted_stream_bytes or
             self.bytes_sent_unvalidated > self.bytes_received *| 3) return invalidServerSnapshot("flow and amplification validation");
         if (self.next_bidi_stream > snapshot_max_varint or self.next_uni_stream > snapshot_max_varint or
             self.next_bidi_stream % 4 != 1 or self.next_uni_stream % 4 != 3) return invalidServerSnapshot("next stream ID validation");
@@ -1210,6 +1325,10 @@ pub const Conn = struct {
     /// when no timer is armed. Refreshed after every send and ACK.
     timer_deadline_ns: ?u64 = null,
     timer_kind: quic_recovery.TimerKind = .none,
+    /// One congestion-window bypass for the next PTO probe. The probe is
+    /// consumed by one ack-eliciting packet and reconstructed by a future PTO
+    /// if an adoption happens before it is sent.
+    pto_probe_pending: bool = false,
     idle_timeout_ns: u64 = default_idle_timeout_ns,
 
     /// Per-stream outbound senders (retained-bytes + send/ack cursors), keyed by
@@ -1286,6 +1405,8 @@ pub const Conn = struct {
             .alpn_protocols = config.alpn_protocols,
             .transport_params = config.transport_params,
             .x25519_seed = config.x25519_seed,
+            .offer_hybrid = config.offer_hybrid,
+            .hybrid_seed = config.hybrid_seed,
             .client_random = config.client_random,
             // RFC 9000 §7.3: authenticate the server's connection-id transport
             // parameters against the DCID of our first Initial.
@@ -1388,6 +1509,11 @@ pub const Conn = struct {
     pub fn captureEstablishedServerSnapshot(self: *const Conn, allocator: Allocator) SnapshotError!ConnSnapshot {
         if (self.role != .server or !self.established or self.closing or self.recv_src != null or self.recv_len != 0)
             return invalidServerSnapshot("capture connection state");
+        if (self.pto_probe_pending) return error.RetryPending;
+        var sender_values = self.stream_senders.valueIterator();
+        while (sender_values.next()) |sender| {
+            if (sender.rewind_cursor != null) return error.RetryPending;
+        }
         const server = switch (self.handshake) {
             .server => |*value| value,
             else => return invalidServerSnapshot("capture handshake role"),
@@ -1678,8 +1804,12 @@ pub const Conn = struct {
         result.next_bidi_stream = snapshot.next_bidi_stream;
         result.next_uni_stream = snapshot.next_uni_stream;
         // A SHA-384 connection captured before SHA-384 key update existed is
-        // idle at generation 0 (validated above); arm its key update now.
-        if (!result.key_update.ready) result.initKeyUpdate();
+        // idle at generation 0. Arm its key update and seed the generation's
+        // AEAD-use count from the monotone application packet number.
+        if (!result.key_update.ready) {
+            result.initKeyUpdate();
+            result.key_update.packets_sent_epoch = snapshot.engine.spaces[2].next_outbound;
+        }
         return result;
     }
 
@@ -2694,38 +2824,91 @@ pub const Conn = struct {
         }
 
         const before = out.items.len;
+        var attempt = SendAttemptCheckpoint.init(self);
 
         // Build everything owed into a staging list first; the
         // anti-amplification gate (RFC 9000 §8.1) then decides how many of those
         // datagrams may actually leave before the peer's address is validated.
         var staged: std.ArrayList(OutDatagram) = .empty;
         defer staged.deinit(self.allocator);
+        errdefer for (staged.items) |datagram| {
+            if (datagram.bytes.len > 0) self.allocator.free(datagram.bytes);
+        };
 
         // 1) Coalesce the handshake levels (Initial + Handshake) into one
         //    datagram, padded to 1200 if it carries a client Initial.
-        try self.buildHandshakeDatagram(&staged, now);
+        self.buildHandshakeDatagram(&staged, now, &attempt.recovery) catch |err| {
+            self.rollbackFailedSendAttempt(out, before, &attempt);
+            return err;
+        };
 
         // 2) 1-RTT application datagram (ACKs + queued STREAM/DATAGRAM +
         //    PATH_RESPONSE echoes), once the app keys exist. This goes to the
         //    current primary path.
-        try self.buildAppDatagram(&staged, now);
+        self.buildAppDatagram(&staged, now, &attempt.recovery) catch |err| {
+            self.rollbackFailedSendAttempt(out, before, &attempt);
+            return err;
+        };
 
         // 2.5) A candidate-path validation probe (RFC 9000 §8.2.1): a 1-RTT
         //      datagram carrying the PATH_CHALLENGE, routed to the NEW (not-yet-
         //      migrated) address. It is metered against the candidate path's own
         //      3× budget (§9.3.1), separate from the primary-path accounting.
-        try self.buildPathProbeDatagram(out, now);
+        self.buildPathProbeDatagram(out, now, &attempt.recovery) catch |err| {
+            self.rollbackFailedSendAttempt(out, before, &attempt);
+            return err;
+        };
 
         // 3) A standalone CONNECTION_CLOSE if one is pending and nothing else
         //    carried it.
-        if (self.close_pending) try self.buildCloseDatagram(&staged, now);
+        if (self.close_pending) self.buildCloseDatagram(&staged, now) catch |err| {
+            self.rollbackFailedSendAttempt(out, before, &attempt);
+            return err;
+        };
 
         // Move staged datagrams into `out`, enforcing the 3× anti-amplification
         // budget while the address is unvalidated. `emitWithinBudget` owns the
         // free of any datagram it withholds.
-        try self.emitWithinBudget(&staged, out);
+        self.emitWithinBudget(&staged, out) catch |err| {
+            self.rollbackFailedSendAttempt(out, before, &attempt);
+            return err;
+        };
 
         return out.items.len - before;
+    }
+
+    /// A local allocation failure after one or more packets were staged means
+    /// none of this call's output reaches the socket. Keep successful seals and
+    /// flow-control charges consumed, but make their STREAM ranges retryable.
+    fn rollbackFailedSendAttempt(
+        self: *Conn,
+        out: *std.ArrayList(OutDatagram),
+        before: usize,
+        attempt: *const SendAttemptCheckpoint,
+    ) void {
+        for (out.items[before..]) |datagram| self.allocator.free(datagram.bytes);
+        out.items.len = before;
+        for (self.recovery.sent, attempt.recovery.next_packet_number) |registry, next_packet_number| {
+            for (registry.packets.items) |packet| {
+                if (packet.packet_number < next_packet_number) continue;
+                for (packet.frames.slice()) |frame| switch (frame) {
+                    .stream => |stream| self.requeueStream(stream.stream_id, stream.offset, stream.len, stream.fin) catch {},
+                    .ping => {},
+                    .crypto => |crypto| self.rewindCryptoTo(crypto.offset),
+                };
+            }
+        }
+        attempt.recovery.rollback(&self.recovery);
+        self.bytes_sent_unvalidated = attempt.bytes_sent_unvalidated;
+        self.path_validation.bytes_sent = attempt.path_bytes_sent;
+        self.path_validation.challenge_pending = attempt.path_challenge_pending;
+        self.engine.space(.initial).ack_eliciting_pending = attempt.ack_pending[0];
+        self.engine.space(.handshake).ack_eliciting_pending = attempt.ack_pending[1];
+        self.engine.space(.application).ack_eliciting_pending = attempt.ack_pending[2];
+        self.pto_probe_pending = attempt.pto_probe_pending;
+        self.close_pending = attempt.close_pending;
+        self.timer_kind = attempt.timer_kind;
+        self.timer_deadline_ns = attempt.timer_deadline_ns;
     }
 
     /// Transfer datagrams from `staged` to `out`, enforcing the RFC 9000 §8.1
@@ -2748,24 +2931,36 @@ pub const Conn = struct {
                 if (projected > cap) {
                     // Over budget: withhold this and every remaining staged
                     // datagram. Free them (they will not go on the wire).
-                    for (staged.items[i..]) |w| self.allocator.free(w.bytes);
+                    for (staged.items[i..]) |*w| {
+                        self.allocator.free(w.bytes);
+                        w.bytes = &.{};
+                    }
                     return;
                 }
-                self.bytes_sent_unvalidated = projected;
             }
             // `out.append` may fail (OOM). On failure free this datagram and the
             // rest so nothing leaks, then propagate.
             out.append(self.allocator, d) catch |e| {
-                for (staged.items[i..]) |w| self.allocator.free(w.bytes);
+                for (staged.items[i..]) |*w| {
+                    self.allocator.free(w.bytes);
+                    w.bytes = &.{};
+                }
                 return e;
             };
+            if (!self.address_validated) self.bytes_sent_unvalidated +|= d.bytes.len;
+            staged.items[i].bytes = &.{};
         }
     }
 
     /// Assemble Initial and Handshake packets and coalesce them into a single
     /// UDP datagram (RFC 9000 §12.2). Pads to 1200 bytes when a client Initial
     /// is present (RFC 9000 §14.1).
-    fn buildHandshakeDatagram(self: *Conn, out: *std.ArrayList(OutDatagram), now: u64) Error!void {
+    fn buildHandshakeDatagram(
+        self: *Conn,
+        out: *std.ArrayList(OutDatagram),
+        now: u64,
+        recovery_checkpoint: *quic_recovery.Recovery.SendCheckpoint,
+    ) Error!void {
         var datagram: std.ArrayList(u8) = .empty;
         errdefer datagram.deinit(self.allocator);
 
@@ -2774,7 +2969,7 @@ pub const Conn = struct {
         // the whole datagram reaches 1200 bytes (RFC 9000 §14.1).
         inline for (.{ EncryptionLevel.initial, EncryptionLevel.handshake }) |lvl| {
             if (self.keysFor(lvl) != null) {
-                _ = try self.appendLongPacket(&datagram, lvl, now);
+                _ = try self.appendLongPacket(&datagram, lvl, now, recovery_checkpoint);
             }
         }
 
@@ -2791,7 +2986,14 @@ pub const Conn = struct {
     /// true if a packet was actually written. When `pad_packet_to` > 0 the
     /// packet's plaintext is padded with PADDING frames so the whole packet
     /// reaches that many bytes (used to inflate a client Initial).
-    fn appendLongPacket(self: *Conn, datagram: *std.ArrayList(u8), level: EncryptionLevel, now: u64) Error!bool {
+    fn appendLongPacket(
+        self: *Conn,
+        datagram: *std.ArrayList(u8),
+        level: EncryptionLevel,
+        now: u64,
+        recovery_checkpoint: *quic_recovery.Recovery.SendCheckpoint,
+    ) Error!bool {
+        if (!recovery_checkpoint.canRecord(&self.recovery, level)) return false;
         const keys = self.keysFor(level) orelse return false;
 
         // Build the frame payload: ACK (if owed) + CRYPTO (pending flight). Track
@@ -2838,7 +3040,8 @@ pub const Conn = struct {
 
         // Record the sent packet for RFC 9002 loss recovery. A CRYPTO-bearing
         // packet is ack-eliciting and in flight; an ACK-only one is neither.
-        try self.recordSent(level, sealed.pn, sealed.len, ack_eliciting, frames, now);
+        try self.recordSent(level, sealed.pn, sealed.len, ack_eliciting, frames, now, recovery_checkpoint);
+        if (ack_eliciting) self.pto_probe_pending = false;
         self.engine.space(level).onAckSent();
         return true;
     }
@@ -2889,8 +3092,23 @@ pub const Conn = struct {
     /// packets, a congestion-window's worth per call, rather than one impossible
     /// 256 KiB "packet". The remainder stays queued in the per-stream senders and
     /// drains on subsequent calls as ACKs free the window.
-    fn buildAppDatagram(self: *Conn, out: *std.ArrayList(OutDatagram), now: u64) Error!void {
-        if (self.keysFor(.application) == null) return;
+    fn buildAppDatagram(
+        self: *Conn,
+        out: *std.ArrayList(OutDatagram),
+        now: u64,
+        recovery_checkpoint: *quic_recovery.Recovery.SendCheckpoint,
+    ) Error!void {
+        if (self.app_keys == null or self.close_pending or !self.hasAppOutputPotential() or
+            !recovery_checkpoint.canRecord(&self.recovery, .application)) return;
+
+        switch (self.prepareAppPacket(now)) {
+            .allow => {},
+            .limit_close => {
+                try self.buildCloseDatagram(out, now);
+                return;
+            },
+            .exhausted => return,
+        }
 
         // ---- packet 0: control frames + first slice of STREAM/DATAGRAM data ----
         var payload: std.ArrayList(u8) = .empty;
@@ -2942,7 +3160,9 @@ pub const Conn = struct {
         // Whether the congestion window still admits ack-eliciting data. ACKs are
         // not in flight, so an ACK-only packet always goes out; STREAM/DATAGRAM
         // data is gated by `canSend` (RFC 9002 §7).
-        const cwnd_open = self.recovery.canSend(max_datagram);
+        const pto_probe = self.pto_probe_pending;
+        const cwnd_open = self.recovery.canSend(max_datagram) or pto_probe;
+        var send_txn = StreamSendTransaction.init(self);
 
         if (cwnd_open) {
             // Queued DATAGRAMs (RFC 9221) ride the first packet. Not retransmitted
@@ -2959,13 +3179,33 @@ pub const Conn = struct {
             }
             self.clearPendingDatagrams();
 
-            // Fill the rest of this first packet with STREAM data.
-            if (try self.fillStreamFrames(&payload, &frames, max_datagram)) ack_eliciting = true;
+            // Fill the rest of this first packet with STREAM data. Sender
+            // cursors commit only after the sealed packet is registered.
+            const wrote_streams = self.fillStreamFramesTransactional(&payload, &frames, max_datagram, &send_txn) catch |err| {
+                send_txn.rollback(self, false);
+                return err;
+            };
+            if (wrote_streams) ack_eliciting = true;
+        }
+
+        // A PTO probe must make progress even when the congestion window is
+        // full. If there is no retransmission or queued application data to
+        // carry, send a bounded PING probe.
+        if (pto_probe and !ack_eliciting) {
+            try quic_frame.encodeFrame(&payload, self.allocator, .{ .PING = {} });
+            frames.append(.ping);
+            ack_eliciting = true;
         }
 
         // Emit packet 0 if it carries anything (an ACK-only packet still goes out).
         if (payload.items.len != 0) {
-            try self.sealAndAppendApp(out, payload.items, ack_eliciting, frames, now);
+            var sealed = false;
+            self.sealAndAppendAppTracked(out, payload.items, ack_eliciting, frames, now, &sealed, recovery_checkpoint) catch |err| {
+                send_txn.rollback(self, sealed);
+                return err;
+            };
+            if (send_txn.len != 0 and !sealed) send_txn.rollback(self, false);
+            if (pto_probe and sealed and ack_eliciting) self.pto_probe_pending = false;
         }
 
         // ---- additional STREAM-only packets, cwnd + flow-control bounded -------
@@ -2973,13 +3213,33 @@ pub const Conn = struct {
         // window admits more and data remains. `recovery.canSend` re-checks the
         // in-flight total after each recorded send, so this loop naturally stops
         // at one congestion window per call; the rest drains on later calls.
-        while (self.recovery.canSend(max_datagram) and self.anyStreamSendable()) {
+        while (self.recovery.canSend(max_datagram) and self.anyStreamSendable() and recovery_checkpoint.canRecord(&self.recovery, .application)) {
+            switch (self.prepareAppPacket(now)) {
+                .allow => {},
+                .limit_close => {
+                    try self.buildCloseDatagram(out, now);
+                    return;
+                },
+                .exhausted => return,
+            }
             var pkt: std.ArrayList(u8) = .empty;
             defer pkt.deinit(self.allocator);
             var pkt_frames = quic_recovery.FrameList{};
-            const wrote = try self.fillStreamFrames(&pkt, &pkt_frames, max_datagram);
+            var additional_txn = StreamSendTransaction.init(self);
+            const wrote = self.fillStreamFramesTransactional(&pkt, &pkt_frames, max_datagram, &additional_txn) catch |err| {
+                additional_txn.rollback(self, false);
+                return err;
+            };
             if (!wrote or pkt.items.len == 0) break; // flow-control blocked: stop
-            try self.sealAndAppendApp(out, pkt.items, true, pkt_frames, now);
+            var sealed = false;
+            self.sealAndAppendAppTracked(out, pkt.items, true, pkt_frames, now, &sealed, recovery_checkpoint) catch |err| {
+                additional_txn.rollback(self, sealed);
+                return err;
+            };
+            if (!sealed) {
+                additional_txn.rollback(self, false);
+                return;
+            }
         }
     }
 
@@ -2993,6 +3253,25 @@ pub const Conn = struct {
         frames: quic_recovery.FrameList,
         now: u64,
     ) Error!void {
+        var sealed = false;
+        return self.sealAndAppendAppTracked(out, payload, ack_eliciting, frames, now, &sealed, null);
+    }
+
+    fn sealAndAppendAppTracked(
+        self: *Conn,
+        out: *std.ArrayList(OutDatagram),
+        payload: []const u8,
+        ack_eliciting: bool,
+        frames: quic_recovery.FrameList,
+        now: u64,
+        did_seal: *bool,
+        recovery_checkpoint: ?*quic_recovery.Recovery.SendCheckpoint,
+    ) Error!void {
+        did_seal.* = false;
+        switch (self.prepareAppPacket(now)) {
+            .allow => {},
+            .limit_close, .exhausted => return,
+        }
         const keys = self.keysFor(.application) orelse return error.NotEstablished;
         const pn = self.engine.space(.application).nextPacketNumber();
         const pn_len: usize = 4;
@@ -3002,7 +3281,7 @@ pub const Conn = struct {
         const total = header_len + payload.len + quic_protect.aead_tag_len;
         const out_slice = try self.allocator.alloc(u8, total);
         defer self.allocator.free(out_slice);
-        const sealed = quic_protect.sealPacketSuite(
+        const protected = quic_protect.sealPacketSuite(
             out_slice,
             header_buf[0..header_len],
             header_len - pn_len,
@@ -3012,29 +3291,34 @@ pub const Conn = struct {
             keys.write,
         ) catch return error.MalformedPacket;
 
-        const owned = try self.allocator.dupe(u8, out_slice[0..sealed.len]);
+        // A successful AEAD seal consumes this key/nonce use even if a later
+        // allocation or recovery bookkeeping step fails. Packet numbers also
+        // remain monotone across key updates.
+        self.noteApplicationSeal(pn);
+        did_seal.* = true;
+
+        const owned = try self.allocator.dupe(u8, out_slice[0..protected.len]);
+        var owns_copy = true;
+        errdefer if (owns_copy) self.allocator.free(owned);
+        const output_len_before = out.items.len;
         try out.append(self.allocator, .{ .bytes = owned });
+        owns_copy = false;
+        errdefer if (out.items.len > output_len_before) {
+            const removed = out.items[out.items.len - 1];
+            out.items.len -= 1;
+            self.allocator.free(removed.bytes);
+        };
 
-        // Confidentiality-limit accounting (RFC 9001 §6.6): count packets
-        // protected with the current send key, and record the first packet number
-        // we sent in a self-initiated new phase so an ACK of it confirms the
-        // update (§6.5).
-        if (self.key_update.ready) {
-            self.key_update.packets_sent_epoch +|= 1;
-            if (self.key_update.initiated and self.key_update.confirm_pn == null) {
-                self.key_update.confirm_pn = pn;
-            }
-        }
-
-        try self.recordSent(.application, pn, sealed.len, ack_eliciting, frames, now);
+        try self.recordSent(.application, pn, protected.len, ack_eliciting, frames, now, recovery_checkpoint);
         self.engine.space(.application).onAckSent();
     }
 
     /// Greedily pack STREAM frames from the per-stream senders into `payload`
     /// until it would exceed `packet_budget` (the target on-wire packet size) or
     /// the per-stream / connection flow-control credit is exhausted. Records each
-    /// emitted range in `frames` for loss recovery and advances each sender's
-    /// `send_offset`. Returns true if any STREAM frame was written. Visits streams
+    /// emitted range in `frames` for loss recovery and advances the retry cursor
+    /// or the sender's flow-control high-water mark. Returns true if any STREAM
+    /// frame was written. Visits streams
     /// in FIFO order so a single huge stream cannot starve a later one within a
     /// packet, while still letting one stream fill a packet on its own.
     fn fillStreamFrames(
@@ -3042,6 +3326,21 @@ pub const Conn = struct {
         payload: *std.ArrayList(u8),
         frames: *quic_recovery.FrameList,
         packet_budget: usize,
+    ) Error!bool {
+        var transaction = StreamSendTransaction.init(self);
+        const wrote = self.fillStreamFramesTransactional(payload, frames, packet_budget, &transaction) catch |err| {
+            transaction.rollback(self, false);
+            return err;
+        };
+        return wrote;
+    }
+
+    fn fillStreamFramesTransactional(
+        self: *Conn,
+        payload: *std.ArrayList(u8),
+        frames: *quic_recovery.FrameList,
+        packet_budget: usize,
+        transaction: *StreamSendTransaction,
     ) Error!bool {
         var wrote = false;
         for (self.stream_order.items) |sid| {
@@ -3054,19 +3353,22 @@ pub const Conn = struct {
                 if (used >= packet_budget) return wrote;
                 const room = packet_budget - used;
 
-                const data_off = sender.send_offset;
+                const data_off = sender.cursor();
                 const hdr_overhead = streamFrameHeaderLen(sid, data_off);
                 if (room <= hdr_overhead) return wrote; // no room for even 1 data byte
                 var max_payload = room - hdr_overhead;
 
                 // Honor the peer's flow-control credit (RFC 9000 §4.1): never send
-                // past the per-stream limit or the connection-level limit.
+                // new data past either limit. Retried bytes below the high-water
+                // mark were already charged, so include them before applying the
+                // remaining connection credit.
                 const stream_credit = self.streamSendCredit(sid, data_off);
-                const conn_credit = self.connSendCredit();
+                const retry_credit = if (data_off < sender.send_offset) sender.send_offset - data_off else 0;
+                const conn_credit = retry_credit +| self.connSendCredit();
                 max_payload = @min(max_payload, @min(stream_credit, conn_credit));
 
-                const unsent = sender.unsent();
-                const send_len = @min(@as(u64, max_payload), unsent);
+                const queued = sender.queuedEnd() - data_off;
+                const send_len = @min(@as(u64, max_payload), queued);
 
                 // A pure-FIN (no data) frame: allowed only when all data is sent
                 // and flow control isn't the blocker (a zero-length frame consumes
@@ -3096,8 +3398,16 @@ pub const Conn = struct {
                 } });
                 wrote = true;
 
-                sender.send_offset += send_len;
-                self.fc_data_sent += send_len;
+                transaction.checkpoint(sid, sender);
+                const end = data_off + send_len;
+                if (end > sender.send_offset) {
+                    const newly_consumed = end - sender.send_offset;
+                    sender.send_offset = end;
+                    self.fc_data_sent +|= newly_consumed;
+                }
+                if (sender.rewind_cursor != null) {
+                    sender.rewind_cursor = if (end < sender.send_offset) end else null;
+                }
                 if (is_fin) sender.fin_sent = true;
 
                 // If this packet is now full, move on (the outer loop opens a new
@@ -3105,7 +3415,7 @@ pub const Conn = struct {
                 if (payload.items.len + quic_protect.aead_tag_len >= packet_budget) return wrote;
                 // If flow control (not packet space) capped this frame, stop this
                 // stream and try the next one.
-                if (send_len < unsent and send_len == max_payload) break;
+                if (send_len < queued and send_len == max_payload) break;
             }
         }
         return wrote;
@@ -3157,8 +3467,17 @@ pub const Conn = struct {
     /// Whether any stream still has sendable bytes (data or an untransmitted FIN).
     fn anyStreamSendable(self: *Conn) bool {
         for (self.stream_order.items) |sid| {
-            if (self.stream_senders.getPtr(sid)) |s| {
-                if (s.hasSendable()) return true;
+            const sender = self.stream_senders.getPtr(sid) orelse continue;
+            if (!sender.hasSendable()) continue;
+            if (sender.cursor() < sender.queuedEnd()) {
+                const offset = sender.cursor();
+                const retry_credit = if (offset < sender.send_offset) sender.send_offset - offset else 0;
+                if (self.streamSendCredit(sid, offset) > 0 and
+                    (retry_credit > 0 or self.connSendCredit() > 0)) return true;
+                continue;
+            }
+            if (sender.fin_offset) |fin_offset| {
+                if (!sender.fin_sent and sender.send_offset >= fin_offset) return true;
             }
         }
         return false;
@@ -3179,8 +3498,27 @@ pub const Conn = struct {
     /// is explicitly excused when it would exceed the anti-amplification limit
     /// (§8.2.1 / §9.3.1); we therefore send the challenge un-padded so the small
     /// receive budget still admits it.
-    fn buildPathProbeDatagram(self: *Conn, out: *std.ArrayList(OutDatagram), now: u64) Error!void {
+    fn buildPathProbeDatagram(
+        self: *Conn,
+        out: *std.ArrayList(OutDatagram),
+        now: u64,
+        recovery_checkpoint: *quic_recovery.Recovery.SendCheckpoint,
+    ) Error!void {
         if (!self.path_validation.active or !self.path_validation.challenge_pending) return;
+        if (!recovery_checkpoint.canRecord(&self.recovery, .application)) return;
+        const pn_len: usize = 4;
+        const frame_payload_len: usize = 9; // PATH_CHALLENGE type + eight bytes
+        const projected_len = 1 + self.dcid.len + pn_len + frame_payload_len + quic_protect.aead_tag_len;
+
+        // Check the candidate path budget before admission can rotate the key
+        // phase. A challenge that cannot leave must not consume a generation.
+        const cap = self.path_validation.bytes_received *| 3;
+        if (self.path_validation.bytes_sent +| projected_len > cap) return;
+
+        switch (self.prepareAppPacket(now)) {
+            .allow => {},
+            .limit_close, .exhausted => return,
+        }
         const keys = self.keysFor(.application) orelse return;
 
         var payload: std.ArrayList(u8) = .empty;
@@ -3192,16 +3530,10 @@ pub const Conn = struct {
         });
 
         const pn = self.engine.space(.application).nextPacketNumber();
-        const pn_len: usize = 4;
         var header_buf: [long_header_max]u8 = undefined;
         const header_len = try self.buildShortHeader(&header_buf, pn, pn_len);
 
         const total = header_len + payload.items.len + quic_protect.aead_tag_len;
-
-        // Candidate-path 3× anti-amplification gate (RFC 9000 §9.3.1): never emit
-        // a probe that would exceed 3× the bytes received on the new path.
-        const cap = self.path_validation.bytes_received *| 3;
-        if (self.path_validation.bytes_sent +| total > cap) return;
 
         const out_slice = try self.allocator.alloc(u8, total);
         defer self.allocator.free(out_slice);
@@ -3215,30 +3547,40 @@ pub const Conn = struct {
             keys.write,
         ) catch return error.MalformedPacket;
 
+        self.noteApplicationSeal(pn);
+
         const owned = try self.allocator.dupe(u8, out_slice[0..sealed.len]);
-        errdefer self.allocator.free(owned);
+        var owns_copy = true;
+        errdefer if (owns_copy) self.allocator.free(owned);
+        const output_len_before = out.items.len;
         // Route the probe to the CANDIDATE path, not the primary one.
         try out.append(self.allocator, .{ .bytes = owned, .dest = self.path_validation.candidate });
-
-        self.path_validation.bytes_sent +|= sealed.len;
-        // The challenge has been sent; do not re-send it every flush (it is
-        // retransmitted by the PTO path if lost — a PATH_CHALLENGE is ack-
-        // eliciting and recorded for loss recovery below).
-        self.path_validation.challenge_pending = false;
-        if (self.key_update.ready) self.key_update.packets_sent_epoch +|= 1;
+        owns_copy = false;
+        errdefer if (out.items.len > output_len_before) {
+            const removed = out.items[out.items.len - 1];
+            out.items.len -= 1;
+            self.allocator.free(removed.bytes);
+        };
 
         // Record the probe for loss recovery + the ACK-sent bookkeeping. A lost
         // PATH_CHALLENGE re-arms via the PTO (the recovery PING re-queue), and a
         // genuinely-unreachable path is abandoned by `tickPathValidation`.
         var frames = quic_recovery.FrameList{};
         frames.append(.ping); // re-arm trigger if lost
-        try self.recordSent(.application, pn, sealed.len, true, frames, now);
+        try self.recordSent(.application, pn, sealed.len, true, frames, now, recovery_checkpoint);
+        self.path_validation.bytes_sent +|= sealed.len;
+        // Commit the candidate-path budget and challenge state only after the
+        // recovery record exists; an OOM must leave the challenge retryable.
+        self.path_validation.challenge_pending = false;
         self.engine.space(.application).onAckSent();
     }
 
     fn buildCloseDatagram(self: *Conn, out: *std.ArrayList(OutDatagram), now: u64) Error!void {
-        _ = now;
         const level: EncryptionLevel = if (self.app_keys != null) .application else if (self.handshake_keys != null) .handshake else .initial;
+        if (level == .application) switch (self.prepareAppPacket(now)) {
+            .allow, .limit_close => {},
+            .exhausted => return,
+        };
         const keys = self.keysFor(level) orelse return;
 
         var payload: std.ArrayList(u8) = .empty;
@@ -3270,7 +3612,9 @@ pub const Conn = struct {
             payload.items,
             keys.write,
         ) catch return error.MalformedPacket;
+        if (level == .application) self.noteApplicationSeal(pn);
         const owned = try self.allocator.dupe(u8, out_slice[0..sealed.len]);
+        errdefer self.allocator.free(owned);
         try out.append(self.allocator, .{ .bytes = owned });
         self.close_pending = false;
     }
@@ -3463,7 +3807,11 @@ pub const Conn = struct {
         if (!self.established) return error.NotEstablished;
         if (!self.key_update.ready) return false; // suite without key-update support
         if (self.key_update.initiated) return false; // §6.5: previous update unconfirmed
-        const now = self.last_recv_ns;
+        return self.initiateKeyUpdateAt(self.last_recv_ns);
+    }
+
+    fn initiateKeyUpdateAt(self: *Conn, now: u64) bool {
+        if (!self.established or !self.key_update.ready or self.key_update.initiated) return false;
 
         // A key update rolls BOTH directions to the next generation under a single
         // flipped key-phase bit (§6.1). Our send keys roll immediately so new
@@ -3516,6 +3864,63 @@ pub const Conn = struct {
         self.pending_datagrams.clearRetainingCapacity();
     }
 
+    const AppPacketAdmission = enum { allow, limit_close, exhausted };
+
+    /// Whether building an ordinary 1-RTT packet has work to carry. This check
+    /// is read-only so the confidentiality gate runs before ACK state, pending
+    /// queues, or stream retry cursors are consumed.
+    fn hasAppOutputPotential(self: *Conn) bool {
+        const data_window_open = self.recovery.canSend(max_datagram) or self.pto_probe_pending;
+        return self.engine.space(.application).ackPending() or
+            (self.role == .server and self.handshake_done_pending) or
+            (self.recovery.handshake_confirmed and self.send.crypto_application.pending() > 0) or
+            self.pending_path_responses.items.len > 0 or
+            (data_window_open and (self.pending_datagrams.items.len > 0 or self.anyStreamSendable())) or
+            self.pto_probe_pending;
+    }
+
+    /// Number of packets conservatively charged to the current application key.
+    /// Ready connections use the per-generation seal counter. A legacy idle
+    /// SHA-384 adopter has no such counter, so use the monotone application
+    /// packet number and never reset it across a handoff.
+    fn appPacketsSentForLimit(self: *Conn) u64 {
+        if (self.key_update.ready) return self.key_update.packets_sent_epoch;
+        return self.engine.space(.application).next_outbound;
+    }
+
+    /// Gate every application-level seal. At the last available slot, rotate to
+    /// fresh keys only when the handshake is confirmed and no update is awaiting
+    /// acknowledgement. Otherwise reserve the slot for AEAD_LIMIT_REACHED. Once
+    /// used, no packet can be sealed under the exhausted generation.
+    fn prepareAppPacket(self: *Conn, now: u64) AppPacketAdmission {
+        const used = self.appPacketsSentForLimit();
+        if (used >= KeyUpdate.confidentiality_limit) {
+            self.forceAeadLimitClose();
+            return .exhausted;
+        }
+        if (used < KeyUpdate.confidentiality_limit - 1) return .allow;
+
+        if (self.recovery.handshake_confirmed and self.initiateKeyUpdateAt(now)) return .allow;
+        self.forceAeadLimitClose();
+        return .limit_close;
+    }
+
+    fn forceAeadLimitClose(self: *Conn) void {
+        self.closing = true;
+        self.close_error = transport_error_aead_limit_reached;
+        self.close_pending = true;
+    }
+
+    /// Account a successful 1-RTT seal immediately, before any later allocation
+    /// or recovery bookkeeping can fail. A PATH_CHALLENGE or CONNECTION_CLOSE
+    /// can be the first packet that confirms a self-initiated update.
+    fn noteApplicationSeal(self: *Conn, pn: u64) void {
+        if (!self.key_update.ready) return;
+        self.key_update.packets_sent_epoch +|= 1;
+        if (self.key_update.initiated and self.key_update.confirm_pn == null)
+            self.key_update.confirm_pn = pn;
+    }
+
     // -----------------------------------------------------------------------
     // Loss recovery + congestion control wiring (RFC 9002)
     // -----------------------------------------------------------------------
@@ -3531,25 +3936,39 @@ pub const Conn = struct {
         ack_eliciting: bool,
         frames: quic_recovery.FrameList,
         now: u64,
+        recovery_checkpoint: ?*quic_recovery.Recovery.SendCheckpoint,
     ) Error!void {
-        try self.recovery.onPacketSent(level, .{
+        const packet = quic_recovery.SentPacket{
             .packet_number = pn,
             .time_sent_ns = now,
             .in_flight = ack_eliciting,
             .ack_eliciting = ack_eliciting,
             .sent_bytes = @intCast(sent_bytes),
             .frames = frames,
-        });
+        };
+        if (recovery_checkpoint) |checkpoint| {
+            try self.recovery.onPacketSentTransactional(checkpoint, level, packet);
+        } else {
+            try self.recovery.onPacketSent(level, packet);
+        }
         self.refreshTimer(now);
     }
 
     /// Recompute the next loss-detection / PTO timer from the recovery state.
     fn refreshTimer(self: *Conn, now: u64) void {
-        const t = self.recovery.nextTimer(now);
+        const t = self.recovery.nextTimer(now, self.largestAckedBySpace());
         self.timer_kind = t.kind;
         self.timer_deadline_ns = switch (t.kind) {
             .none => null,
             else => t.deadline_ns,
+        };
+    }
+
+    fn largestAckedBySpace(self: *const Conn) [3]?u64 {
+        return .{
+            self.engine.spaces.initial.largest_acked,
+            self.engine.spaces.handshake.largest_acked,
+            self.engine.spaces.application.largest_acked,
         };
     }
 
@@ -3637,21 +4056,18 @@ pub const Conn = struct {
     }
 
     /// Re-enqueue a lost STREAM range (RFC 9002 §6 — lost data is retransmitted).
-    /// The bytes are still retained in the stream's send buffer (we drop bytes
-    /// from the buffer only when the peer ACKs them), so rolling `send_offset`
-    /// back to the lost offset re-marks them un-sent and the next `sendDatagrams`
-    /// re-emits them from our own buffer — no application re-supply needed.
-    /// A lost FIN is covered because `fin_sent` is cleared so `hasSendable` is
-    /// true again whenever the rolled-back offset reaches `fin_offset`.
+    /// Keep `send_offset` monotone as the flow-control high-water mark and move
+    /// only the transient retry cursor. The whole outstanding suffix is retried
+    /// conservatively; already-acked prefixes are clipped by `acked_offset`.
+    /// A lost FIN is covered by clearing `fin_sent`.
     fn requeueStream(self: *Conn, stream_id: u64, offset: u64, len: u64, fin: bool) Error!void {
-        _ = len;
         const sender = self.stream_senders.getPtr(stream_id) orelse return;
-        // Only roll back if the lost offset is still ahead of what the peer has
-        // acknowledged (already-acked bytes were dropped from the buffer and must
-        // never be re-sent). Take the minimum so an out-of-order set of lost
-        // ranges rewinds to the earliest hole.
-        if (offset >= sender.acked_offset and offset < sender.send_offset) {
-            sender.send_offset = offset;
+        const end = offset + len;
+        // Retry only ranges which overlap retained, previously sent bytes. A
+        // zero-length lost FIN is handled by `fin_sent` below.
+        if (len > 0 and end > sender.acked_offset and offset < sender.send_offset) {
+            const retry_from = @max(offset, sender.acked_offset);
+            sender.rewind_cursor = @min(sender.cursor(), retry_from);
         }
         if (fin) sender.fin_sent = false;
     }
@@ -3676,7 +4092,10 @@ pub const Conn = struct {
                 sender.buf.shrinkRetainingCapacity(have - n);
             }
             sender.acked_offset = end;
-            if (sender.send_offset < sender.acked_offset) sender.send_offset = sender.acked_offset;
+            if (sender.rewind_cursor) |cursor| {
+                if (cursor < sender.acked_offset) sender.rewind_cursor = sender.acked_offset;
+                if (sender.rewind_cursor.? >= sender.send_offset) sender.rewind_cursor = null;
+            }
         }
     }
 
@@ -3707,7 +4126,7 @@ pub const Conn = struct {
         switch (self.timer_kind) {
             .loss => {
                 // Loss-detection timeout (§6.1.2): re-detect losses and re-queue.
-                const lost = try self.recovery.onLossDetectionTimeout(now);
+                const lost = try self.recovery.onLossDetectionTimeout(now, self.largestAckedBySpace());
                 try self.requeueLostFrames(lost);
             },
             .pto => {
@@ -3718,6 +4137,7 @@ pub const Conn = struct {
                 // already pending, or a future PING covers the app space).
                 const probe = try self.recovery.onPtoExpired();
                 try self.requeueLostFrames(probe);
+                self.pto_probe_pending = true;
             },
             .none => return path_abandoned,
         }
@@ -4069,8 +4489,9 @@ test "quic conn snapshot restores established server stream loss and owned hands
     defer alloc.free(received);
     try testing.expectEqualSlices(u8, "received-datagram", received);
 
-    // The source and candidate produce identical protected retransmissions
-    // after the same timeout. Only one would ever be resumed by Helix.
+    // A non-rewound capture preserves the source's retry scheduling and emits
+    // byte-identical protected retransmissions after the same timeout. Only one
+    // would ever be resumed by Helix.
     _ = try lb.server.onTimeout(11 * std.time.ns_per_s);
     _ = try restored.onTimeout(11 * std.time.ns_per_s);
     var source_out: std.ArrayList(OutDatagram) = .empty;
@@ -4087,6 +4508,691 @@ test "quic conn snapshot restores established server stream loss and owned hands
     _ = try restored.sendDatagramsAt(&restored_out, 11 * std.time.ns_per_s);
     try testing.expectEqual(source_out.items.len, restored_out.items.len);
     for (source_out.items, restored_out.items) |a, b| try testing.expectEqualSlices(u8, a.bytes, b.bytes);
+}
+
+test "quic conn stream retries keep MAX_DATA high-water monotone and preserve FIN" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    lb.server.peer_max_data = 8;
+    try lb.server.peer_max_stream_data.put(alloc, 0, 8);
+    try lb.server.sendStream(0, "abcdefgh", false);
+
+    var first_payload: std.ArrayList(u8) = .empty;
+    defer first_payload.deinit(alloc);
+    var first_frames = quic_recovery.FrameList{};
+    try testing.expect(try lb.server.fillStreamFrames(&first_payload, &first_frames, max_datagram));
+    try testing.expectEqual(@as(u64, 8), lb.server.fc_data_sent);
+    try testing.expectEqual(@as(u64, 8), lb.server.stream_senders.getPtr(0).?.send_offset);
+
+    // An out-of-order ACK does not reclaim a hole. The contiguous ACK later
+    // advances the frontier and clips the retry cursor before retransmission.
+    lb.server.ackStreamRange(0, 4, 4);
+    var sender = lb.server.stream_senders.getPtr(0).?;
+    try testing.expectEqual(@as(u64, 0), sender.acked_offset);
+    try lb.server.requeueStream(0, 0, 8, false);
+    try testing.expectEqual(@as(u64, 0), sender.cursor());
+    lb.server.ackStreamRange(0, 0, 4);
+    try testing.expectEqual(@as(u64, 4), sender.acked_offset);
+    try testing.expectEqual(@as(u64, 4), sender.cursor());
+
+    // MAX_DATA is exhausted at 8, but the outstanding suffix is still eligible
+    // for retransmission and does not consume the same connection credit again.
+    var retry_payload: std.ArrayList(u8) = .empty;
+    defer retry_payload.deinit(alloc);
+    var retry_frames = quic_recovery.FrameList{};
+    try testing.expect(try lb.server.fillStreamFrames(&retry_payload, &retry_frames, max_datagram));
+    try testing.expectEqual(@as(u64, 4), retry_frames.items[0].stream.offset);
+    try testing.expectEqual(@as(u64, 4), retry_frames.items[0].stream.len);
+    try testing.expectEqual(@as(u64, 8), sender.send_offset);
+    try testing.expectEqual(@as(u64, 8), lb.server.fc_data_sent);
+    try testing.expect(sender.valid());
+
+    // Mix the remainder of a retry with fresh bytes covered by newly granted
+    // connection and stream credit. Only the four new bytes advance accounting.
+    lb.server.peer_max_data = 12;
+    try lb.server.peer_max_stream_data.put(alloc, 0, 12);
+    try lb.server.sendStream(0, "ijkl", true);
+    try lb.server.requeueStream(0, 4, 4, false);
+    var mixed_payload: std.ArrayList(u8) = .empty;
+    defer mixed_payload.deinit(alloc);
+    var mixed_frames = quic_recovery.FrameList{};
+    try testing.expect(try lb.server.fillStreamFrames(&mixed_payload, &mixed_frames, max_datagram));
+    try testing.expectEqual(@as(u64, 4), mixed_frames.items[0].stream.offset);
+    try testing.expectEqual(@as(u64, 8), mixed_frames.items[0].stream.len);
+    try testing.expect(mixed_frames.items[0].stream.fin);
+    try testing.expectEqual(@as(u64, 12), sender.send_offset);
+    try testing.expectEqual(@as(u64, 12), lb.server.fc_data_sent);
+    try testing.expect(sender.fin_sent);
+    try testing.expect(sender.valid());
+}
+
+fn deliverClientAppFrame(
+    allocator: Allocator,
+    client: *Conn,
+    server: *Conn,
+    frame: quic_frame.Frame,
+    now: u64,
+) !void {
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(allocator);
+    switch (frame) {
+        .MAX_DATA => |limit| {
+            try payload.append(allocator, 0x10);
+            try quic_frame.appendVarInt(&payload, allocator, limit);
+        },
+        .MAX_STREAM_DATA => |flow| {
+            try payload.append(allocator, 0x11);
+            try quic_frame.appendVarInt(&payload, allocator, flow.stream_id);
+            try quic_frame.appendVarInt(&payload, allocator, flow.limit);
+        },
+        else => try quic_frame.encodeFrame(&payload, allocator, frame),
+    }
+    var out: std.ArrayList(OutDatagram) = .empty;
+    defer {
+        for (out.items) |datagram| allocator.free(datagram.bytes);
+        out.deinit(allocator);
+    }
+    try client.sealAndAppendApp(&out, payload.items, true, .{}, now);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try server.recvDatagramAt(out.items[0].bytes, now);
+}
+
+test "quic conn MAX_DATA and MAX_STREAM_DATA limits never regress on reordered frames" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    try deliverClientAppFrame(alloc, &lb.client, &lb.server, .{ .MAX_DATA = 1_500_000 }, 1);
+    try deliverClientAppFrame(alloc, &lb.client, &lb.server, .{ .MAX_DATA = 1_300_000 }, 2);
+    try testing.expectEqual(@as(?u64, 1_500_000), lb.server.peer_max_data);
+
+    try deliverClientAppFrame(alloc, &lb.client, &lb.server, .{ .MAX_STREAM_DATA = .{ .stream_id = 0, .limit = 300_000 } }, 3);
+    try deliverClientAppFrame(alloc, &lb.client, &lb.server, .{ .MAX_STREAM_DATA = .{ .stream_id = 0, .limit = 280_000 } }, 4);
+    try testing.expectEqual(@as(?u64, 300_000), lb.server.peer_max_stream_data.get(0));
+}
+
+test "quic conn refuses partial-retry snapshot and resumes byte-exact after retry drains" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    lb.server.peer_max_data = 24;
+    try lb.server.peer_max_stream_data.put(alloc, 0, 24);
+    try lb.server.sendStream(0, "abcdefghijklmnopqrstuvwx", false);
+    var initial_payload: std.ArrayList(u8) = .empty;
+    defer initial_payload.deinit(alloc);
+    var initial_frames = quic_recovery.FrameList{};
+    try testing.expect(try lb.server.fillStreamFrames(&initial_payload, &initial_frames, max_datagram));
+    try lb.server.requeueStream(0, 8, 16, false);
+
+    // Force a partial retransmission so the live cursor is neither the ACK
+    // frontier nor the high-water mark at capture time.
+    var retry_payload: std.ArrayList(u8) = .empty;
+    defer retry_payload.deinit(alloc);
+    var retry_frames = quic_recovery.FrameList{};
+    try testing.expect(try lb.server.fillStreamFrames(&retry_payload, &retry_frames, 32));
+    const source_sender = lb.server.stream_senders.getPtr(0).?;
+    try testing.expect(source_sender.cursor() > source_sender.acked_offset);
+    try testing.expect(source_sender.cursor() < source_sender.send_offset);
+    try testing.expectEqual(@as(u64, 24), lb.server.fc_data_sent);
+    try testing.expectError(error.RetryPending, lb.server.captureEstablishedServerSnapshot(alloc));
+
+    // Finish the retry run before capture so the unchanged snapshot layout can
+    // represent the sender without losing its cursor.
+    var drain_payload: std.ArrayList(u8) = .empty;
+    defer drain_payload.deinit(alloc);
+    var drain_frames = quic_recovery.FrameList{};
+    try testing.expect(try lb.server.fillStreamFrames(&drain_payload, &drain_frames, max_datagram));
+    try testing.expect(source_sender.rewind_cursor == null);
+    var snapshot = try lb.server.captureEstablishedServerSnapshot(alloc);
+    defer snapshot.deinit(alloc);
+    try snapshot.validate();
+    try testing.expectEqual(@as(u64, 24), snapshot.senders[0].send_offset);
+    const accounted = snapshot.fc_data_sent;
+    snapshot.fc_data_sent += 1;
+    try testing.expectError(error.InvalidSnapshot, snapshot.validate());
+    snapshot.fc_data_sent = accounted;
+    try snapshot.validate();
+
+    const config: ServerConfig = .{
+        .cert_chain = &lb.cert_chain,
+        .signing_key = .{ .ed25519 = lb.kp },
+        .alpn_protocols = &test_alpn,
+        .transport_params = test_server_params,
+        .local_cid = &test_server_cid,
+    };
+    var restored = try Conn.restoreEstablishedServerSnapshot(alloc, &snapshot, config);
+    defer restored.deinit();
+    const adopted_sender = restored.stream_senders.getPtr(0).?;
+    try testing.expectEqual(@as(u64, 24), adopted_sender.cursor());
+    try testing.expectEqual(@as(u64, 24), adopted_sender.send_offset);
+    try testing.expect(adopted_sender.valid());
+    var recaptured = try restored.captureEstablishedServerSnapshot(alloc);
+    defer recaptured.deinit(alloc);
+    try testing.expectEqualDeep(snapshot, recaptured);
+
+    // Both continuations advance identically after the retry has drained.
+    lb.server.peer_max_data = 32;
+    restored.peer_max_data = 32;
+    try lb.server.peer_max_stream_data.put(alloc, 0, 32);
+    try restored.peer_max_stream_data.put(alloc, 0, 32);
+    try lb.server.sendStream(0, "next", true);
+    try restored.sendStream(0, "next", true);
+    var source_out: std.ArrayList(OutDatagram) = .empty;
+    defer {
+        for (source_out.items) |packet| alloc.free(packet.bytes);
+        source_out.deinit(alloc);
+    }
+    var restored_out: std.ArrayList(OutDatagram) = .empty;
+    defer {
+        for (restored_out.items) |packet| alloc.free(packet.bytes);
+        restored_out.deinit(alloc);
+    }
+    _ = try lb.server.sendDatagramsAt(&source_out, 12 * std.time.ns_per_s);
+    _ = try restored.sendDatagramsAt(&restored_out, 12 * std.time.ns_per_s);
+    try testing.expectEqual(source_out.items.len, restored_out.items.len);
+    for (source_out.items, restored_out.items) |a, b| try testing.expectEqualSlices(u8, a.bytes, b.bytes);
+}
+
+test "quic conn sealed stream OOM preserves retry bytes, FIN and one flow charge" {
+    const alloc = testing.allocator;
+    for ([_]usize{ 2, 4 }) |fail_index| {
+        const lb = try Loopback.init(alloc);
+        defer lb.deinit(alloc);
+        try driveHandshake(alloc, lb);
+
+        const sid = try lb.client.openStream();
+        lb.client.peer_max_data = 64;
+        try lb.client.peer_max_stream_data.put(alloc, sid, 64);
+        lb.client.engine.space(.application).onAckSent();
+        // Leave the registry empty so the injected connection-allocation
+        // failures exercise the packet-copy and output-staging path. Recovery
+        // registration is faulted separately below through its own allocator.
+        lb.client.recovery.sent[2].packets.clearAndFree(alloc);
+        lb.client.recovery.sent[2].largest_sent_ack_eliciting = null;
+        lb.client.recovery.sent[2].last_ack_eliciting_sent_ns = null;
+        lb.client.recovery.cc.bytes_in_flight = 0;
+        try lb.client.sendStream(sid, "retry-fin", true);
+        const pn_before = lb.client.engine.space(.application).next_outbound;
+        const epoch_before = lb.client.keyUpdatePacketsSent();
+        const original_allocator = lb.client.allocator;
+        var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        lb.client.allocator = failing.allocator();
+
+        var failed_out: std.ArrayList(OutDatagram) = .empty;
+        const failed = lb.client.sendDatagramsAt(&failed_out, 20 * std.time.ns_per_s);
+        lb.client.allocator = original_allocator;
+        freeOut(alloc, &failed_out);
+        try testing.expectError(error.OutOfMemory, failed);
+
+        const sender = lb.client.stream_senders.getPtr(sid) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u64, 9), sender.send_offset);
+        try testing.expectEqual(@as(?u64, 0), sender.rewind_cursor);
+        try testing.expect(!sender.fin_sent);
+        try testing.expectEqual(@as(u64, 9), lb.client.fc_data_sent);
+        try testing.expectEqual(pn_before + 1, lb.client.engine.space(.application).next_outbound);
+        try testing.expectEqual(epoch_before + 1, lb.client.keyUpdatePacketsSent());
+
+        var retry = try collectAt(alloc, &lb.client, 20 * std.time.ns_per_s + 1);
+        defer freeOut(alloc, &retry);
+        try testing.expectEqual(@as(usize, 1), retry.items.len);
+        for (retry.items) |datagram| try lb.server.recvDatagramAt(datagram.bytes, 20 * std.time.ns_per_s + 2);
+        var received: [16]u8 = undefined;
+        const received_len = lb.server.readStream(sid, &received);
+        try testing.expectEqualSlices(u8, "retry-fin", received[0..received_len]);
+        try testing.expect(lb.server.streamFinished(sid));
+        try testing.expectEqual(@as(u64, 9), lb.client.fc_data_sent);
+        try testing.expectEqual(@as(u64, 9), sender.send_offset);
+        try testing.expect(sender.rewind_cursor == null);
+        try testing.expect(sender.fin_sent);
+    }
+}
+
+test "quic conn failed candidate probe registration preserves staged stream and old output" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    const sid = try lb.client.openStream();
+    try lb.client.sendStream(sid, "retry-path", true);
+    const challenge = @as([8]u8, @splat(0x91));
+    lb.client.path_validation = .{
+        .active = true,
+        .candidate = PathAddress.fromParts("192.0.2.44", 4433),
+        .challenge = challenge,
+        .challenge_pending = true,
+        .bytes_received = 128,
+    };
+    lb.client.pending_path_challenge = challenge;
+
+    var out: std.ArrayList(OutDatagram) = .empty;
+    const previous = try alloc.dupe(u8, "previous-output");
+    try out.append(alloc, .{ .bytes = previous });
+    defer freeOut(alloc, &out);
+
+    // The staged STREAM record consumes the one reserved slot. The subsequent
+    // candidate PATH_CHALLENGE record is the first recovery allocation and fails.
+    lb.client.recovery.sent[2].packets.clearAndFree(alloc);
+    try lb.client.recovery.sent[2].packets.ensureTotalCapacityPrecise(alloc, 1);
+    lb.client.recovery.sent[2].largest_sent_ack_eliciting = null;
+    lb.client.recovery.sent[2].last_ack_eliciting_sent_ns = null;
+    const congestion_window = lb.client.recovery.congestionWindow();
+    lb.client.recovery.cc.bytes_in_flight = congestion_window - 1;
+    const bytes_in_flight_before = lb.client.recovery.cc.bytes_in_flight;
+    const timer_kind_before = lb.client.timer_kind;
+    const timer_deadline_before = lb.client.timer_deadline_ns;
+    const ack_pending_before = lb.client.engine.space(.application).ack_eliciting_pending;
+    const pn_before = lb.client.engine.space(.application).next_outbound;
+    const epoch_before = lb.client.keyUpdatePacketsSent();
+    const recovery_allocator = lb.client.recovery.allocator;
+    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    lb.client.recovery.allocator = failing.allocator();
+    const failed = lb.client.sendDatagramsAt(&out, 24 * std.time.ns_per_s);
+    lb.client.recovery.allocator = recovery_allocator;
+
+    try testing.expectError(error.OutOfMemory, failed);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expectEqualSlices(u8, "previous-output", out.items[0].bytes);
+    try testing.expectEqual(bytes_in_flight_before, lb.client.recovery.cc.bytes_in_flight);
+    try testing.expectEqual(@as(usize, 0), lb.client.recovery.sent[2].packets.items.len);
+    try testing.expectEqual(timer_kind_before, lb.client.timer_kind);
+    try testing.expectEqual(timer_deadline_before, lb.client.timer_deadline_ns);
+    try testing.expectEqual(ack_pending_before, lb.client.engine.space(.application).ack_eliciting_pending);
+    try testing.expect(lb.client.path_validation.challenge_pending);
+    try testing.expectEqual(@as(u64, 0), lb.client.path_validation.bytes_sent);
+    try testing.expectEqual(pn_before + 2, lb.client.engine.space(.application).next_outbound);
+    try testing.expectEqual(epoch_before + 2, lb.client.keyUpdatePacketsSent());
+    const sender = lb.client.stream_senders.getPtr(sid) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 10), sender.send_offset);
+    try testing.expectEqual(@as(?u64, 0), sender.rewind_cursor);
+    try testing.expect(!sender.fin_sent);
+    try testing.expectEqual(@as(u64, 10), lb.client.fc_data_sent);
+
+    const retry_count = try lb.client.sendDatagramsAt(&out, 24 * std.time.ns_per_s + 1);
+    try testing.expectEqual(@as(usize, 2), retry_count);
+    try testing.expectEqualSlices(u8, "previous-output", out.items[0].bytes);
+    var delivered_stream = false;
+    var delivered_probe = false;
+    for (out.items[1..]) |datagram| {
+        if (datagram.dest) |dest| {
+            try testing.expect(dest.eql(lb.client.path_validation.candidate));
+            delivered_probe = true;
+        } else {
+            try lb.server.recvDatagramAt(datagram.bytes, 24 * std.time.ns_per_s + 2);
+            delivered_stream = true;
+        }
+    }
+    try testing.expect(delivered_stream and delivered_probe);
+    var received: [16]u8 = undefined;
+    const received_len = lb.server.readStream(sid, &received);
+    try testing.expectEqualSlices(u8, "retry-path", received[0..received_len]);
+    try testing.expect(lb.server.streamFinished(sid));
+    try testing.expectEqual(@as(u64, 10), lb.client.fc_data_sent);
+    try testing.expectEqual(@as(u64, 10), sender.send_offset);
+    try testing.expect(sender.fin_sent);
+    try testing.expect(!lb.client.path_validation.challenge_pending);
+    try testing.expect(lb.client.path_validation.bytes_sent > 0);
+}
+
+fn prepareCandidateProbeAllocationCase(
+    alloc: Allocator,
+    lb: *Loopback,
+    out: *std.ArrayList(OutDatagram),
+    max_sent: usize,
+) !u64 {
+    try driveHandshake(alloc, lb);
+    const sid = try lb.client.openStream();
+    lb.client.peer_max_data = 64;
+    try lb.client.peer_max_stream_data.put(alloc, sid, 64);
+    try lb.client.sendStream(sid, "retry-path", true);
+    const challenge = @as([8]u8, @splat(0x92));
+    lb.client.path_validation = .{
+        .active = true,
+        .candidate = PathAddress.fromParts("192.0.2.45", 4434),
+        .challenge = challenge,
+        .challenge_pending = true,
+        .bytes_received = 128,
+    };
+    lb.client.pending_path_challenge = challenge;
+
+    // Reserve exactly one caller-output slot for the candidate probe. The
+    // staged STREAM append at the end of sendDatagramsAt must then allocate.
+    try out.ensureTotalCapacityPrecise(alloc, 1);
+    lb.client.recovery.sent[2].packets.clearAndFree(alloc);
+    try lb.client.recovery.sent[2].packets.ensureTotalCapacityPrecise(alloc, 1);
+    lb.client.recovery.sent[2].max_sent = max_sent;
+    lb.client.recovery.sent[2].largest_sent_ack_eliciting = null;
+    lb.client.recovery.sent[2].last_ack_eliciting_sent_ns = null;
+    lb.client.recovery.cc.bytes_in_flight = lb.client.recovery.congestionWindow() - 1;
+    return sid;
+}
+
+test "quic conn final output OOM restores congestion and permits immediate stream retry" {
+    const alloc = testing.allocator;
+
+    // Count allocations for an identical successful batch. With the caller
+    // list pre-sized for the candidate probe alone, its last allocation is the
+    // final staged STREAM append in emitWithinBudget.
+    const baseline = try Loopback.init(alloc);
+    defer baseline.deinit(alloc);
+    var baseline_out: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &baseline_out);
+    _ = try prepareCandidateProbeAllocationCase(alloc, baseline, &baseline_out, quic_recovery.default_max_sent);
+    const baseline_allocator = baseline.client.allocator;
+    var measuring = testing.FailingAllocator.init(alloc, .{});
+    baseline.client.allocator = measuring.allocator();
+    const baseline_count = try baseline.client.sendDatagramsAt(&baseline_out, 25 * std.time.ns_per_s);
+    baseline.client.allocator = baseline_allocator;
+    try testing.expectEqual(@as(usize, 2), baseline_count);
+    try testing.expectEqual(@as(usize, 2), baseline_out.items.len);
+    try testing.expect(measuring.alloc_index > 0);
+
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    var failed_out: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &failed_out);
+    const sid = try prepareCandidateProbeAllocationCase(alloc, lb, &failed_out, quic_recovery.default_max_sent);
+    const congestion_window = lb.client.recovery.congestionWindow();
+    const bytes_in_flight_before = lb.client.recovery.cc.bytes_in_flight;
+    const timer_kind_before = lb.client.timer_kind;
+    const timer_deadline_before = lb.client.timer_deadline_ns;
+    const ack_pending_before = lb.client.engine.space(.application).ack_eliciting_pending;
+    const pn_before = lb.client.engine.space(.application).next_outbound;
+    const epoch_before = lb.client.keyUpdatePacketsSent();
+    const original_allocator = lb.client.allocator;
+    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = measuring.alloc_index - 1 });
+    lb.client.allocator = failing.allocator();
+    const failed = lb.client.sendDatagramsAt(&failed_out, 25 * std.time.ns_per_s);
+    lb.client.allocator = original_allocator;
+
+    try testing.expectError(error.OutOfMemory, failed);
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(@as(usize, 0), failed_out.items.len);
+    try testing.expectEqual(bytes_in_flight_before, lb.client.recovery.cc.bytes_in_flight);
+    try testing.expectEqual(@as(usize, 0), lb.client.recovery.sent[2].packets.items.len);
+    try testing.expectEqual(timer_kind_before, lb.client.timer_kind);
+    try testing.expectEqual(timer_deadline_before, lb.client.timer_deadline_ns);
+    try testing.expectEqual(ack_pending_before, lb.client.engine.space(.application).ack_eliciting_pending);
+    try testing.expectEqual(congestion_window - 1, lb.client.recovery.cc.bytes_in_flight);
+    try testing.expectEqual(pn_before + 2, lb.client.engine.space(.application).next_outbound);
+    try testing.expectEqual(epoch_before + 2, lb.client.keyUpdatePacketsSent());
+    try testing.expect(lb.client.path_validation.challenge_pending);
+    try testing.expectEqual(@as(u64, 0), lb.client.path_validation.bytes_sent);
+    const sender = lb.client.stream_senders.getPtr(sid) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 10), sender.send_offset);
+    try testing.expectEqual(@as(?u64, 0), sender.rewind_cursor);
+    try testing.expect(!sender.fin_sent);
+    try testing.expectEqual(@as(u64, 10), lb.client.fc_data_sent);
+    try testing.expect(lb.client.recovery.canSend(max_datagram));
+
+    const retry_count = try lb.client.sendDatagramsAt(&failed_out, 25 * std.time.ns_per_s + 1);
+    try testing.expectEqual(@as(usize, 2), retry_count);
+    var delivered_stream = false;
+    var delivered_probe = false;
+    for (failed_out.items) |datagram| {
+        if (datagram.dest) |dest| {
+            try testing.expect(dest.eql(lb.client.path_validation.candidate));
+            delivered_probe = true;
+        } else {
+            try lb.server.recvDatagramAt(datagram.bytes, 25 * std.time.ns_per_s + 2);
+            delivered_stream = true;
+        }
+    }
+    try testing.expect(delivered_stream and delivered_probe);
+    var received: [16]u8 = undefined;
+    const received_len = lb.server.readStream(sid, &received);
+    try testing.expectEqualSlices(u8, "retry-path", received[0..received_len]);
+    try testing.expect(lb.server.streamFinished(sid));
+    try testing.expectEqual(@as(u64, 10), lb.client.fc_data_sent);
+    try testing.expectEqual(@as(u64, 10), sender.send_offset);
+    try testing.expect(sender.fin_sent);
+}
+
+test "quic conn one-slot recovery defers candidate probe until the following send call" {
+    const alloc = testing.allocator;
+
+    const baseline = try Loopback.init(alloc);
+    defer baseline.deinit(alloc);
+    var baseline_out: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &baseline_out);
+    _ = try prepareCandidateProbeAllocationCase(alloc, baseline, &baseline_out, 1);
+    try baseline_out.append(alloc, .{ .bytes = try alloc.dupe(u8, "old-output") });
+    const baseline_allocator = baseline.client.allocator;
+    var measuring = testing.FailingAllocator.init(alloc, .{});
+    baseline.client.allocator = measuring.allocator();
+    const baseline_count = try baseline.client.sendDatagramsAt(&baseline_out, 26 * std.time.ns_per_s);
+    baseline.client.allocator = baseline_allocator;
+    try testing.expectEqual(@as(usize, 1), baseline_count);
+    try testing.expectEqual(@as(usize, 2), baseline_out.items.len);
+    try testing.expect(baseline_out.items[1].dest == null);
+
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    var out: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &out);
+    const sid = try prepareCandidateProbeAllocationCase(alloc, lb, &out, 1);
+    const old_output = try alloc.dupe(u8, "old-output");
+    try out.append(alloc, .{ .bytes = old_output });
+    const bytes_in_flight_before = lb.client.recovery.cc.bytes_in_flight;
+    const timer_kind_before = lb.client.timer_kind;
+    const timer_deadline_before = lb.client.timer_deadline_ns;
+    const ack_pending_before = lb.client.engine.space(.application).ack_eliciting_pending;
+    const pn_before = lb.client.engine.space(.application).next_outbound;
+    const epoch_before = lb.client.keyUpdatePacketsSent();
+    const original_allocator = lb.client.allocator;
+    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = measuring.alloc_index - 1 });
+    lb.client.allocator = failing.allocator();
+    const failed = lb.client.sendDatagramsAt(&out, 26 * std.time.ns_per_s);
+    lb.client.allocator = original_allocator;
+
+    try testing.expectError(error.OutOfMemory, failed);
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    try testing.expectEqualSlices(u8, "old-output", out.items[0].bytes);
+    try testing.expectEqual(bytes_in_flight_before, lb.client.recovery.cc.bytes_in_flight);
+    try testing.expectEqual(@as(usize, 0), lb.client.recovery.sent[2].packets.items.len);
+    try testing.expectEqual(timer_kind_before, lb.client.timer_kind);
+    try testing.expectEqual(timer_deadline_before, lb.client.timer_deadline_ns);
+    try testing.expectEqual(ack_pending_before, lb.client.engine.space(.application).ack_eliciting_pending);
+    try testing.expectEqual(pn_before + 1, lb.client.engine.space(.application).next_outbound);
+    try testing.expectEqual(epoch_before + 1, lb.client.keyUpdatePacketsSent());
+    try testing.expect(lb.client.path_validation.challenge_pending);
+    const sender = lb.client.stream_senders.getPtr(sid) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 10), sender.send_offset);
+    try testing.expectEqual(@as(?u64, 0), sender.rewind_cursor);
+    try testing.expect(!sender.fin_sent);
+    try testing.expectEqual(@as(u64, 10), lb.client.fc_data_sent);
+
+    // The one-slot registry accepts STREAM+FIN in this call. It pauses before
+    // replacing that same-call descriptor with PATH_CHALLENGE, so the stream is
+    // delivered first and the probe follows on the next call.
+    const stream_count = try lb.client.sendDatagramsAt(&out, 26 * std.time.ns_per_s + 1);
+    try testing.expectEqual(@as(usize, 1), stream_count);
+    try testing.expectEqual(@as(usize, 2), out.items.len);
+    try testing.expectEqualSlices(u8, "old-output", out.items[0].bytes);
+    try testing.expect(out.items[1].dest == null);
+    try lb.server.recvDatagramAt(out.items[1].bytes, 26 * std.time.ns_per_s + 2);
+    var received: [16]u8 = undefined;
+    const received_len = lb.server.readStream(sid, &received);
+    try testing.expectEqualSlices(u8, "retry-path", received[0..received_len]);
+    try testing.expect(lb.server.streamFinished(sid));
+    try testing.expectEqual(@as(u64, 10), lb.client.fc_data_sent);
+    try testing.expectEqual(@as(u64, 10), sender.send_offset);
+    try testing.expect(sender.fin_sent);
+
+    const probe_count = try lb.client.sendDatagramsAt(&out, 26 * std.time.ns_per_s + 3);
+    try testing.expectEqual(@as(usize, 1), probe_count);
+    try testing.expectEqual(@as(usize, 3), out.items.len);
+    try testing.expectEqualSlices(u8, "old-output", out.items[0].bytes);
+    try testing.expect(out.items[2].dest != null);
+    try testing.expect(out.items[2].dest.?.eql(lb.client.path_validation.candidate));
+    try testing.expect(!lb.client.path_validation.challenge_pending);
+}
+
+test "quic conn admission ignores flow-blocked and congestion-blocked streams at the AEAD boundary" {
+    const alloc = testing.allocator;
+    for ([_]bool{ false, true }) |block_by_congestion| {
+        const lb = try Loopback.init(alloc);
+        defer lb.deinit(alloc);
+        try driveHandshake(alloc, lb);
+
+        const sid = try lb.client.openStream();
+        if (block_by_congestion) {
+            lb.client.peer_max_data = 64;
+            try lb.client.peer_max_stream_data.put(alloc, sid, 64);
+            lb.client.recovery.cc.bytes_in_flight = lb.client.recovery.congestionWindow();
+        } else {
+            lb.client.peer_max_data = 0;
+            try lb.client.peer_max_stream_data.put(alloc, sid, 0);
+        }
+        try lb.client.sendStream(sid, "after-credit", true);
+        lb.client.engine.space(.application).onAckSent();
+        lb.client.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 1;
+        const phase_before = lb.client.keyPhase();
+        const pn_before = lb.client.engine.space(.application).next_outbound;
+
+        var blocked = try collectAt(alloc, &lb.client, 21 * std.time.ns_per_s);
+        defer freeOut(alloc, &blocked);
+        try testing.expectEqual(@as(usize, 0), blocked.items.len);
+        try testing.expectEqual(phase_before, lb.client.keyPhase());
+        try testing.expectEqual(KeyUpdate.confidentiality_limit - 1, lb.client.keyUpdatePacketsSent());
+        try testing.expectEqual(pn_before, lb.client.engine.space(.application).next_outbound);
+        try testing.expect(!lb.client.isClosing());
+
+        lb.client.peer_max_data = 64;
+        try lb.client.peer_max_stream_data.put(alloc, sid, 64);
+        lb.client.recovery.cc.bytes_in_flight = 0;
+        var admitted = try collectAt(alloc, &lb.client, 21 * std.time.ns_per_s + 1);
+        defer freeOut(alloc, &admitted);
+        try testing.expectEqual(@as(usize, 1), admitted.items.len);
+        try testing.expectEqual(@as(u1, 1), lb.client.keyPhase());
+        try testing.expectEqual(@as(u64, 1), lb.client.keyUpdatePacketsSent());
+        try testing.expectEqual(pn_before + 1, lb.client.engine.space(.application).next_outbound);
+        for (admitted.items) |datagram| try lb.server.recvDatagramAt(datagram.bytes, 21 * std.time.ns_per_s + 2);
+        var received: [32]u8 = undefined;
+        const received_len = lb.server.readStream(sid, &received);
+        try testing.expectEqualSlices(u8, "after-credit", received[0..received_len]);
+        try testing.expect(lb.server.streamFinished(sid));
+    }
+}
+
+test "quic conn refuses an adopted outstanding DATAGRAM PTO probe until it is flushed" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    // driveHandshake returns as soon as the client receives HANDSHAKE_DONE.
+    // Send an application packet so its ACK reaches the server and the first
+    // server-side ack-eliciting record is retired before measuring DATAGRAM PTO.
+    try lb.client.sendDatagram("finish-handshake-ack");
+    _ = try pump(alloc, &lb.client, &lb.server);
+    try testing.expect(!lb.server.recovery.sent[2].hasInFlightAckEliciting());
+    try testing.expect(!lb.server.handshake_done_pending);
+
+    try lb.server.sendDatagram("fire-and-forget");
+
+    var first = try collectAt(alloc, &lb.server, 0);
+    defer freeOut(alloc, &first);
+    try testing.expectEqual(@as(usize, 1), first.items.len);
+    var active_datagrams: usize = 0;
+    for (lb.server.recovery.sent[2].packets.items) |packet| {
+        if (packet.in_flight and packet.ack_eliciting and !packet.retired) {
+            active_datagrams += 1;
+            try testing.expectEqual(@as(u8, 0), packet.frames.len);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), active_datagrams);
+    const deadline = lb.server.timer_deadline_ns orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(quic_recovery.TimerKind.pto, lb.server.timer_kind);
+    try testing.expect(try lb.server.onTimeout(deadline));
+    try testing.expect(lb.server.pto_probe_pending);
+    try testing.expectError(error.RetryPending, lb.server.captureEstablishedServerSnapshot(alloc));
+
+    var probe = try collectAt(alloc, &lb.server, deadline + 1);
+    defer freeOut(alloc, &probe);
+    try testing.expectEqual(@as(usize, 1), probe.items.len);
+    try testing.expect(!lb.server.pto_probe_pending);
+    var snapshot = try lb.server.captureEstablishedServerSnapshot(alloc);
+    defer snapshot.deinit(alloc);
+    try testing.expect(!lb.server.pto_probe_pending);
+}
+
+test "quic conn legacy-shaped full retry snapshot is refused transactionally" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    // Keep the grant above the HEAD-shaped doubled charge so validation, not
+    // ordinary flow-control exhaustion, is the only reason to reject it.
+    lb.server.peer_max_data = 16;
+    try lb.server.peer_max_stream_data.put(alloc, 0, 16);
+    try lb.server.sendStream(0, "12345678", true);
+    var first_payload: std.ArrayList(u8) = .empty;
+    defer first_payload.deinit(alloc);
+    var first_frames = quic_recovery.FrameList{};
+    try testing.expect(try lb.server.fillStreamFrames(&first_payload, &first_frames, max_datagram));
+    try lb.server.requeueStream(0, 0, 8, true);
+    var retry_payload: std.ArrayList(u8) = .empty;
+    defer retry_payload.deinit(alloc);
+    var retry_frames = quic_recovery.FrameList{};
+    try testing.expect(try lb.server.fillStreamFrames(&retry_payload, &retry_frames, max_datagram));
+    try testing.expectEqual(@as(u64, 8), lb.server.stream_senders.getPtr(0).?.send_offset);
+    try testing.expectEqual(@as(u64, 8), lb.server.fc_data_sent);
+    try testing.expect(lb.server.stream_senders.getPtr(0).?.fin_sent);
+
+    var snapshot = try lb.server.captureEstablishedServerSnapshot(alloc);
+    defer snapshot.deinit(alloc);
+    try testing.expectEqual(@as(u64, 8), snapshot.fc_data_sent);
+    snapshot.fc_data_sent = 16; // HEAD-shaped retry double charge.
+    const config: ServerConfig = .{
+        .cert_chain = &lb.cert_chain,
+        .signing_key = .{ .ed25519 = lb.kp },
+        .alpn_protocols = &test_alpn,
+        .transport_params = test_server_params,
+        .local_cid = &test_server_cid,
+    };
+    try testing.expectError(error.InvalidSnapshot, Conn.restoreEstablishedServerSnapshot(alloc, &snapshot, config));
+    snapshot.fc_data_sent = 8;
+    try snapshot.validate();
+    try testing.expectEqual(@as(u64, 8), lb.server.fc_data_sent);
+}
+
+test "quic conn PTO sends one bounded ack-eliciting probe when congestion window is full" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+    try lb.server.sendStream(0, "probe", true);
+
+    var first: std.ArrayList(OutDatagram) = .empty;
+    defer {
+        for (first.items) |datagram| alloc.free(datagram.bytes);
+        first.deinit(alloc);
+    }
+    _ = try lb.server.sendDatagramsAt(&first, std.time.ns_per_s);
+    try testing.expect(first.items.len > 0);
+    const cwnd = lb.server.recovery.congestionWindow();
+    lb.server.recovery.cc.bytes_in_flight = cwnd;
+    const deadline = lb.server.timer_deadline_ns orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(quic_recovery.TimerKind.pto, lb.server.timer_kind);
+    try testing.expect(try lb.server.onTimeout(deadline));
+
+    var probe: std.ArrayList(OutDatagram) = .empty;
+    defer {
+        for (probe.items) |datagram| alloc.free(datagram.bytes);
+        probe.deinit(alloc);
+    }
+    try testing.expectEqual(@as(usize, 1), try lb.server.sendDatagramsAt(&probe, deadline));
+    try testing.expect(!lb.server.pto_probe_pending);
+    try testing.expect(lb.server.recovery.bytesInFlight() > cwnd);
 }
 
 test "quic conn snapshot rejects altered sender and external configuration" {
@@ -4483,6 +5589,42 @@ test "quic conn key update — a reordered old-phase packet still decrypts withi
     try testing.expect(lb.server.keyUpdateAeadFailures() > failures_before);
 }
 
+test "quic delayed server push starts prior-key retention at send time" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    const old_sid = try lb.client.openStream();
+    try lb.client.sendStream(old_sid, "reordered-old", true);
+    var captured = try collectAt(alloc, &lb.client, 23 * std.time.ns_per_s);
+    defer freeOut(alloc, &captured);
+    try testing.expectEqual(@as(usize, 1), captured.items.len);
+    const old_packet = try alloc.dupe(u8, captured.items[0].bytes);
+    defer alloc.free(old_packet);
+
+    const retention = KeyUpdate.retentionNs(lb.server.recovery.ptoDuration());
+    const delayed_now = lb.server.last_recv_ns +| retention +| 1;
+    lb.server.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 1;
+    const push_sid = try lb.server.openStream();
+    try lb.server.sendStream(push_sid, "delayed-push", true);
+    var pushed = try collectAt(alloc, &lb.server, delayed_now);
+    defer freeOut(alloc, &pushed);
+    try testing.expectEqual(@as(usize, 1), pushed.items.len);
+    try testing.expectEqual(@as(u1, 1), lb.server.keyPhase());
+    try testing.expect(lb.server.key_update.prev_read_until_ns > delayed_now);
+
+    for (pushed.items) |datagram| try lb.client.recvDatagramAt(datagram.bytes, delayed_now);
+    var pushed_bytes: [32]u8 = undefined;
+    const pushed_len = lb.client.readStream(push_sid, &pushed_bytes);
+    try testing.expectEqualSlices(u8, "delayed-push", pushed_bytes[0..pushed_len]);
+
+    try lb.server.recvDatagramAt(old_packet, delayed_now + 1);
+    var old_bytes: [32]u8 = undefined;
+    const old_len = lb.server.readStream(old_sid, &old_bytes);
+    try testing.expectEqualSlices(u8, "reordered-old", old_bytes[0..old_len]);
+}
+
 test "quic conn key update — rapid peer-driven updates are rate-limited (§6.6 anti-DoS)" {
     const alloc = testing.allocator;
     const lb = try Loopback.init(alloc);
@@ -4616,6 +5758,70 @@ test "quic conn RFC 9002 — handshake completes over a lossy reordering channel
     try testing.expect(lb.client.recovery.smoothedRtt() > 0 or lb.server.recovery.smoothedRtt() > 0);
 }
 
+test "quic conn hybrid ClientHello fragments survive reorder and PTO within amplification budget" {
+    const alloc = testing.allocator;
+    var fp: FeatPair = undefined;
+    try fp.init();
+    var scfg = fp.serverConfig();
+    scfg.group_order = &.{.x25519mlkem768};
+    var client = try Conn.initClient(alloc, FeatPair.hybridClientConfig());
+    defer client.deinit();
+    var server = try Conn.initServer(alloc, scfg);
+    defer server.deinit();
+
+    // The hybrid key share makes ClientHello span multiple Initial datagrams.
+    // Receive the highest-offset fragment first and lose the first flight, then
+    // recover from the client's PTO. This exercises CRYPTO reassembly when the
+    // fragmented share is both reordered and retransmitted.
+    const initial = try firstFlight(alloc, &client);
+    defer freeOutDatagrams(alloc, initial);
+    try testing.expect(initial.len >= 2);
+    const start_ns: u64 = 1_200 * std.time.ns_per_ms;
+    try server.recvDatagramAt(initial[initial.len - 1].bytes, start_ns);
+    try testing.expect(!server.isEstablished());
+
+    const deadline = client.timer_deadline_ns orelse return error.TestUnexpectedResult;
+    try testing.expect(try client.onTimeout(deadline));
+    var retry: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &retry);
+    _ = try client.sendDatagramsAt(&retry, deadline);
+    try testing.expect(retry.items.len > 0);
+    for (retry.items) |datagram| try server.recvDatagramAt(datagram.bytes, deadline);
+
+    // Before address validation, every emitted server byte stays within three
+    // times the UDP payload bytes actually received, including the PTO retry.
+    var first_reply: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &first_reply);
+    _ = try server.sendDatagramsAt(&first_reply, deadline + 1);
+    try testing.expect(first_reply.items.len > 0);
+    try testing.expect(server.bytesSentUnvalidated() > 0);
+    try testing.expect(server.bytesSentUnvalidated() <= server.bytesReceived() *| 3);
+    for (first_reply.items) |datagram| try client.recvDatagramAt(datagram.bytes, deadline + 1);
+
+    var rng = Lcg{ .state = 0x4f1bbcdc0a6b5a71 };
+    const step: u64 = 1_200 * std.time.ns_per_ms;
+    const owd: u64 = 20 * std.time.ns_per_ms;
+    var now = deadline + 2 * owd;
+    var round: usize = 0;
+    while (round < 60) : (round += 1) {
+        tickTimers(&client, &server, now);
+        _ = try lossyPump(alloc, &client, &server, now, &rng, 25);
+        _ = try lossyPump(alloc, &server, &client, now + owd, &rng, 25);
+        now += 2 * owd;
+        _ = try lossyPump(alloc, &client, &server, now, &rng, 25);
+        _ = try lossyPump(alloc, &server, &client, now + owd, &rng, 25);
+        try testing.expect(server.bytesSentUnvalidated() <= server.bytesReceived() *| 3);
+        if (client.isEstablished() and server.isEstablished()) break;
+        now += step;
+    }
+
+    try testing.expect(client.isEstablished());
+    try testing.expect(server.isEstablished());
+    try testing.expectEqual(quic_handshake.KeyExchangeGroup.x25519mlkem768, server.handshake.server.keyExchangeGroup());
+    try testing.expectEqual(@as(?quic_handshake.KeyExchangeGroup, .x25519mlkem768), client.handshake.client.keyExchangeGroup());
+    try testing.expect(server.isAddressValidated());
+}
+
 test "quic conn RFC 9002 — application stream survives loss + reorder byte-exact, cwnd/rtt evolve" {
     const alloc = testing.allocator;
     const lb = try Loopback.init(alloc);
@@ -4733,9 +5939,10 @@ test "quic conn recovers a dropped client Initial via onTimeout retransmission" 
         // … dropped on the floor.
     }
 
-    // The server has heard nothing. Fire the client's PTO: it must rewind its
-    // un-acked CRYPTO so the next send re-emits the ClientHello.
-    const fired = try lb.client.onTimeout(fixed_pto_ns + 1);
+    // The server has heard nothing. Fire the driver's computed client PTO: it
+    // must rewind its un-acked CRYPTO so the next send re-emits the ClientHello.
+    const deadline = lb.client.timer_deadline_ns orelse return error.TestUnexpectedResult;
+    const fired = try lb.client.onTimeout(deadline);
     try testing.expect(fired);
 
     // Now deliver the retransmitted flight and finish the handshake.
@@ -5201,6 +6408,13 @@ const FeatPair = struct {
             .initial_dcid = &test_initial_dcid,
         };
     }
+
+    fn hybridClientConfig() ClientConfig {
+        var config = clientConfig();
+        config.offer_hybrid = true;
+        config.hybrid_seed = @as([kx.HybridKx.seed_len]u8, @splat(0x62));
+        return config;
+    }
 };
 
 fn featDrive(alloc: Allocator, client: *Conn, server: *Conn) !void {
@@ -5232,9 +6446,18 @@ const FeatSession = struct {
 };
 
 fn featIssue(alloc: Allocator, fp: *const FeatPair, scfg: ServerConfig) !FeatSession {
+    return featIssueWithClientConfig(alloc, fp, scfg, FeatPair.clientConfig());
+}
+
+fn featIssueWithClientConfig(
+    alloc: Allocator,
+    fp: *const FeatPair,
+    scfg: ServerConfig,
+    ccfg: ClientConfig,
+) !FeatSession {
     var server = try Conn.initServer(alloc, scfg);
     defer server.deinit();
-    var client = try Conn.initClient(alloc, FeatPair.clientConfig());
+    var client = try Conn.initClient(alloc, ccfg);
     defer client.deinit();
     _ = fp;
     try featDrive(alloc, &client, &server);
@@ -5268,16 +6491,27 @@ fn streamPayload(alloc: Allocator, sid: u64, data: []const u8) !std.ArrayList(u8
     return p;
 }
 
-/// The client's first flight (the Initial datagram carrying the ClientHello).
-fn firstFlight(alloc: Allocator, client: *Conn) ![]u8 {
+fn freeOutDatagrams(allocator: Allocator, datagrams: []OutDatagram) void {
+    for (datagrams) |datagram| allocator.free(datagram.bytes);
+    allocator.free(datagrams);
+}
+
+/// Drain all ClientHello Initial fragments. A hybrid ClientHello may span more
+/// than one UDP datagram, so callers must preserve the whole first flight.
+fn firstFlight(alloc: Allocator, client: *Conn) ![]OutDatagram {
     var out: std.ArrayList(OutDatagram) = .empty;
-    defer out.deinit(alloc);
-    _ = try client.sendDatagrams(&out);
-    if (out.items.len != 1) {
-        for (out.items) |d| alloc.free(d.bytes);
-        return error.TestUnexpectedResult;
+    errdefer {
+        for (out.items) |datagram| alloc.free(datagram.bytes);
+        out.deinit(alloc);
     }
-    return out.items[0].bytes;
+    for (0..8) |_| {
+        const before = out.items.len;
+        _ = try client.sendDatagrams(&out);
+        if (client.send.crypto_initial.pending() == 0) break;
+        if (out.items.len == before) return error.TestUnexpectedResult;
+    }
+    if (client.send.crypto_initial.pending() != 0) return error.TestUnexpectedResult;
+    return out.toOwnedSlice(alloc);
 }
 
 test "quic conn resumption — the ticket rides 1-RTT CRYPTO and a later connection resumes" {
@@ -5305,6 +6539,57 @@ test "quic conn resumption — the ticket rides 1-RTT CRYPTO and a later connect
     try testing.expectEqualSlices(u8, "resumed-data", buf[0..n]);
 }
 
+test "quic conn hybrid resumption honors strict group order, suppresses 0-RTT, then updates keys" {
+    const alloc = testing.allocator;
+    var fp: FeatPair = undefined;
+    try fp.init();
+    var guard: quic_handshake.EarlyDataReplayGuard = .{};
+    var issue_server_config = fp.serverConfig();
+    issue_server_config.enable_early_data = true;
+    issue_server_config.replay_guard = &guard;
+    var issue_client_config = FeatPair.clientConfig();
+    issue_client_config.cipher_suites = &.{.tls_aes_256_gcm_sha384};
+    const owned = try featIssueWithClientConfig(alloc, &fp, issue_server_config, issue_client_config);
+    try testing.expectEqual(quic_handshake.CipherSuite.tls_aes_256_gcm_sha384, owned.session.suite);
+
+    var strict_server_config = fp.serverConfig();
+    strict_server_config.group_order = &.{.x25519mlkem768};
+    strict_server_config.enable_early_data = true;
+    strict_server_config.replay_guard = &guard;
+    var ccfg = FeatPair.hybridClientConfig();
+    ccfg.session = owned.get();
+    ccfg.cipher_suites = &.{.tls_aes_256_gcm_sha384};
+    var server = try Conn.initServer(alloc, strict_server_config);
+    defer server.deinit();
+    var client = try Conn.initClient(alloc, ccfg);
+    defer client.deinit();
+    try featDrive(alloc, &client, &server);
+
+    try testing.expect(server.handshake.server.isResumed());
+    try testing.expect(client.handshake.client.isResumed());
+    try testing.expectEqual(quic_handshake.KeyExchangeGroup.x25519mlkem768, server.handshake.server.keyExchangeGroup());
+    try testing.expectEqual(@as(?quic_handshake.KeyExchangeGroup, .x25519mlkem768), client.handshake.client.keyExchangeGroup());
+    try testing.expect(!server.zeroRttActive());
+    try testing.expect(!client.handshake.client.earlyDataAccepted());
+    var empty: [16]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), server.readStream(0, &empty));
+
+    try testing.expect(try client.initiateKeyUpdate());
+    const sid = try client.openStream();
+    try client.sendStream(sid, "hybrid-after-key-update", true);
+    _ = try pump(alloc, &client, &server);
+    try testing.expectEqual(@as(u1, 1), client.keyPhase());
+    try testing.expectEqual(@as(u1, 1), server.keyPhase());
+    // The server's ACK of the first packet in the new phase confirms the
+    // client's update. Keep the reply leg in the test so the handoff path sees
+    // the same acknowledged key-update state as a live connection.
+    _ = try pump(alloc, &server, &client);
+    try testing.expect(!client.key_update.initiated);
+    var received: [64]u8 = undefined;
+    const n = server.readStream(sid, &received);
+    try testing.expectEqualSlices(u8, "hybrid-after-key-update", received[0..n]);
+}
+
 test "quic conn 0-RTT — accepted early STREAM data is delivered; a replayed flight gets none" {
     const alloc = testing.allocator;
     var fp: FeatPair = undefined;
@@ -5321,7 +6606,7 @@ test "quic conn 0-RTT — accepted early STREAM data is delivered; a replayed fl
     var client = try Conn.initClient(alloc, ccfg);
     defer client.deinit();
     const initial = try firstFlight(alloc, &client);
-    defer alloc.free(initial);
+    defer freeOutDatagrams(alloc, initial);
     const early_keys = client.handshake.client.earlyDataWriteKeys().?;
     var payload = try streamPayload(alloc, 0, "early-hello");
     defer payload.deinit(alloc);
@@ -5332,7 +6617,7 @@ test "quic conn 0-RTT — accepted early STREAM data is delivered; a replayed fl
     // handshake completes, then the handshake finishes normally.
     var server = try Conn.initServer(alloc, scfg);
     defer server.deinit();
-    try server.recvDatagram(initial);
+    for (initial) |datagram| try server.recvDatagram(datagram.bytes);
     try testing.expect(server.zeroRttActive());
     try server.recvDatagram(zero_rtt);
     var buf: [64]u8 = undefined;
@@ -5346,7 +6631,7 @@ test "quic conn 0-RTT — accepted early STREAM data is delivered; a replayed fl
     // early STREAM bytes are dropped, and the connection is not failed.
     var replay = try Conn.initServer(alloc, scfg);
     defer replay.deinit();
-    try replay.recvDatagram(initial);
+    for (initial) |datagram| try replay.recvDatagram(datagram.bytes);
     try testing.expect(!replay.zeroRttActive());
     try testing.expect(replay.handshake.server.isResumed());
     try replay.recvDatagram(zero_rtt);
@@ -5369,7 +6654,7 @@ test "quic conn 0-RTT — a forbidden frame in a 0-RTT packet is a PROTOCOL_VIOL
     var client = try Conn.initClient(alloc, ccfg);
     defer client.deinit();
     const initial = try firstFlight(alloc, &client);
-    defer alloc.free(initial);
+    defer freeOutDatagrams(alloc, initial);
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(alloc);
     try quic_frame.encodeFrame(&payload, alloc, .{ .CRYPTO = .{ .offset = 0, .len = 3, .data = "bad" } });
@@ -5377,7 +6662,7 @@ test "quic conn 0-RTT — a forbidden frame in a 0-RTT packet is a PROTOCOL_VIOL
     defer alloc.free(zero_rtt);
     var server = try Conn.initServer(alloc, scfg);
     defer server.deinit();
-    try server.recvDatagram(initial);
+    for (initial) |datagram| try server.recvDatagram(datagram.bytes);
     try server.recvDatagram(zero_rtt);
     try testing.expect(server.isClosing());
     try testing.expectEqual(transport_error_protocol_violation, server.close_error.?);
@@ -5393,6 +6678,330 @@ fn sha384Pair(alloc: Allocator, fp: *const FeatPair, server: *Conn, client: *Con
     client.* = try Conn.initClient(alloc, ccfg);
     errdefer client.deinit();
     try featDrive(alloc, client, server);
+}
+
+fn suitePair(
+    alloc: Allocator,
+    fp: *const FeatPair,
+    suite: quic_handshake.CipherSuite,
+    server: *Conn,
+    client: *Conn,
+) !void {
+    var scfg = fp.serverConfig();
+    scfg.ticket_key = null;
+    server.* = try Conn.initServer(alloc, scfg);
+    errdefer server.deinit();
+    var ccfg = FeatPair.clientConfig();
+    ccfg.cipher_suites = &.{suite};
+    client.* = try Conn.initClient(alloc, ccfg);
+    errdefer client.deinit();
+    try featDrive(alloc, client, server);
+}
+
+test "quic conn AEAD limit rolls AES and conservative ChaCha keys before the final slot" {
+    const alloc = testing.allocator;
+    const suites = [_]quic_handshake.CipherSuite{
+        .tls_aes_128_gcm_sha256,
+        .tls_aes_256_gcm_sha384,
+        .tls_chacha20_poly1305_sha256,
+    };
+    var fp: FeatPair = undefined;
+    try fp.init();
+    for (suites) |suite| {
+        {
+            var server: Conn = undefined;
+            var client: Conn = undefined;
+            try suitePair(alloc, &fp, suite, &server, &client);
+            defer server.deinit();
+            defer client.deinit();
+            try testing.expectEqual(suite, client.handshake.client.suite.?);
+            try testing.expect(client.recovery.handshake_confirmed);
+
+            const old_hp = client.app_keys.?.write.hp;
+            const pn_before = client.engine.space(.application).next_outbound;
+            client.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 1;
+            const sid = try client.openStream();
+            try client.sendStream(sid, "limit-trigger", true);
+            var outbound = try collectAt(alloc, &client, 50);
+            defer freeOut(alloc, &outbound);
+            try testing.expectEqual(@as(usize, 1), outbound.items.len);
+            try testing.expectEqual(@as(u1, 1), client.keyPhase());
+            try testing.expectEqual(@as(u64, 1), client.keyUpdatePacketsSent());
+            try testing.expectEqual(pn_before + 1, client.engine.space(.application).next_outbound);
+            try testing.expectEqualSlices(u8, &old_hp, &client.app_keys.?.write.hp);
+            try testing.expect(client.key_update.initiated);
+            try testing.expectEqual(pn_before, client.key_update.confirm_pn.?);
+            for (outbound.items) |datagram| try server.recvDatagramAt(datagram.bytes, 51);
+            try testing.expectEqual(@as(u1, 1), server.keyPhase());
+            var received: [32]u8 = undefined;
+            const n = server.readStream(sid, &received);
+            try testing.expectEqualSlices(u8, "limit-trigger", received[0..n]);
+            _ = try pump(alloc, &server, &client);
+            try testing.expect(!client.key_update.initiated);
+        }
+    }
+}
+
+test "quic conn AEAD limit closes at the final slot when update is unconfirmed and refuses exhaustion" {
+    const alloc = testing.allocator;
+    var lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    // `wantsKeyUpdate` intentionally masks an unconfirmed update. The packet
+    // admission path must still see the epoch counter and use its last slot only
+    // for the AEAD_LIMIT_REACHED close.
+    lb.client.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 1;
+    lb.client.key_update.initiated = true;
+    lb.client.key_update.confirm_pn = null;
+    try testing.expect(!lb.client.wantsKeyUpdate());
+    const phase_before = lb.client.keyPhase();
+    const sid = try lb.client.openStream();
+    try lb.client.sendStream(sid, "blocked-by-limit", true);
+    lb.client.close(0x1234);
+    var close_out = try collectAt(alloc, &lb.client, 100);
+    defer freeOut(alloc, &close_out);
+    try testing.expectEqual(@as(usize, 1), close_out.items.len);
+    try testing.expectEqual(@as(u64, KeyUpdate.confidentiality_limit), lb.client.keyUpdatePacketsSent());
+    try testing.expectEqual(phase_before, lb.client.keyPhase());
+    try testing.expectEqual(transport_error_aead_limit_reached, lb.client.close_error.?);
+    try testing.expectEqual(lb.client.engine.space(.application).next_outbound - 1, lb.client.key_update.confirm_pn.?);
+    try lb.server.recvDatagram(close_out.items[0].bytes);
+    try testing.expect(lb.server.isClosing());
+    try testing.expectEqual(@as(?u64, transport_error_aead_limit_reached), lb.server.close_error);
+    var received: [32]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), lb.server.readStream(sid, &received));
+
+    // A confirmed application key without QUIC handshake confirmation also
+    // cannot rotate automatically; it must use the reserved slot for the close.
+    var unconfirmed = try Loopback.init(alloc);
+    defer unconfirmed.deinit(alloc);
+    try driveHandshake(alloc, unconfirmed);
+    unconfirmed.client.recovery.handshake_confirmed = false;
+    unconfirmed.client.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 1;
+    const unconfirmed_sid = try unconfirmed.client.openStream();
+    try unconfirmed.client.sendStream(unconfirmed_sid, "no-update-before-confirm", true);
+    var unconfirmed_out = try collectAt(alloc, &unconfirmed.client, 150);
+    defer freeOut(alloc, &unconfirmed_out);
+    try testing.expectEqual(@as(usize, 1), unconfirmed_out.items.len);
+    try testing.expectEqual(@as(u1, 0), unconfirmed.client.keyPhase());
+    try testing.expectEqual(transport_error_aead_limit_reached, unconfirmed.client.close_error.?);
+
+    // At an already exhausted count even an explicit close cannot be sealed.
+    var exhausted = try Loopback.init(alloc);
+    defer exhausted.deinit(alloc);
+    try driveHandshake(alloc, exhausted);
+    exhausted.client.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit;
+    exhausted.client.close(0x2222);
+    const pn_before = exhausted.client.engine.space(.application).next_outbound;
+    var none = try collectAt(alloc, &exhausted.client, 200);
+    defer freeOut(alloc, &none);
+    try testing.expectEqual(@as(usize, 0), none.items.len);
+    try testing.expectEqual(pn_before, exhausted.client.engine.space(.application).next_outbound);
+    try testing.expectEqual(@as(u64, KeyUpdate.confidentiality_limit), exhausted.client.keyUpdatePacketsSent());
+}
+
+test "quic conn AEAD limit preserves an affordable explicit close and checks path budget before update" {
+    const alloc = testing.allocator;
+    var lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    lb.client.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 2;
+    lb.client.close(0x2345);
+    var explicit_close = try collectAt(alloc, &lb.client, 300);
+    defer freeOut(alloc, &explicit_close);
+    try testing.expectEqual(@as(usize, 1), explicit_close.items.len);
+    try testing.expectEqual(@as(u64, 0x2345), lb.client.close_error.?);
+    try testing.expectEqual(@as(u64, KeyUpdate.confidentiality_limit - 1), lb.client.keyUpdatePacketsSent());
+    try lb.server.recvDatagram(explicit_close.items[0].bytes);
+    try testing.expectEqual(@as(?u64, 0x2345), lb.server.close_error);
+
+    // A path probe with no 3× budget is refused before an otherwise-eligible
+    // boundary update changes the key phase.
+    var path_pair: Conn = undefined;
+    var client: Conn = undefined;
+    var fp: FeatPair = undefined;
+    try fp.init();
+    try suitePair(alloc, &fp, .tls_aes_128_gcm_sha256, &path_pair, &client);
+    defer path_pair.deinit();
+    defer client.deinit();
+    client.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 1;
+    client.path_validation = .{
+        .active = true,
+        .candidate = PathAddress.fromParts("192.0.2.10", 4433),
+        .challenge = @splat(0xa4),
+        .challenge_pending = true,
+        .bytes_received = 0,
+    };
+    const pn_before = client.engine.space(.application).next_outbound;
+    var blocked = try collectAt(alloc, &client, 400);
+    defer freeOut(alloc, &blocked);
+    try testing.expectEqual(@as(usize, 0), blocked.items.len);
+    try testing.expectEqual(@as(u1, 0), client.keyPhase());
+    try testing.expectEqual(KeyUpdate.confidentiality_limit - 1, client.keyUpdatePacketsSent());
+    try testing.expectEqual(pn_before, client.engine.space(.application).next_outbound);
+
+    client.path_validation.bytes_received = 64;
+    var probe = try collectAt(alloc, &client, 401);
+    defer freeOut(alloc, &probe);
+    try testing.expectEqual(@as(usize, 1), probe.items.len);
+    try testing.expect(probe.items[0].dest.?.eql(client.path_validation.candidate));
+    try testing.expectEqual(@as(u1, 1), client.keyPhase());
+    try testing.expectEqual(@as(u64, 1), client.keyUpdatePacketsSent());
+    try testing.expectEqual(pn_before, client.key_update.confirm_pn.?);
+}
+
+test "quic conn AEAD limit accounts for withheld and post-seal OOM packets" {
+    const alloc = testing.allocator;
+    var lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+
+    // A primary-path anti-amplification hold happens after sealing. The packet
+    // number and key-use count remain consumed even though no datagram leaves.
+    lb.server.address_validated = false;
+    lb.server.bytes_received = 0;
+    const held_pn = lb.server.engine.space(.application).next_outbound;
+    const held_count = lb.server.keyUpdatePacketsSent();
+    try lb.server.sendStream(0, "withheld", true);
+    var held = try collectAt(alloc, &lb.server, 500);
+    defer freeOut(alloc, &held);
+    try testing.expectEqual(@as(usize, 0), held.items.len);
+    const held_packets = lb.server.engine.space(.application).next_outbound - held_pn;
+    try testing.expect(held_packets > 0);
+    try testing.expectEqual(held_count + held_packets, lb.server.keyUpdatePacketsSent());
+
+    // A later OOM while copying a successfully sealed packet also consumes its
+    // nonce and records the first new-phase packet for ACK confirmation.
+    lb.client.last_recv_ns = 600;
+    try testing.expect(try lb.client.initiateKeyUpdate());
+    var outbound: std.ArrayList(OutDatagram) = .empty;
+    try outbound.ensureTotalCapacity(alloc, 1);
+    defer freeOut(alloc, &outbound);
+    const pn_before = lb.client.engine.space(.application).next_outbound;
+    const old_allocator = lb.client.allocator;
+    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+    lb.client.allocator = failing.allocator();
+    try testing.expectError(error.OutOfMemory, lb.client.sealAndAppendApp(&outbound, "\x01", true, .{}, 601));
+    lb.client.allocator = old_allocator;
+    try testing.expectEqual(@as(usize, 0), outbound.items.len);
+    try testing.expectEqual(@as(u64, 1), lb.client.keyUpdatePacketsSent());
+    try testing.expectEqual(pn_before + 1, lb.client.engine.space(.application).next_outbound);
+    try testing.expectEqual(pn_before, lb.client.key_update.confirm_pn.?);
+}
+
+test "quic conn AEAD limit gates every packet in a multi-packet stream flight" {
+    const alloc = testing.allocator;
+    var lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+    const payload: [3000]u8 = @splat(0x5a);
+    lb.client.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 2;
+    const pn_before = lb.client.engine.space(.application).next_outbound;
+    const sid = try lb.client.openStream();
+    try lb.client.sendStream(sid, &payload, true);
+    var outbound = try collectAt(alloc, &lb.client, 650);
+    defer freeOut(alloc, &outbound);
+    try testing.expect(outbound.items.len >= 3);
+    const app_packets = lb.client.engine.space(.application).next_outbound - pn_before;
+    try testing.expect(app_packets >= 3);
+    try testing.expectEqual(@as(u1, 1), lb.client.keyPhase());
+    try testing.expectEqual(app_packets - 1, lb.client.keyUpdatePacketsSent());
+    try testing.expectEqual(pn_before + app_packets, lb.client.engine.space(.application).next_outbound);
+    for (outbound.items) |datagram| try lb.server.recvDatagramAt(datagram.bytes, 651);
+    try testing.expectEqual(@as(u1, 1), lb.server.keyPhase());
+    var received: [3000]u8 = undefined;
+    const n = lb.server.readStream(sid, &received);
+    try testing.expectEqualSlices(u8, &payload, received[0..n]);
+}
+
+test "quic conn AEAD limit lets a PTO probe confirm the first packet in a new phase" {
+    const alloc = testing.allocator;
+    var lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+    lb.client.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 1;
+    lb.client.pto_probe_pending = true;
+    const pn_before = lb.client.engine.space(.application).next_outbound;
+    var probe = try collectAt(alloc, &lb.client, 675);
+    defer freeOut(alloc, &probe);
+    try testing.expectEqual(@as(usize, 1), probe.items.len);
+    try testing.expect(!lb.client.pto_probe_pending);
+    try testing.expectEqual(@as(u1, 1), lb.client.keyPhase());
+    try testing.expectEqual(@as(u64, 1), lb.client.keyUpdatePacketsSent());
+    try testing.expectEqual(pn_before, lb.client.key_update.confirm_pn.?);
+    try lb.server.recvDatagramAt(probe.items[0].bytes, 676);
+    try testing.expectEqual(@as(u1, 1), lb.server.keyPhase());
+}
+
+test "quic conn AEAD limit bounds a legacy idle SHA-384 connection by application packet number" {
+    const alloc = testing.allocator;
+    var fp: FeatPair = undefined;
+    try fp.init();
+    var server: Conn = undefined;
+    var client: Conn = undefined;
+    try sha384Pair(alloc, &fp, &server, &client);
+    defer server.deinit();
+    defer client.deinit();
+    client.key_update.ready = false;
+    client.key_update.initiated = false;
+    client.key_update.phase = 0;
+    client.key_update.packets_sent_epoch = 0;
+    client.engine.space(.application).next_outbound = KeyUpdate.confidentiality_limit - 1;
+    const sid = try client.openStream();
+    try client.sendStream(sid, "legacy-close", true);
+    var close_out = try collectAt(alloc, &client, 690);
+    defer freeOut(alloc, &close_out);
+    try testing.expectEqual(@as(usize, 1), close_out.items.len);
+    try testing.expectEqual(@as(u64, KeyUpdate.confidentiality_limit), client.engine.space(.application).next_outbound);
+    try testing.expectEqual(@as(u64, 0), client.keyUpdatePacketsSent());
+    try testing.expectEqual(transport_error_aead_limit_reached, client.close_error.?);
+    try server.recvDatagramAt(close_out.items[0].bytes, 691);
+    try testing.expectEqual(@as(?u64, transport_error_aead_limit_reached), server.close_error);
+    var received: [32]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), server.readStream(sid, &received));
+}
+
+test "quic conn auto key update at the limit survives a SHA-384 server handoff" {
+    const alloc = testing.allocator;
+    var fp: FeatPair = undefined;
+    try fp.init();
+    var server: Conn = undefined;
+    var client: Conn = undefined;
+    try sha384Pair(alloc, &fp, &server, &client);
+    defer server.deinit();
+    defer client.deinit();
+    var restore_cfg = fp.serverConfig();
+    restore_cfg.ticket_key = null;
+
+    server.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 1;
+    const sid = try server.openStream();
+    try server.sendStream(sid, "handoff-phase-one", false);
+    var first = try collectAt(alloc, &server, 700);
+    defer freeOut(alloc, &first);
+    try testing.expectEqual(@as(u1, 1), server.keyPhase());
+    try testing.expectEqual(@as(u64, 1), server.keyUpdatePacketsSent());
+    try testing.expect(server.key_update.initiated);
+    var snapshot = try server.captureEstablishedServerSnapshot(alloc);
+    defer snapshot.deinit(alloc);
+    var restored = try Conn.restoreEstablishedServerSnapshot(alloc, &snapshot, restore_cfg);
+    defer restored.deinit();
+    try testing.expectEqual(@as(u1, 1), restored.keyPhase());
+    try testing.expectEqual(@as(u64, 1), restored.keyUpdatePacketsSent());
+    try testing.expect(restored.key_update.initiated);
+
+    for (first.items) |datagram| try client.recvDatagramAt(datagram.bytes, 701);
+    var buf: [64]u8 = undefined;
+    var n = client.readStream(sid, &buf);
+    try testing.expectEqualSlices(u8, "handoff-phase-one", buf[0..n]);
+    _ = try pump(alloc, &client, &restored);
+    try testing.expect(!restored.key_update.initiated);
+    try restored.sendStream(sid, "after-handoff", true);
+    _ = try pump(alloc, &restored, &client);
+    n = client.readStream(sid, &buf);
+    try testing.expectEqualSlices(u8, "after-handoff", buf[0..n]);
+    try testing.expect(client.streamFinished(sid));
 }
 
 test "quic conn key update — TLS_AES_256_GCM_SHA384 rolls both directions with 48-byte secrets" {
@@ -5450,19 +7059,47 @@ test "quic conn snapshot — a SHA-384 connection round-trips after a key update
     var restore_cfg = fp.serverConfig();
     restore_cfg.ticket_key = null;
 
-    // Legacy form: a pre-SHA-384-key-update binary captured the connection as
-    // key-update idle at generation 0. It validates and restores armed.
-    {
+    // Legacy SHA-384 rows store no key-update generation counter. Restore must
+    // recover its usage count from the application packet-number frontier.
+    for ([_]u64{ KeyUpdate.confidentiality_limit - 1, KeyUpdate.confidentiality_limit }) |legacy_next_pn| {
         var snap = try server.captureEstablishedServerSnapshot(alloc);
         defer snap.deinit(alloc);
         try testing.expect(snap.key_update.ready);
         snap.key_update = .{};
         snap.key_update.next_read = zeroSnapshotPacketKeys();
+        snap.engine.spaces[2].next_outbound = legacy_next_pn;
         try snap.validate();
         var restored = try Conn.restoreEstablishedServerSnapshot(alloc, &snap, restore_cfg);
         defer restored.deinit();
         try testing.expect(restored.key_update.ready);
+        try testing.expectEqual(legacy_next_pn, restored.keyUpdatePacketsSent());
         try testing.expect(std.meta.eql(restored.key_update.next_read, server.key_update.next_read));
+
+        // Re-capture validates the newly armed wide-key state without changing
+        // the restored application packet-number frontier.
+        var recaptured = try restored.captureEstablishedServerSnapshot(alloc);
+        defer recaptured.deinit(alloc);
+        try testing.expectEqual(legacy_next_pn, recaptured.engine.spaces[2].next_outbound);
+        try testing.expectEqual(legacy_next_pn, recaptured.key_update.packets_sent_epoch);
+
+        const sid = try restored.openStream();
+        try restored.sendStream(sid, "legacy-threshold", true);
+        var out = try collectAt(alloc, &restored, 695 + legacy_next_pn);
+        defer freeOut(alloc, &out);
+        if (legacy_next_pn == KeyUpdate.confidentiality_limit - 1) {
+            try testing.expectEqual(@as(usize, 1), out.items.len);
+            try testing.expectEqual(@as(u1, 1), restored.keyPhase());
+            try testing.expectEqual(@as(u64, 1), restored.keyUpdatePacketsSent());
+            try testing.expectEqual(KeyUpdate.confidentiality_limit, restored.engine.space(.application).next_outbound);
+            var rotated_snapshot = try restored.captureEstablishedServerSnapshot(alloc);
+            defer rotated_snapshot.deinit(alloc);
+            try testing.expectEqual(@as(u64, 1), rotated_snapshot.key_update.packets_sent_epoch);
+            try testing.expectEqual(KeyUpdate.confidentiality_limit, rotated_snapshot.engine.spaces[2].next_outbound);
+        } else {
+            try testing.expectEqual(@as(usize, 0), out.items.len);
+            try testing.expect(restored.isClosing());
+            try testing.expectEqual(KeyUpdate.confidentiality_limit, restored.engine.space(.application).next_outbound);
+        }
     }
 
     try testing.expect(try client.initiateKeyUpdate());

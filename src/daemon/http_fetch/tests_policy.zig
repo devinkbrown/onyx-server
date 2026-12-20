@@ -11,6 +11,7 @@ const Options = @import("contracts.zig").Options;
 const parseUrl = @import("url.zig").parseUrl;
 const endpointHost = @import("url.zig").endpointHost;
 const getAtAddress = @import("client.zig").getAtAddress;
+const getTls12 = @import("tls_exchange.zig").getTls12;
 
 test "parseUrl splits scheme/host/port/path with defaults" {
     const u = try parseUrl("https://feeds.bbci.co.uk/news/rss.xml");
@@ -82,4 +83,35 @@ test "GAP-K6 CRL and CT callers pass DER and the fetch defaults stay fail-open" 
     const url = try parseUrl("http://crl.example/leaf.crl");
     try std.testing.expectEqualStrings("crl.example", url.host);
     try std.testing.expectEqualStrings("/leaf.crl", url.path);
+}
+
+test "http_fetch TLS minimums exclude plaintext, insecure verification and compatibility retries" {
+    const addr = try net.IpAddress.parse("127.0.0.1", 443);
+    const a = std.testing.allocator;
+    try std.testing.expect(!(Options{}).requiresTls13());
+    try std.testing.expectEqual(@as(@TypeOf((Options{}).proof_service), .http), (Options{}).proof_service);
+    const acme = Options{ .require_tls13 = true, .proof_service = .acme };
+    try std.testing.expectEqual(@as(@TypeOf(acme.proof_service), .acme), acme.proof_service);
+    try std.testing.expectError(error.ProtocolVersion, getTls12(a, undefined, "acme.example", "", acme));
+    for ([_]Options{
+        .{ .require_tls13 = true },
+        .{ .require_hybrid_kex = true },
+        .{ .require_mldsa = true },
+        .{ .require_mldsa_issuers = true },
+        .{ .require_hybrid_kex = true, .require_mldsa = true, .require_mldsa_issuers = true },
+    }) |options| {
+        var connected = true;
+        var opts = options;
+        opts.connect_established = &connected;
+        try std.testing.expect(opts.requiresTls13());
+        try opts.validateTransport(true);
+        try std.testing.expectError(error.ProtocolVersion, getTls12(a, undefined, "localhost", "", opts));
+        try std.testing.expectError(error.BadCertificate, getAtAddress(a, "localhost", 443, false, "", addr, opts));
+        try std.testing.expect(!connected);
+        opts.insecure_skip_verify = true;
+        try std.testing.expectError(error.BadCertificate, getAtAddress(a, "localhost", 443, true, "", addr, opts));
+        try std.testing.expect(!connected);
+    }
+    try std.testing.expectError(error.InsufficientScts, (Options{ .require_sct = 1 }).validateTransport(true));
+    try std.testing.expectError(error.InsufficientScts, (Options{ .enforce_sct = true }).validateTransport(true));
 }

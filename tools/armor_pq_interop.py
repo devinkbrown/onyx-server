@@ -50,14 +50,28 @@ def run(*args, reject=False, expect=()):
     return output
 
 
-def run_json(*args, reject=False):
+def check_diagnostic(result, exit_code=1, expected=None):
+    check(result.returncode == exit_code and not result.stdout and result.stderr.count("\n") == 1
+          and result.stderr.endswith("\n"), "bad failure status or streams", result.stderr)
+    value = json.loads(result.stderr)
+    check(value.get("schema_version") == 1 and value.get("status") == "error"
+          and value.get("stage") in ("configuration", "input", "connect", "handshake", "verification", "report")
+          and value.get("class") in ("invalid_input", "resource", "transport", "peer_refusal", "protocol",
+                                     "trust", "identity", "policy", "ech", "output", "internal"),
+          "bad diagnostic schema", result.stderr)
+    check(all(private not in result.stderr for private in ("localhost", ".invalid", ".pem", "127.0.0.1:", "/")),
+          "private value in diagnostic")
+    if expected:
+        check((value["stage"], value["class"]) == expected, "wrong failure classification", result.stderr)
+    return value
+
+
+def run_json(*args, reject=False, expected=None, exit_code=1):
     result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=30, text=True)
     output = result.stdout + result.stderr
     if reject:
-        check(result.returncode == 1 and result.stdout == "" and
-              "armor s_client:" in result.stderr.lower(), f"bad JSON rejection from {args}", output)
-        return None
+        return check_diagnostic(result, exit_code, expected)
     check(result.returncode == 0, f"exit {result.returncode} from {args}", output)
     check(result.stdout.endswith("\n") and result.stdout.count("\n") == 1,
           f"expected one JSON line from {args}", result.stdout)
@@ -70,21 +84,33 @@ def run_json(*args, reject=False):
     return value
 
 
-def check_session_json(value, scheme, suite):
+def check_session_json(
+    value,
+    scheme,
+    suite,
+    group=GROUP,
+    group_id=0x11EC,
+    *,
+    alpn=None,
+    ech_accepted=None,
+    hello_retry_request=False,
+):
     check((value.get("schema_version"), value.get("protocol"), value.get("proof_source")) ==
           (1, "TLSv1.3", "x509"), "unexpected s_client JSON schema/proof", repr(value))
-    check(value.get("cipher") == {"name": suite, "id": 0x1301 + SUITES.index(suite)} and
-          value.get("group") == {"name": GROUP, "id": 0x11EC} and
-          value.get("peer_signature") == {"name": scheme, "id": SIGNATURE_IDS[scheme]},
-          "unexpected JSON cipher, group or signature", repr(value))
+    for field, name, registry_id in (("cipher", suite, 0x1301 + SUITES.index(suite)),
+                                     ("group", group, group_id),
+                                     ("peer_signature", scheme, SIGNATURE_IDS[scheme])):
+        entry = value.get(field)
+        check(isinstance(entry, dict) and (entry.get("name"), entry.get("id")) == (name, registry_id),
+              f"unexpected JSON {field}", repr(entry))
     certificate = value.get("certificate")
     check(type(certificate) is dict and type(certificate.get("presented_count")) is int and
           certificate["presented_count"] == 1 and type(certificate.get("leaf_not_after_unix")) is int and
           certificate["leaf_not_after_unix"] > 0 and certificate.get("ocsp_stapled") is False and
           certificate.get("backend") == "native",
           "unexpected JSON certificate summary", repr(certificate))
-    check("alpn" in value and value["alpn"] is None and "ech_accepted" in value and
-          value["ech_accepted"] is None and value.get("hello_retry_request") is False and
+    check("alpn" in value and value["alpn"] == alpn and "ech_accepted" in value and
+          value["ech_accepted"] is ech_accepted and value.get("hello_retry_request") is hello_retry_request and
           value.get("resumed") is False, "unexpected JSON ALPN, ECH or handshake flags", repr(value))
 
 
@@ -101,13 +127,13 @@ def test_ciphers_json(armor):
     }
     for field, entries in expected.items():
         values = value.get(field)
-        check(type(values) is list and all(type(item) is dict and set(item) == {"id", "name"}
+        check(type(values) is list and all(type(item) is dict and {"id", "name"} <= item.keys()
               and type(item.get("id")) is int and type(item.get("name")) is str for item in values) and
               [(item["id"], item["name"]) for item in values] == list(entries),
               f"invalid ciphers JSON array {field}", repr(values))
     tls12 = value.get("tls12_suites")
     check(type(tls12) is list and len(tls12) == 6 and
-          all(type(item) is dict and set(item) == {"id", "name"} and
+          all(type(item) is dict and {"id", "name"} <= item.keys() and
               type(item.get("id")) is int and type(item.get("name")) is str for item in tls12) and
           all(item["name"].startswith("TLS_ECDHE_") and item["name"].isupper() for item in tls12) and
           [item["id"] for item in tls12] == sorted({item["id"] for item in tls12}),
@@ -180,26 +206,45 @@ def test_client(armor, ssl, work, identity, issuer, scheme, wrong_ca, suite=SUIT
                  "-cert", cert, "-key", key, "-ciphersuites", suite, "-www") as server:
         until(server, log, b"ACCEPT")
 
-        def connect(group=GROUP, strict=True, ca=issuer, name="localhost", reject=False):
+        def connect(group=GROUP, strict=True, ca=issuer, name="localhost", reject=False, expected=None):
             args = (armor, "s_client", "-connect", addr, "-servername", name, "-CAfile", ca,
                     "-groups", group, *(["-require-mldsa"] if strict else []))
             markers = (f"Peer signature: {scheme}", f"Group     : {GROUP} (0x11ec)",
                        f"Cipher    : {suite}", "Verify return code: 0 (ok)")
             text = run(*args, "-brief", reject=reject, expect=() if reject else markers)
-            session = run_json(*args, "-json", reject=reject)
+            session = run_json(*args, "-json", reject=reject, expected=expected)
             if not reject:
                 check_session_json(session, scheme, suite)
+                issuer_id = 0x0905 if "ML-DSA" in issuer.name else 0x0807
+                check(session["certificate"].get("issuer_signature_ids") == [issuer_id],
+                      "wrong issuer observation", repr(session))
+                # Tolerate additive fields in future v1 reports, including nested ones.
+                check_session_json({**session, "future": True, "cipher": {**session["cipher"], "future": 1}},
+                                   scheme, suite)
+                if suite == SUITES[0]:
+                    issuer_report = run_json(*args, "-json", "-require-mldsa-issuers", reject=issuer_id == 0x0807)
+                    if issuer_id == 0x0905:
+                        check_session_json(issuer_report, scheme, suite)
+                    else:
+                        check(issuer_report["class"] in ("peer_refusal", "policy"), "wrong issuer failure",
+                              repr(issuer_report))
             return text
 
         connect(strict=scheme in SCHEMES)
+        if scheme == "ed25519" and Path("/dev/full").exists():
+            with open("/dev/full", "wb") as full:
+                failed = subprocess.run((armor, "s_client", "-connect", addr, "-servername", "localhost",
+                                         "-CAfile", issuer, "-json"), stdin=subprocess.DEVNULL,
+                                        stdout=full, stderr=subprocess.PIPE, timeout=15, text=True)
+                check_diagnostic(failed, expected=("report", "output"))
         if scheme == "ed25519":
             connect(reject=True)
             print("PASS strict client rejects classical proof")
         elif scheme == "mldsa65" and suite == SUITES[0]:
             connect(group="X25519", reject=True)
-            wrong_root = connect(ca=wrong_ca, reject=True)
+            wrong_root = connect(ca=wrong_ca, reject=True, expected=("verification", "trust"))
             check("UnknownCa" in wrong_root, "wrong root should fail chain validation", wrong_root)
-            connect(name="other.invalid", reject=True)
+            connect(name="other.invalid", reject=True, expected=("verification", "identity"))
             connect(strict=False, reject=True)
             print("PASS disjoint groups, wrong CA, wrong hostname and default-off verification")
     print(f"PASS Armor client, verify and certificate inspection, {scheme} via {issuer.name}, {suite}")
@@ -258,7 +303,7 @@ def test_session_reports(armor, ssl, work):
                   and report["ech_accepted"] is (True if "-ech" in flags else None)
                   and report["alpn"] == "irc" and report["group"]["name"] == GROUP,
                   f"unexpected session for {flags}", repr(report))
-        run_json(*args, "-alpn", "h2", reject=True)
+        run_json(*args, "-alpn", "h2", reject=True, expected=("handshake", "peer_refusal"))
         check(server.wait(timeout=8) == 0 and "NoApplicationProtocol" in log.read_text(),
               "expected disjoint ALPN rejection", log.read_text())
     print("PASS Armor JSON reports ECH and delegated credentials independently and rejects disjoint ALPN")
@@ -291,9 +336,15 @@ def main():
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="armor-pq-interop-", dir=cache) as temp:
         work = Path(temp)
+        run_json(armor, "s_client", "-json", "-connect", address(), "-CAfile", work / "absent.pem",
+                 reject=True, expected=("input", "invalid_input"))
+        run_json(armor, "s_client", "-json", "-initial-shares", "2", "-groups", GROUP,
+                 reject=True, exit_code=2, expected=("configuration", "invalid_input"))
         classical = authority(ssl, work, "ED25519")
         pq = authority(ssl, work, "ML-DSA-65")
         ordinary = leaf(ssl, work, "ED25519", classical)
+        run_json(armor, "s_client", "-json", "-connect", address(), "-CAfile", classical[0],
+                 reject=True, expected=("connect", "transport"))
         for scheme in SCHEMES:
             alg = "ML-DSA-" + scheme[-2:]
             identity = leaf(ssl, work, alg, pq)
@@ -304,6 +355,7 @@ def main():
         mixed = leaf(ssl, work, "ML-DSA-65", classical)
         test_client(armor, ssl, work, mixed, classical[0], "mldsa65", pq[0])
         test_client(armor, ssl, work, ordinary, classical[0], "ed25519", pq[0])
+        test_client(armor, ssl, work, leaf(ssl, work, "ED25519", pq), pq[0], "ed25519", classical[0])
         test_server(armor, ssl, work, ordinary, classical[0])
         test_session_reports(armor, ssl, work)
         if args.sizes:

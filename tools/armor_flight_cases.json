@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "tls_version": "TLSv1.3",
+  "cipher": "TLS_AES_128_GCM_SHA256",
+  "authority": "ED25519",
+  "proof": "ed25519",
+  "profiles": [
+    {"name": "all", "groups": ["X25519MLKEM768", "X25519", "secp256r1"]},
+    {"name": "one", "groups": ["X25519MLKEM768", "X25519", "secp256r1"], "shares": 1},
+    {"name": "two", "groups": ["X25519MLKEM768", "X25519", "secp256r1"], "shares": 2},
+    {"name": "strict", "groups": ["X25519MLKEM768"]},
+    {"name": "strict_retry", "groups": ["X25519MLKEM768"], "shares": 0},
+    {"name": "g5_all", "groups": ["X25519MLKEM768", "X25519", "secp256r1", "SecP256r1MLKEM768"]},
+    {"name": "g5_strict", "groups": ["SecP256r1MLKEM768"]}
+  ],
+  "server_groups": ["X25519MLKEM768", "X25519", "secp256r1", "SecP256r1MLKEM768"]
+}

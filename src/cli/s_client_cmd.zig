@@ -24,6 +24,7 @@ const x509_cmd = @import("x509_cmd.zig");
 
 const tls_client = onyx_server.crypto.tls_client;
 const tls_server = onyx_server.crypto.tls_server;
+const tls_policy = onyx_server.crypto.tls;
 const x509 = onyx_server.crypto.x509;
 const report = @import("tls_report.zig");
 const acme_cli = onyx_server.daemon.acme_cli;
@@ -52,9 +53,11 @@ pub const Options = struct {
     ca_file: []const u8 = "",
     alpn: ?[]const u8 = null,
     groups: ?transport.Groups = null,
+    initial_share_count: ?usize = null,
     ech_file: ?[]const u8 = null,
     offer_dc: bool = false,
     require_mldsa: bool = false,
+    require_mldsa_issuers: bool = false,
     /// On stdin EOF keep the connection open (no TCP half-close) and wait for
     /// the server to close, like `openssl s_client -ign_eof`.
     ign_eof: bool = false,
@@ -68,8 +71,10 @@ pub fn usage(w: *Writer) Writer.Error!void {
         \\  -CAfile <bundle>     PEM trust anchors (required)
         \\  -servername <dns>    SNI and verified name (default is the connect host)
         \\  -name <dns>          override both names, including -servername
-        \\  -groups g1:g2        ordered groups from X25519MLKEM768, X25519, P-256
+        \\  -groups g1:g2        ordered groups from X25519MLKEM768, SecP256r1MLKEM768, X25519, P-256
+        \\  -initial-shares <0..4> number of first groups to send as key shares (0=none, default=all)
         \\  -require-mldsa       require an ML-DSA handshake signature (excludes -dc)
+        \\  -require-mldsa-issuers require ML-DSA signatures on certificates in the validated path
         \\  -alpn p1,p2          offer ALPN protocols in preference order
         \\  -ech <file>          require ECH using a binary or base64 ECHConfigList
         \\  -dc                  offer delegated credentials
@@ -99,12 +104,17 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
         } else if (std.mem.eql(u8, a, "-groups")) {
             if (opts.groups != null) return error.Usage;
             opts.groups = try transport.Groups.parse(try cur.value());
+        } else if (std.mem.eql(u8, a, "-initial-shares")) {
+            if (opts.initial_share_count != null) return error.Usage;
+            opts.initial_share_count = try parseInitialShareCount(try cur.value());
         } else if (std.mem.eql(u8, a, "-alpn")) {
             opts.alpn = try cur.value();
         } else if (std.mem.eql(u8, a, "-ech")) {
             opts.ech_file = try cur.value();
         } else if (std.mem.eql(u8, a, "-require-mldsa")) {
             opts.require_mldsa = true;
+        } else if (std.mem.eql(u8, a, "-require-mldsa-issuers")) {
+            opts.require_mldsa_issuers = true;
         } else if (std.mem.eql(u8, a, "-dc")) {
             opts.offer_dc = true;
         } else if (std.mem.eql(u8, a, "-ign_eof")) {
@@ -119,10 +129,39 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
     }
     if (opts.require_mldsa and opts.offer_dc) return error.Usage;
     if (opts.input == .json and opts.ign_eof) return error.Usage;
+    const configured_group_count = if (opts.groups) |groups| groups.count else tls_server.default_groups.len;
+    if (opts.initial_share_count) |count| if (count > configured_group_count) return error.Usage;
     return opts;
 }
 
+fn parseInitialShareCount(text: []const u8) common.Error!usize {
+    if (text.len == 0) return error.Usage;
+    var count: usize = 0;
+    for (text) |byte| {
+        if (byte < '0' or byte > '9') return error.Usage;
+        count = count * 10 + (byte - '0');
+        if (count > tls_policy.max_groups) return error.Usage;
+    }
+    return count;
+}
+
 pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
+    return runWithDiagnostics(gpa, io, opts, out, null);
+}
+
+/// Run with an optional diagnostic writer. `null` writes diagnostics to stderr;
+/// the injectable writer keeps the operational JSON contract directly testable.
+pub fn runWithDiagnostics(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, diagnostic_out: ?*Writer) !void {
+    var stage: report.DiagnosticStage = .configuration;
+    runInner(gpa, io, opts, out, &stage) catch |err| {
+        if (opts.input == .json) {
+            writeDiagnostic(io, diagnostic_out, stage, report.classifyFailure(stage, err));
+        }
+        return err;
+    };
+}
+
+fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *report.DiagnosticStage) !void {
     const spec = opts.connect orelse return error.Usage;
     if (opts.ca_file.len == 0) return error.Usage;
     const hp = transport.splitHostPort(spec) catch return error.Usage;
@@ -132,6 +171,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
     // connect host.
     const verify_name = opts.name orelse opts.server_name orelse hp.host;
 
+    stage.* = .input;
     const bundle_text = try common.readInput(gpa, io, opts.ca_file);
     defer gpa.free(bundle_text);
     var anchors = try acme_cli.loadTrustAnchors(gpa, bundle_text);
@@ -145,23 +185,31 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
     for (anchors.items, 0..) |a, i| view[i] = a;
 
     var alpn_storage: [transport.max_alpn][]const u8 = undefined;
+    stage.* = .configuration;
     const alpn: []const []const u8 = if (opts.alpn) |text| try transport.splitAlpn(text, &alpn_storage) else &.{};
 
+    stage.* = .input;
     const ech_list: ?[]u8 = if (opts.ech_file) |p| try readEchConfigList(gpa, io, p) else null;
     defer if (ech_list) |l| gpa.free(l);
 
+    stage.* = .configuration;
     var client = try tls_client.Client.init(gpa, .{
         .server_name = verify_name,
         .require_mldsa = opts.require_mldsa,
+        .cert_signature_schemes = if (opts.require_mldsa_issuers) &tls_policy.mldsa_schemes else null,
+        .enforce_cert_signature_schemes = opts.require_mldsa_issuers,
         .trust_anchors = view,
         .alpn_protocols = alpn,
         .groups = if (opts.groups) |*groups| groups.slice() else &tls_server.default_groups,
+        .initial_share_count = opts.initial_share_count,
         .now_unix_seconds = common.wallClockSeconds(),
         .ech_config_list = ech_list,
+        .require_ech = ech_list != null,
     });
     defer client.deinit();
     if (opts.offer_dc) client.offerDelegatedCredentials();
 
+    stage.* = .connect;
     const stream = try transport.connect(io, hp.host, hp.port);
     defer stream.close(io);
     if (opts.input != .json) {
@@ -174,7 +222,9 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
     // TCP segment with the handshake flight and must not be dropped.
     var rr: transport.RecordReader = .{};
     defer rr.deinit(gpa);
+    stage.* = .handshake;
     handshake(gpa, io, stream, &client, &rr, .{ .require_ech = ech_list != null }) catch |err| {
+        if (report.isVerificationFailure(err)) stage.* = .verification;
         if (opts.input == .json) return err;
         switch (err) {
             error.EchNotUsable => try out.writeAll("ECH       : no usable ECHConfig in -ech file; ClientHello not sent\n"),
@@ -184,7 +234,17 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
         try out.flush();
         return err;
     };
-    if (opts.input == .json) try report.writeSession(&client, out) else try writeSession(&client, out);
+    stage.* = .verification;
+    if (opts.input == .json) {
+        _ = try report.checkedSession(&client);
+        stage.* = .report;
+        var record = Writer.Allocating.init(gpa);
+        defer record.deinit();
+        try report.writeSession(&client, &record.writer);
+        try out.writeAll(record.written());
+    } else {
+        try writeSession(&client, out);
+    }
     try out.flush();
 
     switch (opts.input) {
@@ -192,6 +252,47 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
         .bytes => |b| try relayBytes(gpa, io, stream, &client, &rr, b, out),
         .stdin => try relayStdin(gpa, io, stream, &client, &rr, opts.ign_eof, out),
     }
+}
+
+fn writeDiagnostic(io: std.Io, diagnostic_out: ?*Writer, stage: report.DiagnosticStage, class: report.DiagnosticClass) void {
+    if (diagnostic_out) |w| {
+        report.writeFailure(w, stage, class) catch {};
+        w.flush() catch {};
+        return;
+    }
+    var buffer: [256]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(io, &buffer);
+    report.writeFailure(&stderr.interface, stage, class) catch {};
+    stderr.interface.flush() catch {};
+}
+
+pub fn writeUsageDiagnostic(io: std.Io) void {
+    writeDiagnostic(io, null, .configuration, .invalid_input);
+}
+
+/// Detect JSON mode without mistaking a value such as `-CAfile -json` for the
+/// JSON switch. This is also used by the top-level exit mapper after parsing
+/// has failed, when no `Options` value exists.
+pub fn requestsJsonOutput(args: []const []const u8) bool {
+    var i: usize = 0;
+    while (i < args.len) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-connect") or
+            std.mem.eql(u8, arg, "-servername") or
+            std.mem.eql(u8, arg, "-name") or
+            std.mem.eql(u8, arg, "-CAfile") or
+            std.mem.eql(u8, arg, "-groups") or
+            std.mem.eql(u8, arg, "-initial-shares") or
+            std.mem.eql(u8, arg, "-alpn") or
+            std.mem.eql(u8, arg, "-ech"))
+        {
+            i += @min(2, args.len - i);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-json")) return true;
+        i += 1;
+    }
+    return false;
 }
 
 pub const HandshakeOptions = struct {
@@ -218,7 +319,7 @@ pub fn handshake(gpa: Allocator, io: std.Io, stream: net.Stream, client: *tls_cl
         if (hs.require_ech and !client.echOffered()) return error.EchNotUsable;
         try transport.sendAll(io, stream, hello);
     }
-    while (!client.handshakeDone()) {
+    while (!client.transportHandshakeDone()) {
         const rec = try transport.readRecord(gpa, io, stream, rr) orelse return error.ConnectionClosed;
         const result = client.feed(rec) catch |err| {
             if (client.takeAlert(err)) |alert| {
@@ -235,63 +336,17 @@ pub fn handshake(gpa: Allocator, io: std.Io, stream: net.Stream, client: *tls_cl
             },
         }
     }
-    // Whole records were fed one at a time, so the engine holds nothing back.
-    if (client.pendingBytes().len != 0) return error.UnexpectedRecord;
     // RFC 9849 §6.1.6: after a rejection the handshake authenticated only the
     // outer public_name; the client MUST abort with ech_required.
-    if (client.echOffered() and client.echAccepted() != true) {
-        if (sealEchRequiredAlert(gpa, client)) |alert| {
+    if (client.echRejectionReady()) {
+        if (client.takeAlert(error.EchRejected)) |alert| {
             defer gpa.free(alert);
             transport.sendAll(io, stream, alert) catch {};
-        } else |_| {}
+        }
         return error.EchRejected;
     }
-}
-
-/// RFC 9849 §11.2 AlertDescription ech_required.
-pub const alert_ech_required: u8 = 121;
-
-/// Seal a fatal `ech_required` alert under the client application traffic
-/// keys (the client Finished has already been sent, RFC 8446 §7.1 / §5.2).
-/// `tls_client.takeAlert` has no ech_required mapping, so this seals the one
-/// record locally with the engine's current write keys and sequence number;
-/// the connection is torn down right after, so the engine's own sequence
-/// counter is advanced only for consistency.
-pub fn sealEchRequiredAlert(gpa: Allocator, client: *tls_client.Client) ![]u8 {
-    const tls_record = onyx_server.crypto.tls_record;
-    const suite = client.selected_suite orelse return error.BadState;
-    if (!client.handshakeDone()) return error.BadState;
-    const seq = client.app_write_seq;
-    if (seq == std.math.maxInt(u64)) return error.BadState;
-    const body = [_]u8{ 2, alert_ech_required }; // fatal(2), RFC 8446 §6
-    // TLSInnerPlaintext: content || ContentType.alert(21), no padding (§5.2).
-    const inner = body ++ [_]u8{21};
-    const keys = &client.client_app_keys;
-    const tag_len: usize = 16;
-    const out = try gpa.alloc(u8, tls_record.record_header_len + inner.len + tag_len);
-    errdefer gpa.free(out);
-    const aad = tls_record.makeAdditionalData(@intCast(inner.len + tag_len));
-    @memcpy(out[0..tls_record.record_header_len], &aad);
-    const nonce = tls_record.deriveNonce(keys.iv, seq);
-    const ct = out[tls_record.record_header_len..][0..inner.len];
-    var tag: [16]u8 = undefined;
-    switch (suite) {
-        .tls_aes_128_gcm_sha256 => {
-            const A = std.crypto.aead.aes_gcm.Aes128Gcm;
-            A.encrypt(ct, &tag, &inner, &aad, nonce, keys.key[0..A.key_length].*);
-        },
-        .tls_aes_256_gcm_sha384 => {
-            const A = std.crypto.aead.aes_gcm.Aes256Gcm;
-            A.encrypt(ct, &tag, &inner, &aad, nonce, keys.key[0..A.key_length].*);
-        },
-        .tls_chacha20_poly1305_sha256 => {
-            const A = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
-            A.encrypt(ct, &tag, &inner, &aad, nonce, keys.key[0..A.key_length].*);
-        },
-    }
-    @memcpy(out[tls_record.record_header_len + inner.len ..], &tag);
-    client.app_write_seq = seq + 1;
-    return out;
+    // Whole records were fed one at a time, so the engine holds nothing back.
+    if (client.pendingBytes().len != 0) return error.UnexpectedRecord;
 }
 
 /// Report an ECH rejection: the inner name was never authenticated, and the
@@ -602,6 +657,54 @@ test "armorcli s_client parseArgs accepts connect, SNI, ALPN, ECH and DC flags" 
     try testing.expect(opts.input == .none);
 }
 
+test "armorcli s_client initial share count is independent of group flag order and bounded" {
+    const before_groups = try parseArgs(&.{ "-initial-shares", "1", "-groups", "X25519:P256" });
+    try testing.expectEqual(@as(?usize, 1), before_groups.initial_share_count);
+    try testing.expectEqual(@as(usize, 2), before_groups.groups.?.count);
+
+    const after_groups = try parseArgs(&.{ "-groups", "X25519:P256", "-initial-shares", "2" });
+    try testing.expectEqual(@as(?usize, 2), after_groups.initial_share_count);
+    try testing.expectEqual(@as(usize, 2), after_groups.groups.?.count);
+    try testing.expectEqual(@as(?usize, 0), (try parseArgs(&.{ "-initial-shares", "0" })).initial_share_count);
+    try testing.expectEqual(@as(?usize, 3), (try parseArgs(&.{ "-initial-shares", "3" })).initial_share_count);
+    try testing.expect((try parseArgs(&.{})).initial_share_count == null);
+
+    const all_four = try parseArgs(&.{
+        "-groups",         "X25519MLKEM768:X25519:secp256r1:SecP256r1MLKEM768",
+        "-initial-shares", "4",
+    });
+    try testing.expectEqual(@as(usize, 4), all_four.groups.?.count);
+    try testing.expectEqual(@as(?usize, 4), all_four.initial_share_count);
+    try testing.expectError(error.Usage, parseArgs(&.{ "-initial-shares", "4" }));
+
+    for ([_][]const []const u8{
+        &.{ "-initial-shares", "5" },
+        &.{ "-initial-shares", "-1" },
+        &.{ "-initial-shares", "1x" },
+        &.{ "-initial-shares", "1", "-initial-shares", "0" },
+        &.{ "-initial-shares", "2", "-groups", "X25519" },
+        &.{ "-groups", "X25519", "-initial-shares", "2" },
+        &.{"-initial-shares"},
+    }) |args| try testing.expectError(error.Usage, parseArgs(args));
+}
+
+test "armorcli s_client ML-DSA issuer policy is a separate CLI control" {
+    const issuers_only = try parseArgs(&.{ "-require-mldsa-issuers", "-dc" });
+    try testing.expect(issuers_only.require_mldsa_issuers);
+    try testing.expect(!issuers_only.require_mldsa);
+    try testing.expect(issuers_only.offer_dc);
+
+    const both = try parseArgs(&.{ "-require-mldsa", "-require-mldsa-issuers" });
+    try testing.expect(both.require_mldsa and both.require_mldsa_issuers);
+}
+
+test "armorcli s_client JSON mode detection skips option values" {
+    try testing.expect(requestsJsonOutput(&.{ "-connect", "localhost:443", "-json" }));
+    try testing.expect(requestsJsonOutput(&.{ "-CAfile", "ca.pem", "-json", "-broken" }));
+    try testing.expect(!requestsJsonOutput(&.{ "-CAfile", "-json" }));
+    try testing.expect(!requestsJsonOutput(&.{ "-initial-shares", "-json" }));
+}
+
 test "armorcli s_client loopback handshake prints suite, group, chain, and verify ok" {
     const gpa = testing.allocator;
     const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x37)));
@@ -687,6 +790,9 @@ test "armorcli s_client reports only a verified session and preserves opaque ALP
         try testing.expectEqual(@as(i64, 1), obj.get("schema_version").?.integer);
         try testing.expectEqualStrings("X25519", obj.get("group").?.object.get("name").?.string);
         try testing.expectEqualStrings("ed25519", obj.get("peer_signature").?.object.get("name").?.string);
+        const certificate = obj.get("certificate").?.object;
+        try testing.expect(certificate.get("issuer_signature_ids").? == .array);
+        try testing.expect(certificate.get("issuer_signature_ids").?.array.items.len <= 10);
         try testing.expect(obj.get("ech_accepted").? == .null);
         try testing.expect(!obj.get("resumed").?.bool);
         if (i == 0) {
@@ -698,6 +804,88 @@ test "armorcli s_client reports only a verified session and preserves opaque ALP
         }
         try testing.expect(std.mem.indexOf(u8, aw.written(), "localhost") == null);
     }
+}
+
+test "armorcli s_client JSON diagnostics distinguish peer refusal and report output failure" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    var fx = try writeFixture(gpa, &tmp, &buf, 0x69);
+    defer fx.deinit(gpa);
+
+    var refused_server: ServerThread = undefined;
+    const refused_thread = try startServer(gpa, &refused_server, .{
+        .cert_chain = &.{fx.der},
+        .signing_key = fx.kp,
+        .alpn_protocols = &.{"irc"},
+    });
+    var refused_joined = false;
+    defer if (!refused_joined) {
+        refused_thread.join();
+        refused_server.listener.deinit(io);
+        refused_server.log.deinit();
+    };
+    const refused_port = refused_server.listener.socket.address.getPort();
+    var refused_connect_buf: [32]u8 = undefined;
+    const refused_connect = try std.fmt.bufPrint(&refused_connect_buf, "127.0.0.1:{d}", .{refused_port});
+    var refused_stdout = Writer.Allocating.init(gpa);
+    defer refused_stdout.deinit();
+    var refused_stderr = Writer.Allocating.init(gpa);
+    defer refused_stderr.deinit();
+    const refused_opts = try parseArgs(&.{
+        "-connect", refused_connect, "-servername", "localhost", "-CAfile", fx.cert_path,
+        "-alpn",    "h2",            "-json",
+    });
+    try testing.expectError(error.TlsAlert, runWithDiagnostics(gpa, io, refused_opts, &refused_stdout.writer, &refused_stderr.writer));
+    refused_thread.join();
+    refused_server.listener.deinit(io);
+    refused_server.log.deinit();
+    refused_joined = true;
+    try testing.expectEqual(@as(usize, 0), refused_stdout.written().len);
+    try expectFailureDiagnostic(refused_stderr.written(), .handshake, .peer_refusal);
+    try testing.expect(std.mem.indexOf(u8, refused_stderr.written(), "localhost") == null);
+    try testing.expect(std.mem.indexOf(u8, refused_stderr.written(), fx.cert_path) == null);
+
+    var report_server: ServerThread = undefined;
+    const report_thread = try startServer(gpa, &report_server, .{
+        .cert_chain = &.{fx.der},
+        .signing_key = fx.kp,
+    });
+    var report_joined = false;
+    defer if (!report_joined) {
+        report_thread.join();
+        report_server.listener.deinit(io);
+        report_server.log.deinit();
+    };
+    const report_port = report_server.listener.socket.address.getPort();
+    var report_connect_buf: [32]u8 = undefined;
+    const report_connect = try std.fmt.bufPrint(&report_connect_buf, "127.0.0.1:{d}", .{report_port});
+    var too_small_stdout_buf: [1]u8 = undefined;
+    var too_small_stdout = Writer.fixed(&too_small_stdout_buf);
+    var report_stderr = Writer.Allocating.init(gpa);
+    defer report_stderr.deinit();
+    const report_opts = try parseArgs(&.{
+        "-connect", report_connect, "-servername", "localhost", "-CAfile", fx.cert_path, "-json",
+    });
+    try testing.expectError(error.WriteFailed, runWithDiagnostics(gpa, io, report_opts, &too_small_stdout, &report_stderr.writer));
+    report_thread.join();
+    report_server.listener.deinit(io);
+    report_server.log.deinit();
+    report_joined = true;
+    try expectFailureDiagnostic(report_stderr.written(), .report, .output);
+}
+
+fn expectFailureDiagnostic(json: []const u8, expected_stage: report.DiagnosticStage, expected_class: report.DiagnosticClass) !void {
+    try testing.expectEqual(@as(usize, 1), std.mem.countScalar(u8, json, '\n'));
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 1), parsed.value.object.get("schema_version").?.integer);
+    try testing.expectEqualStrings("error", parsed.value.object.get("status").?.string);
+    try testing.expectEqualStrings(@tagName(expected_stage), parsed.value.object.get("stage").?.string);
+    try testing.expectEqualStrings(@tagName(expected_class), parsed.value.object.get("class").?.string);
+    try testing.expectEqual(@as(usize, 4), parsed.value.object.count());
 }
 
 test "armorcli s_client verification bypass cannot produce a verified session" {
@@ -1205,7 +1393,7 @@ test "armorcli s_client onRecord formats unknown alert descriptions without pani
     });
 
     const cases = [_]struct { desc: u8, expect: []const u8 }{
-        .{ .desc = 121, .expect = "peer alert: unknown(121)\n" },
+        .{ .desc = 121, .expect = "peer alert: ech_required\n" },
         .{ .desc = 255, .expect = "peer alert: unknown(255)\n" },
         .{ .desc = 80, .expect = "peer alert: internal_error\n" },
     };

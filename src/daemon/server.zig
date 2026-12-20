@@ -1898,6 +1898,7 @@ pub const ServerError = error{
     InvalidNamesRoster,
     TextTooLong,
     TokenOutOfRange,
+    KernelTlsSendDenied,
     UnknownOpKind,
     Unsupported,
     Unexpected,
@@ -3222,6 +3223,9 @@ pub const ConnState = struct {
     /// The pending activation must acquire RECV before it may arm SEND. False for
     /// intentional close-with-ERROR sockets, whose only required op is SEND.
     activation_recv_required: bool = false,
+    /// A kTLS RX control CQE consumed its one-shot RECV. Keep the replacement
+    /// receive obligation separate while old-key output delays control progress.
+    tls_rx_rearm_pending: bool = false,
     /// labeled-response capture: when non-null, plaintext replies destined for
     /// THIS connection are diverted into the buffer (BEFORE the WS/TLS framing
     /// seam) instead of the wire, so the dispatcher can reframe a labeled
@@ -3238,6 +3242,9 @@ pub const ConnState = struct {
     tls_deferred_plain: std.ArrayList(u8) = .empty,
     tls_deferred_charge: usize = 0,
     tls_control_charge: usize = 0,
+    /// A failed kTLS SEND reservation made this exact connection terminal.
+    /// The owner sweep consumes this after any delivery-authority lock is free.
+    kernel_tls_send_close_pending: bool = false,
     /// Frozen old plaintext prefix; suffix appends never extend this cursor.
     tls_kernel_prefix_remaining: u64 = 0,
     /// Terminal kernel alert is typed control, never software ciphertext.
@@ -8534,6 +8541,7 @@ pub const LinuxServer = struct {
     /// series reads the live chains directly, so it works without ACME.
     pub fn writeTlsPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8), now_unix: i64) !void {
         try self.tls_stats.writePrometheus(allocator, out);
+        try @import("outbound_tls_stats.zig").writePrometheus(allocator, out);
         try writePromGauge(allocator, out, "onyx_tls_ktls_active", "Client connections with kernel TLS offload in either direction", @max(@as(i64, 0), self.tls_ktls_active.load(.acquire)));
         try writePromGauge(allocator, out, "onyx_tls_ktls12_active", "TLS 1.2 client connections with kernel TLS offload in either direction", @max(@as(i64, 0), self.tls_ktls12_active.load(.acquire)));
         // RFC 9345 delegated credential: seconds until the servable credential
@@ -8541,10 +8549,7 @@ pub const LinuxServer = struct {
         try writePromGauge(allocator, out, "onyx_tls_delegated_credential_expiry_seconds", "Seconds until the presented delegated credential expires (0 = none)", self.delegatedCredentialSecondsLeft(now_unix) orelse 0);
         // QUIC (WebTransport listener) resumption, 0-RTT and stateless resets.
         const quic = &managed_wt.quic_stats;
-        try writePromCounter(allocator, out, "onyx_quic_resumptions_total", "QUIC handshakes completed with PSK resumption", quic.resumptions.load(.monotonic));
-        try writePromCounter(allocator, out, "onyx_quic_early_data_accepted_total", "QUIC handshakes whose 0-RTT was accepted", quic.early_data_accepted.load(.monotonic));
-        try writePromCounter(allocator, out, "onyx_quic_early_data_rejected_total", "QUIC handshakes whose offered 0-RTT was rejected", quic.early_data_rejected.load(.monotonic));
-        try writePromCounter(allocator, out, "onyx_quic_stateless_resets_sent_total", "QUIC Stateless Reset datagrams sent", quic.stateless_resets_sent.load(.monotonic));
+        try quic.writePrometheus(allocator, out);
 
         // OCSP: `status` is exactly one of none/good/expired. `good` means the
         // staple is inside its validated window and is being stapled.
@@ -10379,6 +10384,7 @@ pub const LinuxServer = struct {
         self.drainSessionDropControls();
         self.drainFabric();
         self.drainAttachmentSpoolForCurrentReactor();
+        self.retirePendingKernelTlsSends();
         if (self.rx().retained_mesh_outbound_pending.swap(false, .acquire))
             self.flushRetainedMeshOutboundForCurrentReactor();
         if (self.rx() == &self.reactors[0]) {
@@ -11118,6 +11124,7 @@ pub const LinuxServer = struct {
         // enqueue a later event to that generation.
         self.abortPoisonedDeliveries();
         self.drainAttachmentSpoolForCurrentReactor();
+        self.retirePendingKernelTlsSends();
         self.retireStrandedClosingDiversions();
         self.retryPendingRemoteMemberships();
         self.retryPreparedPeerCloses();
@@ -16095,6 +16102,7 @@ pub const LinuxServer = struct {
     pub fn handleKtlsRxControl(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState) !KtlsRxDrain {
         _ = id;
         const t = conn.tls orelse return .close;
+        conn.tls_rx_rearm_pending = conn.tls_rx_offloaded;
         if (t.control_phase != .kernel_control_read_held and conn.tls_tx_offloaded)
             conn.tls_kernel_prefix_remaining = sendq.wireBacklog(conn);
         t.control_phase = .kernel_control_read_held;
@@ -16108,6 +16116,19 @@ pub const LinuxServer = struct {
     fn tlsControlWaiting(conn: *const ConnState) bool {
         const t = conn.tls orelse return conn.tls_alert_pending;
         return t.control_phase != .none or t.tx_ku_reply_pending or t.hasCompleteBufferedInbound() or conn.tls_alert_pending;
+    }
+
+    fn finishKtlsRxReceiveHold(self: *LinuxServer, conn: *ConnState) void {
+        if (!conn.tls_rx_rearm_pending) return;
+        if (conn.closing) {
+            conn.tls_rx_rearm_pending = false;
+            return;
+        }
+        if (tlsControlWaiting(conn)) return;
+        conn.tls_rx_rearm_pending = false;
+        conn.activation_recv_required = true;
+        conn.io_activation_pending = true;
+        self.wakeReactor();
     }
 
     /// The only live control-progress owner. It waits for armed kernel custody,
@@ -16155,7 +16176,10 @@ pub const LinuxServer = struct {
     pub fn progressTlsControlWithBudget(self: *LinuxServer, conn: *ConnState, fragment_budget: usize) anyerror!void {
         if (self.rx().socket_io_quiescing or conn.send_armed or conn.tls_ingress_active or conn.tls_progress_active) return;
         conn.tls_progress_active = true;
-        defer conn.tls_progress_active = false;
+        defer {
+            conn.tls_progress_active = false;
+            self.finishKtlsRxReceiveHold(conn);
+        }
         const t = conn.tls orelse return;
         if (conn.tls_discard_unsent) {
             discardPoisonedSendTail(conn);
@@ -16201,11 +16225,27 @@ pub const LinuxServer = struct {
             while (iterations < ktls_control_drain_max) : (iterations += 1) {
                 const received = t.readKernelControl(conn.fd, &conn.recv_buf) catch |err| {
                     if (err == error.WouldBlock or err == error.OutOfMemory) return;
+                    if (err == error.TlsAlert and t.peerSentCloseNotify()) {
+                        // The kernel consumed and authenticated the complete
+                        // close_notify. Retire its control hold before final
+                        // teardown attempts the reciprocal alert.
+                        t.control_phase = .none;
+                        conn.tls_kernel_prefix_remaining = 0;
+                    }
                     self.failTls(conn, err);
                     return;
                 };
                 switch (received) {
                     .progress => {},
+                    .user_canceled => {
+                        // Advisory alert ends this control turn without a reply.
+                        // Release both speculative credits so following app data
+                        // and output can use the still-live TLS epoch.
+                        sendq.cancelControlReservation(conn);
+                        conn.tls_kernel_prefix_remaining = 0;
+                        t.control_phase = if (conn.tls_deferred_plain.items.len != 0) .software_tail_ready else .none;
+                        break;
+                    },
                     .application => |plain| {
                         // A control indication can coalesce a later app record.
                         // The instance rejects interleaving before parser/liveness.
@@ -16223,6 +16263,10 @@ pub const LinuxServer = struct {
                         if (ku.software_reply) |reply| {
                             defer self.allocator.free(reply);
                             wire.?.commit(reply);
+                            conn.tls_deferred_charge = t.deferredWireCharge(conn.tls_deferred_plain.items) catch |err| {
+                                self.failTls(conn, err);
+                                return;
+                            };
                         } else if (!ku.requested) sendq.cancelControlReservation(conn);
                         conn.tls_kernel_prefix_remaining = 0;
                         t.control_phase = if (conn.tls_deferred_plain.items.len != 0) .software_tail_ready else .none;
@@ -16319,16 +16363,29 @@ pub const LinuxServer = struct {
             // RFC 8446 §6.1 / RFC 5246 §7.2.1: close_notify is the peer's
             // graceful end of input, classified like a TCP EOF (no tls_error
             // diagnostic, no "TLS peer alert" reason). Input after it is
-            // ignored; pending writes are discarded (RFC 5246 §7.2.1) and the
-            // final teardown answers with our own close_notify.
+            // ignored; already-sealed output drains in order and the final
+            // teardown answers with our own close_notify. Unsealed deferred
+            // plaintext is discarded because it has no committed wire epoch.
             logConnectionDiagnostic(conn, .recv_eof, 0, null, .none);
             conn.tls_peer_close_notify = true;
             conn.tls_terminal_failure = true;
             conn.closing = true;
+            conn.tls_rx_rearm_pending = false;
+            t.control_phase = .none;
+            conn.tls_kernel_prefix_remaining = 0;
             discardTlsUnsealedTail(conn);
-            conn.tls_discard_unsent = true;
-            if (!conn.send_armed) {
-                discardPoisonedSendTail(conn);
+            if (conn.tls_tx_offloaded) {
+                // The physical queue is plaintext for kTLS TX. Preserve the
+                // exact armed SEND range, then discard any suffix the kernel
+                // did not accept before attempting the reciprocal close.
+                conn.tls_discard_unsent = true;
+                if (!conn.send_armed) {
+                    discardPoisonedSendTail(conn);
+                    conn.tls_discard_unsent = false;
+                }
+            } else {
+                // Software-TLS SendQ bytes are already sealed under their
+                // committed epochs and must drain in order before our alert.
                 conn.tls_discard_unsent = false;
             }
             conn.io_activation_pending = true;
@@ -16339,6 +16396,7 @@ pub const LinuxServer = struct {
         if (!conn.tls_terminal_failure) logConnectionDiagnostic(conn, .tls_error, 0, failure, .none);
         conn.tls_terminal_failure = true;
         conn.closing = true;
+        conn.tls_rx_rearm_pending = false;
         conn.close_reason = if (failure == error.TlsAlert) "TLS peer alert" else "TLS record failure";
         discardTlsUnsealedTail(conn);
         if (failure == error.TlsAlert) {
@@ -16991,6 +17049,7 @@ pub const LinuxServer = struct {
     /// Mark a failure discovered by the target owner itself. The caller must not
     /// touch `conn` after the next abort sweep because it may free the slot.
     pub fn poisonOwnedDelivery(self: *LinuxServer, conn: *ConnState) void {
+        if (conn.kernel_tls_send_close_pending) return;
         conn.delivery_gap.store(true, .release);
         self.beginDeliveryGapAbort(conn);
     }
@@ -17204,7 +17263,7 @@ pub const LinuxServer = struct {
             };
             if (chat_class) self.rx().output_class_turn.commit(.chat, bytes.len);
             self.armSendIfNeeded(conn) catch {
-                self.poisonOwnedDelivery(conn);
+                if (!conn.kernel_tls_send_close_pending) self.poisonOwnedDelivery(conn);
                 return .poisoned;
             };
             if (opts.close_after) {
@@ -17604,22 +17663,25 @@ pub const LinuxServer = struct {
             _ = self.pending_remote_host_records.remove(.{ .client = record.client, .event = record.event_id });
             self.refreshOutputDiversionLocked(id, conn);
             progress += 1;
-            self.armSendIfNeeded(conn) catch self.poisonOwnedDelivery(conn);
+            self.armSendIfNeeded(conn) catch {
+                if (!conn.kernel_tls_send_close_pending) self.poisonOwnedDelivery(conn);
+            };
         }
         return progress;
     }
 
     pub fn drainAttachmentSpoolForCurrentReactor(self: *LinuxServer) void {
         lockSpin(&self.attachment_delivery_mu);
-        defer self.attachment_delivery_mu.unlock();
         _ = self.drainAttachmentSpoolPassLocked();
+        self.attachment_delivery_mu.unlock();
+        self.retirePendingKernelTlsSends();
+        self.abortPoisonedDeliveries();
     }
 
     /// A bounded complete walk. A stuck recipient does not prevent another
     /// recipient's image or prefix from entering SendQ, and never spins here.
     pub fn drainAttachmentSpoolForCurrentReactorDeep(self: *LinuxServer) void {
         lockSpin(&self.attachment_delivery_mu);
-        defer self.attachment_delivery_mu.unlock();
         var count = self.attachment_delivery_spool.len();
         var image = self.remote_departures;
         while (image) |current| : (image = current.next) count += current.records.items.len - current.cursor;
@@ -17637,6 +17699,9 @@ pub const LinuxServer = struct {
                 if (stalls >= stall_limit) break;
             }
         }
+        self.attachment_delivery_mu.unlock();
+        self.retirePendingKernelTlsSends();
+        self.abortPoisonedDeliveries();
     }
 
     fn noteFanoutWake(self: *LinuxServer, shard: u12) void {
@@ -19452,13 +19517,27 @@ pub const LinuxServer = struct {
         // even though they normally arm output as they append it.
         if (!conn.closing and conn.io_activation_pending and conn.activation_recv_required and !conn.recv_armed) return;
         var submitted_len = conn.send_len - conn.send_offset;
+        var kernel_tls: ?*tls_conn.TlsConn = null;
         if (conn.tls_tx_offloaded) {
             submitted_len = @min(submitted_len, tls_record.max_plaintext_len);
-            if (conn.tls.?.control_phase == .userspace_requested_ku_held or conn.tls.?.control_phase == .kernel_control_read_held)
-                submitted_len = @intCast(@min(submitted_len, conn.tls_kernel_prefix_remaining));
+            kernel_tls = conn.tls;
+            if (kernel_tls) |t| {
+                if (t.control_phase == .userspace_requested_ku_held or t.control_phase == .kernel_control_read_held)
+                    submitted_len = @intCast(@min(submitted_len, conn.tls_kernel_prefix_remaining));
+            }
         }
         if (submitted_len == 0) return;
         const outbound = conn.send_buf[conn.send_offset..][0..submitted_len];
+        if (conn.tls_tx_offloaded) {
+            const t = kernel_tls orelse {
+                try self.failKernelTlsSend(conn);
+                return;
+            };
+            t.reserveKernelWrite(conn.fd, submitted_len) catch {
+                try self.failKernelTlsSend(conn);
+                return;
+            };
+        }
         if (comptime builtin.os.tag == .linux) {
             // kTLS TX is a kernel record send. Zero-copy would keep the buffer
             // until a notification the kTLS path does not own. SO_ZEROCOPY is
@@ -19495,11 +19574,52 @@ pub const LinuxServer = struct {
         conn.send_zc_armed = false;
     }
 
+    /// A failed per-key budget reservation or missing kTLS adapter means this
+    /// connection cannot safely issue another plaintext SEND. Reuse the normal
+    /// terminal stream-send path so accepted tail bytes are never retried under
+    /// the exhausted or unverified key and are not sent through userspace TLS.
+    fn failKernelTlsSend(self: *LinuxServer, conn: *ConnState) ServerError!void {
+        conn.send_terminal_failure = true;
+        conn.tls_terminal_failure = true;
+        conn.tls_discard_unsent = true;
+        conn.kernel_tls_send_close_pending = true;
+        conn.s2s_dedup_drain_deadline_ms = 0;
+        conn.close_reason = "TLS kernel SEND reservation failed";
+        conn.closing = true;
+        conn.io_activation_pending = false;
+        conn.activation_recv_required = false;
+        if (!conn.send_armed) {
+            discardPoisonedSendTail(conn);
+            conn.tls_discard_unsent = false;
+        }
+        self.wakeReactor();
+        return error.KernelTlsSendDenied;
+    }
+
+    /// Retire exact rows whose kTLS SEND reservation failed. This sweep always
+    /// runs after attachment-delivery drains release their authority mutex, so
+    /// closeConn may safely forget the physical identity without recursive lock.
+    pub fn retirePendingKernelTlsSends(self: *LinuxServer) void {
+        var index: usize = 0;
+        while (index < self.rx().clients.slots.items.len) : (index += 1) {
+            const slot = &self.rx().clients.slots.items[index];
+            if (!slot.occupied or !slot.value.kernel_tls_send_close_pending) continue;
+            const id = slotClientId(self.rx(), index, slot.gen);
+            const token = slot.value.token;
+            const reason = slot.value.close_reason;
+            slot.value.kernel_tls_send_close_pending = false;
+            self.closeConn(token, reason) catch {
+                if (self.rx().clients.get(id)) |live| live.kernel_tls_send_close_pending = true;
+                self.wakeReactor();
+            };
+        }
+    }
+
     /// A healthy drain-close retains every accepted output domain, including
     /// software plaintext waiting for retryable preparation and a KU obligation.
     /// Terminal failure disposes those domains explicitly before finalization.
     pub fn hasUnsentOutput(conn: *const ConnState) bool {
-        if (conn.send_armed or sendq.wireBacklog(conn) != 0 or conn.tls_alert_pending or
+        if (conn.kernel_tls_send_close_pending or conn.send_armed or sendq.wireBacklog(conn) != 0 or conn.tls_alert_pending or
             conn.tls_deferred_plain.items.len != 0 or conn.tls_deferred_charge != 0 or
             conn.tls_control_charge != 0 or conn.tls_kernel_prefix_remaining != 0) return true;
         if (conn.tls) |t| if (!conn.tls_terminal_failure and
@@ -19614,7 +19734,16 @@ pub const LinuxServer = struct {
                 if (recv_ready and
                     tlsAllowsQueuedWire(conn) and sendq.wireBacklog(conn) != 0 and !conn.send_armed)
                 {
-                    try self.armSendIfNeeded(conn);
+                    self.armSendIfNeeded(conn) catch |err| {
+                        if (err != error.KernelTlsSendDenied) return err;
+                        // The denied generation may be retired immediately. Do
+                        // not keep using its slot pointer or promote this
+                        // terminal key-budget failure to a reactor error.
+                        self.retirePendingKernelTlsSends();
+                        index = (index + 1) % slots.len;
+                        self.rx().activation_cursor = index;
+                        continue;
+                    };
                     if (!conn.send_armed) {
                         self.rx().activation_cursor = index;
                         self.wakeReactor();
@@ -19834,13 +19963,14 @@ pub const LinuxServer = struct {
                 _ = sendTlsCloseNotify(conn);
                 if (conn.tls != null) {
                     conn.tls_terminal_failure = true;
-                    conn.tls_discard_unsent = true;
+                    if (!conn.tls_peer_close_notify) conn.tls_discard_unsent = true;
                 }
                 if (conn.closing)
                     retainCloseReason(conn, conn.close_reason)
                 else
                     retainCloseReason(conn, reason);
                 conn.closing = true;
+                conn.tls_rx_rearm_pending = false;
                 conn.io_activation_pending = false;
                 conn.activation_recv_required = false;
                 if (comptime builtin.os.tag == .windows) {
@@ -20523,6 +20653,10 @@ pub const LinuxServer = struct {
         if (outcome.control_reply) {
             std.debug.assert(outcome.handshake_bytes.len == 27 and control_custody != null);
             control_custody.?.commit(outcome.handshake_bytes);
+            conn.tls_deferred_charge = t.deferredWireCharge(conn.tls_deferred_plain.items) catch |err| {
+                self.failTls(conn, err);
+                return;
+            };
             t.control_phase = if (conn.tls_deferred_plain.items.len != 0) .software_tail_ready else .none;
         } else if (t.tx_ku_reply_pending) {
             t.control_phase = .none;
@@ -40195,6 +40329,11 @@ pub const LinuxServer = struct {
         conn.session.password_sasl_allowed = true;
         conn.tls_tx_offloaded = ts.tx_offloaded;
         conn.tls_rx_offloaded = ts.rx_offloaded;
+        // Every inherited kTLS-RX socket starts with a deferred RECV obligation.
+        // An open control can be represented by phase-none plus a pending TX KU
+        // reply, and that first reply may WouldBlock before activation reacquires
+        // RECV. Preserve the obligation until the control owner actually arms it.
+        conn.tls_rx_rearm_pending = ts.rx_offloaded;
         // Carried connections finished their handshake in a predecessor:
         // never count their later record faults as handshake failures.
         conn.tls_handshake_finished = true;
@@ -54635,6 +54774,10 @@ pub const CompletionHandler = struct {
     /// such stale tokens impossible to alias a reused slot, so `ClientNotFound`
     /// here is a benign lifecycle event, not a fatal loop error.
     fn recordOpErr(self: *CompletionHandler, err: anyerror) void {
+        if (err == error.KernelTlsSendDenied) {
+            self.server.retirePendingKernelTlsSends();
+            return;
+        }
         if (err == error.ClientNotFound) return;
         if (self.err == null) self.err = err;
     }
@@ -55075,7 +55218,7 @@ fn appendKernelPlainToConn(conn: *ConnState, bytes: []const u8) ServerError!void
 /// allocate/fail. Nothing arms SEND or yields between these operations.
 fn appendTlsBatchToConn(conn: *ConnState, t: *tls_conn.TlsConn, chunks: []const []const u8) ServerError!void {
     if (t.applicationOutputDeferred() or conn.tls_deferred_plain.items.len != 0) {
-        const charge = t.applicationWireCharge(chunks) catch return error.OutputTooSmall;
+        const charge = t.deferredAppendCharge(conn.tls_deferred_plain.items, chunks) catch return error.OutputTooSmall;
         const holding = t.control_phase == .userspace_requested_ku_held or t.control_phase == .kernel_control_read_held;
         const fund = holding and conn.tls_control_charge == 0 and charge != 0;
         if (fund) {
@@ -57763,6 +57906,7 @@ pub const TestSupport = if (builtin.is_test) struct {
 
 comptime {
     if (builtin.is_test) {
+        _ = @import("outbound_tls_stats.zig");
         _ = validation_cache_mod;
         _ = @import("server/tests_features.zig");
         _ = @import("server/tests_features_phase2.zig");

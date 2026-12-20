@@ -72,11 +72,11 @@ enable_tls12 = false
 
 Set `enable_tls12 = true` to also accept hardened TLS 1.2 (ECDHE-AEAD) clients on the same listener via version dispatch. It is **off by default** to preserve the TLS 1.3-only posture. With a configured ECDSA-P256 or RSA leaf, the 1.2 leg shares that material. With an Ed25519 default leaf, it bootstraps a separate ECDSA-P256 leaf, so verify which chain the intended TLS 1.2 clients actually receive before public use.
 
-The TLS 1.2 profile **requires the Extended Master Secret (RFC 7627) by default**. A ClientHello that does not offer the `extended_master_secret` extension is aborted with `EmsRequired` — there is no silent downgrade to the weaker randoms-based master secret, which closes the RFC 7627 §5.3 triple-handshake / synchronized-session class of attacks (`src/crypto/tls12_server.zig`, `src/crypto/tls12_server.zig`). The requirement is a fixed engine default (`require_extended_master_secret = true`), not a config knob; it can only be loosened in-code for legacy interop, and even then EMS is still negotiated and used whenever a client offers it, and a TLS 1.2 ticket is only resumed for an EMS-negotiated session (the ticket carries an `EM12` tag) (`src/crypto/tls12_server.zig`, `src/crypto/tls12_server.zig`). The client engine offers EMS on every ClientHello and, with the same default, aborts if a server fails to echo it (`src/crypto/tls12_client.zig`).
+TLS 1.2 **requires the Extended Master Secret by default**. The [server](../../src/crypto/tls12_server.zig) returns `EmsRequired` when the client omits the extension. The [client](../../src/crypto/tls12_client.zig) offers it on every ClientHello and requires the server to echo it. The engine setting has no TOML override. Resumption requires an EMS session. See [RFC 7627](https://www.rfc-editor.org/rfc/rfc7627.html).
 
-When `[tls].enabled` is true, `main.zig` loads the configured cert/key or bootstraps a self-signed Ed25519 leaf using `dns_name`, then sets `server.Config.tls_port`, the certificate chain, the signing key, and the client-cert request flag (`src/main.zig`, `src/main.zig`, `src/main.zig`, `src/main.zig`). The server binds the TLS listener only when both certificate material and a signing key are present (`src/daemon/server.zig`).
+With `[tls].enabled = true`, [daemon startup](../../src/main.zig) loads the configured certificate and key or bootstraps a self-signed Ed25519 leaf using `dns_name`. The [TLS listener](../../src/daemon/server.zig) needs both the certificate material and a signing key before it can bind.
 
-Set `request_client_cert = true` when using SASL EXTERNAL. The TLS engine requests a client certificate (`src/daemon/server.zig`, `src/daemon/server.zig`), and the SASL bridge maps the presented certificate fingerprint to an account binding (`src/daemon/sasl_bridge.zig`).
+Set `request_client_cert = true` when using SASL EXTERNAL. The [TLS listener](../../src/daemon/server.zig) requests a client certificate. The [SASL bridge](../../src/daemon/sasl_bridge.zig) looks up its fingerprint. Follow the [CERTADD enrollment procedure](../reference/commands/accounts-services.md#certadd) and confirm the binding with `CERTLIST`. When replacing a certificate, verify a new login with the replacement before removing the old binding using `CERTDEL`.
 
 Legacy clients such as WeeChat may use that binding for mesh-wide session resume
 without implementing the `SESSION RESUME` command. After SASL EXTERNAL succeeds, an
@@ -118,15 +118,21 @@ the EXTERNAL path deliberately proves possession again on each transport.
 
 ## Kernel TLS offload (kTLS)
 
-`[tls] ktls` controls Linux kernel TLS offload for TLS 1.3 client
-connections: `off` (default), `tx` (server-to-client encryption in the
-kernel), or `txrx` (also client-to-server decryption). See
-[production paths](../ops/onyx-server-paths.md) for fleet settings. Offload only attaches when the running kernel advertises the TLS ULP;
-otherwise TLS stays in userspace. Peer KeyUpdate rotates both epochs through
-the kernel control path without a reconnect, and WHOIS `671` shows the
-actually attached directions as `[kTLS: TX]`, `[kTLS: RX]`, or
-`[kTLS: TX+RX]`. TLS 1.2 is never offloaded. See
-`docs/reference/config.md` (`[tls] ktls`) and `src/daemon/ktls.zig`.
+The implicit TLS listener supports Linux kernel offload for TLS 1.3 and
+eligible TLS 1.2 AEAD connections. Set `[tls] ktls` to `"off"` (the default),
+`"tx"` for server-to-client encryption or `"txrx"` to request decryption
+as well. A host without the kernel TLS ULP keeps the records in userspace.
+TLS 1.2 connections with a negotiated record size below 16,384 bytes also
+stay in userspace. WHOIS `671` reports the directions actually attached as
+`[kTLS: TX]`, `[kTLS: RX]` or `[kTLS: TX+RX]`.
+
+TLS 1.3 KeyUpdate changes the receive key when a peer updates its sending
+key. A requested reply changes the local sending key after the old records
+and the reply have been sent. TLS 1.2 has no KeyUpdate. A new connection
+is required when the sender runs out of records. See the [sender
+limits](../audit/armor-roadmap-validation.md#sender-record-accounting)
+and the [Helix rollback procedure](../ops/onyx-server-paths.md#helix-rollback-to-0104)
+before choosing a target that cannot adopt offloaded TLS 1.2 connections.
 
 ## Protocol capabilities
 
@@ -136,10 +142,10 @@ The hardened TLS 1.2 client and server engines live in standalone modules (`src/
 
 | Capability | Detail |
 |---|---|
-| Cipher suites | `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` — the full RFC 8446 mandatory set; the key schedule is SHA-256/SHA-384 dual-hash. |
+| Cipher suites | Armor implements `TLS_AES_128_GCM_SHA256` and both additional suites recommended by [RFC 9846 §9.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-9.1), `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256`. The key schedule supports SHA-256 and SHA-384. |
 | Key exchange | The default client offer and server preference are X25519MLKEM768 (0x11ec), X25519 and secp256r1 (P-256). The server considers available shares first. QUIC/WebTransport uses the configured order restricted to X25519MLKEM768 and X25519. |
 | Server certificates | Ed25519, ECDSA-P256 or RSA signing material supported by `tls_server.Config` and the typed PEM loader. Select a chain and signature scheme compatible with intended clients; successful config parsing alone is insufficient. |
-| HelloRetryRequest | The client handles HRR (cookie echo, RFC 8446 group rules, synthetic `message_hash` transcript, second-HRR-fatal). |
+| HelloRetryRequest | The client echoes the cookie, checks the requested group against the original policy, incorporates the synthetic `message_hash` and refuses a second retry. See [RFC 9846 §4.1.4](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.1.4). |
 | Post-handshake KeyUpdate | Honored in both directions: the receiving side rotates its traffic keys and replies with its own KeyUpdate when requested. |
 | Mutual TLS | TLS 1.3 supports Ed25519, ECDSA-P256/SHA-256 and RSA-PSS-RSAE-SHA256 client proofs. Operators can also allow ML-DSA X.509 client proofs. A matching fingerprint can back SASL EXTERNAL. Account login remains a separate step. |
 | Delegated credentials | Clients can offer RFC 9345 credentials. The daemon can mint and rotate short-lived credentials in memory when the serving leaf permits delegation. See [the TLS configuration](../reference/config.md) for renewal and key policy. |
@@ -165,13 +171,28 @@ handshakes on the IRC and secure WebSocket listeners and to WebTransport
 group selection. Existing Helix connections keep their keys. Plaintext
 listeners, outbound HTTPS, mesh links and media have separate policies.
 
+The [Armor TCP library and CLI](../reference/armor-cli.md) also support
+`SecP256r1MLKEM768` for explicitly configured peers. That option is outside
+the daemon's group list. A successful test with group 4587 alone does not
+establish compatibility with this listener, which requires group 4588.
+
 This profile protects key establishment. Onyx Server still signs with a
 classical certificate key. For optional TLS 1.3 client possession proofs,
 set both `request_client_cert = true` and `allow_mldsa_client_cert = true`
 in `[tls]`. Browser WebSockets do not request a client certificate on either TLS version.
+
+Before enabling mandatory hybrid exchange, rehearse renewal with your issuer.
+The [local CA checks](../audit/armor-roadmap-validation.md#local-ca-rehearsal)
+cover three challenge types. An external TLS-ALPN-01 validator also needs
+a compatible group on the challenge listener.
+
+### Upgrading clients that advertise ALPN
+
 The default enforces [ALPN overlap](https://www.rfc-editor.org/rfc/rfc7301.html#section-3.2)
 when both sides use ALPN. A client that omits ALPN can still connect.
 Clients sending only unrelated protocol names will receive alert 120.
+Configure `irc` for implicit IRC TLS and `http/1.1` for a WebSocket upgrade
+on a listener that advertises those protocols.
 Check `onyx_tls_handshake_failures_total{reason="no_application_protocol"}`
 during migration. Use `strict_alpn = false` only for explicit legacy compatibility.
 See the [Armor migration roadmap](../design/armor-post-quantum-roadmap.md)

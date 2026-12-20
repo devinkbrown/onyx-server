@@ -590,6 +590,15 @@ pub const Server = struct {
         return self.resumed;
     }
 
+    /// The fresh (EC)DHE group selected by ServerHello, including on PSK
+    /// resumption. Exposed for bounded transport telemetry after completion.
+    pub fn keyExchangeGroup(self: *const Server) KeyExchangeGroup {
+        return switch (self.selected_group) {
+            .x25519 => .x25519,
+            .x25519mlkem768 => .x25519mlkem768,
+        };
+    }
+
     /// Whether a HelloRetryRequest was sent on this connection.
     pub fn sentHelloRetryRequest(self: *const Server) bool {
         return self.hrr_sent;
@@ -936,7 +945,8 @@ pub const Server = struct {
                 // Combined (EC)DHE secret fed to the key schedule: ml-kem_ss ‖ x25519_ss.
                 var out = KexShared{ .len = 64 };
                 @memcpy(out.buf[0..32], &enc.shared_secret);
-                const x_ss = x_secret.declassify();
+                var x_ss = x_secret.declassify();
+                defer secureZero(&x_ss);
                 @memcpy(out.buf[32..64], &x_ss);
                 return out;
             },
@@ -1920,6 +1930,12 @@ pub const ClientConfig = struct {
     /// Deterministic X25519 seed (tests). When null a fresh seed is drawn from
     /// the OS at `init`.
     x25519_seed: ?[kx.X25519Kx.seed_len]u8 = null,
+    /// Offer the X25519MLKEM768 hybrid share in addition to the default
+    /// X25519 share. Off by default to preserve existing ClientHello behavior.
+    offer_hybrid: bool = false,
+    /// Deterministic hybrid ephemeral seed for tests. When hybrid is enabled
+    /// and this is null, fresh ephemeral material is drawn from the OS.
+    hybrid_seed: ?[kx.HybridKx.seed_len]u8 = null,
     /// Deterministic ClientHello random (tests). When null a fresh 32-byte
     /// random is drawn from the OS.
     client_random: ?[32]u8 = null,
@@ -1938,8 +1954,8 @@ pub const ClientConfig = struct {
     /// Send an X25519 key_share in the first ClientHello. False forces the
     /// server into a HelloRetryRequest (tests / HRR interop).
     offer_key_share: bool = true,
-    /// Groups listed in `supported_groups` (RFC 8446 §4.2.7). This client can
-    /// only complete X25519, so an HRR for any other group aborts.
+    /// Groups listed in `supported_groups` (RFC 8446 §4.2.7). Enabling
+    /// `offer_hybrid` adds X25519MLKEM768 if it is not already present.
     advertise_groups: []const tls_keyshare.NamedGroup = &.{.x25519},
     /// A session to resume (RFC 8446 §4.2.11); the ticket slice is borrowed.
     session: ?Session = null,
@@ -1968,6 +1984,8 @@ pub const Client = struct {
     allocator: Allocator,
     suite: ?CipherSuite = null,
     x25519_pair: kx.X25519Kx.KeyPair,
+    hybrid_pair: ?kx.HybridKx.KeyPair = null,
+    selected_group: ?KeyExchangeGroup = null,
     client_random: [32]u8,
     leaf_pubkey: ?Ed25519.PublicKey = null,
     selected_alpn: ?[]const u8 = null,
@@ -2011,6 +2029,7 @@ pub const Client = struct {
 
     cipher_suites: []const CipherSuite = &default_client_suites,
     offer_key_share: bool = true,
+    offer_hybrid: bool = false,
     advertise_groups: []const tls_keyshare.NamedGroup = &.{.x25519},
     session: ?Session = null,
     ticket_age_ms: u32 = 0,
@@ -2018,6 +2037,7 @@ pub const Client = struct {
 
     /// HelloRetryRequest handling (RFC 8446 §4.1.4).
     hrr_received: bool = false,
+    retry_group: ?KeyExchangeGroup = null,
     /// PSK / 0-RTT state.
     psk_offered: bool = false,
     psk_accepted: bool = false,
@@ -2048,16 +2068,30 @@ pub const Client = struct {
         } else {
             try osEntropy(&random);
         }
+        var hybrid_pair: ?kx.HybridKx.KeyPair = null;
+        errdefer if (hybrid_pair) |*pair| pair.wipe();
+        if (config.offer_hybrid) {
+            var hybrid_seed: [kx.HybridKx.seed_len]u8 = undefined;
+            if (config.hybrid_seed) |s| {
+                hybrid_seed = s;
+            } else {
+                try osEntropy(&hybrid_seed);
+            }
+            defer secureZero(&hybrid_seed);
+            hybrid_pair = kx.HybridKx.generateDeterministic(hybrid_seed) catch return error.BadState;
+        }
         const expected_odcid: ?CidBuf = if (config.original_dcid) |d| try CidBuf.init(d) else null;
         return .{
             .allocator = allocator,
             .x25519_pair = kx.X25519Kx.generateDeterministic(seed) catch return error.BadState,
+            .hybrid_pair = hybrid_pair,
             .client_random = random,
             .alpn_protocols = config.alpn_protocols,
             .transport_params = config.transport_params,
             .expected_odcid = expected_odcid,
             .cipher_suites = config.cipher_suites,
             .offer_key_share = config.offer_key_share,
+            .offer_hybrid = config.offer_hybrid,
             .advertise_groups = config.advertise_groups,
             .session = config.session,
             .ticket_age_ms = config.ticket_age_ms,
@@ -2068,6 +2102,12 @@ pub const Client = struct {
     /// Whether the server accepted our PSK (resumed handshake).
     pub fn isResumed(self: *const Client) bool {
         return self.psk_accepted;
+    }
+
+    /// The fresh (EC)DHE group selected by ServerHello, including on PSK
+    /// resumption. Null until the server's key_share is processed.
+    pub fn keyExchangeGroup(self: *const Client) ?KeyExchangeGroup {
+        return self.selected_group;
     }
 
     /// Whether the server accepted 0-RTT (EncryptedExtensions.early_data).
@@ -2149,6 +2189,7 @@ pub const Client = struct {
 
     pub fn deinit(self: *Client) void {
         self.x25519_pair.wipe();
+        if (self.hybrid_pair) |*pair| pair.wipe();
         secureZero(&self.handshake_secret);
         secureZero(&self.client_hs_secret);
         secureZero(&self.server_hs_secret);
@@ -2337,8 +2378,22 @@ pub const Client = struct {
         return out;
     }
 
-    /// Encode a ClientHello. After an HRR this is ClientHello2: it always
-    /// carries the X25519 share and never offers early data (RFC 8446 §4.1.2).
+    fn hybridClientShare(self: *const Client) Error![hybrid_client_share_len]u8 {
+        const pair = if (self.hybrid_pair) |*value| value else return error.UnsupportedGroup;
+        const public = pair.publicShare();
+        var share: [hybrid_client_share_len]u8 = undefined;
+        @memcpy(share[0..mlkem_ek_len], &public.mlkem_public_key);
+        @memcpy(share[mlkem_ek_len..], &public.x25519_public_key);
+        return share;
+    }
+
+    fn advertisesGroup(self: *const Client, group: tls_keyshare.NamedGroup) bool {
+        for (self.advertise_groups) |advertised| if (advertised == group) return true;
+        return self.offer_hybrid and group == .x25519mlkem768;
+    }
+
+    /// Encode a ClientHello. After an HRR this is ClientHello2: it carries only
+    /// the requested share and never offers early data (RFC 8446 §4.1.2).
     /// A resumable `session` is offered with psk_dhe_ke and a binder computed
     /// over the transcript so far ‖ the truncated hello (§4.2.11.2).
     fn buildClientHello(self: *Client) !std.ArrayList(u8) {
@@ -2370,18 +2425,62 @@ pub const Client = struct {
         var ext_builder = try tls_extension.Builder.begin(&ext_storage);
         var sv_buf: [8]u8 = undefined;
         try ext_builder.addTyped(.supported_versions, try tls_supported_versions.buildClient(&sv_buf, &.{tls_supported_versions.tls13}));
-        if (self.advertise_groups.len > 0) {
-            if (self.advertise_groups.len > 16) return error.BadState;
-            var groups: [16]supported_groups.NamedGroup = undefined;
-            for (self.advertise_groups, 0..) |g, i| groups[i] = supported_groups.NamedGroup.fromInt(g.toInt());
-            var sg_buf: [64]u8 = undefined;
-            try ext_builder.addTyped(.supported_groups, supported_groups.build(&sg_buf, groups[0..self.advertise_groups.len]) catch return error.BadState);
+        var groups: [16]supported_groups.NamedGroup = undefined;
+        var group_count: usize = 0;
+        if (self.advertise_groups.len > groups.len) return error.BadState;
+        for (self.advertise_groups) |g| {
+            groups[group_count] = supported_groups.NamedGroup.fromInt(g.toInt());
+            group_count += 1;
         }
-        var ks_inner: [64]u8 = undefined;
-        const ks = if (self.offer_key_share or self.hrr_received)
-            try tls_keyshare.buildClientShares(&ks_inner, &.{.{ .group = .x25519, .key_exchange = &self.x25519_pair.public_key }})
-        else
-            try tls_keyshare.buildClientShares(&ks_inner, &.{});
+        if (self.offer_hybrid) {
+            var found_hybrid = false;
+            for (groups[0..group_count]) |g| if (g == .x25519mlkem768) {
+                found_hybrid = true;
+            };
+            if (!found_hybrid) {
+                if (group_count == groups.len) return error.BadState;
+                groups[group_count] = .x25519mlkem768;
+                group_count += 1;
+            }
+        }
+        if (group_count > 0) {
+            var sg_buf: [64]u8 = undefined;
+            try ext_builder.addTyped(.supported_groups, supported_groups.build(&sg_buf, groups[0..group_count]) catch return error.BadState);
+        }
+
+        var hybrid_share: [hybrid_client_share_len]u8 = undefined;
+        var entries: [2]tls_keyshare.Entry = undefined;
+        var entry_count: usize = 0;
+        if (self.hrr_received) {
+            switch (self.retry_group orelse return error.BadState) {
+                .x25519 => {
+                    entries[0] = .{ .group = .x25519, .key_exchange = &self.x25519_pair.public_key };
+                },
+                .x25519mlkem768 => {
+                    hybrid_share = try self.hybridClientShare();
+                    entries[0] = .{ .group = .x25519mlkem768, .key_exchange = &hybrid_share };
+                },
+            }
+            entry_count = 1;
+        } else if (self.offer_key_share) {
+            // RFC 8446 requires ClientHello key_share entries to correspond to
+            // advertised groups. Keep the client's advertised preference order
+            // and omit supported groups for which this client has no share.
+            for (groups[0..group_count]) |group| switch (tls_keyshare.NamedGroup.fromInt(group.toInt())) {
+                .x25519 => {
+                    entries[entry_count] = .{ .group = .x25519, .key_exchange = &self.x25519_pair.public_key };
+                    entry_count += 1;
+                },
+                .x25519mlkem768 => if (self.offer_hybrid) {
+                    hybrid_share = try self.hybridClientShare();
+                    entries[entry_count] = .{ .group = .x25519mlkem768, .key_exchange = &hybrid_share };
+                    entry_count += 1;
+                },
+                else => {},
+            };
+        }
+        var ks_inner: [hybrid_client_share_len + 64]u8 = undefined;
+        const ks = try tls_keyshare.buildClientShares(&ks_inner, entries[0..entry_count]);
         try ext_builder.addTyped(.key_share, ks);
         if (self.alpn_protocols.len > 0) {
             var alpn_buf: [260]u8 = undefined;
@@ -2434,8 +2533,9 @@ pub const Client = struct {
             return self.handleHelloRetryRequest(msg.body, msg.raw);
         }
         try self.transcript.appendSlice(self.allocator, msg.raw);
-        const shared = try self.parseServerHello(msg.body);
-        try self.installHandshakeKeys(shared);
+        var shared = try self.parseServerHello(msg.body);
+        defer secureZero(&shared.buf);
+        try self.installHandshakeKeys(shared.buf[0..shared.len]);
     }
 
     /// RFC 8446 §4.1.4: validate the HRR, restart the transcript as
@@ -2468,18 +2568,21 @@ pub const Client = struct {
             }
         }
         if (!tls13) return error.ProtocolVersion;
-        // We can only complete X25519; it must be advertised and not already
-        // shared (an HRR naming a group we sent a share for is illegal).
         const g = group orelse return error.BadHandshake;
-        if (g != tls_keyshare.NamedGroup.x25519.toInt() or self.offer_key_share) return error.UnsupportedGroup;
-        var advertised = false;
-        for (self.advertise_groups) |a| if (a.toInt() == g) {
-            advertised = true;
-        };
-        if (!advertised) return error.UnsupportedGroup;
+        if (self.offer_key_share) return error.UnsupportedGroup;
+        const retry_group: KeyExchangeGroup = if (g == tls_keyshare.NamedGroup.x25519.toInt())
+            .x25519
+        else if (g == tls_keyshare.NamedGroup.x25519mlkem768.toInt())
+            .x25519mlkem768
+        else
+            return error.UnsupportedGroup;
+        const tls_group = retry_group.keyShareGroup();
+        if (!self.advertisesGroup(tls_group)) return error.UnsupportedGroup;
+        if (retry_group == .x25519mlkem768 and self.hybrid_pair == null) return error.UnsupportedGroup;
 
         self.suite = suite;
         self.hrr_received = true;
+        self.retry_group = retry_group;
         var digest: [max_hash_len]u8 = undefined;
         const hlen = hashFor(suite, self.transcript.items, &digest);
         self.transcript.clearRetainingCapacity();
@@ -2565,7 +2668,7 @@ pub const Client = struct {
         }
     }
 
-    fn parseServerHello(self: *Client, body: []const u8) ![32]u8 {
+    fn parseServerHello(self: *Client, body: []const u8) !KexShared {
         var c = Cursor.init(body);
         if (try c.readU16() != legacy_version) return error.ProtocolVersion;
         _ = try c.take(32); // server random
@@ -2582,11 +2685,12 @@ pub const Client = struct {
         _ = try c.readU8(); // compression
         const ext_block = try c.take(try c.readU16());
         var it = tls_extension.Iterator.init(ext_block);
-        var peer_share: ?[]const u8 = null;
+        var peer_share: ?tls_keyshare.Entry = null;
         while (try it.next()) |ext| {
             if (ext.ext_type == @backingInt(tls_extension.ExtensionType.key_share)) {
                 const entry = try tls_keyshare.parseServerShare(ext.data);
-                if (entry.group == .x25519 and entry.key_exchange.len == kx.X25519Kx.public_len) peer_share = entry.key_exchange;
+                if (peer_share != null) return error.BadHandshake;
+                peer_share = entry;
             } else if (ext.ext_type == @backingInt(tls_extension.ExtensionType.pre_shared_key)) {
                 const idx = tls_psk.parseServerPsk(ext.data) catch return error.BadHandshake;
                 // We offer exactly one identity; its suite must be negotiated.
@@ -2595,11 +2699,44 @@ pub const Client = struct {
             }
         }
         const peer = peer_share orelse return error.UnsupportedGroup;
-        var peer_pub: kx.PublicKey = undefined;
-        @memcpy(&peer_pub, peer);
-        var secret = try kx.X25519Kx.sharedSecret(&self.x25519_pair.secret_key, peer_pub);
-        defer secret.wipe();
-        return secret.declassify();
+        const group: KeyExchangeGroup = switch (peer.group) {
+            .x25519 => .x25519,
+            .x25519mlkem768 => .x25519mlkem768,
+            else => return error.UnsupportedGroup,
+        };
+        if (self.hrr_received and self.retry_group != group) return error.BadHandshake;
+        self.selected_group = group;
+
+        switch (group) {
+            .x25519 => {
+                if (peer.key_exchange.len != kx.X25519Kx.public_len) return error.BadHandshake;
+                var peer_pub: kx.PublicKey = undefined;
+                @memcpy(&peer_pub, peer.key_exchange);
+                var secret = try kx.X25519Kx.sharedSecret(&self.x25519_pair.secret_key, peer_pub);
+                defer secret.wipe();
+                var out = KexShared{ .len = kx.X25519Kx.shared_len };
+                out.buf[0..kx.X25519Kx.shared_len].* = secret.declassify();
+                return out;
+            },
+            .x25519mlkem768 => {
+                if (!self.offer_hybrid or peer.key_exchange.len != hybrid_server_share_len) return error.UnsupportedGroup;
+                const pair = if (self.hybrid_pair) |*value| value else return error.UnsupportedGroup;
+                var ciphertext: [mlkem_ct_len]u8 = undefined;
+                @memcpy(&ciphertext, peer.key_exchange[0..mlkem_ct_len]);
+                var mlkem_secret = pair.mlkem.secret_key.decaps(&ciphertext) catch return error.BadHandshake;
+                defer secureZero(&mlkem_secret);
+                var x_peer: kx.PublicKey = undefined;
+                @memcpy(&x_peer, peer.key_exchange[mlkem_ct_len..]);
+                var x_secret = kx.X25519Kx.sharedSecret(&pair.x25519.secret_key, x_peer) catch return error.BadHandshake;
+                defer x_secret.wipe();
+                var x_bytes = x_secret.declassify();
+                defer secureZero(&x_bytes);
+                var out = KexShared{ .len = 64 };
+                @memcpy(out.buf[0..32], &mlkem_secret);
+                @memcpy(out.buf[32..64], &x_bytes);
+                return out;
+            },
+        }
     }
 
     fn parseEncryptedExtensions(self: *Client, body: []const u8) !void {
@@ -2664,7 +2801,7 @@ pub const Client = struct {
         Ed25519.Signature.fromBytes(sig_bytes).verify(input, pk) catch return error.FinishedMismatch;
     }
 
-    fn installHandshakeKeys(self: *Client, shared: [32]u8) !void {
+    fn installHandshakeKeys(self: *Client, shared: []const u8) !void {
         const suite = self.suite.?;
         switch (suite) {
             .tls_aes_256_gcm_sha384 => try self.installHandshakeKeysT(Sha384, suite, shared),
@@ -2672,7 +2809,7 @@ pub const Client = struct {
         }
     }
 
-    fn installHandshakeKeysT(self: *Client, comptime KS: type, suite: CipherSuite, shared: [32]u8) !void {
+    fn installHandshakeKeysT(self: *Client, comptime KS: type, suite: CipherSuite, shared: []const u8) !void {
         const psk: []const u8 = if (self.psk_accepted) blk: {
             const s = self.session.?;
             if (s.psk_len != KS.hash_len) return error.BadHandshake;
@@ -2680,7 +2817,7 @@ pub const Client = struct {
         } else "";
         var early = KS.earlySecret(psk);
         defer early.wipe();
-        var handshake = try KS.handshakeSecret(&early, &shared);
+        var handshake = try KS.handshakeSecret(&early, shared);
         defer handshake.wipe();
         self.handshake_secret[0..KS.hash_len].* = handshake.declassify();
         const th = KS.transcriptHash(self.transcript.items);
@@ -3292,6 +3429,7 @@ test "quic handshake accepts an X25519MLKEM768 hybrid key_share and emits a hybr
     // The server selected the hybrid group and produced its flight.
     try testing.expect(server.suite != null);
     try testing.expectEqual(SelectedGroup.x25519mlkem768, server.selected_group);
+    try testing.expectEqual(KeyExchangeGroup.x25519mlkem768, server.keyExchangeGroup());
     try testing.expect(server.handshakeKeys() != null);
     try testing.expect(server.applicationKeys() != null);
 
@@ -3605,6 +3743,52 @@ fn featClient(alloc: Allocator, overrides: ClientConfig) !Client {
     return Client.initConfig(alloc, cfg);
 }
 
+fn expectClientHelloGroups(
+    client: *Client,
+    expected_groups: []const supported_groups.NamedGroup,
+    expected_shares: []const tls_keyshare.NamedGroup,
+) !void {
+    var hello = try client.buildClientHello();
+    defer hello.deinit(client.allocator);
+    var offset: usize = 0;
+    const msg = parseHandshakeMaybe(hello.items, &offset) orelse return error.TestUnexpectedResult;
+    if (msg.typ != .client_hello) return error.TestUnexpectedResult;
+
+    var cursor = Cursor.init(msg.body);
+    _ = try cursor.readU16();
+    _ = try cursor.take(32);
+    _ = try cursor.take(try cursor.readU8());
+    _ = try cursor.take(try cursor.readU16());
+    _ = try cursor.take(try cursor.readU8());
+    const ext_block = try cursor.take(try cursor.readU16());
+    if (cursor.remaining() != 0) return error.TestUnexpectedResult;
+
+    var groups_data: ?[]const u8 = null;
+    var shares_data: ?[]const u8 = null;
+    var extensions = tls_extension.Iterator.init(ext_block);
+    while (try extensions.next()) |ext| {
+        if (ext.ext_type == @backingInt(tls_extension.ExtensionType.supported_groups)) groups_data = ext.data;
+        if (ext.ext_type == @backingInt(tls_extension.ExtensionType.key_share)) shares_data = ext.data;
+    }
+
+    var group_it = try supported_groups.parse(groups_data orelse return error.TestUnexpectedResult);
+    for (expected_groups) |expected| try testing.expectEqual(expected, group_it.next() orelse return error.TestUnexpectedResult);
+    try testing.expect(group_it.next() == null);
+
+    var share_it = try tls_keyshare.parseClientShares(shares_data orelse return error.TestUnexpectedResult);
+    for (expected_shares) |expected| {
+        const entry = (try share_it.next()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(expected, entry.group);
+        const expected_len: usize = switch (expected) {
+            .x25519 => kx.X25519Kx.public_len,
+            .x25519mlkem768 => hybrid_client_share_len,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqual(expected_len, entry.key_exchange.len);
+    }
+    try testing.expect((try share_it.next()) == null);
+}
+
 /// Pump the public `feedCrypto`/`takeFlight` surfaces until both sides are
 /// complete, including an HRR round and the post-handshake ticket.
 fn featPump(alloc: Allocator, server: *Server, client: *Client) !void {
@@ -3630,6 +3814,43 @@ fn featPump(alloc: Allocator, server: *Server, client: *Client) !void {
         if (server.isComplete() and client.isComplete() and c_init.len == 0 and c_hs.len == 0) return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "quic ClientHello supported groups and key shares preserve advertised order" {
+    const alloc = testing.allocator;
+
+    var default = try featClient(alloc, .{});
+    defer default.deinit();
+    try expectClientHelloGroups(&default, &.{.x25519}, &.{.x25519});
+
+    var ordered = try featClient(alloc, .{
+        .offer_hybrid = true,
+        .hybrid_seed = @as([kx.HybridKx.seed_len]u8, @splat(0x51)),
+        .advertise_groups = &.{ .x25519, .x25519mlkem768 },
+    });
+    defer ordered.deinit();
+    try expectClientHelloGroups(&ordered, &.{ .x25519, .x25519mlkem768 }, &.{ .x25519, .x25519mlkem768 });
+
+    var hybrid_only = try featClient(alloc, .{
+        .offer_hybrid = true,
+        .hybrid_seed = @as([kx.HybridKx.seed_len]u8, @splat(0x52)),
+        .advertise_groups = &.{.x25519mlkem768},
+    });
+    defer hybrid_only.deinit();
+    try expectClientHelloGroups(&hybrid_only, &.{.x25519mlkem768}, &.{.x25519mlkem768});
+
+    var fs: FeatServer = undefined;
+    try fs.init();
+    const owned = try featIssueSession(alloc, fs.config());
+    var resumed = try featClient(alloc, .{
+        .session = owned.get(),
+        .offer_hybrid = true,
+        .hybrid_seed = @as([kx.HybridKx.seed_len]u8, @splat(0x53)),
+        .advertise_groups = &.{ .x25519mlkem768, .x25519 },
+    });
+    defer resumed.deinit();
+    try expectClientHelloGroups(&resumed, &.{ .x25519mlkem768, .x25519 }, &.{ .x25519mlkem768, .x25519 });
+    try testing.expect(resumed.psk_offered);
 }
 
 /// Copy a session out of a client (its ticket slice borrows client storage).
@@ -3718,6 +3939,28 @@ test "quic HRR: the requested group follows the configured order (hybrid > x2551
     try testing.expectError(error.BadConfig, Server.init(alloc, bad));
     bad.group_order = &.{ .x25519, .x25519 };
     try testing.expectError(error.BadConfig, Server.init(alloc, bad));
+}
+
+test "quic HRR: opted-in hybrid client answers a hybrid retry group" {
+    const alloc = testing.allocator;
+    var fs: FeatServer = undefined;
+    try fs.init();
+    var server = try Server.init(alloc, fs.config());
+    defer server.deinit();
+    var client = try featClient(alloc, .{
+        .offer_key_share = false,
+        .offer_hybrid = true,
+        .hybrid_seed = @as([kx.HybridKx.seed_len]u8, @splat(0x62)),
+        .advertise_groups = &.{ .x25519, .x25519mlkem768 },
+    });
+    defer client.deinit();
+    try featPump(alloc, &server, &client);
+    try testing.expect(server.sentHelloRetryRequest());
+    try testing.expect(client.hrr_received);
+    try testing.expectEqual(SelectedGroup.x25519mlkem768, server.selected_group);
+    try testing.expectEqual(@as(?KeyExchangeGroup, .x25519mlkem768), client.keyExchangeGroup());
+    try expectPacketKeysEqual(server.applicationKeys().?.write, client.applicationKeys().?.read);
+    try expectPacketKeysEqual(server.applicationKeys().?.read, client.applicationKeys().?.write);
 }
 
 test "quic HRR: no supported group advertised is a typed failure, and a second hello still lacking the share aborts" {

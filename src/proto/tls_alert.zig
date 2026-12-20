@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! TLS 1.3 Alert protocol codec (RFC 8446 §6).
+//! TLS Alert protocol codec (RFC 9846 §6).
 //!
 //! Wire format is two bytes: a one-byte AlertLevel followed by a one-byte
 //! AlertDescription.  This module is a pure codec — it neither performs I/O nor
@@ -32,7 +32,7 @@ pub const ParseError = error{
 // Enums
 // ---------------------------------------------------------------------------
 
-/// AlertLevel (RFC 8446 §6).  In TLS 1.3 every alert except `close_notify`
+/// AlertLevel (RFC 9846 §6). In TLS 1.3 every alert except `close_notify`
 /// and `user_canceled` is treated as fatal regardless of this field, but the
 /// field is still carried on the wire and round-tripped faithfully here.
 pub const AlertLevel = enum(u8) {
@@ -40,7 +40,7 @@ pub const AlertLevel = enum(u8) {
     fatal = 2,
 };
 
-/// AlertDescription (RFC 8446 §6).  Non-exhaustive: any code not enumerated
+/// AlertDescription (RFC 9846 §6). Non-exhaustive: any code not enumerated
 /// below decodes to `_` (an unknown variant) rather than failing, so callers
 /// can observe and forward unrecognised alerts without crashing.
 pub const AlertDescription = enum(u8) {
@@ -66,7 +66,9 @@ pub const AlertDescription = enum(u8) {
     unsupported_extension = 110,
     unrecognized_name = 112,
     certificate_required = 116,
+    general_error = 117,
     no_application_protocol = 120,
+    ech_required = 121,
     _,
 
     /// Map a raw byte to a description.  Unknown codes fall through to the
@@ -100,7 +102,9 @@ pub const AlertDescription = enum(u8) {
             .unsupported_extension,
             .unrecognized_name,
             .certificate_required,
+            .general_error,
             .no_application_protocol,
+            .ech_required,
             => false,
             _ => true,
         };
@@ -114,7 +118,20 @@ pub const AlertDescription = enum(u8) {
 pub const Alert = struct {
     level: AlertLevel,
     description: AlertDescription,
+
+    /// TLS 1.3 alert action is determined by description; AlertLevel is ignored
+    /// by RFC 9846. `user_canceled` is advisory and `close_notify` closes the
+    /// peer's write side. Every other description is fatal.
+    pub fn tls13Disposition(self: Alert) Tls13Disposition {
+        return switch (self.description) {
+            .close_notify => .close_notify,
+            .user_canceled => .user_canceled,
+            else => .fatal,
+        };
+    }
 };
+
+pub const Tls13Disposition = enum { close_notify, user_canceled, fatal };
 
 // ---------------------------------------------------------------------------
 // Codec
@@ -146,8 +163,8 @@ pub fn parse(bytes: []const u8) ParseError!Alert {
 }
 
 /// True when this alert ends the connection: any alert with fatal level, plus
-/// `close_notify` which is a clean shutdown signal that also terminates the
-/// connection in both directions (RFC 8446 §6.1).
+/// Legacy level-based fatality helper. TLS 1.3 callers must use
+/// `Alert.tls13Disposition()` because TLS 1.3 ignores AlertLevel.
 pub fn isFatal(alert: Alert) bool {
     if (alert.level == .fatal) return true;
     return alert.description == .close_notify;
@@ -255,7 +272,22 @@ test "isFatal is true for fatal-level alerts" {
     try std.testing.expect(isFatal(alert));
 }
 
-test "isFatal is true for close_notify even at warning level" {
+test "TLS 1.3 disposition is independent of alert level" {
+    const cases = [_]struct { level: AlertLevel, description: AlertDescription, want: Tls13Disposition }{
+        .{ .level = .warning, .description = .close_notify, .want = .close_notify },
+        .{ .level = .fatal, .description = .close_notify, .want = .close_notify },
+        .{ .level = .warning, .description = .user_canceled, .want = .user_canceled },
+        .{ .level = .fatal, .description = .user_canceled, .want = .user_canceled },
+        .{ .level = .warning, .description = .handshake_failure, .want = .fatal },
+        .{ .level = .fatal, .description = .handshake_failure, .want = .fatal },
+    };
+    for (cases) |case| {
+        const alert: Alert = .{ .level = case.level, .description = case.description };
+        try std.testing.expectEqual(case.want, alert.tls13Disposition());
+    }
+}
+
+test "isFatal is true for close_notify independent of level" {
     // Arrange
     const alert: Alert = .{ .level = .warning, .description = .close_notify };
 
@@ -269,4 +301,6 @@ test "isFatal is false for a non-close warning alert" {
 
     // Act / Assert
     try std.testing.expect(!isFatal(alert));
+    const fatal_level_user_cancel: Alert = .{ .level = .fatal, .description = .user_canceled };
+    try std.testing.expect(isFatal(fatal_level_user_cancel));
 }
