@@ -293,6 +293,8 @@ def check_client_trace(
     expected_leaf: Path,
     expected_server_leaf: Path,
     hrr: bool,
+    *,
+    issuer_id: int = 0x0403,
 ) -> None:
     cert_messages = client_peer.handshake_blocks(raw, b"<<<", b"Certificate")
     proof_messages = client_peer.handshake_blocks(raw, b"<<<", b"CertificateVerify")
@@ -327,8 +329,8 @@ def check_client_trace(
     check(SCHEME_IDS[scheme] in proof_algorithms and 0x0905 in proof_algorithms,
           "CertificateRequest did not include the client and independent peer ML-DSA proofs",
           repr(proof_algorithms))
-    check(0x0403 in cert_algorithms and 0x0807 not in cert_algorithms,
-          "CertificateRequest did not offer the ECDSA issuer without Ed25519",
+    check(issuer_id in cert_algorithms and 0x0807 not in cert_algorithms,
+          "CertificateRequest did not offer the expected issuer without Ed25519",
           repr(cert_algorithms))
     client_peer.check_server_certificate_verify(raw, 0x0905)
     client_hellos = len(client_peer.handshake_blocks(raw, b"<<<", b"ClientHello"))

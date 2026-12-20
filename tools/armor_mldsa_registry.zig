@@ -486,7 +486,7 @@ pub const Registry = struct {
         const raw_scheme = classification.scheme orelse return error.UnsupportedIssuerSignatureScheme;
         const scheme = SignatureScheme.fromInt(raw_scheme);
         return switch (scheme) {
-            .ed25519, .ecdsa_secp256r1_sha256 => scheme,
+            .ed25519, .ecdsa_secp256r1_sha256, .mldsa44, .mldsa65, .mldsa87 => scheme,
             else => error.UnsupportedIssuerSignatureScheme,
         };
     }
@@ -614,6 +614,12 @@ fn validateConfig(identity: Identity, expected_server_sni: []const u8, anchor_de
     const root = try x509.parse(anchor_der);
     if (!root.basic_constraints_ca or !root.key_usage_present or !root.key_usage_cert_sign or root.eku_present)
         return error.InvalidTrustAnchor;
+    const issuer_key = credential.parseIssuerKey(root.spki_der) catch |err| switch (err) {
+        error.UnsupportedIssuerKey => return error.InvalidTrustAnchor,
+        else => return err,
+    };
+    if (issuer_key.scheme == .mldsa44 or issuer_key.scheme == .mldsa65 or issuer_key.scheme == .mldsa87)
+        credential.requireMldsaKeyUsage(root.tbs_der) catch return error.InvalidTrustAnchor;
     try x509_verify.validateParsedAt(root, now);
     try x509_verify.verifySelfSigned(anchor_der);
 }

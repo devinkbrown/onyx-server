@@ -59,6 +59,31 @@ pub const Identity = struct {
 
 const eku_extension_oid = [_]u8{ 0x55, 0x1D, 0x25 };
 const san_extension_oid = [_]u8{ 0x55, 0x1D, 0x11 };
+const key_usage_extension_oid = [_]u8{ 0x55, 0x1D, 0x0F };
+/// Borrowed issuer public-key material decoded through the narrow ML-DSA
+/// adapter first, then the existing classical X.509 key decoder.
+pub const IssuerKey = struct {
+    scheme: SignatureScheme,
+    bytes: []const u8,
+};
+
+/// Decode the issuer SPKI without copying key material. A structurally invalid
+/// ML-DSA SPKI is final; only an unsupported ML-DSA OID falls back to the
+/// classical X.509 decoder. RSA issuers are outside this credential profile.
+pub fn parseIssuerKey(spki_der: []const u8) !IssuerKey {
+    const mldsa_key = tls_mldsa.parseSpki(spki_der) catch |err| switch (err) {
+        error.UnsupportedKey => null,
+        else => return err,
+    };
+    if (mldsa_key) |key| return .{ .scheme = key.scheme, .bytes = key.bytes };
+
+    const key = try x509.extractPublicKey(spki_der);
+    return switch (key) {
+        .ed25519 => |bytes| .{ .scheme = .ed25519, .bytes = bytes },
+        .ecdsa_p256 => |bytes| .{ .scheme = .ecdsa_secp256r1_sha256, .bytes = bytes },
+        .rsa => error.UnsupportedIssuerKey,
+    };
+}
 const eku_server_auth_oid = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
 const eku_client_auth_oid = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
 
@@ -109,14 +134,12 @@ pub const Credential = struct {
 
         const leaf = try x509.parse(self.leaf_der);
         const anchor = try x509.parse(anchor_der);
-        try validateRoot(anchor);
+        const issuer_key = parseIssuerKey(anchor.spki_der) catch |err| switch (err) {
+            error.UnsupportedIssuerKey => return error.UnsupportedRootKey,
+            else => return err,
+        };
+        try validateRoot(anchor, issuer_key.scheme);
         try validateLeaf(leaf, self.identity);
-
-        const root_key = try x509.extractPublicKey(anchor.spki_der);
-        switch (root_key) {
-            .ed25519, .ecdsa_p256 => {},
-            .rsa => return error.UnsupportedRootKey,
-        }
 
         try x509_verify.verifySimpleChainAt(&.{ self.leaf_der, anchor_der }, now);
         try x509_verify.enforceExternalAnchorFor(&.{self.leaf_der}, anchor_der, self.identity.dns);
@@ -284,10 +307,12 @@ fn privateKeyInfoPrefix(scheme: SignatureScheme) [private_key_info_prefix_len]u8
     };
 }
 
-fn validateRoot(root: x509.Certificate) !void {
+fn validateRoot(root: x509.Certificate, issuer_scheme: SignatureScheme) !void {
     if (!root.basic_constraints_ca) return error.InvalidTrustAnchor;
     if (!root.key_usage_present or !root.key_usage_cert_sign) return error.InvalidTrustAnchor;
     if (root.eku_present) return error.InvalidTrustAnchor;
+    if (isMldsaScheme(issuer_scheme)) requireMldsaKeyUsage(root.tbs_der) catch
+        return error.InvalidTrustAnchor;
 }
 
 fn validateLeaf(leaf: x509.Certificate, identity: Identity) !void {
@@ -296,8 +321,29 @@ fn validateLeaf(leaf: x509.Certificate, identity: Identity) !void {
         return error.InvalidLeafCertificate;
     if (leaf.san_dns_count != 1 or leaf.san_ip_count != 0) return error.InvalidLeafCertificate;
     if (!std.mem.eql(u8, leaf.san_dns[0], identity.dns)) return error.InvalidLeafCertificate;
+    if (isMldsaScheme(identity.scheme)) requireMldsaKeyUsage(leaf.tbs_der) catch
+        return error.InvalidLeafCertificate;
     try requireExactLeafSan(leaf.tbs_der, identity.dns);
     try requireExactLeafEku(leaf.tbs_der, identity.role.ekuOid());
+}
+
+/// Enforce the RFC 9881 KeyUsage subset for an ML-DSA subject public key. An
+/// absent extension is allowed. If present, it must set at least one of
+/// digitalSignature, nonRepudiation, keyCertSign, or cRLSign and no other bit.
+pub fn requireMldsaKeyUsage(tbs_der: []const u8) error{InvalidMldsaKeyUsage}!void {
+    const extension = findCertificateExtension(tbs_der, &key_usage_extension_oid) catch
+        return error.InvalidMldsaKeyUsage;
+    const key_usage = extension orelse return;
+    var top = x509.DerReader.init(key_usage.value);
+    const bits = top.readExpected(x509.Tag.bit_string) catch return error.InvalidMldsaKeyUsage;
+    top.expectEmpty() catch return error.InvalidMldsaKeyUsage;
+    if (bits.value.len != 2) return error.InvalidMldsaKeyUsage;
+
+    const unused = bits.value[0];
+    const usage = bits.value[1];
+    const allowed_mask: u8 = 0xC6; // digitalSignature, nonRepudiation, keyCertSign, cRLSign
+    if (usage == 0 or (usage & ~allowed_mask) != 0 or unused != @ctz(usage))
+        return error.InvalidMldsaKeyUsage;
 }
 
 fn requireExactLeafEku(tbs_der: []const u8, expected_oid: []const u8) !void {
@@ -628,4 +674,109 @@ test "SAN parser accepts one exact DNS name and rejects mismatch and wildcard" {
     const wildcard_dns = "*.armor.test";
     const wildcard_tbs = "\x30\x1B\xA3\x19\x30\x19\x30\x17\x06\x03\x55\x1D\x11\x04\x10\x30\x0E\x82\x0C" ++ wildcard_dns;
     try std.testing.expectError(error.InvalidDnsName, requireExactLeafSan(wildcard_tbs[0..], wildcard_dns));
+}
+
+test "issuer SPKI decoder recognizes ML-DSA, Ed25519 and P-256 and rejects RSA" {
+    const vectors = .{
+        .{ .scheme = SignatureScheme.mldsa44, .path = "fixtures/armor_mldsa_cv/mldsa44.spki.der", .key_len = 1312 },
+        .{ .scheme = SignatureScheme.mldsa65, .path = "fixtures/armor_mldsa_cv/mldsa65.spki.der", .key_len = 1952 },
+        .{ .scheme = SignatureScheme.mldsa87, .path = "fixtures/armor_mldsa_cv/mldsa87.spki.der", .key_len = 2592 },
+    };
+    inline for (vectors) |vector| {
+        const parsed = try parseIssuerKey(@embedFile(vector.path));
+        try std.testing.expectEqual(vector.scheme, parsed.scheme);
+        try std.testing.expectEqual(vector.key_len, parsed.bytes.len);
+    }
+
+    const ed_key: [32]u8 = @splat(0x42);
+    const ed_spki = [_]u8{ 0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00 } ++ ed_key;
+    const ed = try parseIssuerKey(&ed_spki);
+    try std.testing.expectEqual(SignatureScheme.ed25519, ed.scheme);
+    try std.testing.expectEqualSlices(u8, &ed_key, ed.bytes);
+
+    const p256_prefix = [_]u8{
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+        0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+        0x04,
+    };
+    const p256_spki = p256_prefix ++ @as([64]u8, @splat(0));
+    const p256 = try parseIssuerKey(&p256_spki);
+    try std.testing.expectEqual(SignatureScheme.ecdsa_secp256r1_sha256, p256.scheme);
+    try std.testing.expectEqual(@as(usize, x509.ec_p256_sec1_len), p256.bytes.len);
+
+    const rsa_spki = [_]u8{
+        0x30, 0x1A, 0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01,
+        0x05, 0x00, 0x03, 0x09, 0x00, 0x30, 0x06, 0x02, 0x01, 0x03, 0x02, 0x01, 0x03,
+    };
+    try std.testing.expectError(error.UnsupportedIssuerKey, parseIssuerKey(&rsa_spki));
+}
+
+test "RFC 9881 ML-DSA KeyUsage accepts signing bits and rejects encryption usages" {
+    const absent = [_]u8{ 0x30, 0x00 };
+    try requireMldsaKeyUsage(&absent);
+
+    const allowed = [_]struct { unused: u8, usage: u8 }{
+        .{ .unused = 7, .usage = 0x80 }, // digitalSignature
+        .{ .unused = 6, .usage = 0x40 }, // nonRepudiation
+        .{ .unused = 2, .usage = 0x04 }, // keyCertSign
+        .{ .unused = 1, .usage = 0x02 }, // cRLSign
+        .{ .unused = 1, .usage = 0x82 }, // digitalSignature + cRLSign
+    };
+    for (allowed) |usage| try requireMldsaKeyUsage(&keyUsageTbs(usage.unused, usage.usage));
+
+    const forbidden = [_]struct { unused: u8, usage: u8 }{
+        .{ .unused = 5, .usage = 0xA0 }, // keyEncipherment
+        .{ .unused = 4, .usage = 0x90 }, // dataEncipherment
+        .{ .unused = 3, .usage = 0x88 }, // keyAgreement
+        .{ .unused = 0, .usage = 0x81 }, // encipherOnly
+        .{ .unused = 0, .usage = 0x00 }, // no permitted use
+    };
+    for (forbidden) |usage| try std.testing.expectError(
+        error.InvalidMldsaKeyUsage,
+        requireMldsaKeyUsage(&keyUsageTbs(usage.unused, usage.usage)),
+    );
+
+    // A trailing zero octet and a second-octet decipherOnly bit are both
+    // rejected, even when digitalSignature is also set.
+    try std.testing.expectError(
+        error.InvalidMldsaKeyUsage,
+        requireMldsaKeyUsage(&keyUsageTwoByteTbs(7, .{ 0x80, 0x00 })),
+    );
+    try std.testing.expectError(
+        error.InvalidMldsaKeyUsage,
+        requireMldsaKeyUsage(&keyUsageTwoByteTbs(7, .{ 0x80, 0x80 })),
+    );
+    try std.testing.expectError(
+        error.InvalidMldsaKeyUsage,
+        requireMldsaKeyUsage(&keyUsageTwoByteTbs(7, .{ 0x00, 0x80 })),
+    );
+
+    // cRLSign has exactly one unused bit. Both an excessive count and an
+    // insufficient count violate DER NamedBitList encoding.
+    try std.testing.expectError(
+        error.InvalidMldsaKeyUsage,
+        requireMldsaKeyUsage(&keyUsageTbs(2, 0x02)),
+    );
+    try std.testing.expectError(
+        error.InvalidMldsaKeyUsage,
+        requireMldsaKeyUsage(&keyUsageTbs(0, 0x02)),
+    );
+    try std.testing.expectError(
+        error.InvalidMldsaKeyUsage,
+        requireMldsaKeyUsage(&keyUsageTbs(6, 0x80)),
+    );
+}
+
+fn keyUsageTbs(unused: u8, usage: u8) [19]u8 {
+    return .{
+        0x30, 0x11, 0xA3, 0x0F, 0x30, 0x0D, 0x30, 0x0B,   0x06,  0x03,
+        0x55, 0x1D, 0x0F, 0x04, 0x04, 0x03, 0x02, unused, usage,
+    };
+}
+
+fn keyUsageTwoByteTbs(unused: u8, usage: [2]u8) [20]u8 {
+    return .{
+        0x30, 0x12, 0xA3, 0x10, 0x30, 0x0E, 0x30, 0x0C,   0x06,     0x03,
+        0x55, 0x1D, 0x0F, 0x04, 0x05, 0x03, 0x03, unused, usage[0], usage[1],
+    };
 }

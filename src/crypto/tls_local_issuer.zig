@@ -26,8 +26,8 @@ pub const Error = error{
 ///
 /// The issuer must be a CA permitted to sign certificates, the X.509 names
 /// must link, and the leaf's signed TBSCertificate must verify under that
-/// issuer's public key. Only Ed25519 and ECDSA-P256/SHA-256 certificate
-/// signatures are accepted for this local proof mode.
+/// issuer's public key. Ed25519, ECDSA-P256/SHA-256, and ML-DSA-44/65/87
+/// certificate signatures are accepted for this local proof mode.
 pub fn classify(leaf_der: []const u8, issuer_der: []const u8) Error!tls_signature_scheme.SignatureScheme {
     if (leaf_der.len == 0) return error.BadLeaf;
     if (issuer_der.len == 0) return error.BadIssuer;
@@ -51,6 +51,9 @@ pub fn classify(leaf_der: []const u8, issuer_der: []const u8) Error!tls_signatur
     return switch (signature.scheme orelse return error.UnsupportedSignatureAlgorithm) {
         @backingInt(tls_signature_scheme.SignatureScheme.ed25519) => .ed25519,
         @backingInt(tls_signature_scheme.SignatureScheme.ecdsa_secp256r1_sha256) => .ecdsa_secp256r1_sha256,
+        @backingInt(tls_signature_scheme.SignatureScheme.mldsa44) => .mldsa44,
+        @backingInt(tls_signature_scheme.SignatureScheme.mldsa65) => .mldsa65,
+        @backingInt(tls_signature_scheme.SignatureScheme.mldsa87) => .mldsa87,
         else => error.UnsupportedSignatureAlgorithm,
     };
 }

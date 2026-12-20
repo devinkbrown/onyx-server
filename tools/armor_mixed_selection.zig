@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const onyx_server = @import("onyx_server");
+const credential = @import("armor_mldsa_credential.zig");
 
 const tls_signature_scheme = onyx_server.proto.tls_signature_scheme;
 const SignatureScheme = tls_signature_scheme.SignatureScheme;
@@ -15,15 +16,16 @@ pub const Choice = enum { pq, ed };
 /// Independent CRL histories require different issuing keys. Compare the
 /// decoded verification keys, since two SPKI wrappers can describe one key.
 pub fn requireDistinctIssuerKeys(first: []const u8, second: []const u8) !void {
-    const a = try onyx_server.crypto.x509.extractPublicKey(first);
-    const b = try onyx_server.crypto.x509.extractPublicKey(second);
-    if (a == .rsa or b == .rsa) return error.UnsupportedIssuerSignatureScheme;
-    const same = switch (a) {
-        .ed25519 => |key| b == .ed25519 and std.mem.eql(u8, key, b.ed25519),
-        .ecdsa_p256 => |key| b == .ecdsa_p256 and std.mem.eql(u8, key, b.ecdsa_p256),
-        .rsa => unreachable,
+    const a = credential.parseIssuerKey(first) catch |err| switch (err) {
+        error.UnsupportedIssuerKey => return error.UnsupportedIssuerSignatureScheme,
+        else => return err,
     };
-    if (same) return error.MixedIssuerConflict;
+    const b = credential.parseIssuerKey(second) catch |err| switch (err) {
+        error.UnsupportedIssuerKey => return error.UnsupportedIssuerSignatureScheme,
+        else => return err,
+    };
+    if (a.scheme == b.scheme and std.mem.eql(u8, a.bytes, b.bytes))
+        return error.MixedIssuerConflict;
 }
 
 pub fn parsePolicy(text: []const u8) ?Policy {
@@ -103,4 +105,13 @@ test "independent CRL histories compare issuer keys across SPKI encodings" {
     var other = canonical;
     other[other.len - 1] +%= 1;
     try requireDistinctIssuerKeys(&canonical, &other);
+}
+
+test "independent CRL histories compare decoded ML-DSA issuer keys" {
+    const canonical = @embedFile("fixtures/armor_mldsa_cv/mldsa44.spki.der");
+    try std.testing.expectError(error.MixedIssuerConflict, requireDistinctIssuerKeys(canonical, canonical));
+
+    var other = canonical.*;
+    other[other.len - 1] +%= 1;
+    try requireDistinctIssuerKeys(canonical, &other);
 }

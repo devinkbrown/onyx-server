@@ -66,6 +66,9 @@ pub const Status = struct {
         const root = x509.parse(anchor_der) catch return error.UnsupportedCrlProfile;
         if (!root.basic_constraints_ca or !root.key_usage_present or !root.key_usage_cert_sign)
             return error.CrlSigningNotAllowed;
+        const issuer_key = credential.parseIssuerKey(root.spki_der) catch return error.UnsupportedCrlProfile;
+        if (isMldsaScheme(issuer_key.scheme)) credential.requireMldsaKeyUsage(root.tbs_der) catch
+            return error.CrlSigningNotAllowed;
         try requireCrlSign(root.tbs_der);
         const subject_key_id = try subjectKeyIdentifier(root.tbs_der);
 
@@ -145,20 +148,43 @@ fn subjectKeyIdentifier(tbs_der: []const u8) Error![]const u8 {
 }
 
 fn requireSupportedCrlSignature(parsed: crl.CertificateRevocationList, issuer_spki_der: []const u8) Error!void {
-    const key = x509.extractPublicKey(issuer_spki_der) catch return error.UnsupportedCrlProfile;
-    switch (key) {
+    const key = credential.parseIssuerKey(issuer_spki_der) catch return error.UnsupportedCrlProfile;
+    switch (key.scheme) {
         .ed25519 => {
             if (!std.mem.eql(u8, parsed.signature_algorithm_oid, &oid_ed25519) or
                 !std.mem.eql(u8, parsed.signature_algorithm_raw, &ed25519_algorithm_identifier))
                 return error.UnsupportedCrlProfile;
         },
-        .ecdsa_p256 => {
+        .ecdsa_secp256r1_sha256 => {
             if (!std.mem.eql(u8, parsed.signature_algorithm_oid, &oid_ecdsa_sha256) or
                 !std.mem.eql(u8, parsed.signature_algorithm_raw, &ecdsa_sha256_algorithm_identifier))
                 return error.UnsupportedCrlProfile;
         },
-        .rsa => return error.UnsupportedCrlProfile,
+        .mldsa44, .mldsa65, .mldsa87 => {
+            const expected = mldsaSignatureAlgorithmIdentifier(key.scheme);
+            if (!std.mem.eql(u8, parsed.signature_algorithm_oid, expected[4..]) or
+                !std.mem.eql(u8, parsed.signature_algorithm_raw, &expected))
+                return error.UnsupportedCrlProfile;
+        },
+        else => return error.UnsupportedCrlProfile,
     }
+}
+
+fn isMldsaScheme(scheme: onyx_server.proto.tls_signature_scheme.SignatureScheme) bool {
+    return scheme == .mldsa44 or scheme == .mldsa65 or scheme == .mldsa87;
+}
+
+fn mldsaSignatureAlgorithmIdentifier(
+    scheme: onyx_server.proto.tls_signature_scheme.SignatureScheme,
+) [13]u8 {
+    var raw = [_]u8{ 0x30, 0x0B, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x00 };
+    raw[12] = switch (scheme) {
+        .mldsa44 => 0x11,
+        .mldsa65 => 0x12,
+        .mldsa87 => 0x13,
+        else => unreachable,
+    };
+    return raw;
 }
 
 fn parseV2FullCrl(tbs_der: []const u8) !ParsedProfile {

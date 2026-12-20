@@ -38,6 +38,7 @@ const std = @import("std");
 const x509 = @import("x509.zig");
 const x509_verify = @import("x509_verify.zig");
 const ecdsa_p256 = @import("ecdsa_p256.zig");
+const cert_sig_scheme = @import("../proto/cert_sig_scheme.zig");
 
 pub const Error = x509.Error;
 pub const Time = x509.Time;
@@ -190,7 +191,8 @@ pub fn crlIsCurrent(parsed: CertificateRevocationList, now_epoch_seconds: i64) b
 /// outer (`signatureAlgorithm`) algorithm identifiers agree (RFC 5280
 /// §5.1.1.2), then cryptographically verifies the `tbsCertList` bytes against
 /// `signatureValue` under the CA public key in `issuer_spki_der` via
-/// `x509_verify.verifyCertSignature` (RSA PKCS#1 v1.5 / ECDSA P-256 / Ed25519).
+/// `x509_verify.verifyCertSignature` (RSA PKCS#1 v1.5 / ECDSA P-256 / Ed25519 /
+/// ML-DSA-44/65/87).
 ///
 /// A CRL whose signature does not verify under the issuing CA MUST be rejected:
 /// an unauthenticated CRL can withhold revocations (e.g. an attacker-supplied
@@ -215,16 +217,46 @@ pub fn verifyParsedCrlSignature(parsed: CertificateRevocationList, issuer_spki_d
     {
         return error.AlgorithmMismatch;
     }
+    if (isMlDsaSignatureOid(parsed.signature_algorithm_oid)) {
+        if (parsed.tbs_signature_algorithm_raw.len == 0 or parsed.signature_algorithm_raw.len == 0 or
+            !isExactMlDsaAlgorithmIdentifier(parsed.tbs_signature_algorithm_raw, parsed.tbs_signature_algorithm_oid) or
+            !isExactMlDsaAlgorithmIdentifier(parsed.signature_algorithm_raw, parsed.signature_algorithm_oid))
+        {
+            return error.UnsupportedSigAlg;
+        }
+    }
     if (parsed.tbs_der.len == 0 or parsed.signature_value.len == 0) return error.MissingField;
     return x509_verify.verifyCertSignature(
         parsed.tbs_der,
         parsed.signature_value,
         parsed.signature_algorithm_oid,
-        // No PSS params to thread: CRLs are signed with RSA-PKCS1 v1.5 / ECDSA /
-        // Ed25519 in the supported set (a PSS-signed CRL fails closed).
+        // No PSS params to thread: ML-DSA is admitted above with absent params;
+        // supported classical CRL schemes take the existing null-param path.
         null,
         issuer_spki_der,
     );
+}
+
+fn isMlDsaSignatureOid(oid: []const u8) bool {
+    const scheme = cert_sig_scheme.schemeForCertAlgorithm(oid, null) orelse return false;
+    return switch (scheme) {
+        cert_sig_scheme.mldsa44, cert_sig_scheme.mldsa65, cert_sig_scheme.mldsa87 => true,
+        else => false,
+    };
+}
+
+/// ML-DSA AlgorithmIdentifiers in RFC 9881 contain exactly the OID in a SEQUENCE;
+/// parameters are absent. Check the raw parsed DER so a manually constructed or
+/// otherwise parameterized identifier cannot reach the signature provider.
+fn isExactMlDsaAlgorithmIdentifier(raw: []const u8, expected_oid: []const u8) bool {
+    var top = x509.DerReader.init(raw);
+    const sequence = top.readExpected(x509.Tag.sequence) catch return false;
+    top.expectEmpty() catch return false;
+
+    var algorithm = top.child(sequence) catch return false;
+    const oid = algorithm.readExpected(x509.Tag.oid) catch return false;
+    if (!std.mem.eql(u8, oid.value, expected_oid)) return false;
+    return !algorithm.hasRemaining();
 }
 
 /// Boolean convenience wrapper over `verifyParsedCrlSignature`: returns true iff
@@ -681,6 +713,60 @@ test "crl verifyCrlSignature reports typed tamper and algorithm-mismatch failure
     var mismatched = parsed;
     mismatched.signature_algorithm_oid = &oid_ecdsa_sha256; // differs from the Ed25519 tbs OID
     try std.testing.expectError(error.AlgorithmMismatch, verifyParsedCrlSignature(mismatched, spki));
+}
+
+test "crl ML-DSA accepts only matching absent-parameter AlgorithmIdentifiers" {
+    const cases = [_]u8{ 0x11, 0x12, 0x13 };
+    for (cases) |last_oid_octet| {
+        const oid = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, last_oid_octet };
+        var absent = [_]u8{
+            0x30, 0x0b, 0x06, 0x09,
+            0x60, 0x86, 0x48, 0x01,
+            0x65, 0x03, 0x04, 0x03,
+            0x00,
+        };
+        absent[12] = last_oid_octet;
+        var with_null = [_]u8{
+            0x30, 0x0d, 0x06, 0x09,
+            0x60, 0x86, 0x48, 0x01,
+            0x65, 0x03, 0x04, 0x03,
+            0x00, 0x05, 0x00,
+        };
+        with_null[12] = last_oid_octet;
+
+        var parsed = CertificateRevocationList{
+            .der = &.{},
+            .tbs_der = "tbs",
+            .issuer_der = &.{},
+            .this_update = emptyTime(),
+            .next_update = null,
+            .tbs_signature_algorithm_oid = &oid,
+            .signature_algorithm_oid = &oid,
+            .tbs_signature_algorithm_raw = &absent,
+            .signature_algorithm_raw = &absent,
+            .signature_value = &.{0x00},
+            .revoked_certificates_der = &.{},
+        };
+
+        // The absent-parameter identifier reaches the existing ML-DSA key
+        // extractor (which reports truncated input for this empty test SPKI).
+        try std.testing.expectError(error.Truncated, verifyParsedCrlSignature(parsed, &.{}));
+
+        // Present NULL parameters are forbidden by RFC 9881, even when both
+        // AlgorithmIdentifiers are byte-identical.
+        parsed.tbs_signature_algorithm_raw = &with_null;
+        parsed.signature_algorithm_raw = &with_null;
+        try std.testing.expectError(error.UnsupportedSigAlg, verifyParsedCrlSignature(parsed, &.{}));
+
+        // Different inner and outer identifiers retain the RFC 5280 mismatch
+        // error before the per-algorithm parameter check.
+        parsed.tbs_signature_algorithm_raw = &absent;
+        try std.testing.expectError(error.AlgorithmMismatch, verifyParsedCrlSignature(parsed, &.{}));
+
+        parsed.signature_algorithm_raw = &absent;
+        parsed.tbs_signature_algorithm_raw = &.{};
+        try std.testing.expectError(error.UnsupportedSigAlg, verifyParsedCrlSignature(parsed, &.{}));
+    }
 }
 
 test "crl verifyCrlSignature accepts an ECDSA P-256 issuer and rejects a wrong key" {
