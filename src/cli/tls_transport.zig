@@ -9,6 +9,9 @@
 //! daemon's `tls_conn.zig` does.
 
 const std = @import("std");
+const onyx_server = @import("onyx_server");
+const policy = onyx_server.crypto.tls;
+const NamedGroup = onyx_server.proto.supported_groups.NamedGroup;
 
 const Allocator = std.mem.Allocator;
 const net = std.Io.net;
@@ -148,6 +151,38 @@ pub fn connect(io: std.Io, host: []const u8, port: u16) !net.Stream {
     return name.connect(io, port, .{ .mode = .stream });
 }
 
+/// Value storage keeps parsed Options movable. The server borrows its slice
+/// for the lifetime of the listener, while the client copies at init.
+pub const Groups = struct {
+    values: [policy.default_groups.len]NamedGroup = policy.default_groups,
+    count: usize = policy.default_groups.len,
+
+    pub fn slice(self: *const Groups) []const NamedGroup {
+        return self.values[0..self.count];
+    }
+
+    pub fn parse(text: []const u8) error{Usage}!Groups {
+        var result = Groups{ .count = 0 };
+        var it = std.mem.splitScalar(u8, text, ':');
+        while (it.next()) |name| {
+            if (result.count == result.values.len) return error.Usage;
+            result.values[result.count] = policy.groupFromName(name) orelse return error.Usage;
+            result.count += 1;
+        }
+        policy.validateGroups(result.slice()) catch return error.Usage;
+        return result;
+    }
+};
+
+test "armorcli TLS groups preserve order and reject empty or duplicate options" {
+    const defaults = Groups{};
+    try std.testing.expectEqualSlices(NamedGroup, &policy.default_groups, defaults.slice());
+    const list = try Groups.parse("P-256:X25519MLKEM768:X25519");
+    try std.testing.expectEqualSlices(NamedGroup, &.{ .secp256r1, .x25519mlkem768, .x25519 }, list.slice());
+    for ([_][]const u8{ "", ":", "X25519:", ":P256", "P-256:secp256r1", "x25519::P256", "X448", "P256:X25519:X25519MLKEM768:P256" }) |bad|
+        try std.testing.expectError(error.Usage, Groups.parse(bad));
+}
+
 pub const max_alpn = 8;
 
 /// Split a comma-separated ALPN list into `storage`. RFC 7301 §3.1: each
@@ -164,7 +199,7 @@ pub fn splitAlpn(text: []const u8, storage: *[max_alpn][]const u8) error{Usage}!
 }
 
 /// Display name for a TLS NamedGroup code point (RFC 8446 §4.2.7, RFC 8422,
-/// draft-ietf-tls-ecdhe-mlkem for the hybrid).
+/// RFC 10024 for the hybrid).
 pub fn groupName(code: u16) []const u8 {
     return switch (code) {
         0x001d => "X25519",

@@ -1200,14 +1200,32 @@ fn validateEndpoint(observed: metrics_http.ListenerObservation, v6: bool, port: 
 /// certificate/key/OCSP generation in mandatory HXHL.
 pub fn tlsConfigDigest(config: tls_server.Config) ![32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("onyx/companion/history/tls-config/1");
+    // Preserve the exact v1 digest when the new client proof policy is off.
+    // The domain pins the boolean without shifting any of the v1 fields.
+    hash.update(if (config.allow_mldsa_client_cert)
+        "onyx/companion/history/tls-config/2"
+    else
+        "onyx/companion/history/tls-config/1");
     inline for (@typeInfo(tls_server.Config).@"struct".field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "allow_mldsa_client_cert")) continue;
         if (comptime std.mem.eql(u8, name, "replay_guard")) {
             try runtime_pause.hashConfigValue(&hash, config.replay_guard != null);
         } else try hashTlsValue(&hash, @field(config, name));
     }
     return hash.finalResult();
 }
+
+test "history TLS digest pins client proof policy and selected groups separately" {
+    var cfg: tls_server.Config = .{ .cert_chain = &.{}, .request_client_cert = true };
+    const baseline = try tlsConfigDigest(cfg);
+    cfg.allow_mldsa_client_cert = true;
+    try std.testing.expect(!std.mem.eql(u8, &baseline, &try tlsConfigDigest(cfg)));
+    cfg.allow_mldsa_client_cert = false;
+    try std.testing.expectEqual(baseline, try tlsConfigDigest(cfg));
+    cfg.groups = &.{.x25519mlkem768};
+    try std.testing.expect(!std.mem.eql(u8, &baseline, &try tlsConfigDigest(cfg)));
+}
+
 fn hashTlsValue(hash: *std.crypto.hash.sha2.Sha256, value: anytype) !void {
     const T = @TypeOf(value);
     switch (@typeInfo(T)) {

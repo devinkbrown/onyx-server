@@ -19,13 +19,14 @@ browser at it:
      its verdict back;
   3. Chromium's NetLog (--log-net-log) is parsed for the SSL_CONNECT result:
      the TLS version must be 1.3 and the negotiated key-exchange group must be
-     X25519MLKEM768 (codepoint 0x11EC = 4588, draft-ietf-tls-ecdhe-mlkem).
+     X25519MLKEM768 (codepoint 0x11EC = 4588, RFC 10024).
 
 Usage:
   python3 tools/browser_tls_smoke.py [path-to-onyx-server]
 Env:
   CHROMIUM=/path/to/chromium   browser binary (default: chromium on PATH)
   ONYX_SMOKE_KEEP=1            keep the temp dir (netlog, daemon log)
+  ONYX_SMOKE_HYBRID_ONLY=1     require hybrid KEX and enable IRC client proof requests
 
 Exit 0 = PASS, 1 = FAIL, 77 = SKIP (no chromium / openssl). Never touches an
 installed service.
@@ -224,14 +225,20 @@ def main() -> int:
         spin = make_pki(work / "pki", openssl)
         irc_port, tls_port, ws_port, http_port = (free_port() for _ in range(4))
         cfg = work / "onyx.toml"
+        policy = ""
+        if os.environ.get("ONYX_SMOKE_HYBRID_ONLY") == "1":
+            # WSS must still work while the IRC listener requests certificates.
+            policy = "require_hybrid_kex = true\nrequest_client_cert = true\nallow_mldsa_client_cert = true\n"
+            log("hybrid-only profile with IRC client certificate requests enabled")
         cfg.write_text(
             "[node]\nid = 1\n"
             "[limits]\nnum_shards = 1\n"
-            f"[listen]\nirc = {irc_port}\nws = {ws_port}\n"
+            f"[listen]\nhost = \"127.0.0.1\"\nirc = {irc_port}\nws = {ws_port}\n"
             f"[tls]\nenabled = true\nport = {tls_port}\n"
             f"cert_path = \"{work / 'pki/leaf.pem'}\"\n"
             f"key_path = \"{work / 'pki/leaf.p8'}\"\n"
             "dns_name = \"localhost\"\n"
+            f"{policy}"
         )
 
         def raise_stack() -> None:

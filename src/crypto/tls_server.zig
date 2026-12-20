@@ -6,9 +6,9 @@
 //! back the returned flight; once `handshakeDone()` is true it streams
 //! application data through `encrypt()` / `decrypt()`.
 //!
-//! Scope (slice B of the TLS arc): TLS 1.3 only, X25519 key exchange, an
+//! TLS 1.3 with X25519MLKEM768, X25519 or P-256 key exchange, an
 //! Ed25519, ECDSA-P256, or RSA leaf certificate (CertificateVerify signed with
-//! the matching TLS 1.3 scheme), and the AES-128-GCM / ChaCha20-Poly1305 suites.
+//! the matching TLS 1.3 scheme), and AES-128/256-GCM or ChaCha20-Poly1305.
 //! Interop is pinned by loopback tests against the in-repo standards client
 //! `tls_client.Client`. HelloRetryRequest (RFC 8446 §4.1.4) is supported: when a
 //! ClientHello offers no key_share the server can use but does advertise a group
@@ -233,16 +233,10 @@ pub const Config = struct {
     /// ALPN protocols the server is willing to select, in preference order.
     /// Empty disables ALPN negotiation.
     alpn_protocols: []const []const u8 = &.{},
-    /// RFC 7301 §3.2: when `alpn_protocols` is non-empty and the client offers
-    /// an ALPN list sharing no protocol with it, abort with a fatal
-    /// `no_application_protocol` alert (the RFC's SHALL). A client offering no
-    /// ALPN extension always proceeds. Defaults to `false` (lenient: complete
-    /// the handshake with no protocol selected) because the daemon's IRC and
-    /// WebSocket listeners deliberately never refuse a client over ALPN (see
-    /// the daemon test "ALPN on the IRC TLS listener selects irc and never
-    /// refuses a client offering none or other ids"); a listener opts into the
-    /// strict RFC behaviour explicitly, as the BoGo shim does.
-    alpn_mismatch_fatal: bool = false,
+    /// RFC 7301 §3.2 requires no_application_protocol when both sides
+    /// enable ALPN but their lists are disjoint. A client omitting ALPN may
+    /// still connect. Set false only for explicit legacy compatibility.
+    alpn_mismatch_fatal: bool = true,
     /// Mutual TLS: when true the server sends a CertificateRequest and verifies
     /// the client's Certificate + CertificateVerify. CertFP pins by fingerprint,
     /// so any presented X.509 leaf or negotiated raw SPKI is accepted once its
@@ -250,6 +244,9 @@ pub const Config = struct {
     /// that declines (empty Certificate) still completes; `clientCertDer()` stays
     /// null. Default false is fully backward-compatible (no CertificateRequest).
     request_client_cert: bool = false,
+    /// Also accept ML-DSA X.509 client possession proofs in CertificateRequest.
+    /// Client certificates remain optional. The application owns CertFP trust.
+    allow_mldsa_client_cert: bool = false,
     /// Enable one post-handshake NewSessionTicket after the client Finished.
     /// The default is false so existing full handshakes remain byte-for-byte
     /// unchanged unless the caller opts into resumption.
@@ -380,40 +377,12 @@ pub const Config = struct {
     groups: []const supported_groups.NamedGroup = &default_groups,
 };
 
-/// Default `Config.groups`: the X25519MLKEM768 post-quantum hybrid first
-/// (Armor audit A2), then X25519, then secp256r1.
-pub const default_groups = [_]supported_groups.NamedGroup{ .x25519mlkem768, .x25519, .secp256r1 };
-
-/// Validate an ordered group preference list for `Config.groups`: non-empty,
-/// only groups this engine implements, and no group listed twice. Public so a
-/// config loader (the daemon's `[tls].groups`) can reject a bad list up front
-/// with the same rule `Server.init` enforces.
-pub fn validateGroups(groups: []const supported_groups.NamedGroup) error{BadGroupConfig}!void {
-    if (groups.len == 0) return error.BadGroupConfig;
-    for (groups, 0..) |g, i| {
-        switch (g) {
-            .x25519mlkem768, .x25519, .secp256r1 => {},
-            else => return error.BadGroupConfig,
-        }
-        for (groups[0..i]) |prev| if (prev == g) return error.BadGroupConfig;
-    }
-}
-
-/// Map a group name as an operator writes it (IANA "TLS Supported Groups"
-/// description, case-insensitive: `X25519MLKEM768`, `x25519`, `secp256r1`,
-/// plus the common aliases `P-256` / `P256`) to a `Config.groups` entry. Null
-/// for any name this engine does not implement. For the daemon's `[tls].groups`.
-pub fn groupFromName(name: []const u8) ?supported_groups.NamedGroup {
-    const table = [_]struct { []const u8, supported_groups.NamedGroup }{
-        .{ "x25519mlkem768", .x25519mlkem768 },
-        .{ "x25519", .x25519 },
-        .{ "secp256r1", .secp256r1 },
-        .{ "p-256", .secp256r1 },
-        .{ "p256", .secp256r1 },
-    };
-    for (table) |entry| if (std.ascii.eqlIgnoreCase(name, entry[0])) return entry[1];
-    return null;
-}
+// Keep the existing server API for config loaders and embedders.
+const tls_mldsa = @import("tls_mldsa.zig");
+const tls_policy = @import("tls.zig");
+pub const default_groups = tls_policy.default_groups;
+pub const validateGroups = tls_policy.validateGroups;
+pub const groupFromName = tls_policy.groupFromName;
 
 /// A pre-minted RFC 9345 delegated credential the server may present. All parts
 /// are produced offline: the caller signs `wire` with the DEFAULT leaf key and
@@ -909,6 +878,7 @@ pub const Server = struct {
         if (config.receive_record_size_limit < tls_record.record_size_limit_min or config.receive_record_size_limit > tls_record.record_size_limit_max) return error.InvalidRecordSizeLimit;
         if (config.cert_chain.len == 0) return error.NoCertificate;
         try validateGroups(config.groups);
+        if (config.allow_mldsa_client_cert and !config.request_client_cert) return error.BadState;
         const default_key = activeSigningKey(config) orelse return error.NoSigningKey;
         // Fail fast when the configured signing key's type can't match the leaf it
         // must sign for — otherwise every handshake produces a CertificateVerify
@@ -1084,7 +1054,20 @@ pub const Server = struct {
     /// unless RFC 7250 client RawPublicKey was negotiated, in which case it is the
     /// bare SPKI. SHA-256 of this is the SASL EXTERNAL CertFP.
     pub fn clientCertDer(self: *const Server) ?[]const u8 {
+        if (!self.handshakeDone()) return null;
         return self.client_cert_der;
+    }
+
+    /// A client proof is meaningful only after CertificateVerify and Finished.
+    /// A declined certificate or a PSK resumption has no fresh proof.
+    pub fn clientSignatureScheme(self: *const Server) ?tls_signature_scheme.SignatureScheme {
+        if (!self.handshakeDone()) return null;
+        return switch (self.client_leaf_key orelse return null) {
+            .ed25519 => .ed25519,
+            .ecdsa_p256 => .ecdsa_secp256r1_sha256,
+            .rsa => .rsa_pss_rsae_sha256,
+            .mldsa => |view| view.scheme,
+        };
     }
 
     pub fn selectedAlpn(self: *const Server) ?[]const u8 {
@@ -1564,13 +1547,12 @@ pub const Server = struct {
         self.client_leaf_key = if (self.client_cert_type_rpk)
             try clientKeyFromSpki(leaf)
         else
-            try clientKeyFromCert(leaf);
+            try clientKeyFromCert(leaf, self.config.allow_mldsa_client_cert);
         self.client_cert_der = leaf;
     }
 
     /// Verify the client's CertificateVerify over the transcript with the client
-    /// context, using the scheme matching the presented leaf key (Ed25519,
-    /// ECDSA P-256, or RSA-PSS — the schemes the CertificateRequest advertised).
+    /// context, using the advertised scheme matching the presented leaf key.
     /// A failed possession proof clears the captured cert so no untrusted
     /// fingerprint is exposed.
     fn verifyClientCertificateVerify(self: *Server, body: []const u8) Error!void {
@@ -1585,6 +1567,10 @@ pub const Server = struct {
         var in_buf: [cert_verify_input_max]u8 = undefined;
         const input = buildCertVerifyInput(&in_buf, client_certificate_verify_context, th[0..th_len]);
         switch (key) {
+            .mldsa => |view| {
+                if (!self.config.allow_mldsa_client_cert or self.client_cert_type_rpk) return self.failClientCert();
+                view.verify(tls_signature_scheme.SignatureScheme.fromInt(scheme), input, sig) catch return self.failClientCert();
+            },
             .ed25519 => |pk| {
                 if (scheme != @backingInt(tls_signature_scheme.SignatureScheme.ed25519)) return self.failClientCert();
                 if (sig.len != Ed25519.Signature.encoded_length) return self.failClientCert();
@@ -3099,8 +3085,13 @@ pub const Server = struct {
         defer body.deinit(self.allocator);
         try body.append(self.allocator, 0); // certificate_request_context: empty
 
-        var sigs_buf: [2 + 2 * client_cert_schemes.len]u8 = undefined;
-        const sigs = try tls_signature_scheme.build(&sigs_buf, &client_cert_schemes);
+        const with_mldsa = client_cert_schemes ++ tls_policy.mldsa_schemes;
+        const offered: []const tls_signature_scheme.SignatureScheme = if (self.config.allow_mldsa_client_cert and !self.client_cert_type_rpk)
+            &with_mldsa
+        else
+            &client_cert_schemes;
+        var sigs_buf: [2 + 2 * with_mldsa.len]u8 = undefined;
+        const sigs = try tls_signature_scheme.build(&sigs_buf, offered);
         var ext_storage: [48]u8 = undefined;
         var ext_builder = try tls_extension.Builder.begin(&ext_storage);
         try ext_builder.addTyped(.signature_algorithms, sigs);
@@ -4032,6 +4023,8 @@ fn buildCertVerifyInput(out: *[cert_verify_input_max]u8, context: []const u8, tr
 /// Client leaf public key kinds we can verify a client CertificateVerify with
 /// (must stay in sync with `Server.client_cert_schemes`).
 const ClientLeafKey = union(enum) {
+    // Like RSA, this view borrows the owned client_cert_der until deinit.
+    mldsa: tls_mldsa.KeyView,
     ed25519: Ed25519.PublicKey,
     ecdsa_p256: ecdsa_p256.PublicKey,
     // `n`/`e` borrow the leaf DER, which the caller keeps owned in
@@ -4091,12 +4084,15 @@ fn clientKeyFromSpki(spki_der: []const u8) Error!ClientLeafKey {
     return error.BadHandshake;
 }
 
-/// Extract the public key from a leaf certificate. CertFP/EXTERNAL target
-/// Ed25519, ECDSA P-256, and RSA client certs; any other SPKI yields an error
-/// so the caller fails the possession proof rather than trusting an
-/// unverifiable cert.
-fn clientKeyFromCert(der: []const u8) Error!ClientLeafKey {
+/// ML-DSA is limited to explicitly enabled X.509 client proofs. The raw
+/// public key path and default CertificateRequest stay classical.
+fn clientKeyFromCert(der: []const u8, allow_mldsa: bool) Error!ClientLeafKey {
     const cert = x509.parse(der) catch return error.BadHandshake;
+    if (allow_mldsa) {
+        if (tls_mldsa.parseSpki(cert.spki_der)) |view| {
+            return .{ .mldsa = view };
+        } else |err| if (err != error.UnsupportedKey) return error.BadHandshake;
+    }
     return clientKeyFromSpki(cert.spki_der);
 }
 
@@ -6798,6 +6794,9 @@ test "loopback: TLS 1.3 PSK-DHE session resumption and binder tamper abort" {
     try std.testing.expect(resumed_client.leaf_key == null);
     _ = try resumed_server.feed(rcfin);
     try std.testing.expect(resumed_server.handshakeDone());
+    try std.testing.expectEqual(supported_groups.NamedGroup.x25519mlkem768, resumed_client.negotiatedGroup().?);
+    try std.testing.expectEqual(resumed_server.selected_group.toInt(), resumed_client.negotiatedGroup().?.toInt());
+    try std.testing.expect(resumed_client.peerSignatureScheme() == null);
 
     const s2c = try resumed_server.encrypt("resumed down");
     defer alloc.free(s2c);
@@ -9645,6 +9644,20 @@ test "mTLS: CertificateRequest wire encoding is exact (RFC 8446 §4.3.2)" {
         0x03, 0x08, 0x04,
     };
     try std.testing.expectEqualSlices(u8, &expected, out.items);
+    try std.testing.expectError(error.BadState, Server.init(alloc, .{
+        .cert_chain = &.{der},
+        .signing_key = kp,
+        .allow_mldsa_client_cert = true,
+    }));
+    server.config.allow_mldsa_client_cert = true;
+    out.clearRetainingCapacity();
+    try server.writeCertificateRequest(&out);
+    const with_mldsa = [_]u8{
+        0x0d, 0, 0, 0x15, 0, 0, 0x12, 0, 0x0d, 0, 0x0e, 0, 0x0c,
+        8,    7, 4, 3,    8, 4, 9,    5, 9,    4, 9,    6,
+    };
+    try std.testing.expectEqualSlices(u8, &with_mldsa, out.items);
+    try std.testing.expect(server.clientSignatureScheme() == null);
 }
 
 test "clientKeyFromCert parses an RSA-2048 leaf SPKI into modulus/exponent" {
@@ -9662,7 +9675,7 @@ test "clientKeyFromCert parses an RSA-2048 leaf SPKI into modulus/exponent" {
         .dns_names = &.{"client.test"},
         .is_ca = false,
     });
-    const key = try clientKeyFromCert(der);
+    const key = try clientKeyFromCert(der, false);
     try std.testing.expect(key == .rsa);
     // n/e must round-trip the DER INTEGER encoding exactly (the leading 0x00 DER
     // adds for a set MSB is stripped back off by rsaUnsignedInt).
@@ -11562,6 +11575,7 @@ test "group config: the configured order picks the key_share among a full client
         defer client.deinit();
         try std.testing.expectEqual(@as(usize, 1), try groupTestDrive(&server, &client));
         try std.testing.expectEqual(case.want, server.selected_group);
+        try std.testing.expectEqual(case.want.toInt(), client.negotiatedGroup().?.toInt());
     }
 }
 
@@ -11584,7 +11598,51 @@ test "group config: HelloRetryRequest asks for the first configured group the cl
         try std.testing.expectEqual(@as(usize, 2), try groupTestDrive(&server, &client));
         try std.testing.expectEqual(case.want, server.hrr_group);
         try std.testing.expectEqual(case.want, server.selected_group);
+        try std.testing.expectEqual(case.want.toInt(), client.negotiatedGroup().?.toInt());
     }
+}
+
+test "TLS hybrid-only policy survives ECH and HRR without classical fallback" {
+    const tls_client = @import("tls_client.zig");
+    const alloc = std.testing.allocator;
+    var fx: EchHrrFixture = .{};
+    try fx.init(0x55);
+    for ([_]bool{ false, true }) |retry| {
+        var server = try Server.init(alloc, .{
+            .cert_chain = &.{fx.der},
+            .signing_key = fx.kp,
+            .ech_keys = &fx.ech_keys,
+            .groups = &.{ .x25519, .x25519mlkem768 },
+        });
+        defer server.deinit();
+        var client = try tls_client.Client.init(alloc, .{
+            .server_name = "irc.test",
+            .trust_anchors = &.{fx.der},
+            .ech_config_list = fx.ech_list,
+            .groups = &tls_policy.hybrid_only_groups,
+        });
+        defer client.deinit();
+        if (retry) client.offerNoSharesForTest();
+        try std.testing.expectEqual(@as(usize, if (retry) 2 else 1), try groupTestDrive(&server, &client));
+        try std.testing.expect(server.ech_accepted and client.echAccepted().?);
+        try std.testing.expectEqual(supported_groups.NamedGroup.x25519mlkem768, client.negotiatedGroup().?);
+        try std.testing.expectEqual(tls_keyshare.NamedGroup.x25519mlkem768, server.selected_group);
+        try std.testing.expectEqual(tls_signature_scheme.SignatureScheme.ed25519, client.peerSignatureScheme().?);
+    }
+}
+
+test "TLS hybrid-only server refuses a classical-only client" {
+    const tls_client = @import("tls_client.zig");
+    const alloc = std.testing.allocator;
+    var cert_buf: [1024]u8 = undefined;
+    const fx = try groupTestCert(&cert_buf, 0x96);
+    var server = try Server.init(alloc, .{ .cert_chain = &.{fx.der}, .signing_key = fx.kp, .groups = &tls_policy.hybrid_only_groups });
+    defer server.deinit();
+    var client = try tls_client.Client.init(alloc, .{ .server_name = "irc.test", .trust_anchors = &.{fx.der}, .groups = &.{ .x25519, .secp256r1 } });
+    defer client.deinit();
+    try std.testing.expectError(error.UnsupportedGroup, groupTestDrive(&server, &client));
+    try std.testing.expect(!server.handshakeDone() and !server.hrr_sent);
+    try std.testing.expect(client.negotiatedGroup() == null and client.peerSignatureScheme() == null);
 }
 
 test "group config: a client offering only disabled groups is refused with UnsupportedGroup" {
@@ -12429,11 +12487,9 @@ test "conformance (RFC 8446 §6.1): closeNotify emits one encrypted close_notify
     }
 }
 
-test "conformance: ALPN mismatch is lenient by default so the daemon IRC listener never refuses" {
-    // The daemon's tls13Config does not set alpn_mismatch_fatal; its policy
-    // test requires an {"h2"} offer on the IRC listener to proceed.
+test "conformance: ALPN mismatch sends fatal no_application_protocol by default" {
     const cfg: Config = .{ .cert_chain = &.{} };
-    try std.testing.expect(!cfg.alpn_mismatch_fatal);
+    try std.testing.expect(cfg.alpn_mismatch_fatal);
     const alloc = std.testing.allocator;
     var cert_buf: [1024]u8 = undefined;
     const fx = try exploitServerFixture(&cert_buf, 0x69);
@@ -12442,8 +12498,10 @@ test "conformance: ALPN mismatch is lenient by default so the daemon IRC listene
     const alpn_h2 = "\x00\x03\x02h2";
     const ch = try confHello(alloc, .{ .alpn = alpn_h2 });
     defer alloc.free(ch);
-    try confFeedOk(&server, ch);
-    try std.testing.expect(server.selectedAlpn() == null);
+    try std.testing.expectError(error.NoApplicationProtocol, server.feed(ch));
+    const alert = server.takeAlert(error.NoApplicationProtocol) orelse return error.TestUnexpectedResult;
+    defer alloc.free(alert);
+    try std.testing.expectEqualSlices(u8, &.{ 21, 3, 3, 0, 2, 2, 120 }, alert);
 }
 
 test "conformance: after markTxOffloaded no userspace seal reuses a kernel-owned nonce" {

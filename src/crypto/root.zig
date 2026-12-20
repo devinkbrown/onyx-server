@@ -64,6 +64,7 @@ pub const tls_record = @import("tls_record.zig");
 pub const tls_resumption = @import("tls_resumption.zig");
 pub const tls_server = @import("tls_server.zig");
 pub const tls = @import("tls.zig");
+pub const tls_mldsa = @import("tls_mldsa.zig");
 pub const totp = @import("totp.zig");
 pub const treekem = @import("treekem.zig");
 pub const vrf = @import("vrf.zig");
@@ -144,6 +145,7 @@ test {
     _ = tls_resumption;
     _ = tls_server;
     _ = tls;
+    _ = tls_mldsa;
     _ = totp;
     _ = treekem;
     _ = vrf;

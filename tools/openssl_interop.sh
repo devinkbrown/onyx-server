@@ -10,8 +10,9 @@
 #   group (X25519, secp256r1, X25519MLKEM768 when this OpenSSL has it, plus a
 #   HelloRetryRequest case), every enabled TLS 1.2 suite (ECDSA and RSA
 #   leaves), 1.3 and 1.2 session resumption (-sess_out / -sess_in), ALPN, and
-#   an OCSP status_request (-status). Each handshake must verify the chain
-#   (-verify_return_error) and carry IRC application data (NICK/USER -> 001).
+#   an OCSP status_request (-status). Also check WSS, ML-DSA client proofs
+#   and the hybrid-only listener. Each successful IRC handshake verifies the chain
+#   (-verify_return_error) and carries IRC application data (NICK/USER -> 001).
 #
 #   Client side: builds tools/openssl_interop_client.zig (the daemon's real
 #   `http_fetch` outbound path: TLS 1.3 client with the hardened TLS 1.2
@@ -33,8 +34,7 @@
 #   ONYX_INTEROP_STRICT=1  release-gate mode: any SKIP is a FAIL
 #
 # Exit 0 = every required case passed. Optional cases (a group this OpenSSL
-# lacks) are reported as SKIP and fail the run only in strict mode. KNOWN marks
-# a documented Armor deviation from an RFC (reported, never counted as PASS).
+# lacks) are reported as SKIP and fail the run only in strict mode.
 set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -63,9 +63,8 @@ trap cleanup EXIT
 pass=0
 fail=0
 skip=0
-known=0
 results=()
-record() { # record PASS|FAIL|SKIP|KNOWN "name" "detail"
+record() { # record PASS|FAIL|SKIP "name" "detail"
   local status="$1" detail="${3:-}"
   if [[ "${status}" == SKIP && "${STRICT}" == "1" ]]; then
     status=FAIL
@@ -76,7 +75,6 @@ record() { # record PASS|FAIL|SKIP|KNOWN "name" "detail"
     PASS) pass=$((pass + 1)) ;;
     FAIL) fail=$((fail + 1)) ;;
     SKIP) skip=$((skip + 1)) ;;
-    KNOWN) known=$((known + 1)) ;;
   esac
   printf '[interop] %-5s %s %s\n' "${status}" "$2" "${detail}"
 }
@@ -179,8 +177,20 @@ ca_der_b64="$("${OPENSSL}" x509 -in "${pki}/ca.pem" -outform DER | base64 -w0)"
 # ── Daemon ───────────────────────────────────────────────────────────────────
 
 daemon_tls_port=""
-start_daemon() { # start_daemon leaf-name
-  local name="$1" dir="${work}/daemon-$1"
+daemon_ws_port=""
+start_daemon() { # start_daemon leaf-name [hybrid]
+  local name="$1" dir="${work}/daemon-$1-${2:-compat}"
+  local tls12=true hybrid=false request=false ws_setting=""
+  if [[ "${name}" == "rsa" ]]; then
+    request=true
+    daemon_ws_port="$(free_port)"
+    ws_setting="ws = ${daemon_ws_port}"
+  fi
+  if [[ "${2:-}" == "hybrid" ]]; then
+    tls12=false
+    hybrid=true
+    request=true
+  fi
   mkdir -p "${dir}"
   local irc_port tls_port
   irc_port="$(free_port)"
@@ -191,17 +201,26 @@ id = 1
 [limits]
 num_shards = 1
 [listen]
+host = "127.0.0.1"
 irc = ${irc_port}
+${ws_setting}
 [tls]
 enabled = true
 port = ${tls_port}
 cert_path = "${pki}/${name}.pem"
 key_path = "${pki}/${name}.p8"
 dns_name = "localhost"
-enable_tls12 = true
+enable_tls12 = ${tls12}
+require_hybrid_kex = ${hybrid}
+request_client_cert = ${request}
+allow_mldsa_client_cert = ${hybrid}
 enable_resumption = true
 alpn = ["irc"]
 EOF
+  # Leave the setting absent for the default mismatch checks.
+  if [[ "${name}" == "rsa" ]]; then
+    echo "strict_alpn = false" >>"${dir}/onyx.toml"
+  fi
   (
     cd "${dir}" || exit 1
     # A Debug daemon with [tls] enabled needs a large stack (upgrade_smoke.py).
@@ -257,6 +276,29 @@ server_case() { # server_case name expect-substring s_client-args...
     record FAIL "${name}" "handshake ok but no IRC 001 over TLS"
   else
     record PASS "${name}" "${want}"
+  fi
+}
+
+check_client_proof() {
+  local expect_proof="$1" out="${work}/client-proof-$1.log"
+  if ! "${OPENSSL}" list -tls-signature-algorithms 2>/dev/null | grep -qi 'mldsa65'; then
+    record SKIP "s_client ML-DSA-65 proof ${expect_proof}" "unavailable in this OpenSSL"
+    return
+  fi
+  if [[ ! -s "${pki}/client.pem" ]]; then
+    "${OPENSSL}" req -x509 -newkey ML-DSA-65 -nodes -subj /CN=interop-client -days 1 \
+      -addext extendedKeyUsage=clientAuth -addext keyUsage=digitalSignature \
+      -keyout "${pki}/client.key" -out "${pki}/client.pem" >/dev/null 2>&1 ||
+      die "ML-DSA client leaf generation failed"
+  fi
+  s_client_irc "${out}" -tls1_3 -msg -cert "${pki}/client.pem" -key "${pki}/client.key"
+  local proof=no
+  if grep -qE '^>>> .*Handshake.*CertificateVerify' "${out}"; then proof=yes; fi
+  if grep -qE '^<<< .*Handshake.*CertificateRequest' "${out}" &&
+      grep -qE '^:[^ ]+ 001 ' "${out}" && [[ "${proof}" == "${expect_proof}" ]]; then
+    record PASS "s_client ML-DSA-65 proof ${expect_proof}" "client CertificateVerify=${proof}, IRC 001"
+  else
+    record FAIL "s_client ML-DSA-65 proof ${expect_proof}" "client CertificateVerify=${proof}, expected request and registration"
   fi
 }
 
@@ -318,21 +360,17 @@ run_server_side() {
   # (-brief omits the ALPN line, so these use the full summary.)
   server_case "s_client tls1.3 ALPN irc" "ALPN protocol: irc" -tls1_3 -alpn irc
   server_case "s_client tls1.2 ALPN irc" "ALPN protocol: irc" -tls1_2 -alpn irc
-  # RFC 7301 §3.2: with no overlap the server SHALL abort with the
-  # no_application_protocol alert. Armor currently proceeds without selecting
-  # a protocol; that documented deviation is KNOWN, never PASS, and flips to
-  # PASS once the engine sends the alert.
-  local alpn_out="${work}/s_client.alpn_mismatch.log"
-  s_client_irc "${alpn_out}" -tls1_3 -alpn h2
-  if expect_in "${alpn_out}" "no application protocol"; then
-    record PASS "s_client tls1.3 ALPN mismatch" "no_application_protocol alert"
-  elif expect_in "${alpn_out}" "ALPN protocol:"; then
-    record FAIL "s_client tls1.3 ALPN mismatch" "server selected an unoffered protocol"
-  elif grep -qE '^:[^ ]+ 001 ' "${alpn_out}"; then
-    record KNOWN "s_client tls1.3 ALPN mismatch" "RFC 7301 §3.2 deviation: no alert; no protocol selected, connection proceeds"
-  else
-    record FAIL "s_client tls1.3 ALPN mismatch" "$(grep -m1 -iE 'error|alert' "${alpn_out}" | tr -d '\r')"
-  fi
+  # RFC 7301 §3.2 requires a fatal alert before any application data.
+  for v in tls1_3 tls1_2; do
+    local mismatch="${work}/alpn-strict-${v}.log"
+    if ! s_client_irc "${mismatch}" "-${v}" -alpn h2 -brief &&
+        grep -qiE 'no application protocol|alert number 120' "${mismatch}" &&
+        ! grep -qE '^:[^ ]+ 001 ' "${mismatch}"; then
+      record PASS "s_client ${v} default ALPN mismatch" "no_application_protocol"
+    else
+      record FAIL "s_client ${v} default ALPN mismatch" "expected alert 120 before IRC registration"
+    fi
+  done
 
   # OCSP status_request: no responder is configured for the test CA, so the
   # server must simply not staple (RFC 6066 §8) and the handshake proceeds.
@@ -341,6 +379,23 @@ run_server_side() {
 
   stop_last_daemon
   start_daemon rsa
+  server_case "s_client explicit ALPN compatibility" "No ALPN negotiated" -tls1_3 -alpn h2
+  check_client_proof no
+  # The same daemon requests client credentials on IRC. Neither WSS engine
+  # may send a CertificateRequest, even to a client that could answer one.
+  for v in tls1_3 tls1_2; do
+    local ws_log="${work}/wss-${v}.log"
+    if timeout 15 "${OPENSSL}" s_client -connect "127.0.0.1:${daemon_ws_port}" \
+        -servername localhost -CAfile "${pki}/ca.pem" -verify_hostname localhost \
+        -verify_return_error "-${v}" -alpn h2,http/1.1 -msg </dev/null >"${ws_log}" 2>&1 &&
+        expect_in "${ws_log}" "ALPN protocol: http/1.1" &&
+        expect_in "${ws_log}" "Verify return code: 0 (ok)" &&
+        ! grep -qE '^<<< .*Handshake.*CertificateRequest' "${ws_log}"; then
+      record PASS "s_client ${v} WSS" "http/1.1 without CertificateRequest"
+    else
+      record FAIL "s_client ${v} WSS" "expected verified http/1.1 without client auth"
+    fi
+  done
   server_case "s_client tls1.3 RSA leaf (rsa_pss_rsae)" "Ciphersuite: TLS_AES_128_GCM_SHA256" \
     -tls1_3 -ciphersuites TLS_AES_128_GCM_SHA256 -brief
   for suite in ECDHE-RSA-AES128-GCM-SHA256 ECDHE-RSA-AES256-GCM-SHA384 ECDHE-RSA-CHACHA20-POLY1305; do
@@ -348,6 +403,24 @@ run_server_side() {
       -tls1_2 -cipher "${suite}" -brief
   done
   stop_last_daemon
+
+  if group_supported X25519MLKEM768; then
+    start_daemon ecdsa hybrid
+    check_client_proof yes
+    server_case "s_client hybrid-only IRC listener" "$(group_evidence X25519MLKEM768)" \
+      -tls1_3 -groups X25519MLKEM768
+    local denied="${work}/s_client.hybrid-only-denied.log"
+    if ! s_client_irc "${denied}" -tls1_3 -groups X25519 -brief &&
+        grep -qiE 'alert handshake failure|alert number 40' "${denied}" &&
+        ! grep -qE '^:[^ ]+ 001 ' "${denied}"; then
+      record PASS "s_client hybrid-only excludes X25519" "fatal handshake_failure"
+    else
+      record FAIL "s_client hybrid-only excludes X25519" "expected handshake_failure before IRC registration"
+    fi
+    stop_last_daemon
+  else
+    record SKIP "s_client hybrid-only listener" "no hybrid group in this OpenSSL"
+  fi
 }
 
 # ── Client side: http_fetch against openssl s_server -www ───────────────────
@@ -421,5 +494,5 @@ run_client_side
 echo
 echo "[interop] ===== summary (${ossl_version}) ====="
 printf '%s\n' "${results[@]}"
-echo "[interop] ${pass} passed; ${fail} failed; ${skip} skipped; ${known} known deviations"
+echo "[interop] ${pass} passed; ${fail} failed; ${skip} skipped"
 ((fail == 0 && pass > 0))

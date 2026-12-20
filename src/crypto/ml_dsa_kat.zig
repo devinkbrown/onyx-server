@@ -385,25 +385,19 @@ test "GAP-K5 verify-only is the permanent 1.x posture" {
     try testing.expect(std.meta.stringToEnum(SignatureScheme, "ed25519") != null);
     try testing.expect(std.meta.stringToEnum(SignatureScheme, "ecdsa_secp256r1_sha256") != null);
     try testing.expect(std.meta.stringToEnum(SignatureScheme, "rsa_pss_rsae_sha256") != null);
-    try testing.expect(std.meta.stringToEnum(SignatureScheme, "mldsa44") == null);
-    try testing.expect(std.meta.stringToEnum(SignatureScheme, "mldsa65") == null);
-    try testing.expect(std.meta.stringToEnum(SignatureScheme, "mldsa87") == null);
-
-    const info = @typeInfo(SignatureScheme).@"enum";
-    const drafts = [_]u16{ 0x0904, 0x0905, 0x0906 };
-    inline for (info.field_names) |name| {
-        try testing.expect(std.mem.indexOf(u8, name, "ml_dsa") == null);
-        try testing.expect(std.mem.indexOf(u8, name, "mldsa") == null);
+    // Registry recognition enables opt-in verification only. The default
+    // ClientHello must not advertise an ML-DSA CertificateVerify scheme.
+    const policy = @import("tls.zig");
+    const defaults = @import("tls_client.zig").Options{ .server_name = "example.test", .trust_anchors = &.{} };
+    try testing.expect(!defaults.require_mldsa);
+    try testing.expectEqual(@as(u16, 0x0904), SignatureScheme.mldsa44.toInt());
+    try testing.expectEqual(@as(u16, 0x0905), SignatureScheme.mldsa65.toInt());
+    try testing.expectEqual(@as(u16, 0x0906), SignatureScheme.mldsa87.toInt());
+    for (policy.mldsa_schemes) |scheme| {
+        try testing.expect(std.mem.indexOfScalar(SignatureScheme, &policy.default_signature_schemes, scheme) == null);
+    }
+    inline for (@typeInfo(SignatureScheme).@"enum".field_names) |name| {
         try testing.expect(std.mem.indexOf(u8, name, "slh") == null);
         try testing.expect(std.mem.indexOf(u8, name, "sphincs") == null);
-    }
-    inline for (info.field_values) |value| {
-        inline for (drafts) |code| {
-            try testing.expect(value != code);
-        }
-    }
-    inline for (drafts) |code| {
-        const scheme: SignatureScheme = @fromBackingInt(@intCast(code));
-        try testing.expect(std.enums.tagName(SignatureScheme, scheme) == null);
     }
 }

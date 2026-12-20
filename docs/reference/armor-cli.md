@@ -22,8 +22,8 @@ usage for the built revision.
 | `asn1parse` | `[-in path] [-inform pem|der] [-label name]`; bounded ASN.1 inspection. | [asn1parse_cmd.zig](../../src/cli/asn1parse_cmd.zig) |
 | `ocsp` | `[-in path] [-inform pem|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex] [-at epoch]` or `-fetch -cert path -issuer path [-url url] [-CAfile bundle] [-out path]`; inspect/verify a stapled response offline or fetch one online from an OCSP responder. | [ocsp_cmd.zig](../../src/cli/ocsp_cmd.zig) |
 | `crl` | `[-in path] [-inform pem|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex] [-at epoch]`; inspect or authenticate a CRL and assess a serial under its freshness policy. | [crl_cmd.zig](../../src/cli/crl_cmd.zig) |
-| `s_client` | `-connect host:port -CAfile bundle [-servername dns] [-name dns] [-alpn proto]` (with optional ECH/DC flags); connects to a TLS 1.3 server over TCP, verifies the chain/hostname and stapled OCSP, prints the negotiated session, and relays stdin/stdout. | [s_client_cmd.zig](../../src/cli/s_client_cmd.zig) |
-| `s_server` | `-accept port -cert path -key path [-alpn proto] [-status_file path] [-ech_config path -ech_key path] [-dc path -dc_key path]`; minimal standalone TLS 1.3 echo server for offline deployment rehearsal (no kTLS/tickets/0-RTT). | [s_server_cmd.zig](../../src/cli/s_server_cmd.zig) |
+| `s_client` | `-connect host:port -CAfile bundle [-servername dns] [-name dns] [-alpn proto] [-groups list] [-require-mldsa] [-ech file] [-dc] [-brief]` connects over TLS 1.3, checks the peer and prints the negotiated session. | [s_client_cmd.zig](../../src/cli/s_client_cmd.zig) |
+| `s_server` | `-accept [host:]port -cert path -key path [-groups list] [-request-client-cert] [-allow-mldsa-client-cert] [-alpn proto] [-status_file path] [-ech-config path -ech-key path] [-dc path -dc-key path]` runs a TLS 1.3 echo server. | [s_server_cmd.zig](../../src/cli/s_server_cmd.zig) |
 | `enc` | `[-d] -passfile path [-in path] [-out path]`; authenticated passphrase file encryption/decryption (`ARMORENC` v1 using Argon2id + ChaCha20-Poly1305 / AES-256-GCM; passphrase from file, never argv). | [enc_cmd.zig](../../src/cli/enc_cmd.zig) |
 | `ech-gen` | Generate an X25519 ECH keypair and `ECHConfigList` for `[[tls.ech_keys]]`. | [ech_gen_cmd.zig](../../src/cli/ech_gen_cmd.zig) |
 | `dc` | Mint, inspect, or validate RFC 9345 delegated credentials for `s_server` or daemon use. | [dc_cmd.zig](../../src/cli/dc_cmd.zig) |
@@ -52,8 +52,38 @@ explicit anchors and the expected DNS identity.
 
 Use `s_client`/`s_server` for standalone TLS 1.3 CLI checks alongside the
 project's daemon TLS smoke harness when validating a production listener. On
-stdin EOF `s_client` half-closes TCP rather than emitting a `close_notify`
-record, and `crl` remains an offline inspection/verification tool (no HTTP fetch).
+stdin EOF the normal `s_client` relay sends `close_notify` before the TCP
+half-close. The `-ign_eof` option waits for the peer. The `crl` command works offline.
+
+## Hybrid key exchange and ML-DSA
+
+Both TLS commands accept an ordered, colon-separated `-groups` list with one
+to three distinct names. The default is `X25519MLKEM768:X25519:secp256r1`.
+A single hybrid name excludes classical fallback. The group printed by
+`s_client` comes from the completed handshake, including after a retry.
+
+```sh
+armor s_client -connect 127.0.0.1:4433 -servername localhost -CAfile ca.pem \
+  -groups X25519MLKEM768 -require-mldsa -brief
+```
+
+This example needs a peer that **signs** with ML-DSA-44, -65 or -87.
+`-require-mldsa` requires an X.509 leaf and a live ML-DSA CertificateVerify.
+It excludes delegated credentials. An issuer may still sign that leaf with a
+classical algorithm. The normal trust anchor, DNS identity and time checks apply.
+
+```sh
+armor s_server -accept 127.0.0.1:4433 -cert server.pem -key server.key \
+  -groups X25519MLKEM768 -request-client-cert -allow-mldsa-client-cert
+```
+
+This second example serves a **classical** Ed25519, P-256 or RSA identity.
+It can verify a client's ML-DSA possession proof. A client may decline the
+request. The echo server has no client CA or account authorization policy.
+The two commands illustrate different roles. Use the
+[OpenSSL interop harness](../../tools/armor_pq_interop.py) for working pairs.
+`armor x509 -text` names ML-DSA and SLH-DSA public keys. Certificate
+inspection alone establishes neither trust nor support for TLS signing.
 
 ## Exit status and verification
 

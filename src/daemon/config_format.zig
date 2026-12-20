@@ -848,6 +848,11 @@ pub const Config = struct {
         /// Request a client certificate (mutual TLS) so SASL EXTERNAL can match
         /// the presented fingerprint to an account. Off by default.
         request_client_cert: bool = false,
+        /// Also accept an ML-DSA X.509 client possession proof on TLS 1.3.
+        allow_mldsa_client_cert: bool = false,
+        /// New handshakes must use X25519MLKEM768. Incompatible with TLS 1.2
+        /// and early application data on either TCP or QUIC.
+        require_hybrid_kex: bool = false,
         /// Also accept hardened TLS 1.2 (ECDHE-AEAD) clients on the same listener,
         /// via version-dispatch. Off by default to keep the modern TLS-1.3-only
         /// posture; enabling it widens the accepted protocol surface. The 1.2 leg
@@ -883,10 +888,11 @@ pub const Config = struct {
         ech_keys: []EchKeyDef = &.{},
         /// ALPN protocol ids the IRC TLS listener may select, in preference
         /// order (`[tls] alpn`, owned). Null means the default `["irc"]`; an
-        /// explicit empty list turns ALPN off. A client that sends no ALPN, or
-        /// only ids not listed here, still completes the handshake: the server
-        /// then omits ALPN from EncryptedExtensions and never sends an alert.
+        /// explicit empty list turns ALPN off. A client omitting ALPN may
+        /// still connect. An unmatched offer fails unless strict_alpn is off.
         alpn: ?[]const []const u8 = null,
+        /// Reject an ALPN offer with no common protocol (RFC 7301 §3.2).
+        strict_alpn: bool = true,
         /// RFC 8879 certificate compression (zlib) for clients that offer it.
         /// The compressed form is sent only when it is smaller. Default off.
         cert_compression: bool = false,
@@ -1332,12 +1338,15 @@ pub const TomlError = toml.ParseError || error{
     Ocg2MintingRequiresProjection,
     /// `[tls]` policy keys: wrong type or out of range.
     @"tls.alpn",
+    @"tls.strict_alpn",
     @"tls.cert_compression",
     @"tls.enforce_cert_signature_algorithms",
     @"tls.debug_log",
     @"tls.ticket_lifetime",
     @"tls.mooring_max_meshpass_len",
     @"tls.groups",
+    @"tls.require_hybrid_kex",
+    @"tls.allow_mldsa_client_cert",
     @"tls.delegated_credentials",
     @"tls.delegated_credentials.key_out_dir is not supported: the delegated private key never leaves process memory",
     /// `[webtransport]` QUIC policy keys: wrong type, out of range, or an
@@ -1935,6 +1944,13 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     if (doc.getString("tls.ktls")) |s| cfg.tls.ktls = parseKtlsMode(s) orelse return error.ParseError;
     try parseTlsPolicy(allocator, resolver, doc, &cfg);
     try parseWebTransportPolicy(allocator, resolver, doc, &cfg);
+    if (cfg.tls.require_hybrid_kex) {
+        if (cfg.tls.enable_tls12 or cfg.tls.early_data_max_size != 0 or cfg.webtransport.early_data)
+            return error.@"tls.require_hybrid_kex";
+        if (cfg.tls.groups) |groups| {
+            if (groups.len != 1 or groups[0] != .x25519mlkem768) return error.@"tls.require_hybrid_kex";
+        }
+    }
 
     // [[tls.sni]] — additional SNI-selectable certificates. Each entry pairs one
     // or more host names with an on-disk cert+key; main.zig loads the material
@@ -2475,6 +2491,16 @@ fn parseTlsPolicy(allocator: std.mem.Allocator, resolver: Resolver, doc: toml.Do
     if (doc.get("tls.ratchet_max_skip") != null) return error.@"tls.ratchet_max_skip was removed: it never applied to the daemon";
     if (doc.get("tls.treekem_max_members") != null) return error.@"tls.treekem_max_members was removed: it never applied to the daemon";
 
+    if (doc.get("tls.require_hybrid_kex")) |value| switch (value.*) {
+        .boolean => |b| cfg.tls.require_hybrid_kex = b,
+        else => return error.@"tls.require_hybrid_kex",
+    };
+    if (doc.get("tls.allow_mldsa_client_cert")) |value| switch (value.*) {
+        .boolean => |b| cfg.tls.allow_mldsa_client_cert = b,
+        else => return error.@"tls.allow_mldsa_client_cert",
+    };
+    if (cfg.tls.allow_mldsa_client_cert and !cfg.tls.request_client_cert)
+        return error.@"tls.allow_mldsa_client_cert";
     if (doc.get("tls.alpn")) |value| {
         const items = switch (value.*) {
             .array => |arr| arr,
@@ -2493,6 +2519,10 @@ fn parseTlsPolicy(allocator: std.mem.Allocator, resolver: Resolver, doc: toml.Do
         if (cfg.tls.alpn) |old| freeStringList(allocator, old);
         cfg.tls.alpn = list;
     }
+    if (doc.get("tls.strict_alpn")) |value| switch (value.*) {
+        .boolean => |b| cfg.tls.strict_alpn = b,
+        else => return error.@"tls.strict_alpn",
+    };
     if (doc.get("tls.cert_compression")) |value| switch (value.*) {
         .boolean => |b| cfg.tls.cert_compression = b,
         else => return error.@"tls.cert_compression",
@@ -2519,7 +2549,7 @@ fn parseTlsPolicy(allocator: std.mem.Allocator, resolver: Resolver, doc: toml.Do
             .array => |arr| arr,
             else => return error.@"tls.groups",
         };
-        if (items.len == 0 or items.len > 8) return error.@"tls.groups";
+        if (items.len == 0 or items.len > tls_server.default_groups.len) return error.@"tls.groups";
         const list = try allocator.alloc(supported_groups.NamedGroup, items.len);
         errdefer allocator.free(list);
         for (items, list) |*item, *slot| {
@@ -3163,6 +3193,16 @@ const restart_required_config_fields = [_][]const u8{
 };
 
 const startup_only_config_fields = [_][]const u8{
+    // Group and proof settings are projected when the listeners start.
+    "tls.require_hybrid_kex",
+    "tls.alpn",
+    "tls.strict_alpn",
+    "tls.groups",
+    "tls.enable_tls12",
+    "tls.request_client_cert",
+    "tls.allow_mldsa_client_cert",
+    "tls.early_data_max_size",
+    "webtransport.early_data",
     // Opened by `main` at startup (and by each Helix successor).
     "logging.stderr_file",
     // The metrics listener is started once from the boot projection.
@@ -5337,6 +5377,7 @@ test "parseToml: [tls] policy keys default to the safe values" {
     var cfg = try parseToml(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[tls]\nenabled = true\n", .{});
     defer cfg.deinit(allocator);
     try testing.expect(cfg.tls.alpn == null);
+    try testing.expect(cfg.tls.strict_alpn and !cfg.tls.require_hybrid_kex and !cfg.tls.allow_mldsa_client_cert);
     try testing.expectEqual(@as(usize, 1), cfg.tlsAlpnProtocols().len);
     try testing.expectEqualStrings("irc", cfg.tlsAlpnProtocols()[0]);
     try testing.expect(!cfg.tls.cert_compression);
@@ -5358,6 +5399,7 @@ test "parseToml: [tls] policy keys project onto Config" {
         \\[tls]
         \\enabled = true
         \\alpn = ["irc", "ircv3"]
+        \\strict_alpn = false
         \\cert_compression = true
         \\enforce_cert_signature_algorithms = true
         \\ticket_lifetime = "12h"
@@ -5370,6 +5412,7 @@ test "parseToml: [tls] policy keys project onto Config" {
     try testing.expectEqual(@as(usize, 2), cfg.tlsAlpnProtocols().len);
     try testing.expectEqualStrings("irc", cfg.tlsAlpnProtocols()[0]);
     try testing.expectEqualStrings("ircv3", cfg.tlsAlpnProtocols()[1]);
+    try testing.expect(!cfg.tls.strict_alpn);
     try testing.expect(cfg.tls.cert_compression);
     try testing.expect(cfg.tls.enforce_cert_signature_algorithms);
     try testing.expectEqual(@as(?u32, 43_200), cfg.tls.ticket_lifetime_seconds);
@@ -5396,6 +5439,7 @@ test "parseToml: [tls] policy keys fail closed on bad values" {
     const Case = struct { text: []const u8, err: TomlError };
     const cases = [_]Case{
         .{ .text = "[tls]\nalpn = \"irc\"\n", .err = error.@"tls.alpn" },
+        .{ .text = "[tls]\nstrict_alpn = 1\n", .err = error.@"tls.strict_alpn" },
         .{ .text = "[tls]\nalpn = [\"\"]\n", .err = error.@"tls.alpn" },
         .{ .text = "[tls]\nalpn = [\"irc\", \"irc\"]\n", .err = error.@"tls.alpn" },
         .{ .text = "[tls]\nalpn = [1]\n", .err = error.@"tls.alpn" },
@@ -5544,6 +5588,26 @@ test "parseToml: a [[tls.sni]] entry missing required keys is rejected" {
         base ++ "[[tls.sni]]\nserver_names=[]\ncert_path=\"a.pem\"\nkey_path=\"a.key\"\n",
         .{},
     ));
+}
+
+test "parseToml: hybrid-only TLS excludes TLS 1.2, alternative groups and early data" {
+    const base = "[node]\nid=1\n[listen]\nirc=6680\n[tls]\n";
+    const strict = base ++ "require_hybrid_kex=true\n";
+    for ([_][]const u8{
+        strict ++ "enable_tls12=true\n",
+        strict ++ "groups=['x25519']\n",
+        strict ++ "groups=['X25519MLKEM768', 'P-256']\n",
+        strict ++ "early_data_max_size=1\n",
+        strict ++ "[webtransport]\nresumption=true\nearly_data=true\n",
+        base ++ "require_hybrid_kex='true'\n",
+    }) |bad| try testing.expectError(error.@"tls.require_hybrid_kex", parseToml(testing.allocator, bad, .{}));
+    for ([_][]const u8{
+        base ++ "allow_mldsa_client_cert=true\n",
+        base ++ "request_client_cert=true\nallow_mldsa_client_cert=1\n",
+    }) |bad| try testing.expectError(error.@"tls.allow_mldsa_client_cert", parseToml(testing.allocator, bad, .{}));
+    var good = try parseToml(testing.allocator, strict ++ "groups=['X25519MLKEM768']\nenable_resumption=true\nrequest_client_cert=true\nallow_mldsa_client_cert=true\n", .{});
+    defer good.deinit(testing.allocator);
+    try testing.expect(good.tls.require_hybrid_kex and good.tls.allow_mldsa_client_cert);
 }
 
 test "parseToml: tls.groups maps IANA names in order and rejects bad lists" {

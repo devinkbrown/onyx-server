@@ -197,12 +197,10 @@ pub const Config = struct {
     rsa_signing_key: ?rsa_sign.PrivateKey = null,
     /// ALPN protocols in server preference order.
     alpn_protocols: []const []const u8 = &.{},
-    /// RFC 7301 §3.2: refuse (fatal `no_application_protocol`) a client that
-    /// offers ALPN sharing no protocol with a non-empty `alpn_protocols`.
-    /// A client offering no ALPN always proceeds. See the TLS 1.3
-    /// `tls_server.Config.alpn_mismatch_fatal`; defaults to `false` (lenient)
-    /// to preserve the daemon's never-refuse ALPN listener policy.
-    alpn_mismatch_fatal: bool = false,
+    /// RFC 7301 §3.2 requires no_application_protocol when both sides
+    /// enable ALPN but their lists are disjoint. A client omitting ALPN may
+    /// still connect. Set false only for explicit legacy compatibility.
+    alpn_mismatch_fatal: bool = true,
     /// Mutual TLS: when true the server sends a CertificateRequest and, if the
     /// client presents a cert, verifies its CertificateVerify possession proof
     /// and exposes the leaf via `clientCertDer()` (for certfp / SASL EXTERNAL).
@@ -5147,23 +5145,22 @@ test "tls12 conformance (RFC 5246 §7.2.1): closeNotify seals one close_notify a
     try std.testing.expectError(error.BadState, server.encrypt("after close"));
 }
 
-test "tls12 conformance: ALPN mismatch is lenient by default so the daemon IRC listener never refuses" {
+test "tls12 conformance: ALPN mismatch sends fatal no_application_protocol by default" {
     const allocator = std.testing.allocator;
     const fixture = try makeFixture(allocator);
     defer fixture.deinit(allocator);
     const chain = [_][]const u8{fixture.cert};
     const cfg: Config = .{ .cert_chain = &chain };
-    try std.testing.expect(!cfg.alpn_mismatch_fatal);
+    try std.testing.expect(cfg.alpn_mismatch_fatal);
     var server = try Server.init(allocator, .{ .cert_chain = &chain, .ecdsa_p256_signing_key = fixture.key, .alpn_protocols = &.{"irc"} });
     defer server.deinit();
     const alpn_h2 = synth_ok_exts ++ [_]u8{ 0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '2' };
     const ch = try conformanceHello12(allocator, 0x0303, 0x0301, &conformance_ecdsa_suites, &.{0}, &alpn_h2);
     defer allocator.free(ch);
-    const flight = switch (try server.feed(ch)) {
-        .bytes_to_send => |b| b,
-        .need_more => return error.TestUnexpectedResult,
-    };
-    allocator.free(flight);
+    try std.testing.expectError(error.NoApplicationProtocol, server.feed(ch));
+    const alert = server.takeAlert(error.NoApplicationProtocol) orelse return error.TestUnexpectedResult;
+    defer allocator.free(alert);
+    try std.testing.expectEqualSlices(u8, &.{ 21, 3, 3, 0, 2, 2, 120 }, alert);
 }
 
 test "tls12 conformance: after markTxOffloaded no userspace seal reuses a kernel-owned nonce" {

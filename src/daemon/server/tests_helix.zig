@@ -11451,6 +11451,12 @@ test "armor3: [tls] groups reach every TLS 1.3 listener config; the default is t
         allocator.destroy(plain);
     }
     try std.testing.expectEqualSlices(supported_groups.NamedGroup, &tls_server.default_groups, plain.tls13Config(false).groups);
+    const plain_no_client_cert = plain.tls13Config(false);
+    try std.testing.expect(!plain_no_client_cert.request_client_cert);
+    try std.testing.expect(!plain_no_client_cert.allow_mldsa_client_cert);
+    const plain_client_cert = plain.tls13Config(true);
+    try std.testing.expect(plain_client_cert.request_client_cert);
+    try std.testing.expect(!plain_client_cert.allow_mldsa_client_cert);
     const groups = [_]supported_groups.NamedGroup{ .secp256r1, .x25519 };
     const tuned = initTlsPolicyTestServer(allocator, .{ .host = "127.0.0.1", .port = 0, .tls_cert_chain = &chain, .tls_signing_key = leaf.kp, .tls_groups = &groups }) catch |err| switch (err) {
         error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
@@ -11462,6 +11468,30 @@ test "armor3: [tls] groups reach every TLS 1.3 listener config; the default is t
     }
     try std.testing.expectEqualSlices(supported_groups.NamedGroup, &groups, tuned.tls13Config(true).groups);
     try std.testing.expectEqualSlices(supported_groups.NamedGroup, &groups, tuned.wsTls13Config().groups);
+
+    const mldsa_enabled = initTlsPolicyTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .tls_cert_chain = &chain,
+        .tls_signing_key = leaf.kp,
+        .tls_allow_mldsa_client_cert = true,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        mldsa_enabled.deinit();
+        allocator.destroy(mldsa_enabled);
+    }
+    const enabled_no_client_cert = mldsa_enabled.tls13Config(false);
+    try std.testing.expect(!enabled_no_client_cert.request_client_cert);
+    try std.testing.expect(!enabled_no_client_cert.allow_mldsa_client_cert);
+    const enabled_client_cert = mldsa_enabled.tls13Config(true);
+    try std.testing.expect(enabled_client_cert.request_client_cert);
+    try std.testing.expect(enabled_client_cert.allow_mldsa_client_cert);
+    const enabled_ws = mldsa_enabled.wsTls13Config();
+    try std.testing.expect(!enabled_ws.request_client_cert);
+    try std.testing.expect(!enabled_ws.allow_mldsa_client_cert);
     // The engine accepts the configured order.
     var probe = try tls_server.Server.init(allocator, tuned.tls13Config(false));
     probe.deinit();

@@ -769,6 +769,12 @@ pub fn build(b: *std.Build) void {
     test_exe_verbose_step.dependOn(&run_exe_tests_verbose.step);
 
     const tls_test_filters: []const []const u8 = &.{
+        // Include the independent algorithm vectors outside the TLS modules.
+        "crypto.x25519mlkem768_kat.",
+        "crypto.ml_dsa_kat.",
+        "crypto.ml_dsa_variants_kat.",
+        "crypto.slh_dsa_kat.",
+        "ALPN",
         "TLS",
         "tls",
         "mTLS",

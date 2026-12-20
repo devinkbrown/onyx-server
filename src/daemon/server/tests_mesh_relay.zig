@@ -12573,11 +12573,18 @@ test "TLS listener config carries ALPN, cert compression, cert signature policy,
     }
     const plain13 = plain.tls13Config(false);
     try std.testing.expectEqual(@as(usize, 0), plain13.alpn_protocols.len);
+    try std.testing.expect(plain13.alpn_mismatch_fatal);
     try std.testing.expect(!plain13.enable_cert_compression and !plain13.enforce_cert_signature_algorithms);
     try std.testing.expectEqual(@as(u32, 86_400), plain13.ticket_lifetime_seconds);
-    try std.testing.expectEqual(@as(u32, 7200), plain.tls12Config().ticket_lifetime_seconds);
+    const plain12 = plain.tls12Config();
+    try std.testing.expectEqual(@as(u32, 7200), plain12.ticket_lifetime_seconds);
+    try std.testing.expect(plain12.alpn_mismatch_fatal);
     try std.testing.expectEqual(@as(usize, 0), plain13.ech_retry_config_list.len);
-    try std.testing.expectEqual(@as(usize, 0), plain.wsTls13Config().alpn_protocols.len);
+    const plain_ws13 = plain.wsTls13Config();
+    try std.testing.expectEqual(@as(usize, 0), plain_ws13.alpn_protocols.len);
+    try std.testing.expect(plain_ws13.alpn_mismatch_fatal);
+    const plain_ws12 = plain.wsTls12Config();
+    try std.testing.expect(plain_ws12.alpn_mismatch_fatal);
 
     const tuned = initTlsPolicyTestServer(allocator, .{
         .host = "127.0.0.1",
@@ -12585,6 +12592,8 @@ test "TLS listener config carries ALPN, cert compression, cert signature policy,
         .tls_cert_chain = &chain,
         .tls_signing_key = leaf.kp,
         .tls_alpn_protocols = &alpn,
+        .tls_strict_alpn = true,
+        .tls_request_client_cert = true,
         .tls_cert_compression = true,
         .tls_enforce_cert_signature_algorithms = true,
         .tls_ticket_lifetime_seconds = 3600,
@@ -12601,24 +12610,31 @@ test "TLS listener config carries ALPN, cert compression, cert signature policy,
     const cfg13 = tuned.tls13Config(true);
     try std.testing.expectEqual(@as(usize, 1), cfg13.alpn_protocols.len);
     try std.testing.expectEqualStrings("irc", cfg13.alpn_protocols[0]);
+    try std.testing.expect(cfg13.alpn_mismatch_fatal);
     try std.testing.expect(cfg13.enable_cert_compression and cfg13.enforce_cert_signature_algorithms);
     try std.testing.expectEqual(@as(u32, 3600), cfg13.ticket_lifetime_seconds);
     try std.testing.expectEqualSlices(u8, ech_list, cfg13.ech_retry_config_list);
     const cfg12 = tuned.tls12Config();
     try std.testing.expectEqualStrings("irc", cfg12.alpn_protocols[0]);
+    try std.testing.expect(cfg12.alpn_mismatch_fatal);
+    try std.testing.expect(cfg12.request_client_cert);
     try std.testing.expectEqual(@as(u32, 3600), cfg12.ticket_lifetime_seconds);
     // The browser listener never offers "irc" and never requests a client cert.
     const ws13 = tuned.wsTls13Config();
     try std.testing.expectEqual(@as(usize, 1), ws13.alpn_protocols.len);
     try std.testing.expectEqualStrings("http/1.1", ws13.alpn_protocols[0]);
+    try std.testing.expect(ws13.alpn_mismatch_fatal);
     try std.testing.expect(!ws13.request_client_cert);
-    try std.testing.expectEqualStrings("http/1.1", tuned.wsTls12Config().alpn_protocols[0]);
+    const ws12 = tuned.wsTls12Config();
+    try std.testing.expectEqualStrings("http/1.1", ws12.alpn_protocols[0]);
+    try std.testing.expect(ws12.alpn_mismatch_fatal);
+    try std.testing.expect(!ws12.request_client_cert);
     // A retry list without keys is never emitted.
     tuned.config.tls_ech_keys = &.{};
     try std.testing.expectEqual(@as(usize, 0), tuned.tls13Config(false).ech_retry_config_list.len);
 }
 
-test "ALPN on the IRC TLS listener selects irc and never refuses a client offering none or other ids" {
+test "ALPN defaults to refusing offered mismatches, permits omission, and allows explicit compatibility mode" {
     if (comptime !(builtin.os.tag == .linux or builtin.os.tag == .openbsd)) return error.SkipZigTest;
     const tls_client = @import("../../crypto/tls_client.zig");
     const allocator = std.testing.allocator;
@@ -12634,21 +12650,48 @@ test "ALPN on the IRC TLS listener selects irc and never refuses a client offeri
         server.deinit();
         allocator.destroy(server);
     }
-    const Case = struct { offered: []const []const u8, want: ?[]const u8, ws: bool = false };
+    const lenient_server = initTlsPolicyTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .tls_cert_chain = &chain,
+        .tls_signing_key = leaf.kp,
+        .tls_alpn_protocols = &alpn,
+        .tls_strict_alpn = false,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        lenient_server.deinit();
+        allocator.destroy(lenient_server);
+    }
+    const Case = struct {
+        offered: []const []const u8,
+        want: ?[]const u8 = null,
+        ws: bool = false,
+        strict: bool = true,
+        refuse: bool = false,
+    };
     const cases = [_]Case{
         .{ .offered = &.{ "h2", "irc" }, .want = "irc" },
-        .{ .offered = &.{"h2"}, .want = null },
+        .{ .offered = &.{"h2"}, .refuse = true },
+        .{ .offered = &.{"h2"}, .strict = false },
         .{ .offered = &.{}, .want = null },
         .{ .offered = &.{ "h2", "http/1.1" }, .want = "http/1.1", .ws = true },
-        .{ .offered = &.{"irc"}, .want = null, .ws = true },
+        .{ .offered = &.{"irc"}, .ws = true, .refuse = true },
     };
     for (cases) |case| {
-        var conn = try tls_conn.TlsConn.init(allocator, if (case.ws) server.wsTls13Config() else server.tls13Config(false));
+        const selected_server = if (case.strict) server else lenient_server;
+        var conn = try tls_conn.TlsConn.init(allocator, if (case.ws) selected_server.wsTls13Config() else selected_server.tls13Config(false));
         defer conn.deinit();
         var client = try tls_client.Client.init(allocator, .{ .server_name = "alpn.test", .trust_anchors = &.{leaf.der}, .alpn_protocols = case.offered });
         defer client.deinit();
         const ch = try client.start();
         defer allocator.free(ch);
+        if (case.refuse) {
+            try std.testing.expectError(error.NoApplicationProtocol, conn.onInbound(ch));
+            continue;
+        }
         const flight = try conn.onInbound(ch);
         const fin = switch (try client.feed(flight.handshake_bytes)) {
             .bytes_to_send => |b| b,

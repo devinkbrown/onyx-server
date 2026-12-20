@@ -8,10 +8,8 @@
 //! stdin to the server and the server's application data to stdout until either
 //! side closes. Not the daemon reactor.
 //!
-//! The negotiated group, certificate chain and stapled OCSP response are read
-//! back from the client's verified handshake transcript (`Client.transcript`:
-//! ServerHello and Certificate exactly as authenticated by Finished, RFC 8446
-//! §4.4.4). The engine has no accessors for them yet; see the integrator notes.
+//! The engine reports the group and peer signature after Finished.
+//! The verified transcript supplies the certificate chain and OCSP staple.
 //!
 //! On stdin EOF the client emits a `close_notify` alert (RFC 8446 §6.1),
 //! half-closes TCP, and keeps reading until the server closes.
@@ -50,8 +48,10 @@ pub const Options = struct {
     name: ?[]const u8 = null,
     ca_file: []const u8 = "",
     alpn: ?[]const u8 = null,
+    groups: ?transport.Groups = null,
     ech_file: ?[]const u8 = null,
     offer_dc: bool = false,
+    require_mldsa: bool = false,
     /// On stdin EOF keep the connection open (no TCP half-close) and wait for
     /// the server to close, like `openssl s_client -ign_eof`.
     ign_eof: bool = false,
@@ -65,9 +65,11 @@ pub fn usage(w: *Writer) Writer.Error!void {
         \\  -servername <dns>   SNI (default: the connect host)
         \\  -name <dns>         hostname to verify (default: SNI)
         \\  -CAfile <bundle>    PEM trust anchors (required)
+        \\  -groups g1:g2        ordered TLS 1.3 groups (X25519MLKEM768, X25519, P-256)
         \\  -alpn p1,p2         offer ALPN protocols, in preference order
         \\  -ech <file>         ECHConfigList (binary or base64) to encrypt the ClientHello;
         \\                      fails if no config is usable or the server rejects ECH
+        \\  -require-mldsa      require an ML-DSA server handshake signature (no -dc)
         \\  -dc                 offer delegated credentials (RFC 9345)
         \\  -ign_eof            on stdin EOF, wait for the server to close (no half-close)
         \\  -brief             print the session and exit (no stdin relay)
@@ -90,10 +92,15 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
             opts.name = try cur.value();
         } else if (std.mem.eql(u8, a, "-CAfile")) {
             opts.ca_file = try cur.value();
+        } else if (std.mem.eql(u8, a, "-groups")) {
+            if (opts.groups != null) return error.Usage;
+            opts.groups = try transport.Groups.parse(try cur.value());
         } else if (std.mem.eql(u8, a, "-alpn")) {
             opts.alpn = try cur.value();
         } else if (std.mem.eql(u8, a, "-ech")) {
             opts.ech_file = try cur.value();
+        } else if (std.mem.eql(u8, a, "-require-mldsa")) {
+            opts.require_mldsa = true;
         } else if (std.mem.eql(u8, a, "-dc")) {
             opts.offer_dc = true;
         } else if (std.mem.eql(u8, a, "-ign_eof")) {
@@ -104,6 +111,7 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
             return error.Usage;
         }
     }
+    if (opts.require_mldsa and opts.offer_dc) return error.Usage;
     return opts;
 }
 
@@ -137,8 +145,10 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
 
     var client = try tls_client.Client.init(gpa, .{
         .server_name = verify_name,
+        .require_mldsa = opts.require_mldsa,
         .trust_anchors = view,
         .alpn_protocols = alpn,
+        .groups = if (opts.groups) |*groups| groups.slice() else &tls_server.default_groups,
         .now_unix_seconds = common.wallClockSeconds(),
         .ech_config_list = ech_list,
     });
@@ -447,15 +457,13 @@ pub fn handshakeInMemory(
 
 /// What the verified transcript says about the server's flight.
 pub const TranscriptInfo = struct {
-    group: ?u16 = null,
     /// Body of the server Certificate message (RFC 8446 §4.4.2), if sent
     /// uncompressed.
     certificate: ?[]const u8 = null,
     compressed_certificate: bool = false,
 };
 
-/// Walk the handshake transcript (Handshake structs, RFC 8446 §4). The last
-/// ServerHello wins, so a HelloRetryRequest (also type 2) is superseded.
+/// Locate certificate messages in the verified handshake transcript.
 pub fn scanTranscript(t: []const u8) TranscriptInfo {
     var info: TranscriptInfo = .{};
     var off: usize = 0;
@@ -465,9 +473,6 @@ pub fn scanTranscript(t: []const u8) TranscriptInfo {
         if (off + 4 + len > t.len) break;
         const body = t[off + 4 ..][0..len];
         switch (typ) {
-            2 => if (serverHelloGroup(body)) |g| {
-                info.group = g;
-            },
             11 => info.certificate = body,
             25 => info.compressed_certificate = true,
             else => {},
@@ -475,28 +480,6 @@ pub fn scanTranscript(t: []const u8) TranscriptInfo {
         off += 4 + len;
     }
     return info;
-}
-
-/// key_share (51) group from a ServerHello body (RFC 8446 §4.1.3, §4.2.8).
-fn serverHelloGroup(body: []const u8) ?u16 {
-    var c: usize = 2 + 32; // legacy_version + random
-    if (body.len < c + 1) return null;
-    c += 1 + @as(usize, body[c]); // legacy_session_id_echo
-    c += 2 + 1; // cipher_suite + legacy_compression_method
-    if (body.len < c + 2) return null;
-    const ext_len: usize = std.mem.readInt(u16, body[c..][0..2], .big);
-    c += 2;
-    if (body.len < c + ext_len) return null;
-    const end = c + ext_len;
-    while (c + 4 <= end) {
-        const et = std.mem.readInt(u16, body[c..][0..2], .big);
-        const el: usize = std.mem.readInt(u16, body[c + 2 ..][0..2], .big);
-        c += 4;
-        if (c + el > end) return null;
-        if (et == 51 and el >= 2) return std.mem.readInt(u16, body[c..][0..2], .big);
-        c += el;
-    }
-    return null;
 }
 
 /// Iterates a Certificate message body's CertificateEntry list.
@@ -559,11 +542,14 @@ pub fn writeSession(client: *const tls_client.Client, out: *Writer) !void {
         try out.writeAll("(none)");
     }
     try out.writeByte('\n');
-    if (info.group) |g| {
+    if (client.negotiatedGroup()) |group| {
+        const g = group.toInt();
         try out.print("Group     : {s} (0x{x:0>4})\n", .{ transport.groupName(g), g });
     } else {
         try out.writeAll("Group     : (unknown)\n");
     }
+    if (client.peerSignatureScheme()) |scheme|
+        try out.print("Peer signature: {s}\n", .{@tagName(scheme)});
     try out.print("SNI       : {s}\n", .{client.server_name});
     try out.print("ALPN      : {s}\n", .{client.selected_alpn orelse "(none)"});
     try out.writeAll("ECH       : ");
@@ -646,6 +632,11 @@ const Ed25519 = std.crypto.sign.Ed25519;
 
 test "armorcli s_client parseArgs accepts connect, SNI, ALPN, ECH and DC flags" {
     try testing.expectError(error.Usage, parseArgs(&.{"-bogus"}));
+    try testing.expectError(error.Usage, parseArgs(&.{ "-groups", "X25519", "-groups", "P256" }));
+    try testing.expectError(error.Usage, parseArgs(&.{ "-require-mldsa", "-dc" }));
+    const strict = try parseArgs(&.{ "-groups", "X25519MLKEM768", "-require-mldsa" });
+    try testing.expect(strict.require_mldsa);
+    try testing.expectEqualSlices(onyx_server.proto.supported_groups.NamedGroup, &.{.x25519mlkem768}, strict.groups.?.slice());
     const opts = try parseArgs(&.{
         "-connect",    "irc.test:6697",
         "-servername", "irc.test",
@@ -691,6 +682,7 @@ test "armorcli s_client loopback handshake prints suite, group, chain, and verif
     try writeSession(&client, &aw.writer);
     const w = aw.written();
     try testing.expect(std.mem.indexOf(u8, w, "Protocol  : TLSv1.3") != null);
+    try testing.expect(std.mem.indexOf(u8, w, "Peer signature: ed25519") != null);
     try testing.expect(std.mem.indexOf(u8, w, "TLS_") != null);
     try testing.expect(std.mem.indexOf(u8, w, "SNI       : irc.test") != null);
     try testing.expect(std.mem.indexOf(u8, w, "s:CN=irc.test") != null);
@@ -702,17 +694,9 @@ test "armorcli s_client loopback handshake prints suite, group, chain, and verif
     try testing.expect(std.mem.indexOf(u8, w, line) != null);
 }
 
-test "armorcli s_client scanTranscript skips truncated input and reads the last ServerHello" {
-    try testing.expect(scanTranscript(&.{ 2, 0, 0, 9 }).group == null);
-    // Minimal ServerHello: version, random, empty sid, suite, comp, ext(key_share 0x001d).
-    var sh: [4 + 2 + 32 + 1 + 3 + 2 + 6]u8 = @splat(0);
-    sh[0] = 2;
-    std.mem.writeInt(u24, sh[1..4], sh.len - 4, .big);
-    std.mem.writeInt(u16, sh[42..44], 6, .big);
-    std.mem.writeInt(u16, sh[44..46], 51, .big);
-    std.mem.writeInt(u16, sh[46..48], 2, .big);
-    std.mem.writeInt(u16, sh[48..50], 0x11ec, .big);
-    try testing.expectEqual(@as(?u16, 0x11ec), scanTranscript(&sh).group);
+test "armorcli s_client scanTranscript handles a truncated Certificate and compression" {
+    try testing.expect(scanTranscript(&.{ 11, 0, 0, 9 }).certificate == null);
+    try testing.expect(scanTranscript(&.{ 25, 0, 0, 1, 0 }).compressed_certificate);
     try testing.expect(CertIterator.init(&.{ 0, 0, 0, 5 }) == null);
 }
 
@@ -1225,13 +1209,6 @@ test "armorcli s_client onRecord formats unknown alert descriptions without pani
 test "armorcli s_client transcript parsers reject max u8 lengths without overflow" {
     try testing.expect(CertIterator.init(&.{ 252, 0, 0, 0 }) == null);
     try testing.expect(CertIterator.init(&.{ 255, 0, 0, 0 }) == null);
-
-    // ServerHello with legacy_session_id_echo length == 255 (truncated before extensions).
-    var sh: [4 + 2 + 32 + 1 + 4]u8 = @splat(0);
-    sh[0] = 2; // ServerHello
-    std.mem.writeInt(u24, sh[1..4], sh.len - 4, .big);
-    sh[4 + 2 + 32] = 255; // legacy_session_id_echo length
-    try testing.expect(scanTranscript(&sh).group == null);
 }
 
 test "armorcli s_client relayBytes sends close_notify before TCP half-close" {

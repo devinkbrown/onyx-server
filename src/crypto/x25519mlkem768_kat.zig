@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Known-answer tests for the TLS 1.3 X25519MLKEM768 hybrid group (0x11ec,
-//! draft-ietf-tls-ecdhe-mlkem): key_share layouts and the combined (EC)DHE
+//! RFC 10024): key_share layouts and the combined (EC)DHE
 //! secret `ML-KEM ss || X25519 ss` that `tls_client.zig` / `tls_server.zig`
 //! feed to the key schedule.
 //!

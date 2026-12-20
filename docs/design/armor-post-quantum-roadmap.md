@@ -1,0 +1,441 @@
+# Armor TLS roadmap for the post-quantum transition
+
+20 December 2026 · Engineering plan for Armor and Onyx Server
+
+**First deliverable.** A managed TLS 1.3 client can require hybrid key agreement and a fresh ML-DSA server signature, verify the server against an explicitly trusted CA, then report what actually happened. A managed Onyx listener can independently require hybrid key agreement and accept ML-DSA client proofs. The listener still presents a classical server identity. These two roles need different interoperability peers.
+
+Read the [readiness review and measurements](../audit/armor-post-quantum-2026-12-20.md) for the source baseline, implemented changes and test scope. The plan below distinguishes capabilities in the tree from proposed engineering work. It does not represent a scheduled release or a fleet change.
+
+## Decisions for the next release
+
+1. Keep hybrid-first key exchange for public listeners. Enable hybrid-only mode first on managed test clients and isolated listeners. Track the number of successful classical connections before deciding whether to narrow the public list.
+2. Make protocol selection predictable. With ALPN enabled, an offered list with no intersection now fails on TLS 1.3 and 1.2. Clients can omit ALPN. Treat `strict_alpn = false` as a time-limited compatibility measure, record the affected clients and test their fixes.
+3. Keep peer ML-DSA verification opt-in. Require an actual CertificateVerify for the strict client. A verified client signature is one input to CertFP authorization. Changing a CA policy, changing the handshake signer and changing account enrollment are independent operations.
+4. Keep TLS signing outside the current verification-only milestone. Provision a separate test CA for early verification work. Reserve signing work for a later major version with independent key-generation and signing evidence.
+5. Complete the transport and identity tests before extending the list of algorithms. Interoperability, record budgets, policy propagation and recovery have value across every future algorithm.
+6. Do not introduce private group identifiers, combined certificate encodings, custom TLS transcript formats, shared mesh/TLS credentials or silent fallback retries that contradict a required policy.
+
+## Status and prioritization
+
+**Landed** means code and local checks exist in this change. **Existing** means source support predates this work. **Next** means engineering and evidence still required. **Watch** means standards, peer demand or a product decision must change first. For all statuses the release gates remain separate.
+
+Costs are estimates for planning. **S** is a bounded configuration, fixture, test or adapter change. **M** touches more than one protocol state or subsystem. **L** needs a new capability, dependency, custody design, platform work or an independent review cycle. No price, deadline or throughput target is implied.
+
+| Order | Outcome | Status | Cost | Exit evidence |
+| --- | --- | --- | --- | --- |
+| 0 | Independent policy for key exchange, proof and issuer signatures | Landed | S | Group, issuer, proof and default-policy tests, plus external peers |
+| 1 | TLS 1.3 standards traceability and record/key lifetime accounting | Next | M–L | Requirement matrix and boundary tests on each record owner |
+| 2 | Mixed-chain trust policy and service identity coverage | Next | M | Root, name, time, usage, backend and issuer matrix |
+| 3 | Large-flight and resumption interoperability | Next | M | Two independent stacks, measured bytes and peak memory, full and resumed runs |
+| 4 | ECH, delegated credentials, CT, revocation and issuance lifecycle | Next | M–L | Staging rotation and recovery with accurate diagnostics |
+| 5 | Conditional adoption of additional hybrid groups | Watch | M | Interoperable peer requirement, standard provider, vectors and size budgets |
+| 6 | PQ signing for TLS endpoints | Future major version | L | Independent generation and signing vectors, custody, issuance, rollover and rollback |
+| 7 | Managed Onyx rollout and verification of all dependent services | Next after Armor evidence | M–L | Canary measurements, continuity, rollback and two-node acceptance |
+
+### Low-cost sequence
+
+- Start with a checked-in fixture manifest, the two local OpenSSL harnesses, and one reproducible report per change. Generate disposable PKI in the harness. Keep private keys, traffic secrets, packet captures and real user identifiers out of build artifacts.
+- Run targeted Zig filters while editing. Use the full TLS and CLI gates for a completed Armor change. Rebuild the expensive server test roots after dependent source changes stabilize.
+- Reuse the existing pure-Zig cryptographic provider and the existing certificate path builder. Keep peer implementations in tests. Keep build, runtime and platform decisions separable.
+- Add a second implementation to scheduled acceptance before funding more algorithms. A second executable using the same provider is one implementation family.
+- Delay default changes with fleet impact until the compatibility report has a named owner and an explicit reversal procedure. The ALPN change deserves its own release note.
+
+## Standards register
+
+Review the register before a release and whenever the toolchain, issuer or target service changes. For each row retain the revision checked, the corresponding source modules, test names, peer versions and any intentional exceptions.
+
+| Area | Authority and status at review | Engineering consequence |
+| --- | --- | --- |
+| TLS | [RFC 9846](https://www.rfc-editor.org/rfc/rfc9846.html) supersedes RFC 8446 for TLS 1.3. [BCP 195](https://www.rfc-editor.org/rfc/rfc9325.html) supplies operational recommendations. | Keep TLS 1.3 preferred. Inventory older RFC references against the current behavior. Treat TLS 1.2 as separately measured compatibility. |
+| Group construction | [RFC 9954](https://www.rfc-editor.org/rfc/rfc9954.html), [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) and the [IANA TLS registry](https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml) | Keep 4588 as the preferred hybrid. Pin exact key-share lengths, ordering, identifier and secret length per group. |
+| Primitive standards | [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final), [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final), [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final) | Track publication errata, implementation provenance and independent vectors for ML-KEM, ML-DSA and SLH-DSA. Algorithm coverage alone confers no validated-module status. |
+| Certificate signatures | [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html) and [RFC 9909](https://www.rfc-editor.org/rfc/rfc9909.html) | Test exact SPKI and signature identifiers, parameters, BIT STRING framing and key sizes. Preserve distinct certificate and TLS proof policy. |
+| ML-DSA TLS proof | [TLS ML-DSA draft 06](https://www.ietf.org/archive/id/draft-ietf-tls-mldsa-06.html) and [current status](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/) | Reconfirm final text and IANA recommendations before expanding the opt-in verification profile. |
+| Composite signatures | [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html) specifies an X.509 profile. [Composite ML-DSA in TLS](https://datatracker.ietf.org/doc/draft-ietf-tls-composite-mldsa/) is a separate draft. | Keep a separate implementation decision for each. Require peer evidence before treating any composite credential as usable in TLS. |
+| Identity | [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html) and [RFC 5280](https://datatracker.ietf.org/doc/rfc5280/) | Keep service identity, path validation, proof of possession and application authorization distinct in the API and diagnostics. |
+| Privacy | [RFC 9849](https://www.rfc-editor.org/rfc/rfc9849.html) and [RFC 9848](https://www.rfc-editor.org/rfc/rfc9848.html) | Test current ECH wire behavior and authenticated DNS bootstrap independently. An X25519 HPKE configuration does not acquire PQ properties from the inner TLS group. |
+| Size | [RFC 8449](https://datatracker.ietf.org/doc/rfc8449/), [RFC 8879](https://www.rfc-editor.org/rfc/rfc8879.html) | Test directional record limits, compression and certificate reassembly together. Set limits on decompressed output as well as input. |
+| QUIC | [RFC 9000 §8.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1) and [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html) | Recheck amplification, CRYPTO stream reassembly, address validation and packet protection separately from TCP. |
+| Operations | [NIST IR 8547](https://csrc.nist.gov/pubs/ir/8547/final) and [NIST CSWP 39](https://csrc.nist.gov/pubs/cswp/39/considerations-for-achieving-cryptographic-agility/final) | Track where credentials are used, who can replace them and how long the data must remain confidential. Include third-party dependencies and update paths. |
+
+The [UK NCSC migration guidance](https://www.ncsc.gov.uk/guidance/pqc-migration-timelines) uses 2028 for discovery and planning, 2031 for priority work and 2035 for completion. Use those dates as external planning references. Set Onyx priorities from data retention, client upgrade lead time, issuer support and the applicable organizational requirements.
+
+## 1. Armor policy and negotiation
+
+### 1.1 Keep the API understandable
+
+A caller should be able to answer four questions before connecting. Which versions can succeed? Which groups can succeed? Which key must prove possession? Which trust anchors and names can authenticate that key?
+
+| Requested behavior | Effective controls in this tree | Expected outcome |
+| --- | --- | --- |
+| Ordinary Armor TLS 1.3 | Default `Options.groups` and `require_mldsa = false` | Hybrid preferred among compatible available shares. Classical authentication is permitted. |
+| Require hybrid exchange | `Options.groups = &tls.hybrid_only_groups` or `-groups X25519MLKEM768` | No classical-only negotiation, including retries. |
+| Require ML-DSA proof | `Options.require_mldsa = true` or `-require-mldsa` | A fresh X.509 ML-DSA server proof is required. Group selection follows its own policy. |
+| Require both | Apply both controls and supply the right anchors, expected name and trusted time. | Both the hybrid group and ML-DSA proof are reported after completion. An issuer may be classical. |
+| Optional client proof | `request_client_cert` and `allow_mldsa_client_cert` on a TLS 1.3 server | A client may present a supported classical or ML-DSA X.509 proof or decline. |
+| Full PQ chain | No dedicated end-to-end profile | Require a future validated-path policy and managed trust anchors. No current toggle implies this guarantee. |
+
+**Next, S.** Expose a stable typed summary after completion with version, suite, group, peer signature if present, resumption, accepted early data, ALPN, ECH outcome, identity backend and proof source. Keep unobserved fields optional. Never infer a signer from a key type, a configured preference or an inherited session.
+
+**Next, S.** Add machine-readable CLI output with a schema version and stable error classes. Keep diagnostic output separate from relayed application bytes. Test disabled verification combinations at option validation time and again at handshake boundaries.
+
+**Next, M.** Audit every caller that retries using a new connection. Carry the original minimum policy and identity through each attempt. A caller requiring hybrid exchange must never enter a TLS 1.2 compatibility retry. Retain the current outbound behavior until each service has an explicit configuration and test.
+
+### 1.2 Group policy and first-flight cost
+
+The existing implementation can send multiple shares. One 1,216-byte hybrid key exchange can move a ClientHello across a packet boundary before SNI, ALPN, ECH and tickets are included. [OpenSSL's group configuration guidance](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/) also distinguishes supported groups from predicted shares. Measure both choices separately.
+
+| Work item | Cost | Acceptance |
+| --- | --- | --- |
+| G1. Freeze the configured order through HelloRetryRequest | Landed | First and second hellos respect the policy. No disabled group reappears. A retry is single-shot. |
+| G2. Compare all shares, hybrid-first single share and hybrid plus X25519 | M | Report ClientHello bytes, records, packets, HRR frequency and completion latency with each independent peer. Preserve strict singletons. |
+| G3. Test ECH inner and outer policy across direct and retried handshakes | M | The selected group comes from the authenticated final negotiation. ECH refusal obeys the caller's privacy requirement. |
+| G4. Check independent ephemeral key generation across connections | S | Tests exercise new connections, a valid retry and ticket reuse with independent connection state. No persistent key-share cache. |
+| G5. Review additional RFC 10024 groups | M | Require a concrete peer or compliance need and a supported pure-Zig provider. Use separate layouts for SecP256r1MLKEM768 and SecP384r1MLKEM1024. Include cross-implementation vectors. |
+| G6. Track standalone ML-KEM | Watch | Revisit the [TLS ML-KEM draft](https://datatracker.ietf.org/doc/draft-ietf-tls-mlkem/) at publication. A standalone group cannot silently satisfy a hybrid-only policy. |
+
+Preserve a narrow permission boundary for configuration. Adding a group to the built-in capability set must never widen a saved strict profile. Continue checking duplicate names after alias normalization, unknown entries, empty lists and QUIC compatibility.
+
+## 2. TLS 1.3 state machine and record protection
+
+Start with [RFC 9846 §§1.2 and 1.4](https://www.rfc-editor.org/rfc/rfc9846.html#section-1.2). Maintain a traceability table with columns for normative requirement, role, applicable transports, code location, test, exception, reviewer and last passing build. An older test name referring to RFC 8446 can remain if it exercises the current requirement.
+
+### 2.1 Handshake state
+
+| Priority | Work | Pass condition |
+| --- | --- | --- |
+| P0 | Enumerate state transitions for full, HRR, resumed, ECH, optional client auth and delegated credential flows. | Each accepted terminal state has its prescribed transcript, peer authentication mode and Finished check. Failed or incomplete states expose no success metadata. |
+| P0 | Recheck PSK binder and transcript handling across cipher hash selection and HRR. | Original offer, synthetic message hash and second ClientHello bind to one transcript. Every accepted PSK has the selected hash and allowed exchange mode. |
+| P0 | Check exact extension location, uniqueness, list lengths and context-specific exceptions. | Plain, encrypted, inner and outer hellos enforce the same policy. Unknown extensible values remain interoperable where permitted. |
+| P0 | Cover default ALPN refusal, omission, disabled server ALPN, mixed offers, resumption and WebSocket selection. | Fatal alert 120 for a disjoint enabled offer. No silent application protocol substitution. A legacy override is explicit and visible in configuration. |
+| P1 | Map current alerts, including `general_error`, and shutdown behavior in [RFC 9846 §6](https://www.rfc-editor.org/rfc/rfc9846.html#section-6). | Both roles distinguish authenticated close, peer alert, cancellation, truncation and transport EOF. A closed direction cannot resume writes. |
+| P1 | Check cancellation, partial record reads, clock transitions and allocator failure at each retained state. | No double free or unbounded retention. The caller can close cleanly without publishing partially initialized state. |
+| P1 | Review post-handshake authentication demand separately from initial client authentication. | Only implement with a supported consuming application, explicit negotiation, message ordering and authorization semantics. |
+| P2 | Decide on external PSKs and specialized raw-key use cases. | No new default. Document identity provisioning, rotation and revocation first. |
+
+### 2.2 Key lifetime before performance work
+
+[RFC 9846 §5.5](https://www.rfc-editor.org/rfc/rfc9846.html#section-5.5) gives per-key usage limits. For AES-GCM it discusses about 24 million full-sized records under a key. Sequence-number exhaustion is much later. The engineering task is to show that every owner initiates the required update in time or closes safely. The exact budget must follow the suite, transport and current standard.
+
+1. **Inventory the owners.** Trace `tls_record.protectedBatchLayout`, `reserveAppSeq`, userspace seals and opens, post-handshake control records, kTLS TX/RX, queued partial writes and handoff. Record how each advances a counter and when a key generation changes.
+2. **Specify the accounting rule.** Account for the records in a batch before committing it. Include control records and space to signal a transition. Track directions independently. Define behavior when a peer declines or delays an update.
+3. **Exercise a small synthetic budget.** Inject the budget only in tests. Cover the last allowed batch, space for exactly one update, a pending update followed by more data, a split write, read-side transitions and simultaneous local and peer changes.
+4. **Prove ordering.** The old generation protects KeyUpdate. Activate the new generation at the correct record boundary. Consume a requested response once. Check that messages cannot cross a key boundary and that a pending write cannot switch keys halfway through.
+5. **Prove offload behavior.** Map when each supported kernel can change a traffic key and report usage. If safe accounting or rekeying is unavailable, exclude the affected offload mode for that policy until it has a supported close or transition path.
+6. **Prove continuity.** Rehearse Helix just before and just after an update in both directions. Verify generation, sequence, queued bytes, partial control data and kernel ownership. A successor lacking mandatory state must reject adoption transactionally.
+7. **Keep transports separate.** QUIC rotates packet protection keys through its own phases under [RFC 9001 §6](https://www.rfc-editor.org/rfc/rfc9001.html#section-6). TLS 1.2 has no TLS 1.3 KeyUpdate. Give each its own explicit budget and close policy.
+
+**Exit.** Publish a table per suite and per record owner with the selected threshold, remaining margin, counter source, transition semantics and test evidence. A TCP userspace test closes only its own row.
+
+### 2.3 Tickets, resumption and early data
+
+Keep tickets optional. With a hybrid-only listener, a resumed handshake must also negotiate a fresh hybrid contribution. Early data precedes the current key exchange and cannot satisfy that requirement. The current listener profile rejects both TCP and WebTransport early-data settings at parse time.
+
+| Case | Evidence needed |
+| --- | --- |
+| Full, then resumed with same policy | Report full and resumed groups independently. No fabricated fresh CertificateVerify on ticket authentication. |
+| Compatibility ticket followed by stricter KEX | A classical-only offer cannot succeed on the strict endpoint. A successful retry must meet the current group policy. |
+| Strict proof client supplied a stored ticket | Reject the combination before the handshake. Do not report cached identity as a fresh proof. |
+| Ticket outlives an identity or configuration change | Specify invalidation on SNI, ALPN, trust policy, delegated credential and credential-generation changes. Demonstrate the intended scope with peer tests. |
+| No resumption configured | Confirm the caller ignores or discards unwanted tickets without extending connection lifetime or retaining unnecessary secrets. |
+| Ticket key rotation | Current and previous keys have a bounded overlap. Exercise clock uncertainty, expiration, reload and post-handoff ownership. |
+| Early data allowed on an unrelated service | Require a documented application replay contract and shared-state scope. Exclude registration, authentication, administrative and state-changing actions unless the complete delivery semantics have been proven. |
+| Client reconnect and mesh session migration | A TLS ticket never substitutes for an application session credential. Preserve the original connection identity of every attachment. |
+
+## 3. Identity, PKI and post-quantum signatures
+
+### 3.1 Certificate path verification
+
+The native path logic, the platform backend, certificate selection and the TLS proof consume different inputs. Give every test an exact expected decision and an expected reason. When platform policies differ, record the backend and its supported algorithms explicitly.
+
+| Fixture family | Required cases | Exit evidence |
+| --- | --- | --- |
+| Service identity | DNS SAN, scoped wildcard, A-label handling, IP SAN, literal IP reference, SAN absent and CN-only legacy certificate | Verify the caller's original reference identity under [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html). A DNS resolution result cannot silently replace it. |
+| Trust anchoring | Explicit store, missing anchor, ambiguous issuer, cross-signed root, alternate trusted path, unrelated extra certificates | Show the selected path and anchor provenance. Include the path actually verified in diagnostics without exposing personal names by default. |
+| Constraints | basicConstraints, path length, KeyUsage, EKU for the role, critical extension handling and supported name constraints | An accepted path satisfies every applicable constraint. Unsupported mandatory semantics result in a clear failure. |
+| Time | Expired, future, exact boundary, clock missing and clock correction | Distinguish an offline caller choosing a verification instant from a live caller lacking trusted time. Document which live paths require a clock. |
+| Issuer signatures | Classical issuer/PQ leaf, PQ issuer/classical leaf, PQ issuer/PQ leaf and mixed intermediates | Check issuer signature policy independently of leaf proof. Validate full AlgorithmIdentifiers where parameters matter. |
+| Credential type | X.509 leaf, delegated credential, pinned raw key and resumption | Preserve distinct identity semantics and avoid presenting these as equivalent authentication events. |
+| Backends | Native Zig and supported platform trust backends over the same frozen fixtures | Identify differences in trust roots, algorithm support and validation outcomes. Preserve the selected trust policy on backend errors. |
+
+**Next, M.** Define a validated-path result with the signature scheme of each non-anchor certificate and the exact leaf algorithm. Add a separate optional issuer policy. Decide how locally installed anchors are treated when self-signatures are outside the validated path. Test an alternate chain that reaches the same key under a different issuer.
+
+**Next, M.** Extend [certificate signature classification](../../src/proto/cert_sig_scheme.zig) only with complete metadata. Check absent parameters where required by RFC 9881. RSA-PSS classification needs its parameters and issuer key information. Preserve refusal for unsupported enforced combinations. Apply the same decision to SNI and default chains.
+
+### 3.2 Verification-only ML-DSA
+
+- Pin ML-DSA-44, -65 and -87 to their own SPKI and TLS scheme. Keep opaque unknown registry values round-trippable in codecs. The verifier must still recognize the exact scheme before accepting a proof.
+- Retain ACVP verification vectors and the independent TLS interoperability lane. Add a small deterministic, public, independently generated CertificateVerify fixture for each role and parameter set. Preserve the exact TLS input construction and empty ML-DSA context.
+- Cover both roles across AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, including both transcript hashes. Test certificate fragmentation, compression, HRR, optional authentication decline and allocator failures.
+- Keep the nine client-proof/suite combinations in the Armor harness and extend the real IRC daemon lane from -65 to -44 and -87. Prove account login still requires an enrolled CertFP. Check credential withdrawal, renewal and simultaneous active attachments.
+- Check native and platform-backed path verification with a mixed chain before treating support for one algorithm as full interoperability. Keep a typed reason for unavailable algorithms on a platform.
+- Use SLH-DSA for certificate verification only within supported profiles. Require independent evidence for any new TLS signature scheme, handshake size and peer demand.
+
+### 3.3 Future TLS signing decision
+
+The current 1.x boundary in [ml_dsa.zig](../../src/crypto/ml_dsa.zig) and [its tests](../../src/crypto/ml_dsa_kat.zig) deliberately excludes TLS private-key generation and signing. Keep this milestone separate. A successful peer proof is insufficient to enable a local signer.
+
+| Gate | Required deliverable |
+| --- | --- |
+| Identity separation | Unique TLS keys per intended authority, purpose and environment. Document operator ownership and independent revocation. |
+| Provider | Maintained pure-Zig implementation with specific algorithm versions, independent ACVP key generation and signature generation vectors, supported platform list and a review of secret handling. |
+| Key encoding | Standard key and certificate formats. Explicit support matrix for import variants, encrypted key handling, key/leaf matching, secure cleanup and rejection of ambiguous encodings. |
+| API | A signer operation bounded by purpose, certificate, scheme and lifetime. Define timeouts, cancellation, concurrency and errors. Keep handshake memory independent from long-term key storage. |
+| Certificate choice | Select by SNI, client proof algorithms, issuer algorithms and explicit local preference. Cover simultaneous classical and ML-DSA chains, renewal during an incomplete handshake and no compatible identity. |
+| Recovery | Stage, validate, activate, drain old references and roll back a credential generation. No private key bytes in logs, diagnostic bundles or session tokens. |
+| Independent acceptance | Two independent peers in each role, negative identity cases, target architectures, process handoff and rollback under a managed CA. |
+| Promotion | First isolated private PKI. Public rollout depends on issuer availability, client interoperability and an explicit support decision. Retain separate proof of any required module validation. |
+
+Do not create synthetic certificate formats to bridge missing ecosystem support. Watch [trust anchor identifiers](https://datatracker.ietf.org/doc/draft-ietf-tls-trust-anchor-ids/) and [Merkle Tree Certificates](https://datatracker.ietf.org/doc/draft-ietf-plants-merkle-tree-certs/) as independent protocol proposals. Require a stable profile, deployment partner, bounded verification cost and explicit trust-store model before implementation.
+
+## 4. Certificate operations, privacy and trust signals
+
+### 4.1 Automated issuance and continuity
+
+**Existing.** The server can load a default identity and SNI material, install ECH configuration, rotate delegated credentials in memory and serve an ACME TLS-ALPN-01 challenge. Distinguish an available module from an enabled service. See [configuration details](../reference/config.md).
+
+| Work | Required evidence before adoption |
+| --- | --- |
+| Issuance | Run staging issuance, renewal, account recovery and key replacement for each supported challenge. Test repeated issuance with the same identity and with a new leaf key. Confirm signed material matches the intended name and purpose. |
+| ACME validation | With a live challenge, the temporary cert is selected only for the exact name and ALPN. Client auth, early data, tickets and delegated credentials are absent. Without a challenge, ordinary ALPN rules apply. Test a validator limited to classical groups before moving any endpoint to hybrid-only. |
+| Renewal scheduling | Evaluate [ACME Renewal Information, RFC 9773](https://www.rfc-editor.org/rfc/rfc9773.html) with an issuer that implements it. Bound retries, spread work across nodes, preserve safe local renewal margins and exercise time-source loss. |
+| Activation | Build and validate a complete candidate generation before swapping. Old borrowers finish with coherent material. Keep a matching currently valid credential available on every unsuccessful activation. |
+| Delegated credentials | Follow [RFC 9345](https://datatracker.ietf.org/doc/rfc9345/). Test leaf authorization, expiry, rotation, credential replacement and recovery after process restart. Keep strict ML-DSA proof incompatible until a matching delegated profile is supported. |
+| Revocation | Document when OCSP, stapling, Must-Staple and CRLs are required for each caller. Test valid, revoked, stale, unavailable, unauthorized responder and uncertain-time cases. Distinguish an indeterminate status from positive good status. |
+| CT | Record pinned log set, source, validity and update ownership. Test embedded, TLS and OCSP SCTs as a distinct-log quorum. Existing RFC 6962 paths require separate work to support [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162.html). |
+| Recovery drills | Rehearse a changed CA, lost issuing service, overdue credential, temporary inability to read key material, a partially completed renewal and a staged rollback. Verify alerts before expiry and successful reconnect on both nodes. |
+
+### 4.2 Encrypted Client Hello
+
+ECH protects a different part of the connection from key establishment. [The ECH implementation](../../src/crypto/ech_seal.zig) identifies its HPKE suite independently from the TLS key share. A hybrid TLS connection can still use X25519 HPKE for ECH. Include the privacy mechanism explicitly in any long-term confidentiality claim.
+
+1. Map outer/inner construction, compression, padding, GREASE, copied extensions, transcript handling and acceptance confirmation to the final [RFC 9849](https://www.rfc-editor.org/rfc/rfc9849.html).
+2. Exercise old and new configuration IDs during overlap, a direct handshake, a retry, a declined offer, an optional GREASE offer and a server with no ECH configuration. Confirm ordinary connections receive no retry list.
+3. Define how the client obtains, authenticates, expires and replaces configurations from [DNS service bindings](https://www.rfc-editor.org/rfc/rfc9848.html). Preserve the original service identity and bound retry attempts. Never silently expose a protected private name when ECH is required.
+4. Cross-test ECH with client group restrictions, custom certificate schemes, strict proof requirements and differing outer and inner ALPN. Record unsupported combinations explicitly, particularly tickets and early data.
+5. Audit logging and support bundles for private server names, client certificate subjects, full fingerprints and stable account identifiers. Prefer bounded outcome counters.
+6. Track standardized and interoperable PQ HPKE profiles separately. Require end-to-end DNS, key distribution, rotation and peer evidence before enabling any new suite.
+
+## 5. Performance, resource accounting and transport interoperability
+
+### 5.1 Measure the entire connection
+
+The [sample size table](../audit/armor-post-quantum-2026-12-20.md#size-measurements) separates issuer cost from proof cost. For the ML-DSA-65 issuer and leaf, the estimated minimum Certificate and CertificateVerify messages total 8,915 bytes. The corresponding Ed25519 example uses 479 bytes. First measure the actual wire behavior. A smaller DER chain, additional key share and extra round trip can have different effects.
+
+| Dimension | Collect | Compare |
+| --- | --- | --- |
+| CPU | Handshake CPU time by phase, signing or verification time, allocations, scheduler delay | Classical control, hybrid plus classical proof, hybrid plus PQ proof, full and resumed |
+| Memory | Peak retained bytes before authentication, handshake buffers, owned keys, trust material and post-handshake steady state | Single connection and realistic concurrent arrival rates, small and long chains |
+| Wire | ClientHello, first server flight, total bytes, records, packets, retries, certificate compression ratio | TCP IPv4/IPv6, ECH on/off, ALPN, status data, one and multiple intermediates |
+| Latency | Median, p95 and p99 time to verified handshake and first successful application message | Local, shaped low-bandwidth and high-latency paths, mobile-like packet loss, cold and warm trust stores |
+| Reliability | Success, rejection by reason, retries, timeouts, allocation failures, expiry and rotation errors | Client version, transport, platform and configured profile using bounded dimensions |
+| Lifecycle | Time to retire superseded credential material, outstanding borrowers and handoff pause | Normal renewal, reload, renewal during HRR, certificate expiry, two sequential upgrades |
+
+Define a repeatable environment first. Pin CPU architecture, OS, Zig mode, peer build, fixture manifest and record limits. Run warmups and repeated trials with a fixed workload, report sample counts, and keep the machine free of unrelated builds during timing. Choose quantitative limits from agreed service objectives and a measured baseline. A passing functional run is insufficient performance evidence.
+
+### 5.2 Bounded records and chain handling
+
+- Test negotiated receive limits including 64, an intermediate size and the maximum. Independently vary the size advertised by each direction. Include a handshake header split across records, a certificate split across many records and post-handshake messages sharing a record.
+- Exercise TLS 1.3 certificate compression only when negotiated. Keep the present zlib path bounded. Check the declared uncompressed size, actual output, transcript and cleanup on cancellation. Add Brotli or Zstandard only with pure-Zig support and measured benefit on representative chains.
+- Record a per-connection budget for pre-authentication input, retained certificate chains, temporary decompression, stored peer keys and queued writes. The limits in [tls_server.zig](../../src/crypto/tls_server.zig) include multiple independent caps. Demonstrate the interaction between the record-count limit and a legal large credential before adjusting either.
+- Report the maximum credential material that completes under each advertised receive limit. Include client-auth flights, compression, status extensions, certificate requests and multiple signatures. Measure memory under constrained allocators. Avoid multiplying default buffers across every idle IRC connection.
+- Preserve transcript semantics when sending compressed certificates or using HRR. Check independently verified handshakes on either side of the size at which compression stops paying for its own overhead.
+
+### 5.3 QUIC and WebTransport
+
+QUIC uses the TLS handshake but supplies transport protection, reassembly and key phases itself. Treat the TCP and QUIC evidence as separate rows. A negotiated TLS group in an IRC counter says nothing about a QUIC connection.
+
+| Work | Cost | Acceptance |
+| --- | --- | --- |
+| Q1. Project allowed groups | Landed | An ordered TLS policy maps to the supported QUIC subset. A hybrid-only list maps to one group and an enabled listener with no possible group is refused. |
+| Q2. Observe the group independently | S | Bounded QUIC counters distinguish full and resumed handshakes. Neither path increments the TCP series. |
+| Q3. Prove CRYPTO stream continuity | M | Complete a hybrid exchange with reordered CRYPTO frames, large certificates and packet loss. Account for all retained ranges and cleanup. |
+| Q4. Validate address and byte limits | M | Before address validation, the server sends no more than three times the received bytes under [RFC 9000 §8.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1). Test Retry and validated paths. For one 1,200-byte input the initial allowance is 3,600 bytes, below the sample 8,915-byte message pair. |
+| Q5. Prove ticket handling and packet key updates | M | The stricter group policy is applied on resumption. No early payload is accepted under the hybrid-only profile. Exercise packet key phase changes independently from TLS KeyUpdate. |
+| Q6. Verify a real application | M | A browser and a separate QUIC peer establish WebTransport and exchange IRC data. Record negotiated group, ALPN, transport parameters, version, retries and teardown. |
+
+The [browser WebTransport test](../../tools/quic_interop_browser.sh) can run with
+`ONYX_SMOKE_HYBRID_ONLY=1`. It installs a one-group policy on the test
+listener and checks stream and datagram echoes. It uses a temporary classical
+identity and a loopback bridge. Packet-level measurements and real listener
+lifecycle tests remain distinct requirements.
+
+Use the existing [QUIC harness](../../tools/quic_interop.sh) and [browser harness](../../tools/quic_interop_browser.sh) when their peers are available. Ensure the selected harness actually exercises the policy under test. Do not count an unavailable browser or unsupported group as an interop pass.
+
+## 6. Verification plan for Armor
+
+### Coverage by peer and purpose
+
+| Test family | Existing entry point | Next increment |
+| --- | --- | --- |
+| Independent primitive vectors | `zig build test-tls` | Record exact provenance, parameter coverage and positive/negative counts separately for each primitive. Include verification in both optimization modes. |
+| TLS engine loopback | `zig build test-tls` | Require policy assertions at handshake completion, after HRR, resumed with a fresh group, and under failure or allocation cancellation. |
+| CLI behavior | `zig build test-cli` | Stable command help, invalid combinations, DNS checks, trust roots, metadata, exit status and clean shutdown. |
+| Post-quantum peer | `python3 -B tools/armor_pq_interop.py zig-out/bin/armor --sizes` | Extend the current three-by-three verification matrix in both roles to compressed multi-certificate flights and a second peer family. |
+| Onyx daemon peer | `ONYX_INTEROP_STRICT=1 bash tools/openssl_interop.sh zig-out/bin/onyx-server` | Keep default ALPN refusal and compatibility opt-out distinct. Assert the IRC application result and exact failure reason. |
+| Independent conformance | [Pinned BoGo harness](../../tools/bogo.sh) | Reproduce the versioned baseline, classify each skip and record any supported profile changes. Never promote a historical count into new evidence. |
+| Browser | [Browser TLS smoke](../../tools/browser_tls_smoke.py) | Verify WSS registration, group and the absence of a CertificateRequest, including after an IRC client-auth configuration change. |
+| Release matrix | [Project test guide](../guide/testing.md) | Complete the native suite, release-safe critical paths, repeatable package build and required multi-node checks on the same source state. |
+
+### Minimal matrix for every policy change
+
+Each entry includes the initiating role, explicit trust source, peer version, expected ALPN, expected group, expected signature or absence, resume flag, application outcome and exact reason on failure.
+
+| Case | Expected result |
+| --- | --- |
+| Default TLS 1.3 peer supporting all groups | Hybrid wins among supplied shares. Record the selected suite separately. |
+| Default listener and X25519-only peer | Classical exchange succeeds on the compatibility profile. |
+| Required hybrid and X25519-only peer | Group negotiation fails before application data. |
+| Required hybrid, no initial share, supported hybrid group | Exactly one permitted retry completes under the same policy. |
+| Enabled ALPN and unrelated names | Fatal alert 120 on both TLS versions. Missing ALPN still works. |
+| Required ML-DSA proof and classical leaf | Connection fails even with a trusted issuer and hybrid group. |
+| Required ML-DSA proof and classical issuer | Accept a valid ML-DSA leaf with verified name and chain under the mixed-issuer profile. |
+| Missing trust anchor, wrong service name, expired identity | Reject the connection even if the peer supports the required group and proof. |
+| Optional client proof enabled and declined | TLS may complete. No new certificate fingerprint or authenticated account is inferred. |
+| Optional client proof presented | Bind exactly the verified leaf. Check account policy independently. |
+| Ticket, ECH, HRR, DC or RPK | Accept only combinations supported by the documented profile. Unavailable evidence remains absent. |
+| Handshake after key or policy rotation | The new connection obeys current settings. Existing accepted connections retain their original state. |
+
+## 7. Onyx Server integration after the Armor checks
+
+### 7.1 Effective policies by service
+
+| Service | Controls or existing boundary | Next evidence |
+| --- | --- | --- |
+| Implicit IRC TLS | TLS 1.3 preferred, optional TLS 1.2, hybrid-only startup policy, ALPN `irc`, optional CertFP possession proof | Verify registration, authentication, redaction and ticket rotation with the actual client population. |
+| Secure WebSocket | Same TLS group restriction, HTTP/1.1 selection when enabled, no browser certificate request on either TLS version | Browser WSS registration, subprotocol, PING/PONG and negotiated group under both default and hybrid-only profiles. |
+| WebTransport | QUIC policy uses the supported group subset. Early data is independently gated. | Browser stream and datagram echo, then IRC-over-WebTransport and a real daemon listener with packet observations and independent metrics. |
+| History HTTPS | Config digest pins the listener's inputs. Material and runtime policy have separate ownership. | Test unchanged-policy handoff and policy-change refusal on native hosts. Do not infer acceptance from a synthetic digest comparison alone. |
+| ACME and TLS-ALPN-01 | Validation identity has a narrowly scoped ALPN and no client-certificate request. | Verify issuance, a scheduled renewal, old challenge withdrawal and a validator's supported groups. |
+| Outbound HTTP, ACME, feeds, Web Push and revocation | Existing callers retain their own trust and retry policies. | Inventory critical destinations, required trust store, allowed TLS versions and peer support. Per-service migration avoids turning an unrelated outbound dependency into an outage. |
+| STARTTLS and plaintext | Onyx uses separate listeners. A strict TLS policy does not disable plaintext. | Record which listeners are reachable in each deployment. Review explicit operator choices and any external TLS termination independently. |
+| Undertow and Mooring | Mesh identity and reusable sessions have their own protocols. | Track mesh key and trust migration independently. Verify exactly-once acceptance and origin preservation through every TLS-related maintenance action. |
+| Media and DTLS | Separate protocol, identity pinning and key lifecycle | Plan independent review of DTLS version, SRTP keying, fingerprint distribution and peer support. Exclude these sessions from the TLS adoption denominator. |
+| Packages, backups and update trust | Distribution signatures, stored credentials, backup keys and recovery remain separate from network TLS. | Include the toolchain, authenticated update channel, recovery tooling and offline roots in the organizational crypto inventory. |
+
+### 7.2 Configuration choices
+
+Merge snippets into existing settings. They leave certificate paths, listening addresses, authentication, plaintext exposure and service-specific trust to the operator.
+
+**Public compatibility with protocol selection enforced**
+
+```toml
+[tls]
+enable_tls12 = false
+groups = ["X25519MLKEM768", "x25519", "secp256r1"]
+strict_alpn = true
+early_data_max_size = 0
+```
+
+**Managed endpoints requiring fresh hybrid exchange**
+
+```toml
+[tls]
+require_hybrid_kex = true
+enable_tls12 = false
+strict_alpn = true
+early_data_max_size = 0
+
+[webtransport]
+early_data = false
+```
+
+Remove a previous multi-group list when selecting this second profile. The optional explicit singleton `groups = ["X25519MLKEM768"]` is also valid. A compatible TLS 1.3 ticket may resume with a fresh hybrid exchange. Require a full handshake when the application needs a fresh certificate proof.
+
+**Optional ML-DSA client proof on IRC**
+
+```toml
+[tls]
+request_client_cert = true
+allow_mldsa_client_cert = true
+```
+
+This is an addition to one of the preceding configurations. Enrollment is separate. An unregistered client certificate must not confer an account or administrative role. If a service requires a certificate for every connection, the optional CertFP mode alone cannot implement that contract.
+
+**Managed Armor client**
+
+```sh
+armor s_client -connect localhost:4433 -servername localhost -CAfile ca.pem \
+  -groups X25519MLKEM768 -require-mldsa -brief
+```
+
+Use this combination only with a server capable of signing the live handshake with an ML-DSA X.509 identity. The current Onyx Server is suitable for testing the group restriction alone. The [interop harness](../../tools/armor_pq_interop.py) provides a signing peer for both controls.
+
+### 7.3 Telemetry and operator decisions
+
+The two TCP group series count completed TLS 1.3 handshakes at different stages of the ticket lifecycle. Keep the panels separate as well as combined. The following query gives the fraction of observed TLS 1.3 exchanges that negotiated the hybrid group. Display no data when the denominator is zero. Choose a window with enough traffic and scope the query to the relevant deployment.
+
+```promql
+sum(rate({__name__=`"onyx_tls_(resumed_)?handshake_group_total",group="x25519mlkem768"}[30m]))
+/
+sum(rate({__name__=`"onyx_tls_(resumed_)?handshake_group_total"}[30m]))
+```
+
+A high success share can coexist with many rejected clients. Inspect these independent signals in the same interval.
+
+```promql
+sum by (reason) (rate(onyx_tls_handshake_failures_total[30m]))
+sum by (version) (rate(onyx_tls_handshakes_total[30m]))
+sum by (result) (rate(onyx_tls_early_data_total[30m]))
+```
+
+Run each line separately. Connect failures to application registration rates and observed latency. Include attempts that never reach Finished in the operational report, outside the successful-handshake denominator.
+
+- A rise in `no_shared_group` during a hybrid-only canary calls for a client compatibility review. Check whether configured legacy clients have a supported update path.
+- A rise in `no_application_protocol` calls for inspecting configured protocol lists and client offers. Correct the client or listener. Record any temporary use of `strict_alpn = false` and a removal condition.
+- Any completed classical group on a confirmed strict listener requires immediate investigation of the deployed policy and counter scope. Check version, node, process generation and whether the time window spans a rollout before drawing conclusions.
+- Any accepted 0-RTT on the strict profile is a stop condition. Separate TCP and QUIC metrics, and distinguish tickets issued before the change.
+- A missing signer on resumption is expected. A missing signer following a successful strict full client handshake is a correctness failure.
+- Avoid SNI, literal certificate identities, fingerprints, addresses, usernames and ticket IDs in metric labels. Introduce only finite enumerations with explicit unknown values.
+
+**Next, S.** Add separate fixed-label QUIC group observations and a proof-source counter. Count one terminal outcome per handshake. Test empty traffic, concurrent handshakes, denied authentication, resumed connections and inherited transports. Decide whether listener labels are necessary before increasing cardinality.
+
+### 7.4 Upgrades and operational continuity
+
+The new settings are startup policy. Re-reading certificate files is a different operation. Validate a prospective configuration with `onyx-server --check-config` and review changes against the active file. Keep the intended profile explicit through upgrades and any downgrade to a binary that predates these keys.
+
+1. Record the existing listener policy, group distribution, ticket behavior, active offload modes and attachment counts without storing secrets. Identify policy changes that affect inherited listener digests.
+2. Rehearse an unchanged-policy handoff first. Keep the same physical connections, export state, record owner and sequence, application session tokens, channel membership and delivery order. An adopted session contributes no fresh TLS negotiation.
+3. Repeat with an in-flight credential replacement, outbound control record, deferred kTLS transition, pending application bytes and an active WebTransport connection. Identify unsupported handoff states and verify refusal before committing the new process.
+4. Compare history HTTPS material, group order, ALPN mode and replay-guard custody at the candidate. Reject missing or inconsistent state. A stricter default can be an intentional change even when the TOML file is unchanged.
+5. Exercise a second sequential upgrade and a migration between nodes. Verify each attached client receives each accepted message once, the signed origin remains unchanged and prior local session tokens remain valid according to their envelope rules.
+6. Rotate a ticket key and TLS credential in separate exercises. Confirm safe retirement of old references, correct use of current versus previous keys and predictable behavior for reconnecting clients.
+7. Measure newly negotiated sessions independently from long-lived inherited traffic. A policy switch does not retroactively rekey existing connections. Plan an orderly retirement window if a deadline requires every connection to have the new property.
+
+## Release and rollback
+
+### Before release
+
+| Gate | Required evidence | Stop condition |
+| --- | --- | --- |
+| Source identity | Reviewed changes, source revision, compiler and peer versions, relevant feature flags, reproducible build and package provenance | Ambiguous source, unrelated files staged or unreproducible artifact |
+| Local correctness | Formatting, diff checks, focused Debug and ReleaseSafe paths, full suite with recorded discovery, execution, skipped tests, leaks and log errors | Any unexpected failure, unexplained coverage loss or skipped required platform |
+| Independent peers | Armor CLI, real IRC daemon, browser WSS, WebTransport and a second TLS implementation appropriate to the changed feature | Required group, proof, ALPN, trust or application result absent |
+| Performance | Documented baseline and accepted bounds for memory, latency, bandwidth, CPU and handshake success | A resource regression beyond the agreed bound, including during handoff |
+| Identity lifecycle | Realistic staging CA issuance, renewal, SNI selection, stale ECH config recovery, revocation outcome, rollback | Credential mismatch, unrecoverable rotation or loss of intended policy |
+| Independent review | A fresh reviewer checks policy propagation, handshake state, ownership and compatibility against final code | Unresolved correctness concern |
+| Operations | Explicit deployment authorization, per-node preflight, canary and two-node verification using the [mesh checklist](../ops/mesh-metrics-deploy-checklist.md) | Lost attachment, session divergence, duplicate or missing delivery, unsupported handoff or absent rollback path |
+
+### Canary order
+
+1. Reproduce the intended policy locally using disposable keys and non-production clients. Verify the exact error for a mismatched group and ALPN list. Require a successful ordinary IRC registration as the positive control.
+2. In staging, establish the baseline with hybrid preferred. Include clients that omit ALPN, clients requiring TLS 1.2, browser WebSockets, clients using CertFP, and outbound services. Test unsupported combinations deliberately and record what the operator sees.
+3. Enable mandatory hybrid exchange only for a managed cohort whose clients, update channel and recovery path are known. Confirm that the issuing workflow still renews the serving identity.
+4. Enable ML-DSA client proofs separately. Stage enrollment, replacement and withdrawal of one test fingerprint. Verify a client without the certificate cannot obtain that account through CertFP.
+5. With explicit authorization, change one node at a time. Preserve the other node as the verified service path. Expand only after the compatibility, resource and delivery evidence meets the release decision.
+6. Consider a public hybrid-only default only after counting affected clients and deciding how to support or retire the remaining classical population.
+
+### Reversal procedure
+
+- Keep a known-good signed artifact, the prior configuration and a compatible credential generation under operator control. Confirm the target understands every required protection. An older binary may ignore a new key.
+- For an ALPN compatibility problem, correct offered names first. If authorized, temporarily set `strict_alpn = false` without changing trust, exchange or ticket settings. Document the exception and expiry.
+- For group incompatibility, determine whether policy permits a classical connection. If it does, restore the approved ordered group list and turn off the hybrid requirement together. If hybrid is mandatory, keep refusal in place and recover the client or its approved endpoint.
+- To withdraw client proof support, remove the ML-DSA allowance and apply the relevant account/fingerprint policy. Decide how already authenticated sessions must be treated. Do not infer revocation from a configuration reload.
+- Use Helix only when the target can import all mandatory state. On a refused transition keep the current service intact. Follow the approved one-node procedure for any necessary cold maintenance. Never bypass digest or session checks to make a rollback succeed.
+- Recheck TLS negotiation, IRC registration, WebSocket and WebTransport behavior, attachment counts, session reusability and mesh delivery after reversal. Retain the decision, measurements and unresolved exceptions.
+
+## Completion criteria
+
+Call an individual profile supported only after it has a defined API, documented configuration, independently verified successes and refusals, bounded resource behavior, operational signals, and a rehearsed recovery path. Report key establishment, endpoint proof, issuer trust and application identity independently.
+
+The immediate milestone is managed hybrid key establishment with independently verified peer signatures. Full post-quantum endpoint authentication also requires a TLS signing implementation, suitable certificate issuance, trust distribution, rollover and compatible clients. The longer program includes every dependent protocol, stored data and recovery system.

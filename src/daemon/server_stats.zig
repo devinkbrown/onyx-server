@@ -398,6 +398,7 @@ pub const TlsStats = struct {
         protocol_version,
         no_shared_group,
         no_shared_cipher,
+        no_application_protocol,
         bad_record,
         certificate,
         bad_handshake,
@@ -441,6 +442,7 @@ pub const TlsStats = struct {
     versions: [@typeInfo(Version).@"enum".field_names.len]AtomicU64 = @splat(.init(0)),
     suites: [suite_slots]AtomicU64 = @splat(.init(0)),
     groups: [@typeInfo(Group).@"enum".field_names.len]AtomicU64 = @splat(.init(0)),
+    resumed_groups: [@typeInfo(Group).@"enum".field_names.len]AtomicU64 = @splat(.init(0)),
     resumptions: [@typeInfo(Version).@"enum".field_names.len]AtomicU64 = @splat(.init(0)),
     early_data_accepted: AtomicU64 = .init(0),
     early_data_rejected: AtomicU64 = .init(0),
@@ -451,6 +453,7 @@ pub const TlsStats = struct {
         if (err == error.ProtocolVersion or err == error.InappropriateFallback) return .protocol_version;
         if (err == error.UnsupportedGroup) return .no_shared_group;
         if (err == error.UnsupportedCipherSuite) return .no_shared_cipher;
+        if (err == error.NoApplicationProtocol) return .no_application_protocol;
         if (err == error.BadRecord or err == error.RecordAuthenticationFailed or
             err == error.RecordOverflow or err == error.AuthFailed) return .bad_record;
         if (err == error.NoCertificate or err == error.NoCompatibleCertificate or
@@ -498,7 +501,12 @@ pub const TlsStats = struct {
     pub fn onHandshakeComplete(self: *TlsStats, done: Completed) void {
         _ = self.versions[@backingInt(done.version)].fetchAdd(1, .monotonic);
         _ = self.suites[suiteSlot(done.suite_name)].fetchAdd(1, .monotonic);
-        if (done.group) |wire| _ = self.groups[@backingInt(groupOf(wire))].fetchAdd(1, .monotonic);
+        if (done.version == .tls13) {
+            if (done.group) |wire| {
+                const counts = if (done.resumed) &self.resumed_groups else &self.groups;
+                _ = counts[@backingInt(groupOf(wire))].fetchAdd(1, .monotonic);
+            }
+        }
         if (done.resumed) _ = self.resumptions[@backingInt(done.version)].fetchAdd(1, .monotonic);
         if (done.early_data_accepted) {
             _ = self.early_data_accepted.fetchAdd(1, .monotonic);
@@ -534,6 +542,10 @@ pub const TlsStats = struct {
         try header(allocator, out, "onyx_tls_handshake_group_total", "Completed TLS 1.3 full handshakes by key exchange group");
         inline for (@typeInfo(Group).@"enum".field_names, 0..) |name, index| {
             try out.print(allocator, "onyx_tls_handshake_group_total{{group=\"{s}\"}} {d}\n", .{ name, self.groups[index].load(.acquire) });
+        }
+        try header(allocator, out, "onyx_tls_resumed_handshake_group_total", "Completed TLS 1.3 resumed handshakes by fresh key exchange group");
+        inline for (@typeInfo(Group).@"enum".field_names, 0..) |name, index| {
+            try out.print(allocator, "onyx_tls_resumed_handshake_group_total{{group=\"{s}\"}} {d}\n", .{ name, self.resumed_groups[index].load(.acquire) });
         }
         try header(allocator, out, "onyx_tls_resumptions_total", "TLS handshakes that resumed a session ticket");
         inline for (@typeInfo(Version).@"enum".field_names, 0..) |name, index| {
@@ -731,6 +743,7 @@ test "TlsStats classifies handshake errors into a bounded reason set" {
     try testing.expectEqual(TlsStats.FailureClass.protocol_version, TlsStats.classifyFailure(error.ProtocolVersion));
     try testing.expectEqual(TlsStats.FailureClass.no_shared_group, TlsStats.classifyFailure(error.UnsupportedGroup));
     try testing.expectEqual(TlsStats.FailureClass.no_shared_cipher, TlsStats.classifyFailure(error.UnsupportedCipherSuite));
+    try testing.expectEqual(TlsStats.FailureClass.no_application_protocol, TlsStats.classifyFailure(error.NoApplicationProtocol));
     try testing.expectEqual(TlsStats.FailureClass.bad_record, TlsStats.classifyFailure(error.RecordAuthenticationFailed));
     try testing.expectEqual(TlsStats.FailureClass.certificate, TlsStats.classifyFailure(error.NoCompatibleCertificate));
     try testing.expectEqual(TlsStats.FailureClass.bad_handshake, TlsStats.classifyFailure(error.FinishedMismatch));
@@ -746,7 +759,7 @@ test "TlsStats renders version, suite, group, resumption, 0-RTT and kTLS series"
     const allocator = testing.allocator;
     var s = TlsStats{};
     s.onHandshakeComplete(.{ .version = .tls13, .suite_name = "TLS_AES_128_GCM_SHA256", .group = 0x11ec });
-    s.onHandshakeComplete(.{ .version = .tls13, .suite_name = "TLS_AES_256_GCM_SHA384", .resumed = true, .early_data_offered = true, .early_data_accepted = true });
+    s.onHandshakeComplete(.{ .version = .tls13, .suite_name = "TLS_AES_256_GCM_SHA384", .group = 0x11ec, .resumed = true, .early_data_offered = true, .early_data_accepted = true });
     s.onHandshakeComplete(.{ .version = .tls13, .suite_name = "TLS_AES_256_GCM_SHA384", .resumed = true, .early_data_offered = true });
     s.onHandshakeComplete(.{ .version = .tls12, .suite_name = "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" });
     s.onHandshakeComplete(.{ .version = .tls13, .suite_name = "TLS_FUTURE_SUITE", .group = 0x9999 });
@@ -766,6 +779,8 @@ test "TlsStats renders version, suite, group, resumption, 0-RTT and kTLS series"
         "onyx_tls_handshake_cipher_total{suite=\"other\"} 1\n",
         "onyx_tls_handshake_group_total{group=\"x25519mlkem768\"} 1\n",
         "onyx_tls_handshake_group_total{group=\"other\"} 1\n",
+        "onyx_tls_resumed_handshake_group_total{group=\"x25519mlkem768\"} 1\n",
+        "onyx_tls_resumed_handshake_group_total{group=\"other\"} 0\n",
         "onyx_tls_resumptions_total{version=\"tls13\"} 2\n",
         "onyx_tls_early_data_total{result=\"accepted\"} 1\n",
         "onyx_tls_early_data_total{result=\"rejected\"} 1\n",

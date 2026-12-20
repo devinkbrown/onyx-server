@@ -1,18 +1,54 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! TLS version and cipher-suite policy for Onyx Server.
+//! Armor TLS version, cipher suite and key exchange policy.
 //!
-//! The hardened allow-list below is the single policy table `onyx-server
-//! ciphers` prints. The live TLS engines own everything else: record
-//! protection is `tls_record.zig` (driven by `tls_server.zig`), the TLS 1.3 key
-//! schedule is `hkdf_tls13.zig`, and certificate verification is
-//! `x509_verify.zig`. An earlier generic record/handshake/key-schedule skeleton
-//! that lived here had no production callers and was removed so the
-//! known-answer and property tests (`tls_kat.zig`, `tls_props.zig`) target
-//! shipping code instead.
+//! The `armor ciphers` command prints the suite and group defaults below.
+//! The engines use `tls_record.zig` for record protection, `hkdf_tls13.zig`
+//! for the TLS 1.3 key schedule and `x509_verify.zig` for certificate checks.
 const std = @import("std");
 const hash = @import("hash.zig");
+const supported_groups = @import("../proto/supported_groups.zig");
+
+const SignatureScheme = @import("../proto/tls_signature_scheme.zig").SignatureScheme;
+pub const default_signature_schemes = [_]SignatureScheme{
+    .rsa_pss_rsae_sha256, .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384, .ed25519, .rsa_pkcs1_sha256,
+};
+
+/// Opt-in signature verification only. Keep this separate from the default
+/// ClientHello and from the server's signing capabilities.
+pub const mldsa_schemes = [_]SignatureScheme{ .mldsa65, .mldsa44, .mldsa87 };
+
+/// Implemented TLS 1.3 groups, in default preference order for both roles.
+/// RFC 10024 defines X25519MLKEM768. TLS 1.2 has its own group policy.
+pub const default_groups = [_]supported_groups.NamedGroup{ .x25519mlkem768, .x25519, .secp256r1 };
+pub const hybrid_only_groups = [_]supported_groups.NamedGroup{.x25519mlkem768};
+
+/// Both engines and their configuration loaders accept the same bounded list.
+pub fn validateGroups(groups: []const supported_groups.NamedGroup) error{BadGroupConfig}!void {
+    if (groups.len == 0 or groups.len > default_groups.len) return error.BadGroupConfig;
+    for (groups, 0..) |group, i| {
+        if (std.mem.indexOfScalar(supported_groups.NamedGroup, &default_groups, group) == null or
+            std.mem.indexOfScalar(supported_groups.NamedGroup, groups[0..i], group) != null)
+            return error.BadGroupConfig;
+    }
+}
+
+/// Map a group name as an operator writes it (IANA "TLS Supported Groups"
+/// description, case-insensitive: `X25519MLKEM768`, `x25519`, `secp256r1`,
+/// plus the common aliases `P-256` / `P256`) to a group. Null
+/// for any name this engine does not implement. For the daemon's `[tls].groups`.
+pub fn groupFromName(name: []const u8) ?supported_groups.NamedGroup {
+    const table = [_]struct { []const u8, supported_groups.NamedGroup }{
+        .{ "x25519mlkem768", .x25519mlkem768 },
+        .{ "x25519", .x25519 },
+        .{ "secp256r1", .secp256r1 },
+        .{ "p-256", .secp256r1 },
+        .{ "p256", .secp256r1 },
+    };
+    for (table) |entry| if (std.ascii.eqlIgnoreCase(name, entry[0])) return entry[1];
+    return null;
+}
 
 /// TLS protocol versions as wire values. TLS 1.0/1.1 are represented only so
 /// policy tests can prove they fail closed.
@@ -240,7 +276,6 @@ fn k6HelloExtensions(record: []const u8) ![]const u8 {
 test "GAP-K6 unfinished TLS interop stays refused and the pinned BoGo lane matches its baseline" {
     const allocator = std.testing.allocator;
     const cert_compression = @import("../proto/cert_compression.zig");
-    const supported_groups = @import("../proto/supported_groups.zig");
     const tls_extension = @import("../proto/tls_extension.zig");
     const tls_keyshare = @import("../proto/tls_keyshare.zig");
     const ech_seal = @import("ech_seal.zig");

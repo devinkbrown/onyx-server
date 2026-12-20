@@ -88,6 +88,26 @@ pub fn writeColonHex(w: *Writer, bytes: []const u8) Writer.Error!void {
 
 /// Human name for the signature/key AlgorithmIdentifier OIDs the Armor stack
 /// emits or accepts. Display-only; identity decisions always compare raw OIDs.
+const PqOidName = struct { suffix: u8, name: []const u8 };
+
+const pq_oid_names = [_]PqOidName{
+    .{ .suffix = 0x11, .name = "ML-DSA-44" },
+    .{ .suffix = 0x12, .name = "ML-DSA-65" },
+    .{ .suffix = 0x13, .name = "ML-DSA-87" },
+    .{ .suffix = 0x14, .name = "SLH-DSA-SHA2-128s" },
+    .{ .suffix = 0x15, .name = "SLH-DSA-SHA2-128f" },
+    .{ .suffix = 0x16, .name = "SLH-DSA-SHA2-192s" },
+    .{ .suffix = 0x17, .name = "SLH-DSA-SHA2-192f" },
+    .{ .suffix = 0x18, .name = "SLH-DSA-SHA2-256s" },
+    .{ .suffix = 0x19, .name = "SLH-DSA-SHA2-256f" },
+    .{ .suffix = 0x1a, .name = "SLH-DSA-SHAKE-128s" },
+    .{ .suffix = 0x1b, .name = "SLH-DSA-SHAKE-128f" },
+    .{ .suffix = 0x1c, .name = "SLH-DSA-SHAKE-192s" },
+    .{ .suffix = 0x1d, .name = "SLH-DSA-SHAKE-192f" },
+    .{ .suffix = 0x1e, .name = "SLH-DSA-SHAKE-256s" },
+    .{ .suffix = 0x1f, .name = "SLH-DSA-SHAKE-256f" },
+};
+
 pub fn oidName(oid: []const u8) []const u8 {
     const Named = struct { oid: []const u8, name: []const u8 };
     const table = [_]Named{
@@ -103,6 +123,11 @@ pub fn oidName(oid: []const u8) []const u8 {
     };
     for (table) |entry| {
         if (std.mem.eql(u8, entry.oid, oid)) return entry.name;
+    }
+    if (oid.len == x509.slh_dsa_oid_prefix.len + 1 and
+        std.mem.eql(u8, oid[0..x509.slh_dsa_oid_prefix.len], &x509.slh_dsa_oid_prefix))
+    {
+        for (pq_oid_names) |entry| if (oid[x509.slh_dsa_oid_prefix.len] == entry.suffix) return entry.name;
     }
     return "unknown";
 }
@@ -263,6 +288,13 @@ test "armorcli oid helpers render known and unknown OIDs" {
     const ecdsa_sha256 = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 };
     try testing.expectEqualStrings("ecdsa-with-SHA256", oidName(&ecdsa_sha256));
     try testing.expectEqualStrings("unknown", oidName(&.{ 0x55, 0x1d, 0x0e }));
+
+    for (pq_oid_names) |entry| {
+        const pq_oid = x509.slh_dsa_oid_prefix ++ [1]u8{entry.suffix};
+        try testing.expectEqualStrings(entry.name, oidName(&pq_oid));
+    }
+    const near_miss = x509.slh_dsa_oid_prefix ++ [1]u8{0x20};
+    try testing.expectEqualStrings("unknown", oidName(&near_miss));
 
     try writeOidDotted(&aw.writer, &ecdsa_sha256);
     try testing.expectEqualStrings("1.2.840.10045.4.3.2", aw.written());

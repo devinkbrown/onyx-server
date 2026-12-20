@@ -32,6 +32,9 @@ pub const Options = struct {
     cert: ?[]const u8 = null,
     key: ?[]const u8 = null,
     alpn: ?[]const u8 = null,
+    groups: ?transport.Groups = null,
+    request_client_cert: bool = false,
+    allow_mldsa_client_cert: bool = false,
     /// Stop after this many connections; 0 = serve forever.
     naccept: u32 = 0,
     status_file: ?[]const u8 = null,
@@ -60,6 +63,9 @@ pub fn usage(w: *Writer) Writer.Error!void {
         \\  -accept [host:]port   listen address (default host 0.0.0.0)
         \\  -cert <chain.pem>     leaf-first certificate chain (PEM or DER)
         \\  -key <key.pem>        leaf private key (Ed25519, P-256, or RSA)
+        \\  -groups g1:g2        ordered TLS 1.3 groups (X25519MLKEM768, X25519, P-256)
+        \\  -request-client-cert  request optional client proof of possession (no CA validation)
+        \\  -allow-mldsa-client-cert  also accept ML-DSA proofs with -request-client-cert
         \\  -alpn p1,p2           ALPN protocols to select from, in preference order
         \\  -naccept <n>          exit after n connections (default: serve forever)
         \\  -status_file <der>    OCSP response to staple (RFC 6066 / RFC 8446 4.4.2.1)
@@ -83,6 +89,13 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
             opts.cert = try cur.value();
         } else if (std.mem.eql(u8, a, "-key")) {
             opts.key = try cur.value();
+        } else if (std.mem.eql(u8, a, "-groups")) {
+            if (opts.groups != null) return error.Usage;
+            opts.groups = try transport.Groups.parse(try cur.value());
+        } else if (std.mem.eql(u8, a, "-request-client-cert")) {
+            opts.request_client_cert = true;
+        } else if (std.mem.eql(u8, a, "-allow-mldsa-client-cert")) {
+            opts.allow_mldsa_client_cert = true;
         } else if (std.mem.eql(u8, a, "-alpn")) {
             opts.alpn = try cur.value();
         } else if (std.mem.eql(u8, a, "-naccept")) {
@@ -104,6 +117,7 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
     if (opts.accept == null or opts.cert == null or opts.key == null) return error.Usage;
     if ((opts.ech_config == null) != (opts.ech_key == null)) return error.Usage;
     if ((opts.dc == null) != (opts.dc_key == null)) return error.Usage;
+    if (opts.allow_mldsa_client_cert and !opts.request_client_cert) return error.Usage;
     return opts;
 }
 
@@ -170,6 +184,9 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
         .ecdsa_p256_signing_key = m.loaded.ecdsa_p256_signing_key,
         .rsa_signing_key = m.loaded.rsa_signing_key,
         .alpn_protocols = alpn,
+        .request_client_cert = opts.request_client_cert,
+        .allow_mldsa_client_cert = opts.allow_mldsa_client_cert,
+        .groups = if (opts.groups) |*groups| groups.slice() else &tls_server.default_groups,
         .ocsp_staple = m.staple,
         .now_unix_seconds = common.wallClockSeconds(),
     };
@@ -350,6 +367,7 @@ pub fn writeServerSession(engine: *const tls_server.Server, out: *Writer) !void 
     try out.writeAll("Protocol  : TLSv1.3\n");
     try out.print("Cipher    : {s}\n", .{engine.cipherName() orelse "(none)"});
     try out.print("Group     : {s}\n", .{transport.groupName(@backingInt(engine.selected_group))});
+    if (engine.clientSignatureScheme()) |scheme| try out.print("Client proof: {s}\n", .{@tagName(scheme)});
     try out.print("ALPN      : {s}\n", .{engine.selectedAlpn() orelse "(none)"});
     try out.print("ECH       : {s}\n", .{if (engine.ech_accepted) "accepted" else "not accepted"});
 }
@@ -358,6 +376,10 @@ const testing = std.testing;
 
 test "armorcli s_server parseArgs requires accept, cert, key and paired options" {
     try testing.expectError(error.Usage, parseArgs(&.{}));
+    try testing.expectError(error.Usage, parseArgs(&.{ "-accept", "4433", "-cert", "c", "-key", "k", "-allow-mldsa-client-cert" }));
+    const strict = try parseArgs(&.{ "-accept", "4433", "-cert", "c", "-key", "k", "-groups", "X25519MLKEM768" });
+    try testing.expectEqualSlices(onyx_server.proto.supported_groups.NamedGroup, &.{.x25519mlkem768}, strict.groups.?.slice());
+    try testing.expectError(error.Usage, parseArgs(&.{ "-accept", "4433", "-cert", "c", "-key", "k", "-groups", "X25519", "-groups", "P256" }));
     try testing.expectError(error.Usage, parseArgs(&.{ "-accept", "4433", "-cert", "c.pem" }));
     try testing.expectError(error.Usage, parseArgs(&.{ "-accept", "4433", "-cert", "c", "-key", "k", "-ech-config", "e" }));
     try testing.expectError(error.Usage, parseArgs(&.{ "-accept", "4433", "-cert", "c", "-key", "k", "-dc", "d" }));

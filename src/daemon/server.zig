@@ -2545,6 +2545,9 @@ pub const Config = struct {
     /// Mutual TLS: request a client certificate on the TLS listener so SASL
     /// EXTERNAL has a fingerprint to match. Off by default.
     tls_request_client_cert: bool = false,
+    /// Permit ML-DSA client certificates when this listener requests a client
+    /// certificate. Off by default; only applies to TLS 1.3.
+    tls_allow_mldsa_client_cert: bool = false,
     /// Optional IRCv3 STS wire value ("duration=..,port=..[,preload]"), built by
     /// main.zig from `[sts]` config when a TLS listener is live. Null = STS not
     /// advertised (the default-off honesty guard). Borrowed for the server's life.
@@ -2591,11 +2594,16 @@ pub const Config = struct {
     /// lifetime as `tls_ech_keys`. Empty ⇒ no retry_configs.
     tls_ech_retry_config_list: []const u8 = &.{},
     /// ALPN ids the implicit-TLS IRC listener may select (`[tls] alpn`).
-    /// Empty disables ALPN. A client offering none of these, or no ALPN at
-    /// all, still completes the handshake without an ALPN selection. The
-    /// browser WebSocket listener selects only `http/1.1` while this is set.
-    /// Borrowed for the server's lifetime.
+    /// Empty disables ALPN. With strict ALPN enabled (the default), a client
+    /// offering ALPN with no configured match is refused; clients offering no
+    /// ALPN still complete without a selection. The browser WebSocket listener
+    /// selects only `http/1.1` while this is set. Borrowed for the server's life.
     tls_alpn_protocols: []const []const u8 = &.{},
+    /// `[tls] strict_alpn`: refuse an offered ALPN list with no configured
+    /// match when ALPN is enabled. Default true follows RFC 7301; set false for
+    /// compatibility with clients that offer only an unsupported protocol.
+    /// Clients that omit ALPN are allowed with either setting.
+    tls_strict_alpn: bool = true,
     /// `[tls] cert_compression`: RFC 8879 zlib Certificate compression for
     /// clients that offer it. Default false keeps the wire byte-identical.
     tls_cert_compression: bool = false,
@@ -9445,11 +9453,13 @@ pub const LinuxServer = struct {
             .ecdsa_p256_signing_key = self.config.tls_ecdsa_signing_key,
             .rsa_signing_key = self.config.tls_rsa_signing_key,
             .request_client_cert = request_client_cert,
+            .allow_mldsa_client_cert = request_client_cert and self.config.tls_allow_mldsa_client_cert,
             .sni_certs = self.config.tls_sni_certs,
             .ech_keys = self.config.tls_ech_keys,
             .ech_retry_config_list = if (self.config.tls_ech_keys.len != 0) self.config.tls_ech_retry_config_list else &.{},
             .enable_raw_public_key = self.config.tls_raw_public_key,
             .alpn_protocols = self.config.tls_alpn_protocols,
+            .alpn_mismatch_fatal = self.config.tls_strict_alpn,
             .enable_cert_compression = self.config.tls_cert_compression,
             .enforce_cert_signature_algorithms = self.config.tls_enforce_cert_signature_algorithms,
             .groups = self.config.tls_groups,
@@ -9483,6 +9493,8 @@ pub const LinuxServer = struct {
 
     pub fn wsTls12Config(self: *LinuxServer) tls12_server.Config {
         var cfg = self.tls12Config();
+        // Browser WebSocket clients must not be asked for a client certificate.
+        cfg.request_client_cert = false;
         if (cfg.alpn_protocols.len != 0) cfg.alpn_protocols = &ws_alpn_protocols;
         return cfg;
     }
@@ -9501,6 +9513,7 @@ pub const LinuxServer = struct {
             .rsa_signing_key = self.config.tls_rsa_signing_key,
             .request_client_cert = self.config.tls_request_client_cert,
             .alpn_protocols = self.config.tls_alpn_protocols,
+            .alpn_mismatch_fatal = self.config.tls_strict_alpn,
         };
         if (self.config.tls_ticket_lifetime_seconds) |seconds| cfg.ticket_lifetime_seconds = seconds;
         // Only staple on the 1.2 leg when it presents the SAME leaf as the 1.3
@@ -16268,9 +16281,9 @@ pub const LinuxServer = struct {
             .tls13 => |*s| self.tls_stats.onHandshakeComplete(.{
                 .version = .tls13,
                 .suite_name = s.cipherName(),
-                // A resumed psk_dhe_ke handshake still runs a key exchange,
-                // but the group series counts full handshakes only.
-                .group = if (s.resumed) null else @backingInt(s.selected_group),
+                // Resumed psk_dhe_ke handshakes still run a key exchange;
+                // stats separate full and resumed group series.
+                .group = @backingInt(s.selected_group),
                 .resumed = s.resumed,
                 .early_data_offered = s.early_data_offered,
                 .early_data_accepted = s.early_data_accepted,

@@ -23,6 +23,7 @@
 #
 # Usage:
 #   tools/quic_interop_browser.sh
+#   ONYX_SMOKE_HYBRID_ONLY=1 tools/quic_interop_browser.sh
 #   ONYX_QUIC_DEBUG=1 tools/quic_interop_browser.sh   # server-side QUIC trace
 set -uo pipefail
 
@@ -97,6 +98,10 @@ if [[ -z "$PORT" || -z "$CERTHASH" ]]; then
     exit 1
 fi
 log "server on UDP 127.0.0.1:$PORT  cert sha-256=$CERTHASH"
+if [[ "${ONYX_SMOKE_HYBRID_ONLY:-0}" == 1 ]]; then
+    grep -qx 'GROUP_POLICY=X25519MLKEM768' "$OUT_LOG" || { fail "missing hybrid-only policy"; exit 1; }
+    log "server requires X25519MLKEM768"
+fi
 
 # --- 3. run the browser harness ---------------------------------------------
 log "launching browser harness (headless Chromium) ..."

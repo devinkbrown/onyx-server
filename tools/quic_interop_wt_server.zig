@@ -91,7 +91,7 @@ const win = struct {
 const cert_skew_back_s: i64 = 3600;
 const cert_validity_s: i64 = 12 * 24 * 3600;
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
@@ -138,6 +138,15 @@ pub fn main() !void {
         .signing_key = .{ .ecdsa_p256 = kp },
     }, bridge_port);
     defer listener.deinit();
+    if (std.mem.eql(u8, init.environ_map.get("ONYX_SMOKE_HYBRID_ONLY") orelse "", "1")) {
+        const groups = onyx_server.daemon.webtransport_listener.quicGroupOrderFor(
+            &onyx_server.crypto.tls.hybrid_only_groups,
+        ) orelse return error.InvalidQuicPolicy;
+        try listener.applyQuicPolicy(.{ .group_order = groups });
+        if (listener.quic_group_order.len != 1 or listener.quic_group_order[0] != .x25519mlkem768)
+            return error.InvalidQuicPolicy;
+        writeAll(1, "GROUP_POLICY=X25519MLKEM768\n");
+    }
     // Interop datagram-echo: received WT datagrams are reflected to the peer.
     // Only meaningful for the in-process echo lane; the IRC bridge carries stream
     // bytes, not datagrams, so leave it off when bridging to a real target.

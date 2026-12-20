@@ -52,6 +52,8 @@ const tls_signature_scheme = @import("../proto/tls_signature_scheme.zig");
 const tls_extension = @import("../proto/tls_extension.zig");
 const delegated_credential = @import("../proto/delegated_credential.zig");
 const supported_groups = @import("../proto/supported_groups.zig");
+const tls_policy = @import("tls.zig");
+const tls_mldsa = @import("tls_mldsa.zig");
 const cert_compression = @import("../proto/cert_compression.zig");
 const sni = @import("../proto/sni.zig");
 // ECH: `ech_seal` (this package) does the HPKE seal + acceptance confirmation;
@@ -173,6 +175,7 @@ pub const Error = error{
     UnsupportedGroup,
     UnsupportedSignatureScheme,
     UnsupportedPublicKey,
+    BadGroupConfig,
 } || Allocator.Error || hkdf_tls13.Error || tls_record.Error || x509.Error ||
     x509_verify.Error || ecdh_p256.EcdhError || kx.KeyExchangeError ||
     ecdsa_p256.DerError || ecdsa_p256.Sec1Error || tls_extension.Error ||
@@ -189,6 +192,10 @@ pub const Options = struct {
     receive_record_size_limit: u16 = tls_record.record_size_limit_max,
     server_name: []const u8,
     trust_anchors: []const []const u8,
+    /// Ordered TLS 1.3 key-exchange groups to advertise and use. The client
+    /// validates and copies this bounded list during `init`; the input slice is
+    /// not retained.
+    groups: []const supported_groups.NamedGroup = &tls_policy.default_groups,
     /// Exact DER certificates forbidden anywhere in the presented X.509 chain.
     /// Borrowed for the client's lifetime, including the outer slice.
     disallowed_certs: []const []const u8 = &.{},
@@ -225,6 +232,12 @@ pub const Options = struct {
     /// normal X.509 trust checks — it *replaces* them with caller trust
     /// (TOFU/pinning), and only when explicitly opted in here.
     offer_raw_public_key: bool = false,
+    /// Require the server to authenticate this fresh TLS 1.3 handshake with an
+    /// ML-DSA CertificateVerify and a normally verified X.509 chain. This mode
+    /// cannot use session tickets, raw public keys, delegated credentials, or
+    /// skipped certificate verification. Default false preserves the existing
+    /// classical signature policy and ClientHello bytes.
+    require_mldsa: bool = false,
     /// Optional caller-supplied ECHConfigList (draft-ietf-tls-esni, version
     /// `0xfe0d`) — e.g. base64-decoded from a config file or a DNS HTTPS RR. This
     /// module never fetches it; the bytes are supplied out of band, mirroring how
@@ -256,9 +269,9 @@ pub const Options = struct {
     /// Optional `signature_algorithms_cert` list (RFC 8446 §4.2.3): the signature
     /// schemes the client will accept on the CERTIFICATES in the server's chain,
     /// as distinct from `signature_algorithms` (which governs the CertificateVerify
-    /// signature). OPT-IN and byte-identical when null — the default omits the
-    /// extension entirely, so the peer applies `signature_algorithms` to
-    /// certificates too (the compliant fallback, §4.2.3). When set, the schemes are
+    /// signature). Normally null omits the extension. In require_mldsa mode
+    /// null advertises ML-DSA and classical issuers so a mixed chain can be
+    /// selected independently of the mandatory ML-DSA leaf proof. When set, the schemes are
     /// emitted in descending preference in a `signature_algorithms_cert(50)`
     /// extension in the ClientHello (and, under ECH, the ClientHelloInner).
     /// Borrowed for the call; the client copies it.
@@ -468,6 +481,10 @@ pub const Client = struct {
     allocator: Allocator,
     server_name: []u8,
     trust_anchors: []const []const u8,
+    /// By-value copy of `Options.groups`; `group_count` identifies the live
+    /// prefix. The fixed array keeps policy storage bounded and allocation-free.
+    group_storage: [tls_policy.default_groups.len]supported_groups.NamedGroup = tls_policy.default_groups,
+    group_count: usize = tls_policy.default_groups.len,
     disallowed_certs: []const []const u8,
     windows_chain_policy: bool,
     alpn_protocols: []const []const u8,
@@ -492,6 +509,8 @@ pub const Client = struct {
     /// When true, a configured CRL that cannot be authenticated and judged
     /// current fails the handshake (see `Options.require_crl`).
     require_crl: bool = false,
+    /// Require a fresh ML-DSA-authenticated CertificateVerify on this connection.
+    require_mldsa: bool = false,
 
     state: State = .idle,
     /// Wall-clock time (Unix seconds) for certificate validity checks, or null to
@@ -561,6 +580,14 @@ pub const Client = struct {
     ech_grease_ext: ?[]u8 = null,
 
     selected_suite: ?CipherSuite = null,
+    /// Actual successful ServerHello key-exchange group. The public accessor
+    /// hides this until the complete handshake has succeeded.
+    selected_group: ?supported_groups.NamedGroup = null,
+    /// ML-DSA leaf verifier, present only in strict ML-DSA mode. Owns its
+    /// verification state and is released by `deinit`.
+    mldsa_leaf: ?tls_mldsa.Leaf = null,
+    /// Signature scheme actually used by the verified server CertificateVerify.
+    verified_peer_signature_scheme: ?tls_signature_scheme.SignatureScheme = null,
     selected_alpn: ?[]const u8 = null,
     /// Owned storage for `selected_alpn`: the negotiated protocol is read from the
     /// EncryptedExtensions body in `hs_plain`, which is consumed after the message,
@@ -666,13 +693,6 @@ pub const Client = struct {
     /// CertificateVerify signature is verified). Used only by the tls_server
     /// mTLS loopback tests, whose x509_selfsign leaves carry a CN but no SAN.
     skip_cert_verify_for_test: bool = false,
-    /// Test-only: offer secp256r1 as the sole key-exchange group, so the server's
-    /// P-256 fallback path can be exercised over the loopback.
-    force_p256_only_for_test: bool = false,
-    /// Test-only: offer X25519MLKEM768 as the sole key-exchange group, so the
-    /// post-quantum hybrid encaps/decaps path is exercised over the loopback (the
-    /// server otherwise prefers classical x25519).
-    force_hybrid_only_for_test: bool = false,
     /// Test-only: advertise the full supported_groups but send an EMPTY key_share
     /// list, forcing the server to answer with a HelloRetryRequest. The client
     /// then retries with exactly the requested group's share.
@@ -750,6 +770,8 @@ pub const Client = struct {
 
     pub fn init(allocator: Allocator, options: Options) Error!Client {
         if (options.server_name.len == 0) return error.BadHandshake;
+        try tls_policy.validateGroups(options.groups);
+        if (options.require_mldsa and options.offer_raw_public_key) return error.BadHandshake;
         // Raw public keys carry no X.509 chain for the required native policy.
         if (options.windows_chain_policy and options.offer_raw_public_key) return error.BadHandshake;
         if (options.receive_record_size_limit < tls_record.record_size_limit_min or options.receive_record_size_limit > tls_record.record_size_limit_max) return error.BadHandshake;
@@ -788,12 +810,16 @@ pub const Client = struct {
         errdefer if (cert_sig_owned) |s| allocator.free(s);
         const ct_logs_owned = try dupeCtLogs(allocator, options.ct_logs);
         errdefer freeCtLogs(allocator, ct_logs_owned);
+        var group_storage = tls_policy.default_groups;
+        @memcpy(group_storage[0..options.groups.len], options.groups);
 
         return .{
             .allocator = allocator,
             .server_name = name,
             .receive_record_size_limit = options.receive_record_size_limit,
             .trust_anchors = anchors,
+            .group_storage = group_storage,
+            .group_count = options.groups.len,
             .disallowed_certs = options.disallowed_certs,
             .windows_chain_policy = options.windows_chain_policy,
             .alpn_protocols = alpn,
@@ -807,6 +833,7 @@ pub const Client = struct {
             .enforce_sct = options.enforce_sct,
             .require_sct = options.require_sct,
             .require_crl = options.require_crl,
+            .require_mldsa = options.require_mldsa,
             .verify_time = options.now_unix_seconds,
             .offer_raw_public_key = options.offer_raw_public_key,
             .x25519_pair = try kx.X25519Kx.generateDeterministic(seed),
@@ -843,6 +870,7 @@ pub const Client = struct {
         self.post_handshake_send.deinit(self.allocator);
         self.post_handshake_recv.deinit(self.allocator);
         if (self.early_data) |data| self.allocator.free(data);
+        if (self.mldsa_leaf) |*leaf| leaf.deinit(self.allocator);
         if (self.retry_hello) |r| self.allocator.free(r);
         if (self.resume_offer) |*offer| offer.wipe(self.allocator);
         if (self.captured_session_ticket) |ticket| self.allocator.free(ticket);
@@ -864,6 +892,10 @@ pub const Client = struct {
 
     pub fn start(self: *Client) Error![]u8 {
         if (self.read_failed or self.state != .idle) return error.BadState;
+        // These void test helpers predate the strict policy surface. Preserve
+        // their API, but reject their request before committing a strict
+        // ML-DSA handshake.
+        if (self.require_mldsa and (self.offer_delegated_credential or self.skip_cert_verify_for_test)) return error.BadState;
         errdefer self.read_failed = true;
         var handshake: std.ArrayList(u8) = .empty;
         defer handshake.deinit(self.allocator);
@@ -930,6 +962,21 @@ pub const Client = struct {
         return self.state == .connected and !self.read_failed;
     }
 
+    /// The typed NamedGroup selected in the successful ServerHello. Returns
+    /// null until `handshakeDone()` is true.
+    pub fn negotiatedGroup(self: *const Client) ?supported_groups.NamedGroup {
+        if (!self.handshakeDone()) return null;
+        return self.selected_group;
+    }
+
+    /// The server CertificateVerify scheme that succeeded on this connection.
+    /// Returns null before handshake completion or when a PSK handshake skipped
+    /// the server certificate flight.
+    pub fn peerSignatureScheme(self: *const Client) ?tls_signature_scheme.SignatureScheme {
+        if (!self.handshakeDone()) return null;
+        return self.verified_peer_signature_scheme;
+    }
+
     /// True when this handshake offered Encrypted Client Hello (a usable
     /// ECHConfig was found in `start()`).
     pub fn echOffered(self: *const Client) bool {
@@ -980,7 +1027,7 @@ pub const Client = struct {
     /// 7-day cap, is not offered and cannot carry early data.
     pub fn setSessionTicket(self: *Client, serialized: []const u8, ticket_age_ms: u64) Error!void {
         // An abbreviated handshake does not present a chain to the native gate.
-        if (self.windows_chain_policy) return error.BadState;
+        if (self.windows_chain_policy or self.require_mldsa) return error.BadState;
         const decoded = try tls_resumption.decodeStoredSession(serialized);
         const suite = try CipherSuite.fromWire(decoded.suite);
         if (decoded.psk.len != suite.hashLen()) return error.BadSession;
@@ -1023,7 +1070,7 @@ pub const Client = struct {
     /// must layer single-use tickets or a replay cache above it before sending
     /// non-idempotent data.
     pub fn setEarlyData(self: *Client, bytes: []const u8) Error!void {
-        if (self.state != .idle) return error.BadState;
+        if (self.state != .idle or self.require_mldsa) return error.BadState;
         const offer = self.resume_offer orelse return error.BadState;
         if (offer.max_early_data_size == 0 or bytes.len > offer.max_early_data_size) return error.BadHandshake;
         const copy = try self.allocator.dupe(u8, bytes);
@@ -1101,12 +1148,14 @@ pub const Client = struct {
 
     /// Test-only: offer secp256r1 as the sole supported group + key share.
     pub fn offerOnlyP256ForTest(self: *Client) void {
-        self.force_p256_only_for_test = true;
+        self.group_storage[0] = .secp256r1;
+        self.group_count = 1;
     }
 
     /// Test-only: offer X25519MLKEM768 as the sole supported group + key share.
     pub fn offerOnlyHybridForTest(self: *Client) void {
-        self.force_hybrid_only_for_test = true;
+        self.group_storage[0] = .x25519mlkem768;
+        self.group_count = 1;
     }
 
     /// Test-only namespace; no callable AES-128 fixture in production builds.
@@ -1189,23 +1238,17 @@ pub const Client = struct {
     /// Groups this client can complete a key exchange for. Kept in sync with the
     /// supported_groups advertisement and the key_share builder in writeClientHello.
     fn supportsGroup(self: *const Client, g: supported_groups.NamedGroup) bool {
-        _ = self;
-        return switch (g) {
-            .x25519, .secp256r1, .x25519mlkem768 => true,
-            else => false,
-        };
+        for (self.group_storage[0..self.group_count]) |configured| {
+            if (configured == g) return true;
+        }
+        return false;
     }
 
     /// Whether ClientHello1 already carried a key_share for `g` — an HRR asking us
     /// to retry with a group we already shared changes nothing and is illegal.
     fn offeredShareFor(self: *const Client, g: supported_groups.NamedGroup) bool {
         if (self.force_no_shares_for_test) return false;
-        if (self.force_p256_only_for_test) return g == .secp256r1;
-        if (self.force_hybrid_only_for_test) return g == .x25519mlkem768;
-        return switch (g) {
-            .x25519, .secp256r1, .x25519mlkem768 => true,
-            else => false,
-        };
+        return self.supportsGroup(g);
     }
 
     /// Raw (still-encrypted) record bytes received but not consumed by the
@@ -1605,63 +1648,49 @@ pub const Client = struct {
         return tls_supported_versions.buildClient(buf, list[0..n]);
     }
 
-    /// supported_groups body (RFC 8446 §4.2.7): the post-quantum hybrid first,
-    /// then X25519 and P-256 (or a test-forced single group), preceded by a
-    /// GREASE group when enabled (RFC 8701 §3.1).
+    /// supported_groups body (RFC 8446 §4.2.7), preserving the configured order
+    /// and preceding it with a GREASE group when enabled (RFC 8701 §3.1).
     fn supportedGroupsBody(self: *const Client, buf: *[16]u8) Error![]const u8 {
-        var list: [4]supported_groups.NamedGroup = undefined;
+        var list: [tls_policy.default_groups.len + 1]supported_groups.NamedGroup = undefined;
         var n: usize = 0;
         if (self.greaseValue(.group)) |g| {
             list[n] = supported_groups.NamedGroup.fromInt(g);
             n += 1;
         }
-        const real: []const supported_groups.NamedGroup = if (self.force_p256_only_for_test)
-            &.{.secp256r1}
-        else if (self.force_hybrid_only_for_test)
-            &.{.x25519mlkem768}
-        else
-            &.{ .x25519mlkem768, .x25519, .secp256r1 };
-        @memcpy(list[n..][0..real.len], real);
-        n += real.len;
+        @memcpy(list[n..][0..self.group_count], self.group_storage[0..self.group_count]);
+        n += self.group_count;
         return supported_groups.build(buf, list[0..n]);
     }
 
     /// signature_algorithms body (RFC 8446 §4.2.3), preceded by a GREASE scheme
-    /// when enabled (RFC 8701 §3.1).
+    /// when enabled (RFC 8701 §3.1). Strict ML-DSA mode replaces the ordinary
+    /// classical offer with only the ML-DSA schemes this client can verify.
     fn signatureAlgorithmsBody(self: *const Client, buf: *[16]u8) Error![]const u8 {
-        const real = [_]tls_signature_scheme.SignatureScheme{
-            .rsa_pss_rsae_sha256,
-            .ecdsa_secp256r1_sha256,
-            .ecdsa_secp384r1_sha384,
-            .ed25519,
-            .rsa_pkcs1_sha256,
-        };
-        var list: [real.len + 1]tls_signature_scheme.SignatureScheme = undefined;
+        const real: []const tls_signature_scheme.SignatureScheme = if (self.require_mldsa)
+            &tls_policy.mldsa_schemes
+        else
+            &tls_policy.default_signature_schemes;
+        var list: [tls_policy.default_signature_schemes.len + 1]tls_signature_scheme.SignatureScheme = undefined;
         var n: usize = 0;
         if (self.greaseValue(.signature_algorithm)) |g| {
             list[n] = tls_signature_scheme.SignatureScheme.fromInt(g);
             n += 1;
         }
-        @memcpy(list[n..][0..real.len], &real);
+        @memcpy(list[n..][0..real.len], real);
         n += real.len;
         return tls_signature_scheme.build(buf, list[0..n]);
     }
 
     /// key_share body (RFC 8446 §4.2.8). ClientHello1: a 1-byte GREASE share
-    /// when enabled (RFC 8701 §3.1), then the hybrid, X25519 and P-256 shares
-    /// (or a test-forced subset). ClientHello2 after a HelloRetryRequest:
+    /// when enabled (RFC 8701 §3.1), then shares in configured group order.
+    /// ClientHello2 after a HelloRetryRequest:
     /// exactly one share, for the requested group (RFC 8446 §4.1.2), so no
     /// GREASE share there.
     fn keySharesBody(self: *const Client, buf: *[1400]u8, hybrid_share: []const u8) Error![]const u8 {
-        var entries: [4]tls_keyshare.Entry = undefined;
+        var entries: [tls_policy.default_groups.len + 1]tls_keyshare.Entry = undefined;
         var n: usize = 0;
         if (self.retry_key_share_group) |g| {
-            entries[0] = switch (g) {
-                .x25519 => .{ .group = .x25519, .key_exchange = &self.x25519_pair.public_key },
-                .secp256r1 => .{ .group = .secp256r1, .key_exchange = &self.p256_pair.public_sec1 },
-                .x25519mlkem768 => .{ .group = .x25519mlkem768, .key_exchange = hybrid_share },
-                else => return error.UnsupportedGroup,
-            };
+            entries[0] = try self.keyShareEntry(g, hybrid_share);
             return tls_keyshare.buildClientShares(buf, entries[0..1]);
         }
         if (self.greaseValue(.group)) |g| {
@@ -1670,19 +1699,22 @@ pub const Client = struct {
         }
         if (self.force_no_shares_for_test) {
             // Advertise the groups only, so the server must HelloRetryRequest.
-        } else if (self.force_p256_only_for_test) {
-            entries[n] = .{ .group = .secp256r1, .key_exchange = &self.p256_pair.public_sec1 };
-            n += 1;
-        } else if (self.force_hybrid_only_for_test) {
-            entries[n] = .{ .group = .x25519mlkem768, .key_exchange = hybrid_share };
-            n += 1;
         } else {
-            entries[n] = .{ .group = .x25519mlkem768, .key_exchange = hybrid_share };
-            entries[n + 1] = .{ .group = .x25519, .key_exchange = &self.x25519_pair.public_key };
-            entries[n + 2] = .{ .group = .secp256r1, .key_exchange = &self.p256_pair.public_sec1 };
-            n += 3;
+            for (self.group_storage[0..self.group_count]) |g| {
+                entries[n] = try self.keyShareEntry(g, hybrid_share);
+                n += 1;
+            }
         }
         return tls_keyshare.buildClientShares(buf, entries[0..n]);
+    }
+
+    fn keyShareEntry(self: *const Client, group: supported_groups.NamedGroup, hybrid_share: []const u8) Error!tls_keyshare.Entry {
+        return switch (group) {
+            .x25519 => .{ .group = .x25519, .key_exchange = &self.x25519_pair.public_key },
+            .secp256r1 => .{ .group = .secp256r1, .key_exchange = &self.p256_pair.public_sec1 },
+            .x25519mlkem768 => .{ .group = .x25519mlkem768, .key_exchange = hybrid_share },
+            else => error.UnsupportedGroup,
+        };
     }
 
     /// ALPN (RFC 7301) when protocols are configured, led by a GREASE
@@ -2044,13 +2076,14 @@ pub const Client = struct {
         return ctBytesEqual(&expected, hrr_raw[conf_off..][0..ech.confirmation_len]);
     }
 
-    /// Emit the opt-in `signature_algorithms_cert` extension (RFC 8446 §4.2.3)
-    /// immediately after `signature_algorithms`, when the caller supplied a
-    /// cert-scheme list; a no-op (byte-identical wire) otherwise. Called from
+    /// Emit `signature_algorithms_cert` (RFC 9846 §4.2.3) when explicitly
+    /// configured or when the leaf and issuer policies differ. Called from
     /// every ClientHello variant — the plain CH1, the HRR-retry CH2, and the ECH
     /// ClientHelloInner/Outer — so the extension is identical across the retry.
     fn appendCertSigAlgs(self: *Client, eb: *tls_extension.Builder) Error!void {
-        const schemes = self.cert_signature_schemes orelse return;
+        const mixed_issuers = tls_policy.mldsa_schemes ++ tls_policy.default_signature_schemes;
+        const schemes: []const tls_signature_scheme.SignatureScheme = self.cert_signature_schemes orelse
+            if (self.require_mldsa) &mixed_issuers else return;
         // Bounded: the SignatureSchemeList body is 2-byte length + 2 bytes/scheme.
         // 128 schemes (258 bytes) is far beyond any real advertisement.
         if (schemes.len == 0 or schemes.len > 128) return error.BadState;
@@ -2678,6 +2711,7 @@ pub const Client = struct {
             },
             else => return error.UnsupportedGroup,
         }
+        self.selected_group = supported_groups.NamedGroup.fromInt(share.group.toInt());
         return out;
     }
 
@@ -2808,8 +2842,10 @@ pub const Client = struct {
         // selected it; the default (.x509) falls straight through to the normal,
         // fully trust-verified chain path below.
         if (self.server_cert_type == .raw_public_key) {
+            if (self.require_mldsa) return error.BadCertificate;
             return self.parseRawPublicKey(body);
         }
+        if (self.require_mldsa and self.skip_cert_verify_for_test) return error.BadCertificate;
 
         var c = Cursor.init(body);
         const request_context = try c.take(try c.readU8());
@@ -2911,8 +2947,14 @@ pub const Client = struct {
         // CT reads only the leaf and its issuer (issuer_key_hash).
         const sct_view = [_][]const u8{ chain[0], leaf_issuer_der };
         try verifyScts(&sct_view, leaf_tls_ext_scts, leaf_ocsp_staple, self.ct_logs, self.enforce_sct, self.require_sct);
-        self.leaf_key = try parsePublicKeyFromSpki((try extractCertParts(chain[0])).spki_der);
-        try self.ownLeafRsaKey();
+        const leaf_spki = (try extractCertParts(chain[0])).spki_der;
+        if (self.require_mldsa) {
+            if (self.mldsa_leaf != null) return error.BadState;
+            self.mldsa_leaf = try tls_mldsa.Leaf.init(self.allocator, leaf_spki);
+        } else {
+            self.leaf_key = try parsePublicKeyFromSpki(leaf_spki);
+            try self.ownLeafRsaKey();
+        }
 
         // RFC 9345: if the server delegated to a credential, verify it now (while
         // the leaf key and DC bytes are still live) and arm the DC key for
@@ -3046,6 +3088,12 @@ pub const Client = struct {
         const th_len = self.transcriptHash(&th);
         var in_buf: [cert_verify_input_max]u8 = undefined;
         const input = buildCertVerifyInput(&in_buf, certificate_verify_context, th[0..th_len]);
+        if (self.require_mldsa) {
+            const leaf = self.mldsa_leaf orelse return error.BadCertificate;
+            try leaf.verify(scheme, input, sig_bytes);
+            self.verified_peer_signature_scheme = scheme;
+            return;
+        }
         // RFC 9345 §4: when a delegated credential was validated, verify with the
         // DC key and require the CertVerify scheme to equal the DC's
         // dc_cert_verify_algorithm. Otherwise use the leaf certificate's key.
@@ -3055,9 +3103,11 @@ pub const Client = struct {
             break :blk dc_key;
         } else self.leaf_key orelse return error.BadCertificate;
         try verifySignatureScheme(key, scheme, input, sig_bytes);
+        self.verified_peer_signature_scheme = scheme;
     }
 
     fn verifyFinished(self: *Client, body: []const u8) Error!void {
+        if (self.require_mldsa and self.verified_peer_signature_scheme == null) return error.BadCertificate;
         if (!self.finishedVerify(&self.server_hs_secret, body)) return error.FinishedMismatch;
     }
 
@@ -8911,6 +8961,8 @@ test "TLS AES128-only fixture offers exact wire suite and exchanges authenticate
     // Exact-wire assertion: opt out of the (now default) RFC 8701 GREASE suite.
     var client = try Client.init(a, .{ .server_name = "irc.test", .trust_anchors = &.{cert}, .grease = false });
     defer client.deinit();
+    try std.testing.expect(client.negotiatedGroup() == null);
+    try std.testing.expect(client.peerSignatureScheme() == null);
     Client.TestSuiteOffer.aes128(&client);
     const ch = try client.start();
     defer a.free(ch);
@@ -8934,6 +8986,8 @@ test "TLS AES128-only fixture offers exact wire suite and exchanges authenticate
     defer a.free(finished);
     _ = try server.feed(finished);
     try std.testing.expect(server.handshakeDone() and client.handshakeDone());
+    try std.testing.expectEqual(server.selected_group.toInt(), client.negotiatedGroup().?.toInt());
+    try std.testing.expectEqual(tls_signature_scheme.SignatureScheme.ed25519, client.peerSignatureScheme().?);
     try std.testing.expectEqual(CipherSuite.tls_aes_128_gcm_sha256, client.selected_suite.?);
     try std.testing.expectEqualStrings("TLS_AES_128_GCM_SHA256", server.cipherName().?);
     const down = try server.encrypt("AES128 server");
@@ -8967,11 +9021,16 @@ const GreaseScan = struct {
     grease_suites: usize = 0,
     groups_first: ?u16 = null,
     grease_groups: usize = 0,
+    offered_groups: [8]u16 = undefined,
+    offered_group_count: usize = 0,
     share_groups: [8]u16 = undefined,
     share_lens: [8]usize = undefined,
     shares: usize = 0,
     sigs_first: ?u16 = null,
     grease_sigs: usize = 0,
+    offered_sigs: [8]u16 = undefined,
+    offered_sig_count: usize = 0,
+    cert_sigs: ?[]const u8 = null,
     versions_first: ?u16 = null,
     grease_versions: usize = 0,
     alpn_first: ?[]const u8 = null,
@@ -9020,9 +9079,11 @@ fn scanClientHelloGrease(record: []const u8) !GreaseScan {
                 var g = try supported_groups.parse(ext.data);
                 var n: usize = 0;
                 while (g.nextRaw()) |v| : (n += 1) {
+                    out.offered_groups[n] = v;
                     if (n == 0) out.groups_first = v;
                     if (tls_grease.isGrease(v)) out.grease_groups += 1;
                 }
+                out.offered_group_count = n;
             },
             .key_share => {
                 var s = try tls_keyshare.parseClientShares(ext.data);
@@ -9036,10 +9097,13 @@ fn scanClientHelloGrease(record: []const u8) !GreaseScan {
                 var s = try tls_signature_scheme.parse(ext.data);
                 var n: usize = 0;
                 while (s.nextRaw()) |v| : (n += 1) {
+                    out.offered_sigs[n] = v;
                     if (n == 0) out.sigs_first = v;
                     if (tls_grease.isGrease(v)) out.grease_sigs += 1;
                 }
+                out.offered_sig_count = n;
             },
+            .signature_algorithms_cert => out.cert_sigs = ext.data,
             .supported_versions => {
                 var s = try tls_supported_versions.parseClient(ext.data);
                 var n: usize = 0;
@@ -9060,6 +9124,114 @@ fn scanClientHelloGrease(record: []const u8) !GreaseScan {
         }
     }
     return out;
+}
+
+test "strict ML-DSA mode is default-off and restricts the ClientHello signature offer" {
+    const allocator = std.testing.allocator;
+    var ordinary = try Client.init(allocator, .{ .server_name = "mldsa.test", .trust_anchors = &.{}, .grease = false });
+    defer ordinary.deinit();
+    try std.testing.expect(!ordinary.require_mldsa);
+    const ordinary_hello = try ordinary.start();
+    defer allocator.free(ordinary_hello);
+    const ordinary_scan = try scanClientHelloGrease(ordinary_hello);
+    var expected_default: [tls_policy.default_signature_schemes.len]u16 = undefined;
+    for (tls_policy.default_signature_schemes, 0..) |scheme, i| expected_default[i] = scheme.toInt();
+    try std.testing.expectEqualSlices(u16, &expected_default, ordinary_scan.offered_sigs[0..ordinary_scan.offered_sig_count]);
+    try std.testing.expect(ordinary_scan.cert_sigs == null);
+
+    var strict = try Client.init(allocator, .{ .server_name = "mldsa.test", .trust_anchors = &.{}, .require_mldsa = true, .grease = false });
+    defer strict.deinit();
+    const strict_hello = try strict.start();
+    defer allocator.free(strict_hello);
+    const strict_scan = try scanClientHelloGrease(strict_hello);
+    var expected_mldsa: [tls_policy.mldsa_schemes.len]u16 = undefined;
+    for (tls_policy.mldsa_schemes, 0..) |scheme, i| expected_mldsa[i] = scheme.toInt();
+    try std.testing.expectEqualSlices(u16, &expected_mldsa, strict_scan.offered_sigs[0..strict_scan.offered_sig_count]);
+    var issuers = try tls_signature_scheme.parse(strict_scan.cert_sigs.?);
+    for (tls_policy.mldsa_schemes ++ tls_policy.default_signature_schemes) |scheme|
+        try std.testing.expectEqual(scheme, issuers.next().?);
+    try std.testing.expect(issuers.next() == null);
+}
+
+test "strict ML-DSA mode rejects incompatible credentials and never falls back" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.BadHandshake, Client.init(allocator, .{
+        .server_name = "mldsa.test",
+        .trust_anchors = &.{},
+        .require_mldsa = true,
+        .offer_raw_public_key = true,
+    }));
+
+    var ticket_client = try Client.init(allocator, .{ .server_name = "mldsa.test", .trust_anchors = &.{}, .require_mldsa = true });
+    defer ticket_client.deinit();
+    try std.testing.expectError(error.BadState, ticket_client.setSessionTicket("not a ticket", 0));
+    try std.testing.expectError(error.BadState, ticket_client.setEarlyData("early"));
+    ticket_client.offerDelegatedCredentials();
+    try std.testing.expectError(error.BadState, ticket_client.start());
+
+    var insecure_client = try Client.init(allocator, .{ .server_name = "mldsa.test", .trust_anchors = &.{}, .require_mldsa = true });
+    defer insecure_client.deinit();
+    insecure_client.disableServerCertVerification();
+    try std.testing.expectError(error.BadState, insecure_client.start());
+
+    var no_fallback = try Client.init(allocator, .{ .server_name = "mldsa.test", .trust_anchors = &.{}, .require_mldsa = true });
+    defer no_fallback.deinit();
+    no_fallback.leaf_key = .{ .ed25519 = @splat(0) };
+    var cv: [4]u8 = undefined;
+    std.mem.writeInt(u16, cv[0..2], tls_signature_scheme.SignatureScheme.ed25519.toInt(), .big);
+    std.mem.writeInt(u16, cv[2..4], 0, .big);
+    try std.testing.expectError(error.BadCertificate, no_fallback.verifyCertificateVerify(&cv));
+}
+
+test "client group config rejects empty, unsupported, duplicate, and over-bound lists" {
+    const allocator = std.testing.allocator;
+    const base = .{ .server_name = "groups.test", .trust_anchors = &.{} };
+    try std.testing.expectError(error.BadGroupConfig, Client.init(allocator, .{ .server_name = base.server_name, .trust_anchors = base.trust_anchors, .groups = &.{} }));
+    try std.testing.expectError(error.BadGroupConfig, Client.init(allocator, .{ .server_name = base.server_name, .trust_anchors = base.trust_anchors, .groups = &.{.x448} }));
+    try std.testing.expectError(error.BadGroupConfig, Client.init(allocator, .{ .server_name = base.server_name, .trust_anchors = base.trust_anchors, .groups = &.{ .x25519, .x25519 } }));
+    try std.testing.expectError(error.BadGroupConfig, Client.init(allocator, .{ .server_name = base.server_name, .trust_anchors = base.trust_anchors, .groups = &.{ .x25519mlkem768, .x25519, .secp256r1, .x25519 } }));
+}
+
+test "client group config is copied and controls supported_groups and key_share order" {
+    const allocator = std.testing.allocator;
+    var configured = [_]supported_groups.NamedGroup{ .secp256r1, .x25519 };
+    var client = try Client.init(allocator, .{
+        .server_name = "groups.test",
+        .trust_anchors = &.{},
+        .groups = &configured,
+        .grease = false,
+    });
+    defer client.deinit();
+
+    // Mutating the caller's storage after init must not affect the copy held by
+    // the client or any ClientHello emitted from it.
+    configured[0] = .x448;
+    const hello = try client.start();
+    defer allocator.free(hello);
+    const scan = try scanClientHelloGrease(hello);
+    const expected = [_]u16{ supported_groups.NamedGroup.secp256r1.toInt(), supported_groups.NamedGroup.x25519.toInt() };
+    try std.testing.expectEqualSlices(u16, &expected, scan.offered_groups[0..scan.offered_group_count]);
+    try std.testing.expectEqualSlices(u16, &expected, scan.share_groups[0..scan.shares]);
+}
+
+test "client rejects an HRR group disabled by its configured policy" {
+    const allocator = std.testing.allocator;
+    var client = try Client.init(allocator, .{
+        .server_name = "groups.test",
+        .trust_anchors = &.{},
+        .groups = &.{.x25519},
+        .grease = false,
+    });
+    defer client.deinit();
+    client.offerNoSharesForTest();
+    const ch1 = try client.start();
+    defer allocator.free(ch1);
+
+    var p256: [2]u8 = undefined;
+    std.mem.writeInt(u16, &p256, supported_groups.NamedGroup.secp256r1.toInt(), .big);
+    const hrr = try buildTestHrrWithExt(allocator, &client.legacy_session_id, @backingInt(tls_extension.ExtensionType.key_share), &p256);
+    defer allocator.free(hrr);
+    try std.testing.expectError(error.UnsupportedGroup, client.feed(hrr));
 }
 
 test "GREASE (RFC 8701 §3.1): the ClientHello carries GREASE in every listed position" {

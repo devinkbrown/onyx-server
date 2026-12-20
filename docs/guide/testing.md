@@ -225,16 +225,16 @@ They need external tools, so they stay out of `zig build test`.
 |---|---|---|
 | `tools/bogo.sh` | BoringSSL `ssl/test/runner`, pinned commit | Exact pass/skip baseline in `tools/bogo/expected-baseline.txt` (207 pass, 3 skip). |
 | `tools/bogo.sh -test '*'` | same | Exploratory full run, for triage. On 2026-11-07 it had no failures (see below). |
-| `tools/openssl_interop.sh [onyx-server]` | system `openssl` 3.x, `s_client` and `s_server` | 34 cases pass and 1 is `KNOWN` (the ALPN mismatch, see below). With `ONYX_INTEROP_STRICT=1`, any `SKIP` counts as a failure. |
-| `python3 tools/browser_tls_smoke.py [onyx-server]` | headless Chromium over `wss://` | The IRC session registers, and the NetLog shows TLS 1.3 with group `X25519MLKEM768` (4588). |
+| `tools/openssl_interop.sh [onyx-server]` | system `openssl` 3.x, `s_client` and `s_server` | Default ALPN mismatch must yield alert 120 on both versions. Hybrid-only policy and ML-DSA client proof are checked when the peer supports them. With `ONYX_INTEROP_STRICT=1`, any `SKIP` counts as a failure. |
+| `python3 -B tools/armor_pq_interop.py zig-out/bin/armor` | OpenSSL 3.5+ on loopback | Hybrid exchange, strict ML-DSA proof, mixed issuers, trust and DNS checks, server echo and optional client proof. |
+| `python3 tools/browser_tls_smoke.py [onyx-server]` | headless Chromium over `wss://` | The IRC session registers, and the NetLog shows TLS 1.3 with group `X25519MLKEM768` (4588). Set `ONYX_SMOKE_HYBRID_ONLY=1` to require that group and enable client proof requests on the separate IRC listener. |
 
 **BoGo.** The shim (`tools/bogo_shim.zig`) drives the daemon's `TlsConn`, the
 1.3 server plus the hardened 1.2 server, through these runner flags:
 `-resume-count`, `-expect-session-miss`, `-ocsp-response`, `-async`,
 `-expect-hrr` and `-expect-no-hrr`. Server resumption therefore runs for real:
-every connection in one invocation shares a ticket key. The shim turns on the
-strict RFC 7301 §3.2 ALPN refusal (`alpn_mismatch_fatal`); the daemon
-listeners leave it off. Any other flag exits 89, which the runner reports as skipped.
+every connection in one invocation shares a ticket key. The shim and daemon default to
+strict RFC 7301 §3.2 ALPN refusal (`alpn_mismatch_fatal`). Any other flag exits 89, which the runner reports as skipped.
 
 `DisabledTests` in `tools/bogo/config.json` lists three kinds of case:
 
@@ -265,7 +265,7 @@ ports. It then runs `s_client` for these cases:
 - an ALPN mismatch;
 - `-status`.
 
-Every handshake verifies the chain and carries `NICK`/`USER` through to `001`.
+Successful server cases verify the chain and carry `NICK`/`USER` through to `001`. Expected rejections require a specific TLS alert before registration.
 
 For the client direction, the script builds `tools/openssl_interop_client.zig`.
 This is the daemon's real `http_fetch` outbound path: the TLS 1.3 client, with
@@ -273,13 +273,10 @@ the 1.2 fallback. It fetches from `openssl s_server -www` pinned to each suite,
 group and version. The response page names the parameters that OpenSSL
 negotiated.
 
-Two server behaviors show up in the output:
-
-- On an ALPN mismatch the daemon continues without selecting a protocol. RFC
-  7301 §3.2 says a server SHALL send a `no_application_protocol` alert. The
-  script records this deviation as `KNOWN`. It is never counted as `PASS`, and
-  it becomes `PASS` once the engine sends the alert.
-- With no OCSP responder configured, the daemon does not staple a response.
+The default rejects a disjoint ALPN offer on TLS 1.3 and TLS 1.2.
+The script separately checks an explicit `strict_alpn = false` listener.
+Clients omitting ALPN still connect. With no OCSP responder configured,
+the daemon does not staple a response.
 
 A group that the local OpenSSL lacks is recorded as `SKIP`. That passes in a
 normal run but fails under `ONYX_INTEROP_STRICT=1`, which the release gate

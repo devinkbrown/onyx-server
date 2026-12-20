@@ -2,21 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! `armor ciphers` — enumerate what the Armor TLS stack actually negotiates.
-//! Suites come straight from the hardened allow-list (src/crypto/tls.zig
-//! `isAllowed`), key-exchange groups from the client's real ClientHello offer
-//! (src/crypto/tls_client.zig:1250: x25519mlkem768, x25519, secp256r1), and
-//! signature schemes from src/proto/tls_signature_scheme.zig. Nothing here is
-//! configuration — it reflects the compiled stack.
+//! Print group and signature offers from the same policy as the engines.
+//! Distinguish default client offers from opt-in ML-DSA verification.
 
 const std = @import("std");
 const onyx_server = @import("onyx_server");
 const common = @import("common.zig");
 
 const tls = onyx_server.crypto.tls;
-const supported_groups = onyx_server.proto.supported_groups;
-const sig_scheme = onyx_server.proto.tls_signature_scheme;
 
-const Allocator = std.mem.Allocator;
 const Writer = common.Writer;
 
 pub fn usage(w: *Writer) Writer.Error!void {
@@ -45,16 +39,16 @@ pub fn run(out: *Writer) !void {
     }
 
     try out.writeAll("key exchange groups (ClientHello offer order):\n");
-    const groups = [_]supported_groups.NamedGroup{ .x25519mlkem768, .x25519, .secp256r1 };
-    for (groups) |g| {
+    for (tls.default_groups) |g| {
         try out.print("  0x{x:0>4} {s}\n", .{ g.toInt(), @tagName(g) });
     }
 
-    try out.writeAll("signature schemes:\n");
-    const sinfo = @typeInfo(sig_scheme.SignatureScheme).@"enum";
-    inline for (sinfo.field_names, sinfo.field_values) |name, value| {
-        try out.print("  0x{x:0>4} {s}\n", .{ @as(u16, @intCast(value)), name });
-    }
+    try out.writeAll("signature schemes (default TLS 1.3 client offer, including certificates):\n");
+    for (tls.default_signature_schemes) |scheme|
+        try out.print("  0x{x:0>4} {s}\n", .{ scheme.toInt(), @tagName(scheme) });
+    try out.writeAll("signature verification only (s_client -require-mldsa, s_server -allow-mldsa-client-cert):\n");
+    for (tls.mldsa_schemes) |scheme|
+        try out.print("  0x{x:0>4} {s}\n", .{ scheme.toInt(), @tagName(scheme) });
 }
 
 // ===========================================================================
@@ -80,6 +74,9 @@ test "armorcli ciphers reflects the hardened allow-list, no legacy suites" {
     try testing.expect(std.mem.indexOf(u8, got, "ccm") == null);
     try testing.expect(std.mem.indexOf(u8, got, "tls_rsa_with") == null);
 
+    const opt_in = std.mem.indexOf(u8, got, "s_client -require-mldsa") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, got[0..opt_in], "mldsa") == null);
+    try testing.expect(std.mem.indexOf(u8, got[opt_in..], "0x0905 mldsa65") != null);
     // PQ hybrid group and the signature schemes are listed.
     try testing.expect(std.mem.indexOf(u8, got, "x25519mlkem768") != null);
     try testing.expect(std.mem.indexOf(u8, got, "ed25519") != null);

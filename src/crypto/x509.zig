@@ -467,7 +467,7 @@ const SpkiOid = struct {
     /// key and the signature algorithm.
     const ml_dsa_44 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 };
     /// id-ML-DSA-65 (2.16.840.1.101.3.4.3.18) — the SPKI AlgorithmIdentifier OID
-    /// for a raw ML-DSA-65 public key (draft-ietf-lamps-dilithium-certificates).
+    /// for a raw ML-DSA-65 public key (RFC 9881).
     /// Same OID identifies both the key and the signature algorithm.
     const ml_dsa_65 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };
     /// id-ML-DSA-87 (2.16.840.1.101.3.4.3.19) — SPKI AlgorithmIdentifier OID for
@@ -548,8 +548,7 @@ pub fn extractPublicKey(spki_der: []const u8) Error!SubjectPublicKey {
 
 /// Extract a raw ML-DSA public key from a SubjectPublicKeyInfo, requiring the
 /// AlgorithmIdentifier OID to match `expected_oid` exactly (one of id-ML-DSA-44/
-/// 65/87) with an ABSENT parameters field (draft-ietf-lamps-dilithium-
-/// certificates), the key BIT STRING to hold exactly the raw key bytes with zero
+/// 65/87) with an ABSENT parameters field (RFC 9881), the key BIT STRING to hold exactly the raw key bytes with zero
 /// unused bits, and the decoded key to be exactly `expected_len` bytes. Fails
 /// closed on any deviation. This is a separate entry point from
 /// `extractPublicKey` so the post-quantum path never widens the classical

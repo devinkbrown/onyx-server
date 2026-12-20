@@ -2711,11 +2711,13 @@ pub fn main(init: std.process.Init) !void {
                     srv_cfg.tls_ech_retry_config_list = e.retry_config_list;
                 }
                 srv_cfg.tls_alpn_protocols = h.tls.alpn;
+                srv_cfg.tls_strict_alpn = h.tls.strict_alpn;
                 srv_cfg.tls_cert_compression = h.tls.cert_compression;
                 srv_cfg.tls_enforce_cert_signature_algorithms = h.tls.enforce_cert_signature_algorithms;
                 srv_cfg.tls_ticket_lifetime_seconds = h.tls.ticket_lifetime_seconds;
                 srv_cfg.tls_raw_public_key = h.tls.raw_public_key;
                 srv_cfg.tls_request_client_cert = h.tls.request_client_cert;
+                srv_cfg.tls_allow_mldsa_client_cert = h.tls.allow_mldsa_client_cert;
                 srv_cfg.tls_enable_resumption = h.tls.enable_resumption;
                 srv_cfg.tls_early_data_max_size = h.tls.early_data_max_size;
                 std.debug.print("onyx-server: TLS listener enabled on port {d}\n", .{h.tls.port});
@@ -3687,6 +3689,8 @@ pub fn main(init: std.process.Init) !void {
                     .sni_certs = srv_cfg.tls_sni_certs,
                     .ech_keys = srv_cfg.tls_ech_keys,
                     .enable_raw_public_key = srv_cfg.tls_raw_public_key,
+                    .groups = srv_cfg.tls_groups,
+                    .alpn_mismatch_fatal = srv_cfg.tls_strict_alpn,
                 };
                 const history_with_material = windows_history_tls_material.?.tlsConfig(history_base);
                 const history_tls = history.tlsConfig(history_with_material, &srv.tls_replay_guard) catch |err| {

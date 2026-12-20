@@ -243,6 +243,9 @@ server.listen(httpPort, '127.0.0.1', () => {
     '--no-sandbox',
     '--disable-dev-shm-usage',
     '--disable-gpu',
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',
     // A throwaway profile dir keeps runs hermetic.
     `--user-data-dir=${process.env.TMPDIR || '/tmp'}/onyx-wt-chrome-${process.pid}`,
     pageUrl,

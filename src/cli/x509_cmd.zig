@@ -12,6 +12,7 @@ const onyx_server = @import("onyx_server");
 const common = @import("common.zig");
 
 const x509 = onyx_server.crypto.x509;
+const tls_mldsa = onyx_server.crypto.tls_mldsa;
 const pem = onyx_server.proto.pem;
 
 const Allocator = std.mem.Allocator;
@@ -140,14 +141,7 @@ fn dumpText(cert: *const x509.Certificate, out: *Writer) !void {
     try out.print("    Not After : {s} (epoch {d})\n", .{ cert.not_after.bytes, cert.not_after.epoch_seconds });
 
     try out.writeAll("  Subject Public Key: ");
-    if (x509.extractPublicKey(cert.spki_der)) |spk| switch (spk) {
-        .rsa => |rsa| try out.print("RSA ({d}-bit modulus)\n", .{rsaModulusBits(rsa.modulus)}),
-        .ecdsa_p256 => try out.writeAll("ECDSA P-256 (256-bit)\n"),
-        .ed25519 => try out.writeAll("Ed25519 (255-bit)\n"),
-    } else |_| {
-        // PQ / unrecognized SPKI algorithms are outside extractPublicKey's set.
-        try out.writeAll("unsupported/unknown algorithm\n");
-    }
+    try writeSubjectPublicKey(cert.spki_der, out);
 
     if (cert.san_dns_count > 0 or cert.san_ip_count > 0) {
         try out.writeAll("  Subject Alternative Name:\n");
@@ -182,6 +176,75 @@ fn dumpText(cert: *const x509.Certificate, out: *Writer) !void {
         try writePrintable(out, cert.aia_ocsp_url);
         try out.writeByte('\n');
     }
+}
+
+const SlhDsaKeyType = struct {
+    oid_suffix: u8,
+    public_key_len: usize,
+};
+
+// Keep this display table aligned with x509_verify's exact SLH-DSA OID/key
+// length dispatch table. Recognition still goes through the strict extractor.
+const slh_dsa_key_types = [_]SlhDsaKeyType{
+    .{ .oid_suffix = 0x14, .public_key_len = 32 },
+    .{ .oid_suffix = 0x15, .public_key_len = 32 },
+    .{ .oid_suffix = 0x16, .public_key_len = 48 },
+    .{ .oid_suffix = 0x17, .public_key_len = 48 },
+    .{ .oid_suffix = 0x18, .public_key_len = 64 },
+    .{ .oid_suffix = 0x19, .public_key_len = 64 },
+    .{ .oid_suffix = 0x1a, .public_key_len = 32 },
+    .{ .oid_suffix = 0x1b, .public_key_len = 32 },
+    .{ .oid_suffix = 0x1c, .public_key_len = 48 },
+    .{ .oid_suffix = 0x1d, .public_key_len = 48 },
+    .{ .oid_suffix = 0x1e, .public_key_len = 64 },
+    .{ .oid_suffix = 0x1f, .public_key_len = 64 },
+};
+
+fn slhDsaOid(suffix: u8) [9]u8 {
+    return x509.slh_dsa_oid_prefix ++ [1]u8{suffix};
+}
+
+fn writeSubjectPublicKey(spki_der: []const u8, out: *Writer) !void {
+    if (x509.extractPublicKey(spki_der)) |spk| {
+        switch (spk) {
+            .rsa => |rsa| try out.print("RSA ({d}-bit modulus)\n", .{rsaModulusBits(rsa.modulus)}),
+            .ecdsa_p256 => try out.writeAll("ECDSA P-256 (256-bit)\n"),
+            .ed25519 => try out.writeAll("Ed25519 (255-bit)\n"),
+        }
+        return;
+    } else |err| {
+        if (err != error.UnsupportedKey) return out.writeAll("unsupported/unknown algorithm\n");
+    }
+
+    if (tls_mldsa.parseSpki(spki_der)) |key| {
+        const oid_suffix: u8 = switch (key.scheme) {
+            .mldsa44 => 0x11,
+            .mldsa65 => 0x12,
+            .mldsa87 => 0x13,
+            else => return out.writeAll("unsupported/unknown algorithm\n"),
+        };
+        const oid = slhDsaOid(oid_suffix);
+        const name = common.oidName(&oid);
+        if (std.mem.eql(u8, name, "unknown")) return out.writeAll("unsupported/unknown algorithm\n");
+        try out.print("{s} ({d}-byte public key)\n", .{ name, key.bytes.len });
+        return;
+    } else |err| {
+        if (err != error.UnsupportedKey) return out.writeAll("unsupported/unknown algorithm\n");
+    }
+
+    for (slh_dsa_key_types) |key_type| {
+        const oid = slhDsaOid(key_type.oid_suffix);
+        if (x509.extractSlhDsaPublicKey(spki_der, &oid, key_type.public_key_len)) |key| {
+            const name = common.oidName(&oid);
+            if (std.mem.eql(u8, name, "unknown")) return out.writeAll("unsupported/unknown algorithm\n");
+            try out.print("{s} ({d}-byte public key)\n", .{ name, key.len });
+            return;
+        } else |err| {
+            if (err != error.UnsupportedKey) return out.writeAll("unsupported/unknown algorithm\n");
+        }
+    }
+
+    try out.writeAll("unsupported/unknown algorithm\n");
 }
 
 /// The issuer Name is not retained by ParsedCertificate, so walk the TBS
@@ -300,6 +363,94 @@ test "armorcli x509 -text dumps subject, SAN, validity, and key type" {
     try testing.expect(std.mem.indexOf(u8, got, "ecdsa-with-SHA256") != null);
     // -noout: no PEM block in the output.
     try testing.expect(std.mem.indexOf(u8, got, "-----BEGIN CERTIFICATE-----") == null);
+}
+
+fn appendDerLengthForTest(allocator: Allocator, out: *std.ArrayList(u8), len: usize) !void {
+    if (len < 0x80) return out.append(allocator, @intCast(len));
+
+    var encoded: [@sizeOf(usize)]u8 = undefined;
+    var remaining = len;
+    var count: usize = 0;
+    while (remaining != 0) {
+        count += 1;
+        encoded[encoded.len - count] = @intCast(remaining & 0xff);
+        remaining >>= 8;
+    }
+    try out.append(allocator, 0x80 | @as(u8, @intCast(count)));
+    try out.appendSlice(allocator, encoded[encoded.len - count ..]);
+}
+
+fn appendDerTlvForTest(allocator: Allocator, out: *std.ArrayList(u8), tag: u8, value: []const u8) !void {
+    try out.append(allocator, tag);
+    try appendDerLengthForTest(allocator, out, value.len);
+    try out.appendSlice(allocator, value);
+}
+
+fn rawSpkiForTest(allocator: Allocator, oid: []const u8, public_key_len: usize) ![]u8 {
+    var algorithm_body: std.ArrayList(u8) = .empty;
+    defer algorithm_body.deinit(allocator);
+    try appendDerTlvForTest(allocator, &algorithm_body, x509.Tag.oid, oid);
+
+    var algorithm: std.ArrayList(u8) = .empty;
+    defer algorithm.deinit(allocator);
+    try appendDerTlvForTest(allocator, &algorithm, x509.Tag.sequence, algorithm_body.items);
+
+    const bit_string_body = try allocator.alloc(u8, public_key_len + 1);
+    defer allocator.free(bit_string_body);
+    bit_string_body[0] = 0; // zero unused bits
+    @memset(bit_string_body[1..], 0xa5);
+
+    var spki_body: std.ArrayList(u8) = .empty;
+    defer spki_body.deinit(allocator);
+    try spki_body.appendSlice(allocator, algorithm.items);
+    try appendDerTlvForTest(allocator, &spki_body, x509.Tag.bit_string, bit_string_body);
+
+    var spki: std.ArrayList(u8) = .empty;
+    defer spki.deinit(allocator);
+    try appendDerTlvForTest(allocator, &spki, x509.Tag.sequence, spki_body.items);
+    return try spki.toOwnedSlice(allocator);
+}
+
+test "armorcli x509 -text identifies ML-DSA and all SLH-DSA SPKI sets" {
+    const gpa = testing.allocator;
+    const mldsa_key_types = [_]struct { oid_suffix: u8, public_key_len: usize }{
+        .{ .oid_suffix = 0x11, .public_key_len = x509.ml_dsa_44_public_key_len },
+        .{ .oid_suffix = 0x12, .public_key_len = x509.ml_dsa_65_public_key_len },
+        .{ .oid_suffix = 0x13, .public_key_len = x509.ml_dsa_87_public_key_len },
+    };
+    for (mldsa_key_types) |key_type| {
+        const oid = slhDsaOid(key_type.oid_suffix);
+        const spki = try rawSpkiForTest(gpa, &oid, key_type.public_key_len);
+        defer gpa.free(spki);
+
+        var aw = Writer.Allocating.init(gpa);
+        defer aw.deinit();
+        try writeSubjectPublicKey(spki, &aw.writer);
+        const expected = try std.fmt.allocPrint(gpa, "{s} ({d}-byte public key)\n", .{ common.oidName(&oid), key_type.public_key_len });
+        defer gpa.free(expected);
+        try testing.expectEqualStrings(expected, aw.written());
+    }
+
+    for (slh_dsa_key_types) |key_type| {
+        const oid = slhDsaOid(key_type.oid_suffix);
+        const spki = try rawSpkiForTest(gpa, &oid, key_type.public_key_len);
+        defer gpa.free(spki);
+
+        var aw = Writer.Allocating.init(gpa);
+        defer aw.deinit();
+        try writeSubjectPublicKey(spki, &aw.writer);
+        const expected = try std.fmt.allocPrint(gpa, "{s} ({d}-byte public key)\n", .{ common.oidName(&oid), key_type.public_key_len });
+        defer gpa.free(expected);
+        try testing.expectEqualStrings(expected, aw.written());
+    }
+
+    const unknown_oid = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x20 };
+    const unknown_spki = try rawSpkiForTest(gpa, &unknown_oid, 32);
+    defer gpa.free(unknown_spki);
+    var unknown_out = Writer.Allocating.init(gpa);
+    defer unknown_out.deinit();
+    try writeSubjectPublicKey(unknown_spki, &unknown_out.writer);
+    try testing.expectEqualStrings("unsupported/unknown algorithm\n", unknown_out.written());
 }
 
 test "armorcli x509 -fingerprint matches the substrate certfp" {

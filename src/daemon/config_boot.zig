@@ -237,7 +237,9 @@ pub fn mapToServerConfig(cfg: config_format.Config, base: server.Config) server.
     // [tls] groups / delegated_credentials and the [webtransport] QUIC policy.
     // The groups slice borrows `cfg`, which main keeps for the process
     // lifetime (TLS settings are boot-only).
-    if (cfg.tls.groups) |groups| out.tls_groups = groups;
+    if (cfg.tls.require_hybrid_kex) {
+        out.tls_groups = &@import("../crypto/tls.zig").hybrid_only_groups;
+    } else if (cfg.tls.groups) |groups| out.tls_groups = groups;
     out.tls_delegated_credentials = cfg.tls.delegated_credentials;
     out.webtransport_quic = .{
         .resumption = cfg.webtransport.resumption,
@@ -518,11 +520,36 @@ test "geo news CA bundle path and bound reach the server config" {
     try std.testing.expectEqual(@as(usize, 1 << 20), mapped.geo_news_ca_bundle_max_bytes);
 }
 
+test "hybrid TLS policy reaches the TCP and WebTransport group lists" {
+    var parsed = try config_format.parseToml(std.testing.allocator,
+        \\[node]
+        \\id=1
+        \\[listen]
+        \\irc=6680
+        \\webtransport=8443
+        \\[tls]
+        \\require_hybrid_kex=true
+        \\request_client_cert=true
+        \\allow_mldsa_client_cert=true
+        \\[webtransport]
+        \\resumption=true
+    , .{});
+    defer parsed.deinit(std.testing.allocator);
+    const mapped = mapToServerConfig(parsed, .{ .port = 6680 });
+    try std.testing.expectEqualSlices(@TypeOf(mapped.tls_groups[0]), &.{.x25519mlkem768}, mapped.tls_groups);
+    const quic = mapped.webtransport_quic;
+    try std.testing.expectEqualSlices(@TypeOf(quic.group_order[0]), &.{.x25519mlkem768}, quic.group_order);
+    try std.testing.expect(quic.resumption and !quic.early_data);
+    const boot = mapTlsBootConfig(parsed);
+    try std.testing.expect(boot.request_client_cert and boot.allow_mldsa_client_cert and boot.strict_alpn);
+}
+
 test "tls groups, delegated credentials and the webtransport QUIC policy reach the server config" {
     var parsed: config_format.Config = .{};
     const defaults = mapToServerConfig(parsed, .{ .port = 6680 });
     try std.testing.expectEqualSlices(@TypeOf(defaults.tls_groups[0]), &.{ .x25519mlkem768, .x25519, .secp256r1 }, defaults.tls_groups);
     try std.testing.expect(defaults.tls_delegated_credentials == null);
+    try std.testing.expect(!defaults.tls_allow_mldsa_client_cert);
     try std.testing.expect(!defaults.webtransport_quic.resumption);
     try std.testing.expect(!defaults.webtransport_quic.early_data);
     try std.testing.expectEqual(@as(usize, 2), defaults.webtransport_quic.group_order.len);
@@ -697,9 +724,8 @@ pub fn filehostConfigError(cfg: config_format.Config) ?[]const u8 {
 /// owned parsed config (caller must `deinit` it AFTER it is done using the
 /// returned Config, since string fields are borrowed). On parse failure returns
 /// the error and, when available, fills `diag_out`.
-/// Neutral projection of the `[tls]` section for the boot layer. `server.Config`
-/// has no TLS fields (and is owned by another module), so the parsed TLS intent
-/// rides alongside the mapped server config here; `main.zig` consumes it to drive
+/// Listener settings travel alongside the shared TCP/QUIC group policy
+/// mapped above. The main entry point consumes these settings to drive
 /// `tls_certs.loadOrBootstrap` and the (separately wired) TLS listener. String
 /// fields borrow `parsed` — keep the owning `Loaded` alive while they are used.
 pub const TlsBootConfig = struct {
@@ -709,6 +735,8 @@ pub const TlsBootConfig = struct {
     key_path: ?[]const u8 = null,
     dns_name: []const u8 = "localhost",
     request_client_cert: bool = false,
+    allow_mldsa_client_cert: bool = false,
+    strict_alpn: bool = true,
     enable_tls12: bool = false,
     enable_resumption: bool = false,
     early_data_max_size: u32 = 0,
@@ -758,6 +786,8 @@ pub fn mapTlsBootConfig(cfg: config_format.Config) TlsBootConfig {
         .key_path = cfg.tls.key_path,
         .dns_name = cfg.tls.dns_name,
         .request_client_cert = cfg.tls.request_client_cert,
+        .allow_mldsa_client_cert = cfg.tls.allow_mldsa_client_cert,
+        .strict_alpn = cfg.tls.strict_alpn,
         .enable_tls12 = cfg.tls.enable_tls12,
         .enable_resumption = cfg.tls.enable_resumption,
         .early_data_max_size = cfg.tls.early_data_max_size,

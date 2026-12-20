@@ -327,6 +327,7 @@ pub const TlsConn = struct {
         cfg.delegated_credential = null;
         cfg.enable_raw_public_key = false;
         cfg.request_client_cert = false;
+        cfg.allow_mldsa_client_cert = false;
         cfg.enforce_cert_signature_algorithms = false;
         cfg.enable_cert_compression = false;
         return cfg;
@@ -5533,12 +5534,19 @@ test "kTLS TLS 1.2: an alert under kernel RX is terminal and application data pa
     try std.testing.expect(conn.engine.tls12.read_failed);
 }
 
-test "RFC 8737 tls-alpn-01: an acme-tls/1 hello gets the challenge certificate and ALPN; others are untouched" {
+test "RFC 8737 tls-alpn-01: only a live challenge overrides the listener's ALPN and client proof policy" {
     const alloc = std.testing.allocator;
     const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x65)));
     var cert_buf: [1024]u8 = undefined;
     const der = try makeLeaf(&cert_buf, kp);
-    const cfg13: tls_server.Config = .{ .cert_chain = &.{der}, .signing_key = kp, .alpn_protocols = &.{"irc"}, .enable_session_tickets = false };
+    const cfg13: tls_server.Config = .{
+        .cert_chain = &.{der},
+        .signing_key = kp,
+        .alpn_protocols = &.{"irc"},
+        .enable_session_tickets = false,
+        .request_client_cert = true,
+        .allow_mldsa_client_cert = true,
+    };
 
     var store: acme_runner.TlsAlpn01Store = .{};
     var challenge_buf: [acme_challenge.max_tls_alpn01_cert_len]u8 = undefined;
@@ -5566,6 +5574,7 @@ test "RFC 8737 tls-alpn-01: an acme-tls/1 hello gets the challenge certificate a
         try std.testing.expectEqual(@as(usize, 1), engine_cfg.cert_chain.len);
         try std.testing.expect(engine_cfg.ecdsa_p256_signing_key != null and engine_cfg.signing_key == null);
         try std.testing.expectEqualStrings(acme_challenge.acme_tls_alpn_protocol, engine_cfg.alpn_protocols[0]);
+        try std.testing.expect(!engine_cfg.request_client_cert and !engine_cfg.allow_mldsa_client_cert);
         try std.testing.expect(!engine_cfg.enable_session_tickets and engine_cfg.max_early_data_size == 0);
         try std.testing.expectEqualStrings(acme_challenge.acme_tls_alpn_protocol, conn.selectedAlpn().?);
         // Our own client refuses the critical acmeIdentifier extension, as an
@@ -5587,17 +5596,25 @@ test "RFC 8737 tls-alpn-01: an acme-tls/1 hello gets the challenge certificate a
         _ = try conn.onInbound(ch);
         try std.testing.expect(!conn.isAcmeTlsAlpn01());
         try std.testing.expectEqualSlices(u8, der, conn.engine.tls13.config.cert_chain[0]);
+        try std.testing.expect(conn.engine.tls13.config.request_client_cert and conn.engine.tls13.config.allow_mldsa_client_cert);
     }
-    // acme-tls/1 for a name with no live challenge is handled normally.
-    {
-        var conn = try TlsConn.initBorrowed(alloc, cfg13);
+    // With no live challenge, the ordinary IRC ALPN policy applies.
+    for ([_]bool{ true, false }) |strict| {
+        var normal = cfg13;
+        normal.alpn_mismatch_fatal = strict;
+        var conn = try TlsConn.initBorrowed(alloc, normal);
         defer conn.deinit();
         conn.acme_store = &store;
         var client = try tls_client.Client.init(alloc, .{ .server_name = "other.example.test", .trust_anchors = &.{}, .alpn_protocols = &.{acme_challenge.acme_tls_alpn_protocol}, .grease = false });
         defer client.deinit();
         const ch = try client.start();
         defer alloc.free(ch);
-        _ = try conn.onInbound(ch);
+        if (strict) {
+            try std.testing.expectError(error.NoApplicationProtocol, conn.onInbound(ch));
+        } else {
+            _ = try conn.onInbound(ch);
+            try std.testing.expect(conn.selectedAlpn() == null);
+        }
         try std.testing.expect(!conn.isAcmeTlsAlpn01());
     }
 }

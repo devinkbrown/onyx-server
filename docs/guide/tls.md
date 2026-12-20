@@ -137,20 +137,53 @@ The hardened TLS 1.2 client and server engines live in standalone modules (`src/
 | Capability | Detail |
 |---|---|
 | Cipher suites | `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` — the full RFC 8446 mandatory set; the key schedule is SHA-256/SHA-384 dual-hash. |
-| Key exchange | X25519MLKEM768 (the post-quantum hybrid, 0x11ec), X25519, and secp256r1 (NIST P-256). The server prefers X25519MLKEM768, then X25519, then P-256, both for the key share it selects and for the group it requests in a HelloRetryRequest; QUIC/WebTransport uses the same order. The client offers all three groups in that order. |
+| Key exchange | The default client offer and server preference are X25519MLKEM768 (0x11ec), X25519 and secp256r1 (P-256). The server considers available shares first. QUIC/WebTransport uses the configured order restricted to X25519MLKEM768 and X25519. |
 | Server certificates | Ed25519, ECDSA-P256 or RSA signing material supported by `tls_server.Config` and the typed PEM loader. Select a chain and signature scheme compatible with intended clients; successful config parsing alone is insufficient. |
 | HelloRetryRequest | The client handles HRR (cookie echo, RFC 8446 group rules, synthetic `message_hash` transcript, second-HRR-fatal). |
 | Post-handshake KeyUpdate | Honored in both directions: the receiving side rotates its traffic keys and replies with its own KeyUpdate when requested. |
-| Mutual TLS | The TLS 1.3 server verifies Ed25519, ECDSA-P256/SHA-256 or RSA-PSS-RSAE-SHA256 client possession proofs. A verified fingerprint can back SASL EXTERNAL; presenting a certificate alone does not establish account login. |
-| Delegated credentials | TLS client/server consume RFC 9345 delegated credentials when explicitly configured/offered. The out-of-band helper `onyx-server delegated-credential inspect|validate` parses ready-made DC wire bytes and can validate the leaf signature, DelegationUsage, KeyUsage, and lifetime window against a leaf certificate. Minting/rotation is still not shipped because it needs production private-key loading and safe DC key-output policy. |
+| Mutual TLS | TLS 1.3 supports Ed25519, ECDSA-P256/SHA-256 and RSA-PSS-RSAE-SHA256 client proofs. Operators can also allow ML-DSA X.509 client proofs. A matching fingerprint can back SASL EXTERNAL. Account login remains a separate step. |
+| Delegated credentials | Clients can offer RFC 9345 credentials. The daemon can mint and rotate short-lived credentials in memory when the serving leaf permits delegation. See [the TLS configuration](../reference/config.md) for renewal and key policy. |
 
-**TLS 1.3 handshake hardening (server):** the server side is fail-closed across the handshake state machine (`src/crypto/tls_server.zig`):
+### Requiring hybrid key exchange
 
-- **HelloRetryRequest is single-shot and pinned.** When a ClientHello offers no usable `key_share` but does advertise a supported group, the server sends exactly one HRR requesting that group, choosing by the server preference above. The cipher suite committed in the HRR may not change in the second ClientHello, and that ClientHello's `key_share` must supply exactly the requested group (`src/crypto/tls_server.zig`, `src/crypto/tls_server.zig`).
-- **0-RTT freshness window.** On a 0-RTT resumption the server un-obfuscates the client's `obfuscated_ticket_age` with the ticket's sealed `ticket_age_add` and compares it against its own measured elapsed time; if they differ by more than the engine's `early_data_age_skew_ms` window (fixed at 10 s; it is a `tls_server.Config` field, not a TOML key) in either direction, `early_data` is refused and the handshake resumes at 1-RTT. This is the multi-node age-window replay defense a single-process binder ring cannot provide, and it runs only for v3 tickets when a clock is configured (`src/crypto/tls_server.zig`).
-- **ECH `retry_configs` (engine only, not sent by the daemon).** The server engine can emit `retry_configs` in EncryptedExtensions, and only in response to an offered-and-unaccepted ECH, so a non-ECH handshake never carries one (`ech_retry_config_list` in `src/crypto/tls_server.zig`). The daemon never sets that list, so the live listener does not send `retry_configs` today, and a client with a stale ECH config cannot refresh it from the server. Wiring it is planned (audit `docs/audit/armor-2026-11-07.md`, Phase 3).
+Measure client compatibility before enabling this startup policy. Merge the
+following fields into an existing TLS configuration with a valid certificate.
 
-**Certificate validation (client):** chain-to-trust-anchor signature checks (RSA-PSS/PKCS#1, ECDSA P-256/P-384, Ed25519), SAN dNSName matching, validity-window enforcement when a wall clock is supplied (the live HTTPS and ACME paths pass one), ExtendedKeyUsage `serverAuth` on the leaf, `keyCertSign` plus basicConstraints on path CAs, and X.509 Name Constraints (permitted/excluded dNSName subtrees).
+```toml
+[tls]
+require_hybrid_kex = true
+enable_tls12 = false
+early_data_max_size = 0
+
+[webtransport]
+early_data = false
+```
+
+Omit `groups` or set `groups = ["X25519MLKEM768"]` in `[tls]`.
+A client without that group will fail to connect. This applies to new TLS
+handshakes on the IRC and secure WebSocket listeners and to WebTransport
+group selection. Existing Helix connections keep their keys. Plaintext
+listeners, outbound HTTPS, mesh links and media have separate policies.
+
+This profile protects key establishment. Onyx Server still signs with a
+classical certificate key. For optional TLS 1.3 client possession proofs,
+set both `request_client_cert = true` and `allow_mldsa_client_cert = true`
+in `[tls]`. Browser WebSockets do not request a client certificate on either TLS version.
+The default enforces [ALPN overlap](https://www.rfc-editor.org/rfc/rfc7301.html#section-3.2)
+when both sides use ALPN. A client that omits ALPN can still connect.
+Clients sending only unrelated protocol names will receive alert 120.
+Check `onyx_tls_handshake_failures_total{reason="no_application_protocol"}`
+during migration. Use `strict_alpn = false` only for explicit legacy compatibility.
+See the [Armor migration roadmap](../design/armor-post-quantum-roadmap.md)
+for rollout, metrics and rollback.
+
+### TLS 1.3 server handshake checks
+
+- **HelloRetryRequest is single-shot and pinned.** When a ClientHello offers no usable `key_share` but does advertise a supported group, the server sends exactly one HRR requesting that group, choosing by the server preference above. The cipher suite committed in the HRR may not change in the second ClientHello, and that ClientHello's `key_share` must supply exactly the requested group (`src/crypto/tls_server.zig`, `src/crypto/tls_client.zig`).
+- **0-RTT freshness window.** The server checks the ticket age for clocked v3 tickets and rejects early data outside its 10-second skew window. Replay handling is also required. Age checks alone cannot ensure exactly-once application delivery across nodes. Keep early data disabled for the hybrid-only profile.
+- **ECH configuration refresh.** With ECH keys loaded, the daemon supplies the merged configuration list to the engine. The engine can send it when ECH was offered and declined. Plain handshakes receive no unsolicited retry list.
+
+**Certificate validation (client):** chain-to-trust-anchor signature checks (RSA-PSS/PKCS#1, ECDSA P-256/P-384, Ed25519, ML-DSA and SLH-DSA in the native verifier), SAN dNSName matching, validity-window enforcement when a wall clock is supplied (the live HTTPS and ACME paths pass one), ExtendedKeyUsage `serverAuth` on the leaf, `keyCertSign` plus basicConstraints on path CAs, and X.509 Name Constraints (permitted/excluded dNSName subtrees).
 
 **Revocation and transparency:** clean-room parsers exist for OCSP responses
 (`crypto/ocsp.zig`, RFC 6960), X.509 CRLs (`crypto/crl.zig`, RFC 5280), and
