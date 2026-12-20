@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const onyx_server = @import("onyx_server");
 const transport = @import("tls_transport");
 const registry_mod = @import("armor_mldsa_registry.zig");
+const crl_args = @import("armor_mldsa_crl_args.zig");
 
 const tls_server = onyx_server.crypto.tls_server;
 const SignatureScheme = onyx_server.proto.tls_signature_scheme.SignatureScheme;
@@ -28,7 +29,7 @@ const accept_timeout_ms: i64 = 20_000;
 const application_timeout_ms: i64 = 10_000;
 const lease_timeout_ms: u64 = 30_000;
 
-const Action = enum { stable, renew, withdraw };
+const Action = enum { stable, renew, withdraw, revoke };
 
 /// Provider object passed by pointer to `tls_server.Next`; its address stays
 /// fixed for the full connection. The registry copies the pinned leaf into the
@@ -167,6 +168,7 @@ const ConnectionResult = union(enum) {
 };
 
 const RunContext = struct {
+    allocator: Allocator,
     action: Action,
     connection_index: usize,
     registry: *registry_mod.Registry,
@@ -174,9 +176,11 @@ const RunContext = struct {
     generation_b: ?registry_mod.GenerationId = null,
     leaf_b: ?[]const u8 = null,
     key_input: ?[]u8 = null,
+    refresh_crl: ?crl_args.Source = null,
     hrr_seen: bool = false,
     rotation_done: bool = false,
     withdrawal_done: bool = false,
+    crl_refresh_done: bool = false,
 };
 
 pub fn main(init: std.process.Init) void {
@@ -197,12 +201,14 @@ fn run(init: std.process.Init) !void {
     const action_text = args.next() orelse return error.InvalidArguments;
     const root_path = args.next() orelse return error.InvalidArguments;
     const leaf_a_path = args.next() orelse return error.InvalidArguments;
-    const leaf_b_path = args.next();
-    if (args.next() != null) return error.InvalidArguments;
 
     const signature_scheme = parseScheme(scheme_text) orelse return error.UnsupportedScheme;
     const action = parseAction(action_text) orelse return error.InvalidAction;
-    if ((action == .renew) != (leaf_b_path != null)) return error.InvalidArguments;
+    const leaf_b_path: ?[]const u8 = if (action == .renew) blk: {
+        break :blk args.next() orelse return error.InvalidArguments;
+    } else null;
+    const crl_options = try crl_args.Options.parse(&args);
+    if ((action == .revoke) != (crl_options.refresh != null)) return error.InvalidArguments;
 
     const root_der = try readBoundedDer(gpa, io, root_path);
     defer gpa.free(root_der);
@@ -226,6 +232,8 @@ fn run(init: std.process.Init) !void {
     );
     defer registry.deinit();
 
+    try crl_options.installInitial(&registry, gpa, io, wallNow(io));
+
     const generation_a = try registry.stage(leaf_a_der, key_input[0..private_key_info_len], wallNow(io));
     try registry.activate(generation_a, wallNow(io));
 
@@ -242,6 +250,7 @@ fn run(init: std.process.Init) !void {
             defer stream.close(io);
 
             var context: RunContext = .{
+                .allocator = gpa,
                 .action = action,
                 .connection_index = connection_index,
                 .registry = &registry,
@@ -249,12 +258,14 @@ fn run(init: std.process.Init) !void {
                 .generation_b = generation_b,
                 .leaf_b = leaf_b_der,
                 .key_input = if (action == .renew) key_input[private_key_info_len..max_private_input_len] else null,
+                .refresh_crl = crl_options.refresh,
             };
             const result = try serveConnection(gpa, io, stream, signature_scheme, &context);
             generation_b = context.generation_b;
             switch (result) {
                 .verified => |verified| {
                     if (action == .withdraw) return error.WithdrawalUnexpectedlySucceeded;
+                    if (action == .revoke) return error.CrlDidNotRevokeExpectedGeneration;
                     const expected_generation = if (action == .renew and connection_index == 1)
                         context.generation_b orelse return error.RotationNotActivated
                     else
@@ -270,9 +281,10 @@ fn run(init: std.process.Init) !void {
                     });
                 },
                 .withdrawal_rejected => {
-                    if (action != .withdraw or connection_index != 0 or !context.withdrawal_done)
-                        return error.UnexpectedWithdrawalRejection;
-                    return error.WithdrawnCredential;
+                    if (connection_index != 0) return error.UnexpectedWithdrawalRejection;
+                    if (action == .withdraw and context.withdrawal_done) return error.WithdrawnCredential;
+                    if (action == .revoke and context.crl_refresh_done) return error.WithdrawnCredential;
+                    return error.UnexpectedWithdrawalRejection;
                 },
             }
         }
@@ -315,8 +327,9 @@ fn serveConnection(
                 defer gpa.free(alert);
                 transport.sendAll(io, stream, alert) catch {};
             }
-            if (context.action == .withdraw and context.connection_index == 0 and
-                context.withdrawal_done and provider.withdraw_sign_rejected)
+            if (context.connection_index == 0 and provider.withdraw_sign_rejected and
+                ((context.action == .withdraw and context.withdrawal_done) or
+                    (context.action == .revoke and context.crl_refresh_done)))
                 return .withdrawal_rejected;
             return err;
         };
@@ -327,7 +340,7 @@ fn serveConnection(
                 defer gpa.free(bytes);
                 try observeHrr(&provider, engine.hrr_sent, context);
                 if (context.connection_index == 0 and
-                    (context.action == .renew or context.action == .withdraw) and !context.hrr_seen)
+                    (context.action == .renew or context.action == .withdraw or context.action == .revoke) and !context.hrr_seen)
                     return error.ExpectedHelloRetryRequest;
                 try transport.sendAll(io, stream, bytes);
             },
@@ -398,6 +411,15 @@ fn observeHrr(provider: *ArmorTlsV2ServerIdentity, hrr_sent: bool, context: *Run
         provider.markWithdrawn();
         try context.registry.withdraw(context.generation_a);
         context.withdrawal_done = true;
+    } else if (context.action == .revoke) {
+        if (provider.pinnedGeneration() != context.generation_a or context.crl_refresh_done)
+            return error.InvalidWithdrawalState;
+        const source = context.refresh_crl orelse return error.MissingCrlRefresh;
+        try source.install(context.registry, context.allocator, provider.io, wallNow(provider.io));
+        if (context.registry.activeGeneration() != null)
+            return error.CrlDidNotRevokeExpectedGeneration;
+        provider.markWithdrawn();
+        context.crl_refresh_done = true;
     }
 }
 
@@ -472,6 +494,7 @@ fn parseAction(text: []const u8) ?Action {
     if (std.mem.eql(u8, text, "stable")) return .stable;
     if (std.mem.eql(u8, text, "renew")) return .renew;
     if (std.mem.eql(u8, text, "withdraw")) return .withdraw;
+    if (std.mem.eql(u8, text, "revoke")) return .revoke;
     return null;
 }
 

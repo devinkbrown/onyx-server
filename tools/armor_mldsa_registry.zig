@@ -12,6 +12,7 @@
 const std = @import("std");
 const onyx_server = @import("onyx_server");
 const credential = @import("armor_mldsa_credential.zig");
+const revocation = @import("armor_mldsa_revocation.zig");
 
 const x509 = onyx_server.crypto.x509;
 const x509_verify = onyx_server.crypto.x509_verify;
@@ -100,6 +101,10 @@ pub const Registry = struct {
     _identity: Identity,
     _expected_server_sni: []u8,
     _anchor_der: []u8,
+    _crl_status: ?revocation.Status = null,
+    _crl_floor: u160 = 0,
+    _crl_required: bool = false,
+    _crl_blocked: bool = false,
     active: ?Slot = null,
     staged: ?Slot = null,
     draining: ?Slot = null,
@@ -136,6 +141,8 @@ pub const Registry = struct {
     /// Deinitialize all credentials, pins, and owned configuration.
     pub fn deinit(self: *Registry) void {
         self.clearAllPins();
+        if (self._crl_status) |*status| status.deinit();
+        self._crl_status = null;
         self.destroySlot(&self.active);
         self.destroySlot(&self.staged);
         self.destroySlot(&self.draining);
@@ -151,12 +158,72 @@ pub const Registry = struct {
         self._anchor_der = &.{};
     }
 
+    /// Install or refresh the required direct-issuer CRL. The operator floor
+    /// advances before any validation and never decreases after a failed try.
+    /// A failed install blocks registry use and clears every outstanding pin;
+    /// a successful refresh withdraws only the generations listed as revoked.
+    pub fn installCrl(self: *Registry, crl_der: []const u8, min_number: u160, now: i64) !void {
+        self._crl_required = true;
+        self._crl_floor = @max(self._crl_floor, min_number);
+        self._crl_blocked = true;
+        errdefer self.clearAllPins();
+
+        var candidate = try revocation.Status.init(self.allocator, self._anchor_der, crl_der, self._crl_floor, now);
+        var candidate_owned = true;
+        errdefer if (candidate_owned) candidate.deinit();
+
+        if (self._crl_status) |current| {
+            if (candidate.number <= current.number) return error.CrlNumberTooLow;
+            if (candidate.this_update < current.this_update or candidate.next_update < current.next_update)
+                return error.CrlUpdateRollback;
+        }
+
+        var revoked_ids: [3]GenerationId = undefined;
+        var revoked_count: usize = 0;
+        inline for (.{ self.active, self.staged, self.draining }) |entry| {
+            if (entry) |slot| {
+                candidate.checkAt(slot.value.leaf_der, now) catch |err| switch (err) {
+                    error.WithdrawnCredential => {
+                        revoked_ids[revoked_count] = slot.id;
+                        revoked_count += 1;
+                    },
+                    else => return err,
+                };
+            }
+        }
+
+        if (self._crl_status) |*status| status.deinit();
+        self._crl_status = candidate;
+        candidate_owned = false;
+        self._crl_blocked = false;
+        for (revoked_ids[0..revoked_count]) |id| self.withdraw(id) catch unreachable;
+    }
+
+    /// Record an issuer-CRL acquisition failure without dropping the last
+    /// accepted snapshot. The registry remains required and blocked until a
+    /// later authenticated CRL meets the retained operator floor.
+    pub fn rejectCrl(self: *Registry, min_number: u160) void {
+        self._crl_required = true;
+        self._crl_floor = @max(self._crl_floor, min_number);
+        self._crl_blocked = true;
+        self.clearAllPins();
+    }
+
+    /// Number in the retained authenticated snapshot, including while a bad
+    /// refresh is blocking use. Null means no CRL has ever been accepted.
+    pub fn installedCrlNumber(self: *const Registry) ?u160 {
+        if (self._crl_status) |status| return status.number;
+        return null;
+    }
+
     /// Validate a candidate credential before publishing it as staged.
     /// `key_info` is consumed and wiped on every path. The leaf DER is borrowed
     /// only for the duration of this call; Credential owns its accepted copy.
     pub fn stage(self: *Registry, leaf_der: []const u8, key_info: []u8, now: i64) !GenerationId {
         defer std.crypto.secureZero(u8, key_info);
 
+        try self.requireCrlCurrent(now);
+        try self.checkCredentialStatus(leaf_der, now);
         if (self.staged != null) return error.StagedGenerationExists;
         if (self.withdrawal_saturated) return error.WithdrawalDenylistFull;
         if (leaf_der.len == 0) return error.EmptyCertificate;
@@ -182,9 +249,11 @@ pub const Registry = struct {
     /// is released only when it has no live pins; a pinned older generation
     /// blocks activation and remains available to its existing handshakes.
     pub fn activate(self: *Registry, id: GenerationId, now: i64) !void {
+        try self.requireCrlCurrent(now);
         const candidate = if (self.staged) |*slot| blk: {
             if (slot.id != id) return error.NotStagedGeneration;
             try slot.value.checkAt(now);
+            try self.checkCredentialStatus(slot.value.leaf_der, now);
             break :blk slot;
         } else return error.NotStagedGeneration;
 
@@ -206,9 +275,11 @@ pub const Registry = struct {
     /// Return to the retained predecessor. Only the current draining slot is a
     /// predecessor; a withdrawn or already released generation cannot return.
     pub fn rollback(self: *Registry, id: GenerationId, now: i64) !void {
+        try self.requireCrlCurrent(now);
         const predecessor = if (self.draining) |*slot| blk: {
             if (slot.id != id) return error.NotRetainedPredecessor;
             try slot.value.checkAt(now);
+            try self.checkCredentialStatus(slot.value.leaf_der, now);
             break :blk slot;
         } else return error.NotRetainedPredecessor;
 
@@ -268,6 +339,7 @@ pub const Registry = struct {
         leaf_out: []u8,
     ) !Pinned {
         _ = self.reapExpired(monotonic_now);
+        try self.requireCrlCurrent(wall_now);
         try self.checkScope(request.role, request.name, request.sni, request.scheme);
         if (request.monotonic_deadline <= monotonic_now) return error.InvalidDeadline;
 
@@ -333,6 +405,7 @@ pub const Registry = struct {
 
         self.clearPin(index);
         if (!self.matchesPin(stored, request)) return error.PinBindingMismatch;
+        try self.requireCrlCurrent(wall_now);
 
         const slot = self.findSlot(stored.generation) orelse return error.PinGenerationUnavailable;
         const value = slot.value;
@@ -340,6 +413,7 @@ pub const Registry = struct {
         if (value.identity.role != stored.role or value.identity.scheme != stored.scheme or
             !std.mem.eql(u8, value.identity.dns, stored.name[0..stored.name_len]))
             return error.PinCredentialMismatch;
+        try self.checkCredentialStatus(value.leaf_der, wall_now);
         try value.checkAt(wall_now);
 
         const signature_len = try value.signCertificateVerify(request.digest, wall_now, signature_out);
@@ -391,6 +465,20 @@ pub const Registry = struct {
 
     pub fn expectedServerSni(self: *const Registry) []const u8 {
         return self._expected_server_sni;
+    }
+
+    fn requireCrlCurrent(self: *const Registry, now: i64) !void {
+        if (!self._crl_required) return;
+        if (self._crl_blocked) return error.CrlUnavailable;
+        const status = self._crl_status orelse return error.CrlUnavailable;
+        try status.checkCurrent(now);
+    }
+
+    fn checkCredentialStatus(self: *const Registry, leaf_der: []const u8, now: i64) !void {
+        if (!self._crl_required) return;
+        if (self._crl_blocked) return error.CrlUnavailable;
+        const status = self._crl_status orelse return error.CrlUnavailable;
+        try status.checkAt(leaf_der, now);
     }
 
     fn checkScope(self: *const Registry, role: Role, name: []const u8, sni: []const u8, scheme: SignatureScheme) !void {
@@ -525,4 +613,8 @@ test "withdrawal capacity is reserved for every live generation before stage" {
     try std.testing.expect(hasWithdrawalCapacity(max_withdrawn - 3, 3));
     try std.testing.expect(!hasWithdrawalCapacity(max_withdrawn - 2, 3));
     try std.testing.expect(!hasWithdrawalCapacity(max_withdrawn + 1, 0));
+}
+
+test {
+    std.testing.refAllDecls(revocation);
 }

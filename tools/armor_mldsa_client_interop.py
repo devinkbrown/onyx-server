@@ -62,14 +62,20 @@ def client_result(
     *,
     success: bool,
     expected_error: str | None = None,
+    crl: tuple[Path, int] | None = None,
+    refresh_crl: tuple[Path, int] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    args = (
+    args = [
         str(executable), scheme, addr, str(initial_shares),
         str(server_root_der), str(client_root_der), str(client_leaf_der),
-    )
+    ]
+    if crl is not None:
+        args.extend(("--crl", str(crl[0]), str(crl[1])))
+    if refresh_crl is not None:
+        args.extend(("--refresh-crl", str(refresh_crl[0]), str(refresh_crl[1])))
     try:
         result = subprocess.run(
-            args,
+            tuple(args),
             input=seed_only_key,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -83,8 +89,11 @@ def client_result(
         check(seed_hex not in result.stdout.lower() and seed_hex not in result.stderr.lower(),
               "Armor client exposed seed material in its output")
     if success:
-        expected = (f"PASS scheme={scheme} hrr={'true' if initial_shares == 0 else 'false'} "
-                    f"echoed={len(ECHO)}\n").encode("ascii")
+        marker = (f"PASS scheme={scheme} hrr={'true' if initial_shares == 0 else 'false'} "
+                  f"echoed={len(ECHO)}")
+        if refresh_crl is not None:
+            marker += " crl_refresh=true"
+        expected = f"{marker}\n".encode("ascii")
         check(result.returncode == 0 and result.stdout == expected and result.stderr == b"",
               "Armor client did not return its exact verified echo marker",
               (result.stdout + result.stderr).decode("utf-8", "replace"))

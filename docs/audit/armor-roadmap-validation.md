@@ -297,9 +297,9 @@ done
 
 The [experimental registry](../../tools/armor_mldsa_registry.zig) is synchronous and owned by one caller. It can hold one staged candidate, one active credential and one previous credential. Each credential stays at a stable address when those roles change. Only references move. The caller that selects a leaf receives its own copy of the public DER and a single-use identifier for the proof.
 
-Each registry allows eight concurrent selections and remembers up to 16 withdrawn certificate fingerprints. Staging reserves room to withdraw every resident credential. A full table refuses new candidates. The registry checks certificate validity against wall time and enforces the selection deadline against monotonic time. An expired or cancelled selection cannot sign. Withdrawing a generation invalidates outstanding selections and erases its seed. The table is process-local and applies to the exact certificate. Durable revocation, withdrawal of a key across reissued certificates and cross-process coordination still need an external policy.
+Each registry allows eight concurrent selections and remembers up to 16 withdrawn certificate fingerprints. Staging reserves room to withdraw every resident credential. A full table refuses new candidates. The registry checks certificate validity against wall time and enforces the selection deadline against monotonic time. An expired or cancelled selection cannot sign. Withdrawing a generation invalidates outstanding selections and erases its seed. The table is process-local and applies to the exact certificate. An [issuer revocation list](#revocation-of-local-signing-credentials) can also deny a serial after restart. Retiring every certificate for a key and coordinating a fleet still need an external policy.
 
-The [rotation driver](../../tools/armor_mldsa_rotation_interop.py) issued 18 distinct credentials under a disposable Ed25519 CA. It ran [the Zig scenario](../../tools/armor_mldsa_rotation.zig) for both TLS roles and all three ML-DSA parameter sets. Each scenario used SHA-256 of the public fixture for the first proofs from A, B and C. For A after rollback, both programs independently appended the ASCII bytes ` after rollback` to the fixture before hashing it. This distinguishes the second proof from the first even though both use A's key.
+The [rotation driver](../../tools/armor_mldsa_rotation_interop.py) issued 18 distinct credentials, using a separate disposable Ed25519 CA for each combination of TLS role and ML-DSA parameter set. It ran [the Zig scenario](../../tools/armor_mldsa_rotation.zig) for all six combinations. Each scenario used SHA-256 of the public fixture for the first proofs from A, B and C. For A after rollback, both programs independently appended the ASCII bytes ` after rollback` to the fixture before hashing it. This distinguishes the second proof from the first even though both use A's key.
 
 | Event | Expected signing credential |
 | --- | --- |
@@ -388,6 +388,42 @@ zig build-exe -OReleaseSafe --dep onyx_server --dep tls_transport \
   -femit-bin=.zig-cache/armor-mldsa-client
 python3 -B tools/armor_mldsa_client_interop.py \
   --client .zig-cache/armor-mldsa-client --go /path/to/go --openssl /path/to/openssl
+```
+
+### Revocation of local signing credentials
+
+The [signer policy](../../tools/armor_mldsa_revocation.zig) checks the local credential against a complete CRL from the direct issuer. The [client and server options](../../tools/armor_mldsa_crl_args.zig) accept `--crl PATH MIN_NUMBER` after the existing positional arguments. The path supplies a DER file of at most 1 MiB. The minimum is a trusted decimal integer. For a retry test, append `--refresh-crl PATH MIN_NUMBER` and use the server action `revoke` or the client's zero-share mode.
+
+The first load attempt enables mandatory checks for the rest of that registry's life. The registry owns the accepted list. It verifies the exact issuer name, the CA's permission to sign CRLs, an authority key identifier matching the CA's subject key identifier, and the list signature. The supported complete v2 lists have exactly two noncritical extensions, the key identifier and a [CRL number](https://www.rfc-editor.org/rfc/rfc5280.html#section-5.2.3) of at most 20 DER content octets. Scoped lists, delta lists and lists with entry extensions are outside this profile.
+
+The validity window includes `thisUpdate` and ends just before `nextUpdate`. A replacement must have a strictly larger number. Neither time may decrease, so even a newly issued list that shortens the next publication deadline blocks signing. On a read, allocation or validation failure the registry retains the previous authenticated list and the highest requested minimum, cancels pending selections and blocks use until a valid update succeeds.
+
+These checks concern local signing authority. They do not retrieve revocation data, record a minimum in durable storage, change peer verification or implement an issuer's revocation service. A new process needs both the list and a trusted minimum from the operator. A local withdrawal never writes to the CA's database.
+
+The [loopback driver](../../tools/armor_mldsa_crl_interop.py) issued separate credentials for the two roles and used [OpenSSL's CA database](https://docs.openssl.org/3.5/man1/openssl-ca/) to publish two lists with consecutive 81-bit numbers. It revoked all six A certificates in the second list. Separate processes received the same credentials again. The table reports one run across ML-DSA-44, -65 and -87.
+
+| Operation | Verified application exchanges | Expected refusals |
+| --- | ---: | ---: |
+| Use A under the initial list, then B after the update, in both roles | 12 | 0 |
+| Refresh during a client retry using unaffected B | 3 | 0 |
+| Restart with revoked A or supply the old list below the new minimum | 0 | 12 |
+| Revoke A during a retry, before the server signs or the client sends its second hello | 0 | 6 |
+| Reject invalid or unavailable status for ML-DSA-65 in both roles | 0 | 20 |
+
+The last row covers an expired list, a future list, a different issuer, a bad signature, a mismatched or absent authority key identifier, a missing list number, a scoped list, a missing file and a CA without CRL signing permission. Each case required its expected error. The client test listened on a loopback socket and checked that no connection arrived. The server failed before announcing a listener.
+
+The rotation driver separately exercised six registries with CRLs. It checked eviction of revoked credentials from active, staged and draining slots, preservation of an unaffected B selection, status expiry at the exact deadline, failure to read a replacement, allocation failure during refresh and recovery. It required the reversed-list control to return `WithdrawnCredential` with no output. The four public A/B/A/C proofs per case still come from the original registry without CRLs. The independent CRL scenarios must pass before the runner releases those proofs.
+
+Both drivers passed four runs each. OpenSSL 3.5.9 ran against Linux x86-64 Debug and ReleaseSafe and an AArch64 ReleaseSafe binary under QEMU 11.0.5. OpenSSL 4.1.1 ran against native ReleaseSafe. OpenJDK 25 verified the rotation proofs on the host. The registry tests passed six cases per build, including the module discovery check. The existing signer and client/server peer matrices passed again with the updated helpers. No production source changed in this step.
+
+Additional local checks covered malformed options, a higher list number with an earlier update time, and the two largest positive CRL numbers that fit in 20 DER octets. With an Ed25519 CA, the ML-DSA-65 server completed a retried handshake and echo. With a P-256 CA, startup accepted the original list and rejected both a superseded list and a revoked leaf. The P-256 handshake then returned `NoCompatibleCertificate` in a separate test. The one-leaf server selection lacked issuer key information for the ECDSA signature classifier.
+
+Run the [server](#experimental-ml-dsa-server-handshakes), [client](#experimental-ml-dsa-client-handshakes) and [rotation](#credential-rotation-with-outstanding-handshakes) build commands above, then run the additional peer matrix.
+
+```sh
+python3 -B tools/armor_mldsa_crl_interop.py \
+  --server .zig-cache/armor-mldsa-server --client .zig-cache/armor-mldsa-client \
+  --openssl /path/to/openssl
 ```
 
 ### Go TLS peer

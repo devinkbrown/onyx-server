@@ -11,6 +11,7 @@ const std = @import("std");
 const onyx_server = @import("onyx_server");
 const transport = @import("tls_transport");
 const registry_mod = @import("armor_mldsa_registry.zig");
+const crl_args = @import("armor_mldsa_crl_args.zig");
 
 const tls_client = onyx_server.crypto.tls_client;
 const SignatureScheme = onyx_server.proto.tls_signature_scheme.SignatureScheme;
@@ -168,13 +169,15 @@ fn run(init: std.process.Init) !void {
 
     var positional: [6][]const u8 = undefined;
     for (&positional) |*arg| arg.* = args.next() orelse return error.InvalidArguments;
-    if (args.next() != null) return error.InvalidArguments;
+
+    const crl_options = try crl_args.Options.parse(&args);
 
     const scheme = parseScheme(positional[0]) orelse return error.UnsupportedScheme;
     const endpoint = try transport.splitHostPort(positional[1]);
     if (endpoint.port == 0) return error.InvalidEndpoint;
     const initial_shares = std.fmt.parseInt(usize, positional[2], 10) catch return error.InvalidInitialShares;
     if (initial_shares > 1) return error.InvalidInitialShares;
+    if (crl_options.refresh != null and initial_shares != 0) return error.InvalidArguments;
     const address = net.IpAddress.parse(endpoint.host, endpoint.port) catch return error.InvalidEndpoint;
     if (!isLoopback(address)) return error.NonLoopbackEndpoint;
 
@@ -199,6 +202,7 @@ fn run(init: std.process.Init) !void {
         now,
     );
     defer registry.deinit();
+    try crl_options.installInitial(&registry, allocator, io, now);
     const generation = try registry.stage(client_leaf_der, key_input[0..private_key_info_len], now);
     try registry.activate(generation, now);
 
@@ -232,7 +236,17 @@ fn run(init: std.process.Init) !void {
     var records: transport.RecordReader = .{};
     defer records.deinit(allocator);
 
-    try exchange(allocator, io, stream, &client, &records);
+    const crl_refresh_done = try exchange(
+        allocator,
+        io,
+        stream,
+        &client,
+        &records,
+        &registry,
+        generation,
+        crl_options.refresh,
+    );
+    if (crl_options.refresh != null and !crl_refresh_done) return error.ExpectedCrlRefresh;
     const session = client.sessionInfo() orelse return error.MissingVerifiedSession;
     if (session.hello_retry_request != (initial_shares == 0)) return error.UnexpectedRetryState;
     if (session.group != .x25519mlkem768) return error.UnexpectedKeyExchangeGroup;
@@ -262,19 +276,37 @@ fn run(init: std.process.Init) !void {
     if (provider.cancel_count != 1 or provider.pin_live) return error.ClientPinCleanupFailed;
     if (echoed != app_message.len) return error.EchoLengthMismatch;
 
-    try writeStdout(io, "PASS scheme={s} hrr={s} echoed={d}\n", .{
-        positional[0],
-        if (session.hello_retry_request) "true" else "false",
-        echoed,
-    });
+    if (crl_refresh_done) {
+        try writeStdout(io, "PASS scheme={s} hrr={s} echoed={d} crl_refresh=true\n", .{
+            positional[0],
+            if (session.hello_retry_request) "true" else "false",
+            echoed,
+        });
+    } else {
+        try writeStdout(io, "PASS scheme={s} hrr={s} echoed={d}\n", .{
+            positional[0],
+            if (session.hello_retry_request) "true" else "false",
+            echoed,
+        });
+    }
 }
 
-fn exchange(allocator: Allocator, io: std.Io, stream: net.Stream, client: anytype, records: *transport.RecordReader) !void {
+fn exchange(
+    allocator: Allocator,
+    io: std.Io,
+    stream: net.Stream,
+    client: anytype,
+    records: *transport.RecordReader,
+    registry: *registry_mod.Registry,
+    generation: registry_mod.GenerationId,
+    refresh_crl: ?crl_args.Source,
+) !bool {
     const hello = try client.start();
     defer allocator.free(hello);
     try transport.sendAll(io, stream, hello);
 
     const handshake_deadline = deadlineAfter(io, handshake_timeout_ms);
+    var crl_refresh_done = false;
     while (!client.handshakeDone()) {
         const record = try transport.readRecordBy(allocator, io, stream, records, handshake_deadline) orelse
             return error.ConnectionClosed;
@@ -289,12 +321,21 @@ fn exchange(allocator: Allocator, io: std.Io, stream: net.Stream, client: anytyp
             .need_more => {},
             .bytes_to_send => |bytes| {
                 defer allocator.free(bytes);
+                if (refresh_crl) |options| {
+                    if (client.hrr_seen and !crl_refresh_done) {
+                        try options.install(registry, allocator, io, wallNow(io));
+                        if (registry.activeGeneration() != generation)
+                            return error.WithdrawnCredential;
+                        crl_refresh_done = true;
+                    }
+                }
                 try transport.sendAll(io, stream, bytes);
             },
         }
     }
     if (client.pendingBytes().len != 0) return error.UnexpectedHandshakeRemainder;
     if (client.sessionInfo() == null) return error.MissingVerifiedSession;
+    return crl_refresh_done;
 }
 
 fn exchangeEcho(allocator: Allocator, io: std.Io, stream: net.Stream, client: anytype, records: *transport.RecordReader) !usize {

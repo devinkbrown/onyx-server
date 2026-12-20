@@ -13,8 +13,10 @@
 const std = @import("std");
 const onyx_server = @import("onyx_server");
 const rotation = @import("armor_mldsa_registry.zig");
+const crl_args = @import("armor_mldsa_crl_args.zig");
 
 const x509 = onyx_server.crypto.x509;
+const crl = onyx_server.crypto.crl;
 const SignatureScheme = onyx_server.proto.tls_signature_scheme.SignatureScheme;
 const Role = rotation.Role;
 const Digest = rotation.Digest;
@@ -29,6 +31,11 @@ const input_key_count = 3;
 const input_key_stream_len = private_key_info_len * input_key_count;
 const max_signature_len = 4627;
 const max_output_len = max_signature_len * 4;
+
+const CrlPaths = struct {
+    clean: []const u8,
+    revoked_a: []const u8,
+};
 
 pub fn main(init: std.process.Init) void {
     run(init) catch |err| {
@@ -46,7 +53,15 @@ fn run(init: std.process.Init) !void {
 
     var positional: [6][]const u8 = undefined;
     for (&positional) |*arg| arg.* = args.next() orelse return error.InvalidArguments;
-    if (args.next() != null) return error.InvalidArguments;
+    var crl_paths: ?CrlPaths = null;
+    if (args.next()) |option| {
+        if (!std.mem.eql(u8, option, "--crl")) return error.InvalidArguments;
+        crl_paths = .{
+            .clean = args.next() orelse return error.InvalidArguments,
+            .revoked_a = args.next() orelse return error.InvalidArguments,
+        };
+        if (args.next() != null) return error.InvalidArguments;
+    }
 
     const role = parseRole(positional[0]) orelse return error.InvalidRole;
     const scheme = parseScheme(positional[1]) orelse return error.UnsupportedScheme;
@@ -55,6 +70,10 @@ fn run(init: std.process.Init) !void {
 
     const root_der = try readBoundedDer(allocator, io, positional[2]);
     defer allocator.free(root_der);
+    const clean_crl_der = if (crl_paths) |paths| try crl_args.readBounded(allocator, io, paths.clean) else null;
+    defer if (clean_crl_der) |der| allocator.free(der);
+    const revoked_a_crl_der = if (crl_paths) |paths| try crl_args.readBounded(allocator, io, paths.revoked_a) else null;
+    defer if (revoked_a_crl_der) |der| allocator.free(der);
     var leaf_der: [input_key_count][]u8 = undefined;
     var leaf_count: usize = 0;
     defer {
@@ -181,6 +200,22 @@ fn run(init: std.process.Init) !void {
     output_len = try appendSignature(&output, output_len, fourth, scheme);
 
     if (output_len != expectedSignatureLen(scheme) * 4) return error.ScenarioAssertionFailed;
+    if (clean_crl_der) |clean_der| {
+        const revoked_der = revoked_a_crl_der orelse return error.InvalidArguments;
+        try exerciseCrlScenarios(
+            allocator,
+            io,
+            identity,
+            expected_server_sni,
+            positional[2],
+            root_der,
+            leaf_der[0..input_key_count],
+            &key_stream,
+            clean_der,
+            revoked_der,
+            wall_now,
+        );
+    }
     try std.Io.File.stdout().writeStreamingAll(io, output[0..output_len]);
 }
 
@@ -259,6 +294,433 @@ fn exercisePinFailures(registry: *Registry, identity: Identity, leaf_der: []cons
     const reaped = try registry.pin(reaped_request, wall_now, 100, &leaf_out);
     if (registry.reapExpired(120) != 1) return error.ScenarioAssertionFailed;
     try expectErrorValue(rotation.CertificateVerify, error.PinNotFound, registry.sign(signRequest(reaped, identity, reaped_request.owner, digest), wall_now, 121, &leaf_out));
+}
+
+fn exerciseCrlScenarios(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    identity: Identity,
+    expected_sni: []const u8,
+    root_path: []const u8,
+    root_der: []const u8,
+    leaf_der: []const []u8,
+    key_stream: *const [input_key_stream_len + 1]u8,
+    clean_crl_der: []const u8,
+    revoked_a_crl_der: []const u8,
+    wall_now: i64,
+) !void {
+    const clean = try crl.parse(clean_crl_der);
+    const next_update = if (clean.next_update) |time| time.epoch_seconds else return error.CrlScenarioNeedsNextUpdate;
+    const leaf_a = try x509.parse(leaf_der[0]);
+    if (leaf_a.not_before.epoch_seconds > wall_now or leaf_a.not_after.epoch_seconds <= next_update)
+        return error.CrlScenarioCertificateExpiresTooSoon;
+
+    try exerciseCrlRevocationSlots(
+        allocator,
+        identity,
+        expected_sni,
+        root_der,
+        leaf_der,
+        key_stream,
+        clean_crl_der,
+        revoked_a_crl_der,
+        wall_now,
+    );
+    try exerciseCrlBlockedRepair(
+        allocator,
+        identity,
+        expected_sni,
+        root_der,
+        leaf_der,
+        key_stream,
+        clean_crl_der,
+        revoked_a_crl_der,
+        wall_now,
+    );
+    try exerciseCrlAcquisitionFailure(
+        allocator,
+        io,
+        identity,
+        expected_sni,
+        root_path,
+        root_der,
+        leaf_der,
+        key_stream,
+        clean_crl_der,
+        revoked_a_crl_der,
+        wall_now,
+    );
+    try exerciseCrlExpiry(
+        allocator,
+        identity,
+        expected_sni,
+        root_der,
+        leaf_der,
+        key_stream,
+        clean_crl_der,
+        next_update,
+        wall_now,
+    );
+    try exerciseCrlInstallAllocationFailures(
+        allocator,
+        identity,
+        expected_sni,
+        root_der,
+        leaf_der,
+        key_stream,
+        clean_crl_der,
+        revoked_a_crl_der,
+        wall_now,
+    );
+}
+
+fn exerciseCrlRevocationSlots(
+    allocator: std.mem.Allocator,
+    identity: Identity,
+    expected_sni: []const u8,
+    root_der: []const u8,
+    leaf_der: []const []u8,
+    key_stream: *const [input_key_stream_len + 1]u8,
+    clean_crl_der: []const u8,
+    revoked_a_crl_der: []const u8,
+    wall_now: i64,
+) !void {
+    var registry = try initCrlRegistry(allocator, identity, expected_sni, root_der, clean_crl_der, wall_now);
+    defer registry.deinit();
+
+    const generation_a = try stageFromStream(&registry, leaf_der[0], key_stream, 0, wall_now);
+    try registry.activate(generation_a, wall_now);
+    const pin_a = try pinChecked(&registry, identity, 401, 10_000, wall_now, 100, leaf_der[0]);
+
+    const generation_b = try stageFromStream(&registry, leaf_der[1], key_stream, 1, wall_now);
+    try registry.activate(generation_b, wall_now);
+    const pin_b = try pinChecked(&registry, identity, 402, 10_000, wall_now, 101, leaf_der[1]);
+    const generation_c = try stageFromStream(&registry, leaf_der[2], key_stream, 2, wall_now);
+    try expectErrorVoid(error.DrainingGenerationPinned, registry.activate(generation_c, wall_now));
+    if (registry.activeGeneration() != generation_b or registry.drainingGeneration() != generation_a or
+        registry.stagedGeneration() != generation_c)
+        return error.ScenarioAssertionFailed;
+
+    try registry.installCrl(revoked_a_crl_der, 0, wall_now);
+    if (registry.activeGeneration() != generation_b or registry.drainingGeneration() != null or
+        registry.stagedGeneration() != generation_c)
+        return error.ScenarioAssertionFailed;
+
+    var failed_output: [max_signature_len]u8 = @splat(0xA5);
+    const failed_output_before = failed_output;
+    try expectErrorValue(
+        rotation.CertificateVerify,
+        error.PinNotFound,
+        registry.sign(signRequest(pin_a, identity, 401, scenarioDigest()), wall_now, 102, &failed_output),
+    );
+    if (!std.mem.eql(u8, &failed_output, &failed_output_before)) return error.ScenarioAssertionFailed;
+
+    var surviving_output: [max_signature_len]u8 = undefined;
+    const surviving = try registry.sign(signRequest(pin_b, identity, 402, scenarioDigest()), wall_now, 103, &surviving_output);
+    if (surviving.scheme != identity.scheme.toInt() or surviving.signature.len != expectedSignatureLen(identity.scheme))
+        return error.ScenarioAssertionFailed;
+
+    var staged_registry = try initCrlRegistry(allocator, identity, expected_sni, root_der, clean_crl_der, wall_now);
+    defer staged_registry.deinit();
+    const staged_a = try stageFromStream(&staged_registry, leaf_der[0], key_stream, 0, wall_now);
+    if (staged_registry.activeGeneration() != null or staged_registry.stagedGeneration() != staged_a)
+        return error.ScenarioAssertionFailed;
+    try staged_registry.installCrl(revoked_a_crl_der, 0, wall_now);
+    if (staged_registry.activeGeneration() != null or staged_registry.stagedGeneration() != null)
+        return error.ScenarioAssertionFailed;
+    var restage_key = keyCopy(key_stream, 0);
+    try expectErrorValue(rotation.GenerationId, error.WithdrawnCredential, staged_registry.stage(leaf_der[0], &restage_key, wall_now));
+    if (!allZero(&restage_key)) return error.ScenarioAssertionFailed;
+}
+
+fn exerciseCrlBlockedRepair(
+    allocator: std.mem.Allocator,
+    identity: Identity,
+    expected_sni: []const u8,
+    root_der: []const u8,
+    leaf_der: []const []u8,
+    key_stream: *const [input_key_stream_len + 1]u8,
+    clean_crl_der: []const u8,
+    revoked_a_crl_der: []const u8,
+    wall_now: i64,
+) !void {
+    var registry = try initCrlRegistry(allocator, identity, expected_sni, root_der, clean_crl_der, wall_now);
+    defer registry.deinit();
+    const clean_number = registry.installedCrlNumber() orelse return error.ScenarioAssertionFailed;
+    const generation_a = try stageFromStream(&registry, leaf_der[0], key_stream, 0, wall_now);
+    try registry.activate(generation_a, wall_now);
+    const pin_a = try pinChecked(&registry, identity, 411, 10_000, wall_now, 100, leaf_der[0]);
+
+    try expectErrorVoid(error.CrlNumberTooLow, registry.installCrl(clean_crl_der, 0, wall_now));
+    try expectInstalledCrlNumber(&registry, clean_number);
+    if (registry.activeGeneration() != generation_a) return error.ScenarioAssertionFailed;
+    var failed_output: [max_signature_len]u8 = @splat(0x5A);
+    const failed_output_before = failed_output;
+    try expectErrorValue(
+        rotation.CertificateVerify,
+        error.PinNotFound,
+        registry.sign(signRequest(pin_a, identity, 411, scenarioDigest()), wall_now, 101, &failed_output),
+    );
+    if (!std.mem.eql(u8, &failed_output, &failed_output_before)) return error.ScenarioAssertionFailed;
+
+    var unavailable_leaf: [x509.MaxDerLen]u8 = undefined;
+    defer std.crypto.secureZero(u8, &unavailable_leaf);
+    try expectErrorValue(rotation.Pinned, error.CrlUnavailable, registry.pin(.{
+        .owner = 412,
+        .role = identity.role,
+        .name = identity.dns,
+        .sni = expected_sni,
+        .scheme = identity.scheme,
+        .digest_kind = .sha256,
+        .monotonic_deadline = 10_000,
+    }, wall_now, 101, &unavailable_leaf));
+
+    try registry.installCrl(revoked_a_crl_der, 0, wall_now);
+    if (registry.activeGeneration() != null) return error.ScenarioAssertionFailed;
+    try expectErrorValue(
+        rotation.CertificateVerify,
+        error.PinNotFound,
+        registry.sign(signRequest(pin_a, identity, 411, scenarioDigest()), wall_now, 102, &failed_output),
+    );
+    const generation_b = try stageFromStream(&registry, leaf_der[1], key_stream, 1, wall_now);
+    try registry.activate(generation_b, wall_now);
+    if (registry.activeGeneration() != generation_b) return error.ScenarioAssertionFailed;
+}
+
+fn exerciseCrlAcquisitionFailure(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    identity: Identity,
+    expected_sni: []const u8,
+    root_path: []const u8,
+    root_der: []const u8,
+    leaf_der: []const []u8,
+    key_stream: *const [input_key_stream_len + 1]u8,
+    clean_crl_der: []const u8,
+    revoked_a_crl_der: []const u8,
+    wall_now: i64,
+) !void {
+    var number_registry = try Registry.init(allocator, identity, expected_sni, root_der, wall_now);
+    defer number_registry.deinit();
+    try number_registry.installCrl(clean_crl_der, 0, wall_now);
+    const clean_number = number_registry.installedCrlNumber() orelse return error.ScenarioAssertionFailed;
+    try number_registry.installCrl(revoked_a_crl_der, 0, wall_now);
+    const revoked_number = number_registry.installedCrlNumber() orelse return error.ScenarioAssertionFailed;
+    if (revoked_number <= clean_number) return error.CrlScenarioNumbersNotIncreasing;
+    const above_revoked = std.math.add(u160, revoked_number, 1) catch return error.CrlScenarioNumbersExhausted;
+
+    var registry = try initCrlRegistry(allocator, identity, expected_sni, root_der, clean_crl_der, wall_now);
+    defer registry.deinit();
+    const generation_a = try stageFromStream(&registry, leaf_der[0], key_stream, 0, wall_now);
+    try registry.activate(generation_a, wall_now);
+    const pin_a = try pinChecked(&registry, identity, 416, 10_000, wall_now, 100, leaf_der[0]);
+
+    const missing_crl_path = try std.fmt.allocPrint(allocator, "{s}/.armor-mldsa-missing-crl.der", .{root_path});
+    defer allocator.free(missing_crl_path);
+    try expectErrorVoid(error.NotDir, (crl_args.Source{
+        .path = missing_crl_path,
+        .min_number = revoked_number,
+    }).install(&registry, allocator, io, wall_now));
+    try expectInstalledCrlNumber(&registry, clean_number);
+    if (registry.activeGeneration() != generation_a) return error.ScenarioAssertionFailed;
+
+    var failed_output: [max_signature_len]u8 = @splat(0x87);
+    const failed_output_before = failed_output;
+    try expectErrorValue(
+        rotation.CertificateVerify,
+        error.PinNotFound,
+        registry.sign(signRequest(pin_a, identity, 416, scenarioDigest()), wall_now, 101, &failed_output),
+    );
+    if (!std.mem.eql(u8, &failed_output, &failed_output_before)) return error.ScenarioAssertionFailed;
+    var unavailable_leaf: [x509.MaxDerLen]u8 = undefined;
+    defer std.crypto.secureZero(u8, &unavailable_leaf);
+    try expectErrorValue(rotation.Pinned, error.CrlUnavailable, registry.pin(.{
+        .owner = 417,
+        .role = identity.role,
+        .name = identity.dns,
+        .sni = expected_sni,
+        .scheme = identity.scheme,
+        .digest_kind = .sha256,
+        .monotonic_deadline = 10_000,
+    }, wall_now, 101, &unavailable_leaf));
+    try expectErrorVoid(error.CrlNumberTooLow, registry.installCrl(clean_crl_der, 0, wall_now));
+    try expectInstalledCrlNumber(&registry, clean_number);
+    try registry.installCrl(revoked_a_crl_der, 0, wall_now);
+    try expectInstalledCrlNumber(&registry, revoked_number);
+    if (registry.activeGeneration() != null) return error.ScenarioAssertionFailed;
+
+    var fresh = try Registry.init(allocator, identity, expected_sni, root_der, wall_now);
+    defer fresh.deinit();
+    fresh.rejectCrl(revoked_number);
+    try expectInstalledCrlNumber(&fresh, null);
+    try expectErrorVoid(error.CrlNumberTooLow, fresh.installCrl(clean_crl_der, 0, wall_now));
+    try expectInstalledCrlNumber(&fresh, null);
+    try fresh.installCrl(revoked_a_crl_der, 0, wall_now);
+    try expectInstalledCrlNumber(&fresh, revoked_number);
+
+    var ongoing = try initCrlRegistry(allocator, identity, expected_sni, root_der, clean_crl_der, wall_now);
+    defer ongoing.deinit();
+    try expectErrorVoid(error.NotDir, (crl_args.Source{
+        .path = missing_crl_path,
+        .min_number = above_revoked,
+    }).install(&ongoing, allocator, io, wall_now));
+    try expectInstalledCrlNumber(&ongoing, clean_number);
+    try expectErrorVoid(error.CrlNumberTooLow, ongoing.installCrl(revoked_a_crl_der, 0, wall_now));
+    try expectInstalledCrlNumber(&ongoing, clean_number);
+}
+
+fn expectInstalledCrlNumber(registry: *const Registry, expected: ?u160) !void {
+    if (registry.installedCrlNumber() != expected) return error.ScenarioAssertionFailed;
+}
+
+fn exerciseCrlExpiry(
+    allocator: std.mem.Allocator,
+    identity: Identity,
+    expected_sni: []const u8,
+    root_der: []const u8,
+    leaf_der: []const []u8,
+    key_stream: *const [input_key_stream_len + 1]u8,
+    clean_crl_der: []const u8,
+    next_update: i64,
+    wall_now: i64,
+) !void {
+    var registry = try initCrlRegistry(allocator, identity, expected_sni, root_der, clean_crl_der, wall_now);
+    defer registry.deinit();
+    const generation_a = try stageFromStream(&registry, leaf_der[0], key_stream, 0, wall_now);
+    try registry.activate(generation_a, wall_now);
+    const pin_a = try pinChecked(&registry, identity, 421, 10_000, wall_now, 100, leaf_der[0]);
+    const generation_b = try stageFromStream(&registry, leaf_der[1], key_stream, 1, wall_now);
+    try registry.activate(generation_b, wall_now);
+    const generation_c = try stageFromStream(&registry, leaf_der[2], key_stream, 2, wall_now);
+
+    var failed_output: [max_signature_len]u8 = @splat(0x3C);
+    const failed_output_before = failed_output;
+    try expectErrorValue(
+        rotation.CertificateVerify,
+        error.CrlNotCurrent,
+        registry.sign(signRequest(pin_a, identity, 421, scenarioDigest()), next_update, 101, &failed_output),
+    );
+    if (!std.mem.eql(u8, &failed_output, &failed_output_before)) return error.ScenarioAssertionFailed;
+    try expectErrorVoid(error.CrlNotCurrent, registry.rollback(generation_a, next_update));
+    try expectErrorVoid(error.CrlNotCurrent, registry.activate(generation_c, next_update));
+
+    var leaf_out: [x509.MaxDerLen]u8 = undefined;
+    defer std.crypto.secureZero(u8, &leaf_out);
+    try expectErrorValue(rotation.Pinned, error.CrlNotCurrent, registry.pin(.{
+        .owner = 422,
+        .role = identity.role,
+        .name = identity.dns,
+        .sni = expected_sni,
+        .scheme = identity.scheme,
+        .digest_kind = .sha256,
+        .monotonic_deadline = 10_000,
+    }, next_update, 101, &leaf_out));
+    if (registry.activeGeneration() != generation_b or registry.drainingGeneration() != generation_a or
+        registry.stagedGeneration() != generation_c)
+        return error.ScenarioAssertionFailed;
+}
+
+fn exerciseCrlInstallAllocationFailures(
+    allocator: std.mem.Allocator,
+    identity: Identity,
+    expected_sni: []const u8,
+    root_der: []const u8,
+    leaf_der: []const []u8,
+    key_stream: *const [input_key_stream_len + 1]u8,
+    clean_crl_der: []const u8,
+    revoked_a_crl_der: []const u8,
+    wall_now: i64,
+) !void {
+    var probe = std.testing.FailingAllocator.init(allocator, .{});
+    var probe_registry = try initCrlRegistry(probe.allocator(), identity, expected_sni, root_der, clean_crl_der, wall_now);
+    var probe_scope = RegistryScope{ .registry = &probe_registry, .failing = &probe };
+    defer probe_scope.deinit();
+    const clean_number = probe_registry.installedCrlNumber() orelse return error.ScenarioAssertionFailed;
+    const probe_generation = try stageFromStream(&probe_registry, leaf_der[0], key_stream, 0, wall_now);
+    try probe_registry.activate(probe_generation, wall_now);
+    _ = try pinChecked(&probe_registry, identity, 431, 10_000, wall_now, 100, leaf_der[0]);
+    const probe_refresh_start = probe.alloc_index;
+    try probe_registry.installCrl(revoked_a_crl_der, 0, wall_now);
+    const refresh_allocations = probe.alloc_index - probe_refresh_start;
+    if (refresh_allocations == 0 or probe_registry.activeGeneration() != null)
+        return error.ScenarioAssertionFailed;
+
+    for (0..refresh_allocations + 1) |fail_offset| {
+        var failing = std.testing.FailingAllocator.init(allocator, .{});
+        var registry = try initCrlRegistry(failing.allocator(), identity, expected_sni, root_der, clean_crl_der, wall_now);
+        var scope = RegistryScope{ .registry = &registry, .failing = &failing };
+        defer scope.deinit();
+        const generation_a = try stageFromStream(&registry, leaf_der[0], key_stream, 0, wall_now);
+        try registry.activate(generation_a, wall_now);
+        const pin_a = try pinChecked(&registry, identity, 432, 10_000, wall_now, 100, leaf_der[0]);
+
+        const refresh_start = failing.alloc_index;
+        failing.fail_index = refresh_start + fail_offset;
+        const install = registry.installCrl(revoked_a_crl_der, 0, wall_now);
+        if (fail_offset < refresh_allocations) {
+            if (install) |_| return error.ScenarioAssertionFailed else |err| {
+                if (err != error.OutOfMemory or !failing.has_induced_failure or
+                    registry.activeGeneration() != generation_a)
+                    return error.ScenarioAssertionFailed;
+            }
+            try expectInstalledCrlNumber(&registry, clean_number);
+
+            var failed_output: [max_signature_len]u8 = @splat(0x69);
+            const failed_output_before = failed_output;
+            try expectErrorValue(
+                rotation.CertificateVerify,
+                error.PinNotFound,
+                registry.sign(signRequest(pin_a, identity, 432, scenarioDigest()), wall_now, 101, &failed_output),
+            );
+            if (!std.mem.eql(u8, &failed_output, &failed_output_before)) return error.ScenarioAssertionFailed;
+
+            var unavailable_leaf: [x509.MaxDerLen]u8 = undefined;
+            defer std.crypto.secureZero(u8, &unavailable_leaf);
+            try expectErrorValue(rotation.Pinned, error.CrlUnavailable, registry.pin(.{
+                .owner = 433,
+                .role = identity.role,
+                .name = identity.dns,
+                .sni = expected_sni,
+                .scheme = identity.scheme,
+                .digest_kind = .sha256,
+                .monotonic_deadline = 10_000,
+            }, wall_now, 101, &unavailable_leaf));
+
+            failing.fail_index = std.math.maxInt(usize);
+            try registry.installCrl(revoked_a_crl_der, 0, wall_now);
+            if (registry.activeGeneration() != null) return error.ScenarioAssertionFailed;
+            try expectErrorValue(
+                rotation.CertificateVerify,
+                error.PinNotFound,
+                registry.sign(signRequest(pin_a, identity, 432, scenarioDigest()), wall_now, 102, &failed_output),
+            );
+        } else {
+            if (install) |_| {
+                if (failing.has_induced_failure or registry.activeGeneration() != null)
+                    return error.ScenarioAssertionFailed;
+            } else |_| return error.ScenarioAssertionFailed;
+        }
+    }
+}
+
+fn initCrlRegistry(
+    allocator: std.mem.Allocator,
+    identity: Identity,
+    expected_sni: []const u8,
+    root_der: []const u8,
+    clean_crl_der: []const u8,
+    wall_now: i64,
+) !Registry {
+    var registry = try Registry.init(allocator, identity, expected_sni, root_der, wall_now);
+    errdefer registry.deinit();
+    try registry.installCrl(clean_crl_der, 0, wall_now);
+    return registry;
+}
+
+fn scenarioDigest() Digest {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(transcript, &digest, .{});
+    return .{ .sha256 = digest };
 }
 
 fn exerciseCrossRegistryPinIds(

@@ -77,7 +77,14 @@ def seed_only_prefix(scheme: str) -> bytes:
     return bytes.fromhex("3034020100300b06096086480165030403") + bytes((SCHEMES[scheme][1],)) + bytes.fromhex("04228020")
 
 
-def create_ca(openssl: str, work: Path, name: str, subject: str) -> dict[str, Path]:
+def create_ca(
+    openssl: str,
+    work: Path,
+    name: str,
+    subject: str,
+    *,
+    with_ski: bool = False,
+) -> dict[str, Path]:
     directory = work / name
     directory.mkdir(mode=0o700)
     (directory / "newcerts").mkdir(mode=0o700)
@@ -86,12 +93,15 @@ def create_ca(openssl: str, work: Path, name: str, subject: str) -> dict[str, Pa
     key = directory / "ca.key.pem"
     cert = directory / "ca.pem"
     der = directory / "ca.der"
-    command(
+    req_args: list[object] = [
         openssl, "req", "-x509", "-newkey", "ED25519", "-nodes",
         "-keyout", key, "-out", cert, "-days", "3650", "-subj", subject,
         "-addext", "basicConstraints=critical,CA:TRUE",
         "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-    )
+    ]
+    if with_ski:
+        req_args.extend(("-addext", "subjectKeyIdentifier=hash"))
+    command(*req_args)
     text = command(openssl, "x509", "-in", cert, "-noout", "-text").decode("ascii", "replace")
     require("X509v3 Basic Constraints: critical" in text and "CA:TRUE" in text,
             "generated CA is not marked CA:TRUE")

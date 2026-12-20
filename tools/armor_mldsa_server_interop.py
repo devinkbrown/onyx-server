@@ -73,10 +73,16 @@ def server_process(
     key_input: bytes,
     log: Path,
     leaf_b_der: Path | None = None,
+    crl: tuple[Path, int] | None = None,
+    refresh_crl: tuple[Path, int] | None = None,
 ):
     args = [str(executable), scheme, action, str(root_der), str(leaf_a_der)]
     if leaf_b_der is not None:
         args.append(str(leaf_b_der))
+    if crl is not None:
+        args.extend(("--crl", str(crl[0]), str(crl[1])))
+    if refresh_crl is not None:
+        args.extend(("--refresh-crl", str(refresh_crl[0]), str(refresh_crl[1])))
     check((action == "renew") == (leaf_b_der is not None), "invalid renewal fixture")
     with log.open("wb") as output:
         proc = subprocess.Popen(

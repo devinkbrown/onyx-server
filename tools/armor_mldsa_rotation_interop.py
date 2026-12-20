@@ -38,6 +38,7 @@ from armor_mldsa_sign_interop import (
     verify_public_proof,
     version_checks,
 )
+from armor_mldsa_crl_interop import configure_crl_ca, generate_crl, revoke_leaf
 
 ROTATION_ORDER = ("A", "B", "A", "C")
 
@@ -65,8 +66,9 @@ def rotation_result(
     ca: dict[str, Path],
     leaves: dict[str, dict[str, Path]],
     encoded_input: bytes,
+    crls: tuple[Path, Path] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    return invoke(
+    args: list[object] = [
         runner,
         role,
         scheme,
@@ -74,8 +76,10 @@ def rotation_result(
         leaves["A"]["der"],
         leaves["B"]["der"],
         leaves["C"]["der"],
-        input_bytes=encoded_input,
-    )
+    ]
+    if crls is not None:
+        args.extend(("--crl", crls[0], crls[1]))
+    return invoke(*args, input_bytes=encoded_input)
 
 
 def verify_invalid_proof(
@@ -151,9 +155,10 @@ def run_rotation_case(
     keys: dict[str, dict[str, object]],
     leaves: dict[str, dict[str, Path]],
     work: Path,
+    crls: tuple[Path, Path],
 ) -> tuple[int, int, int]:
     seed_input = b"".join(keys[generation]["encoded"] for generation in ("A", "B", "C"))
-    result = rotation_result(runner, role, scheme, ca, leaves, seed_input)
+    result = rotation_result(runner, role, scheme, ca, leaves, seed_input, crls)
     signature_size = SCHEMES[scheme][2]
     require(result.returncode == 0, f"rotation runner rejected valid {role}/{scheme} credentials")
     require(result.stderr == b"", f"rotation runner wrote diagnostics for valid {role}/{scheme} credentials")
@@ -254,6 +259,29 @@ def input_rejection_checks(
     return len(checks)
 
 
+def reversed_crl_input_check(
+    runner: Path,
+    role: str,
+    scheme: str,
+    ca: dict[str, Path],
+    keys: dict[str, dict[str, object]],
+    leaves: dict[str, dict[str, Path]],
+    clean_crl: Path,
+    revoked_a_crl: Path,
+) -> None:
+    encoded_input = b"".join(keys[generation]["encoded"] for generation in ("A", "B", "C"))
+    result = rotation_result(
+        runner,
+        role,
+        scheme,
+        ca,
+        leaves,
+        encoded_input,
+        (revoked_a_crl, clean_crl),
+    )
+    check_rotation_rejection(result, "WithdrawnCredential", encoded_input, "reversed CRL inputs")
+
+
 def negative_control_checks() -> None:
     def must_reject(action: Callable[[], None], label: str) -> None:
         try:
@@ -308,7 +336,6 @@ def main() -> None:
             classes.mkdir(mode=0o700)
             command(javac, "-d", classes, JAVA_SOURCE)
 
-            ca = create_ca(openssl, work, "root", "/CN=Onyx Server Armor ML-DSA Rotation Test CA")
             all_seeds: set[bytes] = set()
             all_leaf_der: set[bytes] = set()
             key_count = 0
@@ -317,8 +344,18 @@ def main() -> None:
             negative_count = 0
             transcript_rejection_count = 0
             rejection_count = 0
+            crl_scenario_count = 0
+            reversed_crl_rejection_count = 0
             for role in ROLES:
                 for scheme in SCHEMES:
+                    ca = create_ca(
+                        openssl,
+                        work,
+                        f"root-{role}-{scheme}",
+                        f"/CN=Onyx Server Armor ML-DSA Rotation {role} {scheme} Test CA",
+                        with_ski=True,
+                    )
+                    configure_crl_ca(openssl, ca)
                     keys: dict[str, dict[str, object]] = {}
                     leaves: dict[str, dict[str, Path]] = {}
                     for generation in ("A", "B", "C"):
@@ -336,13 +373,44 @@ def main() -> None:
                         leaves[generation] = leaf
                         leaf_count += 1
 
-                    case_positive, case_negative, case_transcript_rejections = run_rotation_case(
-                        runner, openssl, java, classes, scheme, role, ca, keys, leaves, work,
+                    clean_crl = generate_crl(
+                        openssl, ca, work, f"{role}-{scheme}-clean", days=1,
                     )
+                    revoke_leaf(openssl, ca, leaves["A"])
+                    revoked_a_crl = generate_crl(
+                        openssl, ca, work, f"{role}-{scheme}-revoked-a", days=1,
+                    )
+                    clean_crl_der = Path(clean_crl["der"])
+                    revoked_a_crl_der = Path(revoked_a_crl["der"])
+                    case_positive, case_negative, case_transcript_rejections = run_rotation_case(
+                        runner,
+                        openssl,
+                        java,
+                        classes,
+                        scheme,
+                        role,
+                        ca,
+                        keys,
+                        leaves,
+                        work,
+                        (clean_crl_der, revoked_a_crl_der),
+                    )
+                    crl_scenario_count += 1
                     positive_count += case_positive
                     negative_count += case_negative
                     transcript_rejection_count += case_transcript_rejections
                     if role == "server" and scheme == "mldsa65":
+                        reversed_crl_input_check(
+                            runner,
+                            role,
+                            scheme,
+                            ca,
+                            keys,
+                            leaves,
+                            clean_crl_der,
+                            revoked_a_crl_der,
+                        )
+                        reversed_crl_rejection_count += 1
                         rejection_count += input_rejection_checks(
                             runner, role, scheme, ca, keys, leaves,
                         )
@@ -353,11 +421,13 @@ def main() -> None:
             require(negative_count == 48, "rotation did not reject every cross-generation proof")
             require(transcript_rejection_count == 12, "rotation did not reject both A transcript swaps for every role/scheme")
             require(rejection_count == 3, "rotation input rejection checks did not all run")
+            require(crl_scenario_count == 6, "rotation did not complete all six CRL scenarios")
+            require(reversed_crl_rejection_count == 1, "reversed CRL rejection check did not run")
             print(openssl_version)
             print(java_version)
             print(f"PASS generated distinct private PKI material: keys={key_count}; leaves={leaf_count}")
             print(
-                f"PASS next-major A/B/A/C proof matrix: {positive_count} valid proofs; "
+                f"PASS next-major A/B/A/C legacy-registry proof matrix: {positive_count} valid proofs; "
                 f"OpenSSL={positive_count}; JDK25-SUN={positive_count}"
             )
             print(
@@ -369,6 +439,11 @@ def main() -> None:
                 f"each checked by OpenSSL and JDK25-SUN"
             )
             print(f"PASS typed runner input rejections: {rejection_count}")
+            print(
+                f"PASS independent CRL registry scenarios: {crl_scenario_count}; "
+                "A withdrew, B signed, and C stayed staged in each case"
+            )
+            print(f"PASS reversed CRL input rejection: {reversed_crl_rejection_count} WithdrawnCredential with no proof bytes")
             print("PASS private PKI files and runner inputs remained in a private temporary directory")
     finally:
         os.umask(old_umask)

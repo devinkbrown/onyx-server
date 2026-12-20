@@ -238,16 +238,16 @@ fn validateLeaf(leaf: x509.Certificate, identity: Identity) !void {
 }
 
 fn requireExactLeafEku(tbs_der: []const u8, expected_oid: []const u8) !void {
-    const encoded = (try findLeafExtensionValue(tbs_der, &eku_extension_oid)) orelse
+    const extension = (try findCertificateExtension(tbs_der, &eku_extension_oid)) orelse
         return error.InvalidExtendedKeyUsage;
-    try requireSingleEkuPurpose(encoded, expected_oid);
+    try requireSingleEkuPurpose(extension.value, expected_oid);
 }
 
 fn requireExactLeafSan(tbs_der: []const u8, expected_dns: []const u8) !void {
     if (!validDnsName(expected_dns)) return error.InvalidDnsName;
-    const encoded = (try findLeafExtensionValue(tbs_der, &san_extension_oid)) orelse
+    const extension = (try findCertificateExtension(tbs_der, &san_extension_oid)) orelse
         return error.InvalidLeafCertificate;
-    var top = x509.DerReader.init(encoded);
+    var top = x509.DerReader.init(extension.value);
     const sequence = try top.readExpected(x509.Tag.sequence);
     try top.expectEmpty();
     var names = try top.child(sequence);
@@ -257,14 +257,21 @@ fn requireExactLeafSan(tbs_der: []const u8, expected_dns: []const u8) !void {
     try names.expectEmpty();
 }
 
-fn findLeafExtensionValue(tbs_der: []const u8, wanted_oid: []const u8) !?[]const u8 {
+pub const CertificateExtension = struct {
+    value: []const u8,
+    critical: bool,
+};
+
+/// Return the decoded `extnValue` payload and critical flag for one unique
+/// certificate extension. Slices alias the supplied TBSCertificate DER.
+pub fn findCertificateExtension(tbs_der: []const u8, wanted_oid: []const u8) !?CertificateExtension {
     var top = x509.DerReader.init(tbs_der);
     const tbs_sequence = try top.readExpected(x509.Tag.sequence);
     try top.expectEmpty();
     var tbs = try top.child(tbs_sequence);
 
     var found_extensions = false;
-    var found_value: ?[]const u8 = null;
+    var found_value: ?CertificateExtension = null;
     while (tbs.hasRemaining()) {
         const field = try tbs.readTlv();
         if (field.tag != x509.Tag.context_3_constructed) continue;
@@ -279,16 +286,18 @@ fn findLeafExtensionValue(tbs_der: []const u8, wanted_oid: []const u8) !?[]const
             const extension_tlv = try extensions.readExpected(x509.Tag.sequence);
             var extension = try extensions.child(extension_tlv);
             const oid = try extension.readExpected(x509.Tag.oid);
+            var critical = false;
             if (extension.hasRemaining() and try extension.peekTag() == x509.Tag.boolean) {
-                const critical = try extension.readExpected(x509.Tag.boolean);
-                if (critical.value.len != 1 or (critical.value[0] != 0 and critical.value[0] != 0xFF))
+                const critical_tlv = try extension.readExpected(x509.Tag.boolean);
+                if (critical_tlv.value.len != 1 or (critical_tlv.value[0] != 0 and critical_tlv.value[0] != 0xFF))
                     return error.InvalidLeafCertificate;
+                critical = critical_tlv.value[0] == 0xFF;
             }
             const value = try extension.readExpected(x509.Tag.octet_string);
             try extension.expectEmpty();
             if (!std.mem.eql(u8, oid.value, wanted_oid)) continue;
             if (found_value != null) return error.InvalidLeafCertificate;
-            found_value = value.value;
+            found_value = .{ .value = value.value, .critical = critical };
         }
     }
     return found_value;
