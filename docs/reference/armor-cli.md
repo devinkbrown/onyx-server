@@ -54,6 +54,21 @@ Onyx Server can complete this handshake with a classical certificate. Check `alp
 
 With no output flag, `s_client` displays the verified session and relays stdin. On EOF it sends `close_notify`, half-closes the TCP connection and reads until the peer closes. Use `-ign_eof` to continue waiting without a half-close. The JSON mode skips the relay and rejects `-ign_eof`. Combining `-brief` with `-json` still produces JSON.
 
+### Offer certificate compression
+
+Add `-cert-compression` to offer zlib for the server's TLS 1.3 Certificate message under [RFC 8879](https://www.rfc-editor.org/rfc/rfc8879.html). This is off by default. It can reduce certificate traffic when a long chain has repeated fields. The peer can still send the ordinary chain. Check `certificate_compressed` in the verified session to see which it sent.
+
+```sh
+armor s_client -connect 127.0.0.1:6697 -servername irc.example.net \
+  -CAfile ca.pem -groups X25519MLKEM768 -cert-compression -json
+```
+
+The decompressed Certificate body must fit the [64 KiB limit](../audit/armor-roadmap-validation.md#certificate-and-handshake-size-limits). The normal name, trust and signature checks still apply. The option leaves TLS application records uncompressed.
+
+### TLS 1.3 middlebox compatibility
+
+Use `-middlebox-compat` when a peer or network path expects the compatibility ChangeCipherSpec record described in [RFC 9846 Appendix E.4](https://www.rfc-editor.org/rfc/rfc9846.html#appendix-E.4). The client sends this six-byte record once before its second flight. That flight starts with a second ClientHello after a retry, or with the encrypted client response on a direct handshake. This option is off by default and works independently of `-cert-compression`. It leaves the negotiated version, cipher and signed transcript unchanged. The CLI does not offer early data.
+
 ### JSON output
 
 Both `s_client -json` and `ciphers -json` emit one compact line with `schema_version` set to `1`. Check the exit status before reading stdout. A connection, negotiation, ECH or verification failure leaves stdout empty in `s_client -json`. Diagnostics go to stderr. The session record omits the host, certificate names, raw keys, tickets and application data. The selected ALPN is included.

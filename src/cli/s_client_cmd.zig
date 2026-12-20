@@ -56,6 +56,8 @@ pub const Options = struct {
     initial_share_count: ?usize = null,
     ech_file: ?[]const u8 = null,
     offer_dc: bool = false,
+    offer_certificate_compression: bool = false,
+    middlebox_compat: bool = false,
     require_mldsa: bool = false,
     require_mldsa_issuers: bool = false,
     /// On stdin EOF keep the connection open (no TCP half-close) and wait for
@@ -78,6 +80,8 @@ pub fn usage(w: *Writer) Writer.Error!void {
         \\  -alpn p1,p2          offer ALPN protocols in preference order
         \\  -ech <file>          require ECH using a binary or base64 ECHConfigList
         \\  -dc                  offer delegated credentials
+        \\  -cert-compression    offer TLS certificate compression
+        \\  -middlebox-compat   send the TLS 1.3 compatibility CCS
         \\  -ign_eof             keep reading after stdin closes
         \\  -brief               print the session and exit without relaying stdin
         \\  -json                print one verified session as JSON and exit
@@ -117,6 +121,10 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
             opts.require_mldsa_issuers = true;
         } else if (std.mem.eql(u8, a, "-dc")) {
             opts.offer_dc = true;
+        } else if (std.mem.eql(u8, a, "-cert-compression")) {
+            opts.offer_certificate_compression = true;
+        } else if (std.mem.eql(u8, a, "-middlebox-compat")) {
+            opts.middlebox_compat = true;
         } else if (std.mem.eql(u8, a, "-ign_eof")) {
             opts.ign_eof = true;
         } else if (std.mem.eql(u8, a, "-brief")) {
@@ -207,6 +215,7 @@ fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *rep
         .require_ech = ech_list != null,
     });
     defer client.deinit();
+    if (opts.offer_certificate_compression) client.offerCertCompression();
     if (opts.offer_dc) client.offerDelegatedCredentials();
 
     stage.* = .connect;
@@ -223,7 +232,10 @@ fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *rep
     var rr: transport.RecordReader = .{};
     defer rr.deinit(gpa);
     stage.* = .handshake;
-    handshake(gpa, io, stream, &client, &rr, .{ .require_ech = ech_list != null }) catch |err| {
+    handshake(gpa, io, stream, &client, &rr, .{
+        .require_ech = ech_list != null,
+        .middlebox_compat = opts.middlebox_compat,
+    }) catch |err| {
         if (report.isVerificationFailure(err)) stage.* = .verification;
         if (opts.input == .json) return err;
         switch (err) {
@@ -300,6 +312,9 @@ pub const HandshakeOptions = struct {
     /// no usable config must not fall back to a cleartext inner SNI, and a
     /// server rejection must abort (RFC 9849 §6.1.6).
     require_ech: bool = false,
+    /// Send the optional RFC 9846 Appendix E.4 compatibility CCS before the
+    /// client's second flight. Disabled by default.
+    middlebox_compat: bool = false,
 };
 
 /// Drive the handshake over `stream`, one record at a time. On an engine
@@ -313,12 +328,14 @@ pub const HandshakeOptions = struct {
 /// rejected ECH: then only the ECHConfig `public_name` was authenticated, so
 /// the connection must not be used for the requested name (RFC 9849 §6.1.6).
 pub fn handshake(gpa: Allocator, io: std.Io, stream: net.Stream, client: *tls_client.Client, rr: *transport.RecordReader, hs: HandshakeOptions) !void {
+    if (hs.middlebox_compat and client.early_data != null) return error.UnsupportedEarlyDataWithMiddleboxCompat;
     {
         const hello = try client.start();
         defer gpa.free(hello);
         if (hs.require_ech and !client.echOffered()) return error.EchNotUsable;
         try transport.sendAll(io, stream, hello);
     }
+    var ccs_pending = hs.middlebox_compat;
     while (!client.transportHandshakeDone()) {
         const rec = try transport.readRecord(gpa, io, stream, rr) orelse return error.ConnectionClosed;
         const result = client.feed(rec) catch |err| {
@@ -332,6 +349,11 @@ pub fn handshake(gpa: Allocator, io: std.Io, stream: net.Stream, client: *tls_cl
             .need_more => {},
             .bytes_to_send => |b| {
                 defer gpa.free(b);
+                if (ccs_pending) {
+                    const ccs = [_]u8{ 0x14, 0x03, 0x03, 0x00, 0x01, 0x01 };
+                    try transport.sendAll(io, stream, &ccs);
+                    ccs_pending = false;
+                }
                 try transport.sendAll(io, stream, b);
             },
         }
@@ -655,6 +677,48 @@ test "armorcli s_client parseArgs accepts connect, SNI, ALPN, ECH and DC flags" 
     try testing.expectEqualStrings("ech.bin", opts.ech_file.?);
     try testing.expect(opts.offer_dc);
     try testing.expect(opts.input == .none);
+}
+
+test "armorcli s_client certificate compression is opt-in and accepts strict verification policy" {
+    const defaults = try parseArgs(&.{});
+    try testing.expect(!defaults.offer_certificate_compression);
+
+    const enabled = try parseArgs(&.{"-cert-compression"});
+    try testing.expect(enabled.offer_certificate_compression);
+
+    const strict = try parseArgs(&.{
+        "-cert-compression",
+        "-require-mldsa",
+        "-require-mldsa-issuers",
+    });
+    try testing.expect(strict.offer_certificate_compression);
+    try testing.expect(strict.require_mldsa and strict.require_mldsa_issuers);
+
+    try testing.expectError(error.Usage, parseArgs(&.{ "-cert-compression", "yes" }));
+    try testing.expectError(error.Usage, parseArgs(&.{ "-cert-compression", "-require-mldsa", "-dc" }));
+}
+
+test "armorcli s_client middlebox compatibility is opt-in and bare" {
+    const defaults = try parseArgs(&.{});
+    try testing.expect(!defaults.middlebox_compat);
+
+    const enabled = try parseArgs(&.{"-middlebox-compat"});
+    try testing.expect(enabled.middlebox_compat);
+    try testing.expectError(error.Usage, parseArgs(&.{ "-middlebox-compat", "yes" }));
+}
+
+test "armorcli s_client middlebox compatibility rejects early data before socket writes" {
+    const gpa = testing.allocator;
+    var client = try tls_client.Client.init(gpa, .{ .server_name = "early.test", .trust_anchors = &.{} });
+    defer client.deinit();
+    client.early_data = try gpa.dupe(u8, "early");
+    var rr: transport.RecordReader = .{};
+    defer rr.deinit(gpa);
+
+    try testing.expectError(
+        error.UnsupportedEarlyDataWithMiddleboxCompat,
+        handshake(gpa, testing.io, undefined, &client, &rr, .{ .middlebox_compat = true }),
+    );
 }
 
 test "armorcli s_client initial share count is independent of group flag order and bounded" {
@@ -1506,4 +1570,109 @@ test "armorcli s_client relayBytes sends close_notify before TCP half-close" {
     thread.join();
     if (probe.err) |e| return e;
     try testing.expect(probe.saw_close_notify);
+}
+
+const ClientFlightProbe = struct {
+    gpa: Allocator,
+    listener: net.Server,
+    cfg: tls_server.Config,
+    record_types: [4]u8 = undefined,
+    record_count: usize = 0,
+    ccs_count: usize = 0,
+    exact_ccs_seen: bool = false,
+    err: ?anyerror = null,
+
+    fn main(self: *@This()) void {
+        self.runServer() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn runServer(self: *@This()) !void {
+        const stream = try self.listener.accept(testing.io);
+        defer stream.close(testing.io);
+        var engine = try tls_server.Server.init(self.gpa, self.cfg);
+        defer engine.deinit();
+        var rr: transport.RecordReader = .{};
+        defer rr.deinit(self.gpa);
+        while (!engine.handshakeDone()) {
+            const rec = try transport.readRecord(self.gpa, testing.io, stream, &rr) orelse return error.ConnectionClosed;
+            if (self.record_count == self.record_types.len) return error.TooManyClientRecords;
+            self.record_types[self.record_count] = rec[0];
+            self.record_count += 1;
+            if (rec[0] == 0x14) {
+                self.ccs_count += 1;
+                self.exact_ccs_seen = std.mem.eql(u8, rec, &.{ 0x14, 0x03, 0x03, 0x00, 0x01, 0x01 });
+            }
+            switch (try engine.feed(rec)) {
+                .need_more => {},
+                .bytes_to_send => |b| {
+                    defer self.gpa.free(b);
+                    try transport.sendAll(testing.io, stream, b);
+                },
+            }
+        }
+    }
+};
+
+fn checkClientFlight(gpa: Allocator, der: []const u8, kp: Ed25519.KeyPair, middlebox_compat: bool, initial_share_count: usize, expected_types: []const u8) !void {
+    const groups = &[_]onyx_server.proto.supported_groups.NamedGroup{.x25519};
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var probe: ClientFlightProbe = .{
+        .gpa = gpa,
+        .listener = try addr.listen(testing.io, .{ .reuse_address = true }),
+        .cfg = .{ .cert_chain = &.{der}, .signing_key = kp, .groups = groups },
+    };
+    defer probe.listener.deinit(testing.io);
+    var client = try tls_client.Client.init(gpa, .{
+        .server_name = "localhost",
+        .trust_anchors = &.{der},
+        .now_unix_seconds = common.wallClockSeconds(),
+        .groups = groups,
+        .initial_share_count = initial_share_count,
+    });
+    defer client.deinit();
+    const stream = try transport.connect(testing.io, "127.0.0.1", probe.listener.socket.address.getPort());
+    const thread = std.Thread.spawn(.{}, ClientFlightProbe.main, .{&probe}) catch |err| {
+        stream.close(testing.io);
+        return err;
+    };
+    var join_needed = true;
+    defer if (join_needed) thread.join();
+    defer stream.close(testing.io);
+
+    var rr: transport.RecordReader = .{};
+    defer rr.deinit(gpa);
+    try handshake(gpa, testing.io, stream, &client, &rr, .{ .middlebox_compat = middlebox_compat });
+    thread.join();
+    join_needed = false;
+    if (probe.err) |err| return err;
+    try testing.expectEqualSlices(u8, expected_types, probe.record_types[0..probe.record_count]);
+    if (middlebox_compat) {
+        try testing.expectEqual(@as(usize, 1), probe.ccs_count);
+        try testing.expect(probe.exact_ccs_seen);
+    } else {
+        try testing.expectEqual(@as(usize, 0), probe.ccs_count);
+    }
+}
+
+test "armorcli s_client middlebox compatibility CCS is exact and precedes direct and HRR flights" {
+    const gpa = testing.allocator;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x63)));
+    const now = common.wallClockSeconds();
+    var cert_buf: [1024]u8 = undefined;
+    const der = try x509_selfsign.buildSelfSigned(&cert_buf, .{
+        .common_name = "localhost",
+        .not_before = now - 3600,
+        .not_after = now + 86400,
+        .serial = &.{0x63},
+        .key_pair = kp,
+        .dns_names = &.{"localhost"},
+        .is_ca = true,
+    });
+
+    try checkClientFlight(gpa, der, kp, false, 1, &.{ 0x16, 0x17 });
+    try checkClientFlight(gpa, der, kp, false, 0, &.{ 0x16, 0x16, 0x17 });
+    try checkClientFlight(gpa, der, kp, true, 1, &.{ 0x16, 0x14, 0x17 });
+    try checkClientFlight(gpa, der, kp, true, 0, &.{ 0x16, 0x14, 0x16, 0x17 });
 }

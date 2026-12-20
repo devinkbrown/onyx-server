@@ -1010,7 +1010,9 @@ pub const Client = struct {
         }
         try self.appendTranscript(handshake.items);
         self.state = .wait_server_hello;
-        const ch_record = try writePlainRecord(self.allocator, .handshake, handshake.items);
+        // RFC 9846 §5.1: only the initial ClientHello uses legacy_version 0x0301;
+        // every subsequent plaintext record uses the TLS 1.2 wire version 0x0303.
+        const ch_record = try writePlainRecordWithVersion(self.allocator, .handshake, handshake.items, 0x0301);
         if (self.early_data == null) return ch_record;
         defer self.allocator.free(ch_record);
 
@@ -3799,11 +3801,20 @@ fn osEntropy(buf: []u8) Error!void {
 }
 
 fn writePlainRecord(allocator: Allocator, typ: tls_record.ContentType, fragment: []const u8) Error![]u8 {
+    return writePlainRecordWithVersion(allocator, typ, fragment, tls_record.legacy_record_version);
+}
+
+fn writePlainRecordWithVersion(
+    allocator: Allocator,
+    typ: tls_record.ContentType,
+    fragment: []const u8,
+    legacy_version: u16,
+) Error![]u8 {
     if (fragment.len > tls_record.max_plaintext_len) return error.BadRecord;
     var out = try allocator.alloc(u8, tls_record.record_header_len + fragment.len);
     errdefer allocator.free(out);
     out[0] = @backingInt(typ);
-    std.mem.writeInt(u16, out[1..3], 0x0301, .big);
+    std.mem.writeInt(u16, out[1..3], legacy_version, .big);
     std.mem.writeInt(u16, out[3..5], @intCast(fragment.len), .big);
     @memcpy(out[5..], fragment);
     return out;
@@ -5634,6 +5645,7 @@ test "RFC 10024 G5 client retains an HRR-only share across ClientHello encodings
     const pair = client.p256_mlkem_pair.?;
     const ch1 = try client.start();
     defer allocator.free(ch1);
+    try std.testing.expectEqualSlices(u8, &.{ 0x16, 0x03, 0x01 }, ch1[0..3]);
     try std.testing.expectEqual(@as(usize, 0), (try scanClientHelloGrease(ch1)).shares);
 
     const group_wire = [_]u8{ 0x11, 0xeb };
@@ -5649,6 +5661,7 @@ test "RFC 10024 G5 client retains an HRR-only share across ClientHello encodings
         .need_more => return error.TestUnexpectedResult,
     };
     defer allocator.free(ch2);
+    try std.testing.expectEqualSlices(u8, &.{ 0x16, 0x03, 0x03 }, ch2[0..3]);
     try std.testing.expect(client.p256_mlkem_pair != null);
     const scan = try scanClientHelloGrease(ch2);
     try std.testing.expectEqual(@as(usize, 1), scan.shares);
@@ -5699,6 +5712,7 @@ test "RFC 9846 HRR rejects offered early data but keeps PSK-DHE and rejects EE a
 
     const ch1 = try client.start();
     defer allocator.free(ch1);
+    try std.testing.expectEqualSlices(u8, &.{ 0x16, 0x03, 0x01 }, ch1[0..3]);
     try std.testing.expect(clientHelloHasExt(ch1, .early_data));
     try std.testing.expect(clientHelloHasExt(ch1, .pre_shared_key));
 
@@ -5715,6 +5729,7 @@ test "RFC 9846 HRR rejects offered early data but keeps PSK-DHE and rejects EE a
         .need_more => return error.TestUnexpectedResult,
     };
     defer allocator.free(ch2);
+    try std.testing.expectEqualSlices(u8, &.{ 0x16, 0x03, 0x03 }, ch2[0..3]);
     try std.testing.expect(client.hrr_seen);
     try std.testing.expectEqual(@as(?bool, false), client.earlyDataAccepted());
     try std.testing.expect(!clientHelloHasExt(ch2, .early_data));
@@ -5996,6 +6011,7 @@ test "HelloRetryRequest: client echoes the cookie, reuses its random, rejects a 
 
     const ch1 = try client.start();
     defer allocator.free(ch1);
+    try std.testing.expectEqualSlices(u8, &.{ 0x16, 0x03, 0x01 }, ch1[0..3]);
     // ClientHello random sits at record(5) + handshake header(4) + legacy_version(2).
     const ch1_random = ch1[11..43];
 
@@ -6008,6 +6024,7 @@ test "HelloRetryRequest: client echoes the cookie, reuses its random, rejects a 
         .need_more => return error.TestUnexpectedResult,
     };
     defer allocator.free(ch2);
+    try std.testing.expectEqualSlices(u8, &.{ 0x16, 0x03, 0x03 }, ch2[0..3]);
 
     // ClientHello2 must carry the cookie and reuse ClientHello1's random.
     try std.testing.expect(std.mem.indexOf(u8, ch2, cookie) != null);
@@ -6018,6 +6035,9 @@ test "HelloRetryRequest: client echoes the cookie, reuses its random, rejects a 
     const hrr2 = try buildTestHrr(allocator, &client.legacy_session_id, cookie);
     defer allocator.free(hrr2);
     try std.testing.expectError(error.BadHandshake, client.feed(hrr2));
+    const alert = client.takeAlert(error.BadHandshake) orelse return error.TestUnexpectedResult;
+    defer allocator.free(alert);
+    try std.testing.expectEqualSlices(u8, &.{ 0x15, 0x03, 0x03 }, alert[0..3]);
 }
 
 test {
@@ -7112,12 +7132,14 @@ test "ECH active ⇒ ClientHelloOuter uses public_name and a config holder opens
         .server_name = "secret.example",
         .trust_anchors = &.{},
         .ech_config_list = list,
+        .initial_share_count = 0,
     });
     defer client.deinit();
 
     const record = try client.start();
     defer allocator.free(record);
 
+    try std.testing.expectEqualSlices(u8, &.{ 0x16, 0x03, 0x01 }, record[0..3]);
     try std.testing.expect(client.echOffered());
     // The outer SNI is the cover name, never the real one.
     switch (sni.extract(record)) {
@@ -7168,6 +7190,21 @@ test "ECH active ⇒ ClientHelloOuter uses public_name and a config holder opens
     try std.testing.expect(std.mem.indexOf(u8, inner_sni, "secret.example") != null);
     const inner_marker = findClientExt(inner_exts, ech.extension_type) orelse return error.TestExpectedInnerEch;
     try std.testing.expectEqualSlices(u8, &[_]u8{0x01}, inner_marker);
+
+    const retry_group = [_]u8{ 0x00, 0x1d }; // x25519, offered with no initial share
+    const hrr = try buildTestHrrWithExt(
+        allocator,
+        &client.legacy_session_id,
+        @backingInt(tls_extension.ExtensionType.key_share),
+        &retry_group,
+    );
+    defer allocator.free(hrr);
+    const ch2 = switch (try client.feed(hrr)) {
+        .bytes_to_send => |bytes| bytes,
+        .need_more => return error.TestUnexpectedResult,
+    };
+    defer allocator.free(ch2);
+    try std.testing.expectEqualSlices(u8, &.{ 0x16, 0x03, 0x03 }, ch2[0..3]);
 }
 
 test "ECH + CT: the empty SCT extension rides inside the encrypted ClientHelloInner" {

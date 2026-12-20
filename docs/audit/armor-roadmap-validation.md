@@ -15,17 +15,19 @@ The Onyx listener still signs with a classical identity. A managed client that r
 
 ## Local acceptance results
 
-The final Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the rows together.
+The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the rows together.
 
 | Selection | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
-| Full Debug suite, three test binaries | 12,574 | 313 | 0 |
-| TLS and CLI, Debug | 1,458 | 19 | 0 |
-| TLS and CLI, ReleaseSafe | 1,458 | 19 | 0 |
+| Full Debug suite, three test binaries | 12,578 | 313 | 0 |
+| TLS and CLI, Debug | 1,462 | 19 | 0 |
+| TLS and CLI, ReleaseSafe | 1,462 | 19 | 0 |
 | Strict OpenSSL daemon checks | 64 | 0 | 0 |
 | Pinned BoGo selection | 207 | 3 | 0 |
 
-The full Debug runner accounted for all 12,887 discovered tests and reported zero leaks and zero log errors. A first attempt exposed a test helper that assumed both default clients had allocated the optional group 4587 key pair. The corrected default test asserts its absence. The four-group test requires both allocations and compares the public shares. Both focused tests and the complete rerun passed. The final ReleaseSafe result above covers TLS and CLI. An earlier full ReleaseSafe run preceded the last group and early-data changes.
+The full Debug runner accounted for all 12,891 discovered tests and reported zero leaks and zero log errors. The client engine and CLI source hashes matched before and after the run. In each build mode the focused results include 1,351 TLS passes, 19 TLS skips and 111 CLI passes. The final ReleaseSafe result covers TLS and CLI. An earlier full ReleaseSafe run preceded the latest group, early-data, retry and CLI changes.
+
+An earlier full run exposed a test helper that assumed both default clients had allocated the optional group 4587 key pair. The corrected default test asserts its absence. The four-group test requires both allocations and compares the public shares. Both focused tests and the complete rerun passed.
 
 These results cover local development builds. Windows and FreeBSD received compile checks. Native platform runs, a staging issuer, live fleet acceptance, an independent external security assessment and module validation remain outside this evidence.
 
@@ -60,6 +62,12 @@ The [TCP client](../../src/crypto/tls_client.zig) starts in `idle` and enters `w
 
 The client returns no `sessionInfo()` before `handshakeDone()` or after a terminal read error. A completed peer `user_canceled` is advisory. [RFC 9846 §6.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-6.1) requires the sender to follow it with `close_notify`. An EOF alone leaves the peer's shutdown unconfirmed.
 
+### Record version on a retry
+
+The Go peer accepted the initial ClientHello and rejected the second one for all three ML-DSA server identities. Both records carried the compatibility value `0x0301`. [RFC 9846 §5.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-5.1) reserves that exception for the initial ClientHello. The [record writer](../../src/crypto/tls_client.zig) now starts with `0x0301` and uses `0x0303` for the second ClientHello and plaintext alerts. No handshake body, transcript or negotiated protocol version changed.
+
+The tests inspect the record headers for group selection, a cookie retry, an early-data offer and ECH. The second retry still fails, and the generated plaintext alert starts with `15 03 03`. The [Go campaign](#go-tls-peer) requires the retry to finish with the selected hybrid group, a trusted chain and a fresh proof.
+
 ### Early data before and after a retry
 
 The optional socketless TLS client used to send EndOfEarlyData with its initial application records. [RFC 9846 §4.6](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.6) requires the client to wait until it verifies the server Finished and knows the server accepted early data. The client now reserves a record in the early key budget, seals EndOfEarlyData under that key on acceptance, then seals Finished under the handshake key. The two counters advance when the entire output is ready. The receiver accepts these records together or in separate reads.
@@ -70,7 +78,7 @@ The group 4587 test sends one early application byte in a 23-byte record. Both c
 
 ## Sender record accounting
 
-The [record layer](../../src/crypto/tls_record.zig) applies an operational limit of **16,777,216 records per sending key** for AES-128-GCM and AES-256-GCM. That leaves about 29% below the full-size record figure in [RFC 9846 §5.5](https://www.rfc-editor.org/rfc/rfc9846.html#section-5.5). ChaCha20-Poly1305 uses **4,294,967,296 records** as a local limit. [BCP 195 §4.5](https://www.rfc-editor.org/rfc/rfc9325.html#section-4.4) recommends the same AES-GCM limit for TLS 1.2 as TLS 1.3. These limits govern local sends. Receive sequence bounds and authentication checks remain independent.
+The [record layer](../../src/crypto/tls_record.zig) applies an operational limit of **16,777,216 records per sending key** for AES-128-GCM and AES-256-GCM. That leaves about 29% below the full-size record figure in [RFC 9846 §5.5](https://www.rfc-editor.org/rfc/rfc9846.html#section-5.5). ChaCha20-Poly1305 uses **4,294,967,296 records** as a local limit. [BCP 195 §4.4](https://www.rfc-editor.org/rfc/rfc9325.html#section-4.4) recommends the same AES-GCM limit for TLS 1.2 as TLS 1.3. These limits govern local sends. Receive sequence bounds and authentication checks remain independent.
 
 | Owner | Counter and margin | Action at the boundary |
 | --- | --- | --- |
@@ -130,6 +138,71 @@ Under [RFC 8879 §4](https://www.rfc-editor.org/rfc/rfc8879.html#section-4), a p
 
 The writer tests use synthetic payloads to check the boundary separately from X.509 trust. A 65,536-byte body compressed and inflated to the original length. A 65,537-byte body stayed plain. In each case the transcript matched the emitted message. Separate tests check savings of seven, eight and nine bytes and a full compressed handshake with an explicitly trusted Ed25519 certificate. The receiver maps a failed zlib decode or an inflated length outside the allowed bounds to fatal `bad_certificate` (42). The receive ceiling stays unchanged.
 
+### Compression with post-quantum issuers
+
+The [client flag](../reference/armor-cli.md#offer-certificate-compression) exposes the existing zlib decoder. The offer is optional. A successful connection alone says nothing about compression. Check the `certificate_compressed` field after verifying the identity, chain and proof.
+
+The [OpenSSL 4.1.1 test](../../tools/armor_pq_compression_interop.py) uses a leaf and ML-DSA-44 intermediate under a separate ML-DSA-65 root. All connections select X25519MLKEM768 with ALPN `irc`. Each successful report must name both issuer signature schemes in leaf-first order. The matrix covers the three TLS 1.3 suites, direct and retried handshakes and both settings of the client flag.
+
+| Leaf | Sessions | Compressed | Plain |
+| --- | ---: | ---: | ---: |
+| ML-DSA-44, -65 and -87 with strict proof and issuer policy | 36 | 0 | 36 |
+| Ed25519 with strict issuer policy | 12 | 6 | 6 |
+| Ed25519 with the server explicitly declining compression | 1 | 0 | 1 |
+
+OpenSSL reported that it could not precompress the ML-DSA leaf chains. The 36 sessions exercised ordinary Certificate handling in that peer profile. The other six compressed sessions demonstrate that the client handles a compressed chain with ML-DSA issuer signatures. The driver also tested wrong roots and incorrect names on the ML-DSA-65 and Ed25519 paths. All four cases failed with their respective trust and identity errors. Each row was checked with native Debug, native ReleaseSafe and emulated AArch64 ReleaseSafe clients. These runs count the same cases in different environments.
+
+A separate check of the compressed Ed25519 chain with ECH accepted both HPKE AEADs directly and after HelloRetryRequest.
+
+### Measuring the first two flights
+
+The optional `--measure` run uses [a loopback relay](../../tools/armor_flight_measure.py) with the same two-certificate fixtures, AES-128-GCM, one initial share and no ECH or retry. The relay can delay the first client and server flights by 40 ms each. The slowest profile also adds the transmission time for the cumulative bytes in each flight at 125,000 bytes per second. It caps each measured flight at 64 KiB and leaves later records unpaced. Every trial must pass the identity, chain, proof and compression checks and take at least the requested delay and transmission time.
+
+One Linux x86-64 ReleaseSafe run against OpenSSL 4.1.1 produced the following results. Each timing is the median of five fresh CLI processes after one warmup, from launch through successful exit. Byte counts include TLS record headers. The full project tests were running concurrently.
+
+| Leaf | Zlib offered | Compressed | Client bytes | Server bytes | Local (ms) | 40 ms per flight (ms) | 40 ms per flight and 1 Mbit/s (ms) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Ed25519 | No | No | 1,425 | 9,542 | 3.87 | 84.08 | 171.02 |
+| Ed25519 | Yes | Yes | 1,432 | 9,003 | 3.88 | 84.09 | 167.00 |
+| ML-DSA-65 | No | No | 1,421 | 14,717 | 4.44 | 84.92 | 213.08 |
+| ML-DSA-65 | Yes | No | 1,428 | 14,717 | 4.66 | 85.37 | 213.49 |
+
+For the Ed25519 leaf, the server saved 539 bytes and the client spent seven to offer zlib. The net 532 bytes correspond to about 4.26 ms at the simulated rate. The 32 extra DNS names share a suffix. Newly issued chains can compress to different lengths. For the ML-DSA-65 leaf the offer cost seven bytes and the server flight stayed the same size. This simulation omits packet loss, congestion and application traffic. Use an isolated host and a representative network for service latency decisions.
+
+### Compressed ML-DSA server proofs
+
+The [second compression driver](../../tools/armor_bogo_pq_compression.go) imports the Go **test runner** at the [pinned BoringSSL revision](https://github.com/google/boringssl/blob/5ac7567c234514157a504ff3fbedc0f5eddbf678/ssl/test/runner/handshake_server.go). The runner constructs the TLS messages and uses a Go zlib callback to compress the Certificate body. This is a conformance test. It makes no claim about compression support in a released BoringSSL library.
+
+The peer expects a compatibility ChangeCipherSpec before the client's second flight. The [CLI option](../reference/armor-cli.md#tls-13-middlebox-compatibility) sends that record once, before the second ClientHello on a retry or before the encrypted client response on a direct handshake. It follows the no-early-data case of [RFC 9846 Appendix E.4](https://www.rfc-editor.org/rfc/rfc9846.html#appendix-E.4). The TCP test checks the full record `14 03 03 00 01 01` and its position. Without the flag, neither path sends this record. The driver rejects a request for compatibility mode with early data before writing any bytes.
+
+All 37 sessions required a fresh ML-DSA server proof and both expected issuer signatures. The matrix has three leaf schemes, three cipher suites, direct and retried handshakes and two offer settings. In 18 sessions the callback ran once and Armor reported compression. In 18 sessions it never ran and Armor reported a plain Certificate. One additional session offered compression to a peer without the callback and also received a plain Certificate. The peer checked handshake completion and the negotiated parameters. The Armor report had to agree and identify a two-certificate native path. All 37 cases passed in native Debug, native ReleaseSafe and emulated AArch64 ReleaseSafe.
+
+For each of the nine direct pairs the runner used the same chain and cipher suite with and without the zlib offer. A counter sums the bytes the server wrote through handshake completion, before shutdown. It excludes the client's offer and TCP/IP headers. The runner checks that the difference equals the change in the Certificate body, including the eight bytes for the compression algorithm and length fields. The unconfigured server must match the corresponding plain handshake.
+
+In this sample, **compression added 21 bytes** in all nine pairs. Zlib added 13 bytes and the TLS format added eight. These fixtures use a single DNS name. The table shows the native ReleaseSafe run with AES-128-GCM. All columns after the leaf are byte counts.
+
+| Leaf | Plain body | Zlib output | Compressed body | Server TLS bytes, plain | Server TLS bytes, compressed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ML-DSA-44 | 8,998 | 9,011 | 9,019 | 12,791 | 12,812 |
+| ML-DSA-65 | 9,638 | 9,651 | 9,659 | 14,320 | 14,341 |
+| ML-DSA-87 | 10,279 | 10,292 | 10,300 | 16,279 | 16,300 |
+
+The test peer deliberately uses the compressed form whenever negotiated. Armor accepts it within the receive limit. The [Armor sender](../../src/crypto/tls_server.zig) would keep the plain form at these sizes. The result depends on the certificates and compressor. The test checks measured differences without requiring a particular saving.
+
+For reproduction use Go 1.27 or newer and the checkout prepared by [the BoGo script](../../tools/bogo.sh). Run from the repository root with the pinned Go dependencies available in the local module cache.
+
+```sh
+repo="$PWD"
+export GOCACHE="$repo/.zig-cache/armor-go"
+mkdir -p "$GOCACHE"
+(
+  cd "${BOGO_CACHE_DIR:-$repo/.bogo}/boringssl" || exit 1
+  test "$(git rev-parse HEAD)" = 5ac7567c234514157a504ff3fbedc0f5eddbf678 || exit 1
+  CGO_ENABLED=0 GOWORK=off GOTOOLCHAIN=local GOPROXY=off go run -mod=readonly \
+    "$repo/tools/armor_bogo_pq_compression.go" "$repo/zig-out/bin/armor"
+)
+```
+
 ### Concurrent handshake memory
 
 The [socketless measurement tool](../../tools/armor_handshake_memory.zig) uses a shared, explicitly trusted Ed25519 certificate and a fixed verification time. Each worker creates a new client and server. Both must complete the handshake, agree on the expected group and retry count, negotiate `irc` and exchange application bytes in both directions. The client must report a verified X.509 path and Ed25519 proof.
@@ -159,6 +232,75 @@ The [hybrid fixtures](../../src/crypto/x25519mlkem768_kat.zig) use OpenSSL 3.5.9
 The [public fixtures](../../tools/fixtures/armor_mldsa_cv/README.md) use one public key per ML-DSA parameter set, two TLS roles and two transcript hashes. The 12 signatures come from OpenSSL 3.5.9. OpenSSL 4.1.1 independently verified all 12 after reconstructing each input from the public transcript. These are two versions of the same implementation family.
 
 The [Zig tests](../../tools/armor_mldsa_cv.zig) exercise the TLS proof adapter. They use the role-specific context in the signed input specified by [RFC 9846 §4.5.2](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.5.2). The separate ML-DSA context is empty. In Debug and ReleaseSafe the adapter verified all 12 signatures and rejected the wrong role, altered transcript hash, truncated signature and mismatched scheme. These fixtures isolate signature verification. Live peer handshakes test the engines' own transcript construction and certificate selection.
+
+The same public fixture test passed in ReleaseSafe on an AArch64 Linux musl build under QEMU user mode 11.0.5 on Linux x86-64. This checks the cross-compiled code path. Native hardware, operating-system trust stores and deployment performance require separate runs.
+
+```sh
+zig test -OReleaseSafe -target aarch64-linux-musl --dep onyx_server \
+  -Mroot=tools/armor_mldsa_cv.zig -Monyx_server=src/root.zig \
+  --test-cmd qemu-aarch64 --test-cmd-bin
+```
+
+### Isolated ML-DSA provider
+
+The [vector runner](../../tools/armor_mldsa_acvp.py) pins six JSON files from [NIST ACVP-Server release 1.1.0.44](https://github.com/usnistgov/ACVP-Server/commit/c719d09ba78c58c8a2083f0967c23fafb2e088bc). It pairs prompts and expected results with the corresponding internal projections. The [standalone Zig tests](../../tools/armor_mldsa_acvp.zig) compare both encoded keys and the signature bytes with the NIST outputs. In the randomized cases the provider receives the published 32-byte randomness so the comparison is reproducible.
+
+| Parameter set | Key generation case | Deterministic signing case | Randomized signing case |
+| --- | ---: | ---: | ---: |
+| ML-DSA-44 | 1 | 8 | 194 |
+| ML-DSA-65 | 26 | 45 | 223 |
+| ML-DSA-87 | 51 | 66 | 247 |
+
+These are selected [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) examples for the Zig standard library. They cover the external pure signature interface with an empty context. The [TLS profile](https://www.ietf.org/archive/id/draft-ietf-tls-mldsa-06.html) uses that interface. The typed TLS role is part of the message being signed. This check alone cannot establish TLS interoperability, validate a cryptographic module or authorize use of a private key.
+
+All nine cases passed in Debug and ReleaseSafe on Linux x86-64 and under AArch64 Linux user-mode emulation. The runner rejected a substituted prompt before invoking Zig. The separate `GAP-K5 verify-only` test passed in both native build modes. It checks the 1.x TLS boundary independently of the tools in this section.
+
+The default invocation downloads the pinned public files. For offline reproduction, pass `--source-dir` with a local copy of the pinned `gen-val/json-files` directory. Only the two ML-DSA directories and their `prompt.json`, `expectedResults.json` and `internalProjection.json` files are needed.
+
+```sh
+python3 -B tools/armor_mldsa_acvp.py
+zig build test-mod -Dtest-filter='GAP-K5 verify-only' --summary all
+zig build test-mod -Dtest-filter='GAP-K5 verify-only' -Doptimize=safe --summary all
+```
+
+### Fixed-input signing with a test CA
+
+The [fixture signer](../../tools/armor_mldsa_sign.zig) is a standalone executable outside the Armor library, CLI and daemon. It accepts a root and a directly issued leaf in DER, checks validity and the issuing signature, then matches the role, DNS name, usage and public key. The [test harness](../../tools/armor_mldsa_sign_interop.py) uses a temporary Ed25519 CA and six distinct ML-DSA credentials. The signer reads only the 54-byte seed form of [RFC 9881 §6](https://www.rfc-editor.org/rfc/rfc9881.html#section-6) from stdin. Encrypted keys, expanded keys and combined encodings are outside this profile. The only message source is the [embedded public transcript](../../tools/fixtures/armor_mldsa_cv/README.md).
+
+The Zig provider uses fresh OS randomness for each signature. Armor verifies the result before the subprocess writes it. The harness reconstructs the signed input separately and verifies the proof with both OpenSSL and [the OpenJDK SUN provider](../../tools/ArmorMldsaVerify.java).
+
+| Signer build | Peer tools | Successful proofs | Rejected inputs |
+| --- | --- | ---: | ---: |
+| Linux x86-64 Debug | OpenSSL 3.5.9 and OpenJDK 25 | 12 + 2 | 25 |
+| Linux x86-64 ReleaseSafe | OpenSSL 4.1.1 and OpenJDK 25 | 12 + 2 | 25 |
+| Linux AArch64 ReleaseSafe under QEMU 11.0.5 | OpenSSL 3.5.9 and OpenJDK 25 on the host | 12 + 2 | 25 |
+
+Each run covers three parameter sets, two roles and two transcript hashes. The two additional proofs use a replacement ML-DSA-65 server credential and then the original credential again. Both mismatched key and leaf pairs failed. Other rejections covered a different CA with the same name, unsuitable or missing extended key usage, incorrect DNS identity, expiry, an end entity with certificate-signing usage, and invalid credential encodings. Each failure returned exit status 1 with empty stdout and the exact expected error. The harness requires an explicit success message from each verifier. Its negative controls check that an unrelated file error and an empty response from a verifier cannot pass.
+
+Each proof uses a new process. The experiment leaves concurrent rotation, key custody, cancellation, revocation, live handshake selection and process handoff open. The synthetic PKI is disposable. Never supply an operator key to these tests.
+
+```sh
+mkdir -p .zig-cache
+for mode in Debug ReleaseSafe; do
+  zig test "-O$mode" --dep onyx_server \
+    -Mroot=tools/armor_mldsa_sign.zig -Monyx_server=src/root.zig
+  zig build-exe "-O$mode" --dep onyx_server \
+    -Mroot=tools/armor_mldsa_sign.zig -Monyx_server=src/root.zig \
+    -femit-bin=".zig-cache/armor-proof-$mode"
+  python3 -B tools/armor_mldsa_sign_interop.py --signer ".zig-cache/armor-proof-$mode"
+done
+```
+
+### Go TLS peer
+
+The [standalone Go peer](../../tools/armor_go_pq_peer.go) uses [Go's standard TLS library with ML-DSA support](https://go.dev/doc/go1.27). The driver disables C interop and uses freshly issued certificates on loopback. All ten cases passed with native Debug and ReleaseSafe builds and under AArch64 ReleaseSafe emulation. The native runs with Go 1.27.5 selected AES-128-GCM. Under emulation, Armor as a server selected ChaCha20-Poly1305. The OpenSSL suite matrix separately controls the cipher.
+
+| Armor role | Connections | What succeeded |
+| --- | ---: | --- |
+| Client | 6 | ML-DSA-44, -65 and -87 server leaves, each under an ML-DSA-65 issuer. One initial share completed directly. Zero initial shares forced HelloRetryRequest and a second ClientHello. Both proof and issuer policies were required. |
+| Server | 4 | The Go client verified the Ed25519 server identity. Three clients proved possession of distinct ML-DSA keys and one declined the optional request. Each received the correct echo. |
+
+The peers checked TLS 1.3, X25519MLKEM768, ALPN `irc` and a fresh handshake. The echo server checks client key possession. It grants no client CA trust or account enrollment. The Go server tests end after verifying the handshake.
 
 ### Hybrid peer availability
 
@@ -313,7 +455,7 @@ To repeat, build `zig build quic-interop-server` and run `zig-out/bin/quic_inter
 
 ### Reproduction
 
-Run these commands from the repository root with the pinned Zig compiler, OpenSSL 3.5, a Java 25 JDK, Python, Node and Chromium available. The Java peer, Go conformance runner and OpenSSL binaries are test tools. They add no runtime dependency to Armor or the daemon.
+Run these commands from the repository root with the pinned Zig compiler, OpenSSL 3.5, a Java 25 JDK, Python, Node and Chromium available. The [Go peer driver](../../tools/armor_go_pq_interop.py) needs Go 1.27 or later. The ECH and certificate compression checks used OpenSSL 4.1.1. These peer tools add no runtime dependency to Armor or the daemon.
 
 ```sh
 zig build check install --summary all
@@ -325,6 +467,8 @@ zig build test-mod -Dtest-filter=daemon.acme_runner -Dtest-filter=daemon.mail_se
   -Dtest-filter=verifyScts -Dtest-filter='ECH keys transactionally' \
   -Dtest-filter=proto.ech_config --summary all
 python3 -B tools/armor_pq_interop.py zig-out/bin/armor --sizes
+python3 -B tools/armor_go_pq_interop.py zig-out/bin/armor --go /path/to/go
+python3 -B tools/armor_pq_compression_interop.py zig-out/bin/armor --openssl /path/to/openssl-4 --measure
 python3 -B tools/armor_p256_hybrid_interop.py zig-out/bin/armor --mldsa-peer
 (cd tools/fixtures/armor_mldsa_cv && sha256sum --check --strict SHA256SUMS)
 zig test --dep onyx_server -Mroot=tools/armor_mldsa_cv.zig -Monyx_server=src/root.zig

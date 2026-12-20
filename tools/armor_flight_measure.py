@@ -83,7 +83,9 @@ class Flight:
         return self.records > 0 and not self.header and self.remaining == 0
 
 
-def trial(cmd, addr):
+def trial(cmd, addr, delay_ms=0, rate_bytes_s=None, flight_cap=None):
+    check(delay_ms >= 0 and (rate_bytes_s is None or rate_bytes_s > 0), "invalid flight profile")
+    check(flight_cap is None or flight_cap > 0, "invalid flight cap")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -97,6 +99,7 @@ def trial(cmd, addr):
                 with incoming, socket.create_connection(("127.0.0.1", int(addr.split(":")[1])), 8) as server:
                     incoming.settimeout(8)
                     hello, response = Flight(), Flight()
+                    flight_started, flight_bytes = [None, None], [0, 0]
                     hello_segments = None
                     totals = [0, 0]
                     phase = 0
@@ -115,6 +118,7 @@ def trial(cmd, addr):
                             break
                         if not data:
                             break
+                        read_ns = time.monotonic_ns()
                         totals[direction] += len(data)
                         if phase == 0 and direction == 1:
                             check(hello.complete(), "incomplete ClientHello flight")
@@ -125,6 +129,19 @@ def trial(cmd, addr):
                             phase = 2
                         if phase < 2:
                             (hello, response)[phase].add(data)
+                            flight = phase
+                            if flight_started[flight] is None:
+                                flight_started[flight] = read_ns
+                            flight_bytes[flight] += len(data)
+                            if flight_cap is not None:
+                                check(flight_bytes[flight] <= flight_cap, "measured first flight exceeded cap")
+                            if delay_ms or rate_bytes_s is not None:
+                                check(flight_bytes[flight] <= 64 * 1024, "measured first flight exceeded 64 KiB")
+                                due_ns = flight_started[flight] + delay_ms * 1_000_000
+                                if rate_bytes_s is not None:
+                                    due_ns += (flight_bytes[flight] * 1_000_000_000 + rate_bytes_s - 1) // rate_bytes_s
+                                check(due_ns <= start + 12_000_000_000, "flight wait exceeds relay budget")
+                                time.sleep(max(0, due_ns - time.monotonic_ns()) / 1e9)
                         try:
                             sockets[1-direction].sendall(data)
                         except (BrokenPipeError, ConnectionResetError):

@@ -94,6 +94,7 @@ def check_session_json(
     alpn=None,
     ech_accepted=None,
     hello_retry_request=False,
+    presented_count=1,
 ):
     check((value.get("schema_version"), value.get("protocol"), value.get("proof_source")) ==
           (1, "TLSv1.3", "x509"), "unexpected s_client JSON schema/proof", repr(value))
@@ -105,7 +106,7 @@ def check_session_json(
               f"unexpected JSON {field}", repr(entry))
     certificate = value.get("certificate")
     check(type(certificate) is dict and type(certificate.get("presented_count")) is int and
-          certificate["presented_count"] == 1 and type(certificate.get("leaf_not_after_unix")) is int and
+          certificate["presented_count"] == presented_count and type(certificate.get("leaf_not_after_unix")) is int and
           certificate["leaf_not_after_unix"] > 0 and certificate.get("ocsp_stapled") is False and
           certificate.get("backend") == "native",
           "unexpected JSON certificate summary", repr(certificate))
