@@ -1,0 +1,443 @@
+// SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Isolated seed-only ML-DSA TLS credential validation and CertificateVerify.
+//!
+//! This fixture-facing provider owns its DNS name, leaf DER, and private seed.
+//! It accepts only canonical seed-only RFC 9881 PrivateKeyInfo and never
+//! exposes a generic signing operation.
+
+const std = @import("std");
+const onyx_server = @import("onyx_server");
+
+const x509 = onyx_server.crypto.x509;
+const x509_verify = onyx_server.crypto.x509_verify;
+const tls_mldsa = onyx_server.crypto.tls_mldsa;
+const SignatureScheme = onyx_server.proto.tls_signature_scheme.SignatureScheme;
+const Allocator = std.mem.Allocator;
+const Seed = onyx_server.crypto.secret.Secret(32);
+
+const private_key_info_len = 54;
+const private_key_info_prefix_len = 22;
+const max_cv_input_len = 64 + "TLS 1.3, server CertificateVerify".len + 1 + 48;
+
+pub const Role = enum {
+    server,
+    client,
+
+    fn context(self: Role) []const u8 {
+        return switch (self) {
+            .server => "TLS 1.3, server CertificateVerify",
+            .client => "TLS 1.3, client CertificateVerify",
+        };
+    }
+
+    fn ekuOid(self: Role) []const u8 {
+        return switch (self) {
+            .server => &eku_server_auth_oid,
+            .client => &eku_client_auth_oid,
+        };
+    }
+};
+
+pub const Digest = union(enum) {
+    sha256: [32]u8,
+    sha384: [48]u8,
+};
+
+pub const Identity = struct {
+    role: Role,
+    dns: []const u8,
+    scheme: SignatureScheme,
+};
+
+const eku_extension_oid = [_]u8{ 0x55, 0x1D, 0x25 };
+const san_extension_oid = [_]u8{ 0x55, 0x1D, 0x11 };
+const eku_server_auth_oid = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
+const eku_client_auth_oid = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
+
+/// A single-use credential. Initialize a zero-valued instance (`var c: Credential = .{}`),
+/// then call `deinit` once after successful initialization.
+pub const Credential = struct {
+    identity: Identity = undefined,
+    /// Owned leaf certificate DER.
+    leaf_der: []const u8 = &.{},
+    fingerprint: [32]u8 = @splat(0),
+
+    allocator: ?Allocator = null,
+    owned_dns: []u8 = &.{},
+    owned_leaf_der: []u8 = &.{},
+    seed: Seed = Seed.init(@splat(0)),
+    valid_from: i64 = 0,
+    valid_until: i64 = 0,
+    initialized: bool = false,
+
+    /// Validate a direct leaf-to-anchor chain and consume a seed-only PKCS#8
+    /// value. `key_info` is wiped on every outcome. On failure, this credential
+    /// releases any partial allocations and returns to its empty state.
+    pub fn init(
+        self: *Credential,
+        allocator: Allocator,
+        identity: Identity,
+        anchor_der: []const u8,
+        leaf_der: []const u8,
+        key_info: []u8,
+        now: i64,
+    ) !void {
+        defer std.crypto.secureZero(u8, key_info);
+        if (self.initialized or self.allocator != null or self.owned_dns.len != 0 or self.owned_leaf_der.len != 0)
+            return error.AlreadyInitialized;
+        errdefer self.deinit();
+
+        if (!validDnsName(identity.dns)) return error.InvalidDnsName;
+        if (!isMldsaScheme(identity.scheme)) return error.UnsupportedScheme;
+        if (anchor_der.len > x509.MaxDerLen or leaf_der.len > x509.MaxDerLen)
+            return error.CertificateTooLarge;
+
+        self.allocator = allocator;
+        self.owned_dns = try allocator.dupe(u8, identity.dns);
+        self.identity = identity;
+        self.identity.dns = self.owned_dns;
+        self.owned_leaf_der = try allocator.dupe(u8, leaf_der);
+        self.leaf_der = self.owned_leaf_der;
+
+        const leaf = try x509.parse(self.leaf_der);
+        const anchor = try x509.parse(anchor_der);
+        try validateRoot(anchor);
+        try validateLeaf(leaf, self.identity);
+
+        const root_key = try x509.extractPublicKey(anchor.spki_der);
+        switch (root_key) {
+            .ed25519, .ecdsa_p256 => {},
+            .rsa => return error.UnsupportedRootKey,
+        }
+
+        try x509_verify.verifySimpleChainAt(&.{ self.leaf_der, anchor_der }, now);
+        try x509_verify.enforceExternalAnchorFor(&.{self.leaf_der}, anchor_der, self.identity.dns);
+
+        const leaf_key = try tls_mldsa.parseSpki(leaf.spki_der);
+        if (leaf_key.scheme != self.identity.scheme) return error.LeafKeySchemeMismatch;
+        try parseSeedOnlyKey(key_info, self.identity.scheme, &self.seed);
+        try verifySeedMatchesLeaf(self.identity.scheme, &self.seed, leaf_key);
+
+        self.fingerprint = leaf.certSha256();
+        self.valid_from = @max(leaf.not_before.epoch_seconds, anchor.not_before.epoch_seconds);
+        self.valid_until = @min(leaf.not_after.epoch_seconds, anchor.not_after.epoch_seconds);
+        if (self.valid_from > self.valid_until) return error.InvalidCertificateValidity;
+        if (now < self.valid_from) return error.NotYetValid;
+        if (now > self.valid_until) return error.Expired;
+        self.initialized = true;
+    }
+
+    /// Check the validity intersection of the stored leaf and direct anchor.
+    pub fn checkAt(self: *const Credential, now: i64) !void {
+        if (!self.initialized) return error.UninitializedCredential;
+        if (now < self.valid_from) return error.NotYetValid;
+        if (now > self.valid_until) return error.Expired;
+    }
+
+    /// Sign a TLS 1.3 CertificateVerify input for the credential's fixed role.
+    /// The raw signature is copied only after native verification succeeds.
+    pub fn signCertificateVerify(self: *const Credential, digest: Digest, now: i64, out: []u8) !usize {
+        try self.checkAt(now);
+
+        var cv_buf: [max_cv_input_len]u8 = undefined;
+        const cv_input = certificateVerifyInput(&cv_buf, self.identity.role, digest);
+        const leaf = try x509.parse(self.leaf_der);
+        const leaf_key = try tls_mldsa.parseSpki(leaf.spki_der);
+        if (leaf_key.scheme != self.identity.scheme) return error.LeafKeySchemeMismatch;
+
+        return switch (self.identity.scheme) {
+            .mldsa44 => signVerified(std.crypto.sign.mldsa.MLDSA44, .mldsa44, &self.seed, leaf_key, cv_input, out),
+            .mldsa65 => signVerified(std.crypto.sign.mldsa.MLDSA65, .mldsa65, &self.seed, leaf_key, cv_input, out),
+            .mldsa87 => signVerified(std.crypto.sign.mldsa.MLDSA87, .mldsa87, &self.seed, leaf_key, cv_input, out),
+            else => error.UnsupportedScheme,
+        };
+    }
+
+    pub fn deinit(self: *Credential) void {
+        if (self.allocator) |allocator| {
+            if (self.owned_dns.len != 0) allocator.free(self.owned_dns);
+            if (self.owned_leaf_der.len != 0) allocator.free(self.owned_leaf_der);
+        }
+        self.seed.wipe();
+        self.* = .{};
+    }
+};
+
+fn isMldsaScheme(scheme: SignatureScheme) bool {
+    return switch (scheme) {
+        .mldsa44, .mldsa65, .mldsa87 => true,
+        else => false,
+    };
+}
+
+pub fn validDnsName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 253) return false;
+    if (x509.IpAddress.parseLiteral(name) != null) return false;
+
+    var label_len: usize = 0;
+    var previous_hyphen = false;
+    var labels: usize = 0;
+    for (name) |byte| {
+        if (byte == '.') {
+            if (label_len == 0 or previous_hyphen) return false;
+            labels += 1;
+            label_len = 0;
+            previous_hyphen = false;
+            continue;
+        }
+        if (label_len >= 63) return false;
+        const is_alpha = (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z');
+        const is_digit = byte >= '0' and byte <= '9';
+        if (!is_alpha and !is_digit and byte != '-') return false;
+        if (label_len == 0 and byte == '-') return false;
+        previous_hyphen = byte == '-';
+        label_len += 1;
+    }
+    if (label_len == 0 or previous_hyphen) return false;
+    labels += 1;
+    return labels >= 2 or std.ascii.eqlIgnoreCase(name, "localhost");
+}
+
+fn parseSeedOnlyKey(key_info: []const u8, scheme: SignatureScheme, seed: *Seed) !void {
+    if (key_info.len != private_key_info_len) return error.InvalidPrivateKeyInfo;
+    const expected_prefix = privateKeyInfoPrefix(scheme);
+    if (!std.mem.eql(u8, key_info[0..private_key_info_prefix_len], &expected_prefix))
+        return error.InvalidPrivateKeyInfo;
+    @memcpy(&seed.value, key_info[private_key_info_prefix_len..private_key_info_len]);
+}
+
+fn privateKeyInfoPrefix(scheme: SignatureScheme) [private_key_info_prefix_len]u8 {
+    const oid_tail: u8 = switch (scheme) {
+        .mldsa44 => 0x11,
+        .mldsa65 => 0x12,
+        .mldsa87 => 0x13,
+        else => unreachable,
+    };
+    return .{
+        0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0B,     0x06, 0x09, 0x60, 0x86,
+        0x48, 0x01, 0x65, 0x03, 0x04, 0x03, oid_tail, 0x04, 0x22, 0x80, 0x20,
+    };
+}
+
+fn validateRoot(root: x509.Certificate) !void {
+    if (!root.basic_constraints_ca) return error.InvalidTrustAnchor;
+    if (!root.key_usage_present or !root.key_usage_cert_sign) return error.InvalidTrustAnchor;
+    if (root.eku_present) return error.InvalidTrustAnchor;
+}
+
+fn validateLeaf(leaf: x509.Certificate, identity: Identity) !void {
+    if (leaf.basic_constraints_ca) return error.InvalidLeafCertificate;
+    if (!leaf.key_usage_present or !leaf.key_usage_digital_signature or leaf.key_usage_cert_sign)
+        return error.InvalidLeafCertificate;
+    if (leaf.san_dns_count != 1 or leaf.san_ip_count != 0) return error.InvalidLeafCertificate;
+    if (!std.mem.eql(u8, leaf.san_dns[0], identity.dns)) return error.InvalidLeafCertificate;
+    try requireExactLeafSan(leaf.tbs_der, identity.dns);
+    try requireExactLeafEku(leaf.tbs_der, identity.role.ekuOid());
+}
+
+fn requireExactLeafEku(tbs_der: []const u8, expected_oid: []const u8) !void {
+    const encoded = (try findLeafExtensionValue(tbs_der, &eku_extension_oid)) orelse
+        return error.InvalidExtendedKeyUsage;
+    try requireSingleEkuPurpose(encoded, expected_oid);
+}
+
+fn requireExactLeafSan(tbs_der: []const u8, expected_dns: []const u8) !void {
+    if (!validDnsName(expected_dns)) return error.InvalidDnsName;
+    const encoded = (try findLeafExtensionValue(tbs_der, &san_extension_oid)) orelse
+        return error.InvalidLeafCertificate;
+    var top = x509.DerReader.init(encoded);
+    const sequence = try top.readExpected(x509.Tag.sequence);
+    try top.expectEmpty();
+    var names = try top.child(sequence);
+    const name = try names.readTlv();
+    if (name.tag != x509.Tag.san_dns_name or !validDnsName(name.value) or
+        !std.mem.eql(u8, name.value, expected_dns)) return error.InvalidLeafCertificate;
+    try names.expectEmpty();
+}
+
+fn findLeafExtensionValue(tbs_der: []const u8, wanted_oid: []const u8) !?[]const u8 {
+    var top = x509.DerReader.init(tbs_der);
+    const tbs_sequence = try top.readExpected(x509.Tag.sequence);
+    try top.expectEmpty();
+    var tbs = try top.child(tbs_sequence);
+
+    var found_extensions = false;
+    var found_value: ?[]const u8 = null;
+    while (tbs.hasRemaining()) {
+        const field = try tbs.readTlv();
+        if (field.tag != x509.Tag.context_3_constructed) continue;
+        if (found_extensions) return error.InvalidLeafCertificate;
+        found_extensions = true;
+
+        var explicit_extensions = try tbs.child(field);
+        const extensions_sequence = try explicit_extensions.readExpected(x509.Tag.sequence);
+        try explicit_extensions.expectEmpty();
+        var extensions = try explicit_extensions.child(extensions_sequence);
+        while (extensions.hasRemaining()) {
+            const extension_tlv = try extensions.readExpected(x509.Tag.sequence);
+            var extension = try extensions.child(extension_tlv);
+            const oid = try extension.readExpected(x509.Tag.oid);
+            if (extension.hasRemaining() and try extension.peekTag() == x509.Tag.boolean) {
+                const critical = try extension.readExpected(x509.Tag.boolean);
+                if (critical.value.len != 1 or (critical.value[0] != 0 and critical.value[0] != 0xFF))
+                    return error.InvalidLeafCertificate;
+            }
+            const value = try extension.readExpected(x509.Tag.octet_string);
+            try extension.expectEmpty();
+            if (!std.mem.eql(u8, oid.value, wanted_oid)) continue;
+            if (found_value != null) return error.InvalidLeafCertificate;
+            found_value = value.value;
+        }
+    }
+    return found_value;
+}
+
+fn requireSingleEkuPurpose(encoded: []const u8, expected_oid: []const u8) !void {
+    var top = x509.DerReader.init(encoded);
+    const sequence = try top.readExpected(x509.Tag.sequence);
+    try top.expectEmpty();
+    var purposes = try top.child(sequence);
+    const purpose = try purposes.readExpected(x509.Tag.oid);
+    if (!std.mem.eql(u8, purpose.value, expected_oid)) return error.InvalidExtendedKeyUsage;
+    try purposes.expectEmpty();
+}
+
+fn certificateVerifyInput(out: []u8, role: Role, digest: Digest) []const u8 {
+    const context = role.context();
+    @memset(out[0..64], 0x20);
+    @memcpy(out[64..][0..context.len], context);
+    out[64 + context.len] = 0;
+    const hash_start = 64 + context.len + 1;
+    return switch (digest) {
+        .sha256 => |bytes| blk: {
+            @memcpy(out[hash_start..][0..bytes.len], &bytes);
+            break :blk out[0 .. hash_start + bytes.len];
+        },
+        .sha384 => |bytes| blk: {
+            @memcpy(out[hash_start..][0..bytes.len], &bytes);
+            break :blk out[0 .. hash_start + bytes.len];
+        },
+    };
+}
+
+fn seedBytes(seed: *const Seed) *const [32]u8 {
+    return @ptrCast(seed.expose().ptr);
+}
+
+fn verifySeedMatchesLeaf(scheme: SignatureScheme, seed: *const Seed, leaf_key: tls_mldsa.KeyView) !void {
+    switch (scheme) {
+        .mldsa44 => try verifySeedFor(std.crypto.sign.mldsa.MLDSA44, seed, leaf_key),
+        .mldsa65 => try verifySeedFor(std.crypto.sign.mldsa.MLDSA65, seed, leaf_key),
+        .mldsa87 => try verifySeedFor(std.crypto.sign.mldsa.MLDSA87, seed, leaf_key),
+        else => return error.UnsupportedScheme,
+    }
+}
+
+fn verifySeedFor(comptime MLDSA: type, seed: *const Seed, leaf_key: tls_mldsa.KeyView) !void {
+    var keys = MLDSA.newKeyFromSeed(seedBytes(seed));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+    var derived_public = keys.pk.toBytes();
+    defer std.crypto.secureZero(u8, &derived_public);
+    if (!std.mem.eql(u8, &derived_public, leaf_key.bytes)) return error.PublicKeyMismatch;
+}
+
+fn signVerified(
+    comptime MLDSA: type,
+    scheme: SignatureScheme,
+    seed: *const Seed,
+    leaf_key: tls_mldsa.KeyView,
+    message: []const u8,
+    out: []u8,
+) !usize {
+    var keys = MLDSA.newKeyFromSeed(seedBytes(seed));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+
+    var derived_public = keys.pk.toBytes();
+    defer std.crypto.secureZero(u8, &derived_public);
+    if (!std.mem.eql(u8, &derived_public, leaf_key.bytes)) return error.PublicKeyMismatch;
+
+    var noise: [MLDSA.noise_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &noise);
+    try onyx_server.crypto.random.fillOsEntropy(&noise);
+
+    var signer = try keys.sk.signerWithContext(noise, "");
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&signer));
+    signer.update(message);
+    var signature = signer.finalize();
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&signature));
+    var signature_bytes = signature.toBytes();
+    defer std.crypto.secureZero(u8, &signature_bytes);
+
+    if (out.len < signature_bytes.len) return error.OutputTooSmall;
+    try leaf_key.verify(scheme, message, &signature_bytes);
+    @memcpy(out[0..signature_bytes.len], &signature_bytes);
+    return signature_bytes.len;
+}
+
+test "ML-DSA PrivateKeyInfo prefixes bind all three RFC 9881 OIDs" {
+    const schemes = [_]SignatureScheme{ .mldsa44, .mldsa65, .mldsa87 };
+    const tails = [_]u8{ 0x11, 0x12, 0x13 };
+    for (schemes, tails) |scheme, tail| {
+        const prefix = privateKeyInfoPrefix(scheme);
+        try std.testing.expectEqual(tail, prefix[17]);
+        try std.testing.expectEqual(@as(usize, private_key_info_prefix_len), prefix.len);
+        try std.testing.expectEqualSlices(u8, &.{ 0x04, 0x22, 0x80, 0x20 }, prefix[18..]);
+    }
+}
+
+test "CertificateVerify construction binds role, digest and RFC 9846 padding" {
+    const digest: [32]u8 = @splat(0xA5);
+    var buffer: [max_cv_input_len]u8 = undefined;
+    const server = certificateVerifyInput(&buffer, .server, .{ .sha256 = digest });
+    const server_context = Role.server.context();
+    const server_hash_start = 64 + server_context.len + 1;
+    try std.testing.expectEqual(@as(u8, 0x20), server[0]);
+    try std.testing.expectEqualSlices(u8, server_context, server[64..][0..server_context.len]);
+    try std.testing.expectEqual(@as(u8, 0), server[64 + server_context.len]);
+    try std.testing.expectEqualSlices(u8, &digest, server[server_hash_start..]);
+
+    const client = certificateVerifyInput(&buffer, .client, .{ .sha256 = digest });
+    const client_context = Role.client.context();
+    try std.testing.expectEqualSlices(u8, client_context, client[64..][0..client_context.len]);
+    try std.testing.expectEqual(@as(u8, 0), client[64 + client_context.len]);
+}
+
+test "leaf EKU parser accepts one exact purpose and rejects wrong or multiple purposes" {
+    const server_eku = [_]u8{ 0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
+    const client_eku = [_]u8{ 0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
+    const both_eku = [_]u8{ 0x30, 0x14, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
+    try requireSingleEkuPurpose(&server_eku, &eku_server_auth_oid);
+    try requireSingleEkuPurpose(&client_eku, &eku_client_auth_oid);
+    try std.testing.expectError(error.InvalidExtendedKeyUsage, requireSingleEkuPurpose(&client_eku, &eku_server_auth_oid));
+    try std.testing.expectError(error.TrailingData, requireSingleEkuPurpose(&both_eku, &eku_server_auth_oid));
+}
+
+test "strict DNS identity rejects wildcards and malformed labels and wipes key input" {
+    try std.testing.expect(validDnsName("server.armor.test"));
+    try std.testing.expect(validDnsName("localhost"));
+    const zeroed: [private_key_info_len]u8 = @splat(0);
+    const invalid_dns = [_][]const u8{ "*.armor.test", "server..armor.test", "-server.armor.test", "server-.armor.test", "server.armor.test.", "single", "srv_armor.test", "127.0.0.1", "::1" };
+    for (invalid_dns) |bad_dns| {
+        var key_info: [private_key_info_len]u8 = @splat(0xA5);
+        var credential: Credential = .{};
+        try std.testing.expectError(
+            error.InvalidDnsName,
+            credential.init(std.testing.allocator, .{ .role = .server, .dns = bad_dns, .scheme = .mldsa65 }, &.{}, &.{}, &key_info, 0),
+        );
+        try std.testing.expectEqualSlices(u8, &zeroed, &key_info);
+        try std.testing.expect(!credential.initialized);
+    }
+}
+
+test "SAN parser accepts one exact DNS name and rejects mismatch and wildcard" {
+    const dns = "server.armor.test";
+    const tbs_der = "\x30\x22\xA3\x20\x30\x1E\x30\x1C\x06\x03\x55\x1D\x11\x04\x15\x30\x13\x82\x11" ++ dns;
+    try requireExactLeafSan(tbs_der[0..], dns);
+    try std.testing.expectError(error.InvalidLeafCertificate, requireExactLeafSan(tbs_der[0..], "client.armor.test"));
+
+    const wildcard_dns = "*.armor.test";
+    const wildcard_tbs = "\x30\x1B\xA3\x19\x30\x19\x30\x17\x06\x03\x55\x1D\x11\x04\x10\x30\x0E\x82\x0C" ++ wildcard_dns;
+    try std.testing.expectError(error.InvalidDnsName, requireExactLeafSan(wildcard_tbs[0..], wildcard_dns));
+}

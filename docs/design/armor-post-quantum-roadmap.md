@@ -13,7 +13,7 @@ The [readiness review](../audit/armor-post-quantum-2026-12-20.md) establishes th
 1. Keep hybrid-first key exchange for public listeners. Enable hybrid-only mode first on managed test clients and isolated listeners. Track the number of successful classical connections before deciding whether to narrow the public list.
 2. Make protocol selection predictable. With ALPN enabled, an offered list with no intersection now fails on TLS 1.3 and 1.2. Clients can omit ALPN. Treat `strict_alpn = false` as a time-limited compatibility measure, record the affected clients and test their fixes.
 3. Keep peer ML-DSA verification opt-in. Require an actual CertificateVerify for the strict client. A verified client signature is one input to CertFP authorization. Changing a CA policy, changing the handshake signer and changing account enrollment are independent operations.
-4. Keep TLS signing outside the current verification-only milestone. Provision a separate test CA for early verification work. Reserve signing work for a later major version with independent key-generation and signing evidence.
+4. Keep ML-DSA verification separate from signing in Armor 1.x. Run the next-major signing experiment with disposable credentials and a purpose-built executable. Require a separate decision on the provider, custody and release gates before exposing it to applications.
 5. Complete the transport and identity tests before extending the list of algorithms. Interoperability, record budgets, policy propagation and recovery have value across every future algorithm.
 6. Do not introduce private group identifiers, combined certificate encodings, custom TLS transcript formats, shared mesh/TLS credentials or silent fallback retries that contradict a required policy.
 
@@ -31,7 +31,7 @@ Costs are estimates for planning. **S** is a bounded configuration, fixture, tes
 | 3 | Large-flight and resumption interoperability | First flights measured at a simulated rate, ticket checks in both roles | M | [OpenSSL full and resumed connections](../audit/armor-roadmap-validation.md#full-and-resumed-traffic), [compression under delay](../audit/armor-roadmap-validation.md#measuring-the-first-two-flights) and [390 verified client/server pairs per build mode](../audit/armor-roadmap-validation.md#concurrent-handshake-memory). Measure application traffic and longer chains under loss. |
 | 4 | ECH, delegated credentials, CT, revocation and issuance lifecycle | Local peer and renewal tests | M–L | [ECH acceptance and rejection](../audit/armor-roadmap-validation.md#encrypted-client-hello), [local CA recovery](../audit/armor-roadmap-validation.md#local-ca-rehearsal). Staging issuer, revocation and publication checks remain. |
 | 5 | Conditional adoption of additional hybrid groups | Group 4587 landed for TCP, 4589 on watch | M | [Both TCP roles with OpenSSL and SunJSSE](../audit/armor-roadmap-validation.md#p-256-hybrid-interoperability) and [first-flight costs](../audit/armor-roadmap-validation.md#first-flight-over-loopback). Keep the default offer unchanged. |
-| 6 | PQ signing for TLS endpoints | Isolated provider checks landed, endpoint work reserved for a future major version | L | [Nine NIST examples](../audit/armor-roadmap-validation.md#isolated-ml-dsa-provider) and [fixed proofs with replacement and rollback](../audit/armor-roadmap-validation.md#fixed-input-signing-with-a-test-ca). Live signing, custody and independent peer acceptance remain open. |
+| 6 | PQ signing for TLS endpoints | Experimental server and credential rotation on loopback | L | [Nine NIST examples](../audit/armor-roadmap-validation.md#isolated-ml-dsa-provider), [rotation and rollback](../audit/armor-roadmap-validation.md#credential-rotation-with-outstanding-handshakes) and [server handshakes](../audit/armor-roadmap-validation.md#experimental-ml-dsa-server-handshakes). Client signing on a live connection, managed custody and process handoff remain open. |
 | 7 | Managed Onyx rollout and verification of all dependent services | Local integration tested, fleet work open | M–L | [Local handoff](../audit/armor-roadmap-validation.md#applications-and-handoff) and [mesh delivery](../audit/armor-roadmap-validation.md#local-mesh-delivery). Canary measurements, rollback and live two-node acceptance remain. |
 
 ### Low-cost sequence
@@ -187,9 +187,9 @@ The current 1.x boundary in [ml_dsa.zig](../../src/crypto/ml_dsa.zig) and [its t
 
 The first signing experiment has a deliberately narrow contract. Use the Zig standard library with the [NIST FIPS 204 examples](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files) and a disposable direct-issuer PKI. Exercise ML-DSA-44, -65 and -87. Use different keys for the server and client, bind each leaf to its role and compare its SPKI with the derived public key. Permit only the seed form of [RFC 9881 §6](https://www.rfc-editor.org/rfc/rfc9881.html#section-6) for this experiment. Require a single canonical encoding and an exact input length. With a fixed public transcript the test executable needs neither a listener nor an interface for signing arbitrary messages.
 
-The [local evidence](../audit/armor-roadmap-validation.md#fixed-input-signing-with-a-test-ca) covers this contract under OpenSSL and OpenJDK. Both verify public proofs. Neither has participated in a live handshake signed by Armor with an ML-DSA private key.
+The [fixed-input checks](../audit/armor-roadmap-validation.md#fixed-input-signing-with-a-test-ca) cover both roles with OpenSSL and OpenJDK. A separate [loopback server](../../tools/armor_mldsa_server.zig) opts into the next-major provider at compile time. It exercises the Armor TLS 1.3 state machine with a single ML-DSA identity, including renewal or withdrawal while a retry is pending. The 1.x client verifies the server proof independently of the issuer policy. The test CA uses Ed25519, so requiring ML-DSA issuer signatures must fail.
 
-Evaluate the following decisions separately before extending the experiment to live handshakes.
+Resolve these decisions before offering the signing provider to applications.
 
 1. **Authority and custody.** A managed issuer owns issuance and revocation. The service owner controls a generation of leaf material per environment, service and TLS role. Do not allow credentials from Mooring, ACME accounts or ticket protection. Decline encrypted keys unless a configured provider can open them without passing a password on the command line.
 2. **Selection and lifetime.** Validate a complete candidate before publication. Pin one generation at certificate selection and hold it through the proof. Bind the request to its role, SNI, leaf, selected scheme and transcript. Recheck validity at signing. Cancel on timeout, closure or revocation, then discard any late completion. Define the queue bound and backpressure behavior before enabling an asynchronous provider.
@@ -208,6 +208,21 @@ Evaluate the following decisions separately before extending the experiment to l
 | Promotion | First isolated private PKI. Public rollout depends on issuer availability, client interoperability and an explicit support decision. Retain separate proof of any required module validation. |
 
 Do not create synthetic certificate formats to bridge missing ecosystem support. Watch [trust anchor identifiers](https://datatracker.ietf.org/doc/draft-ietf-tls-trust-anchor-ids/) and [Merkle Tree Certificates](https://datatracker.ietf.org/doc/draft-ietf-plants-merkle-tree-certs/) as independent protocol proposals. Require a stable profile, deployment partner, bounded verification cost and explicit trust-store model before implementation.
+
+### 3.4 Credential rotation during a handshake
+
+The first implementation targets a single owner with a synchronous provider. Configure one trusted issuer, one local TLS role and one expected service name per registry. For client authentication, distinguish the name on the client credential from the SNI of the server receiving the proof. Keep the private input and its expanded working state out of the TLS engine. The selected certificate and its public fingerprint can outlive the selection.
+
+| Operation | Required result |
+| --- | --- |
+| Stage B while A serves | Check the entire candidate, including the match between its key and leaf. Any error leaves A available. Staging alone never selects B. |
+| Activate B | A handshake that pinned A may finish with A until its deadline. New selections use B. Never evict an older generation that still has live borrowers. |
+| Roll back to A | Recheck eligibility at the time of rollback. B may drain its existing borrowers. Reject an expired or withdrawn A. |
+| Withdraw A | Cancel outstanding permissions for A, erase its key and refuse that certificate on reimport. A new credential must pass the full loading policy. |
+| Sign | Check ownership, role, service, selected generation, leaf, scheme and transcript hash type. A permission authorizes at most one proof. Use wall time for certificate validity and monotonic time for the handshake deadline. |
+| Close or time out | Release capacity without producing a proof. A late completion cannot become the proof for a subsequent handshake. |
+
+The [rotation exercise](../audit/armor-roadmap-validation.md#credential-rotation-with-outstanding-handshakes) uses distinct credentials A, B and C under the same CA. Both verifiers checked the sequence A, B, A, C with each expected leaf and rejected every proof with the other two leaves. A distinct input for the second A proves that the first proof cannot substitute for it. In a [separate loopback test](../audit/armor-roadmap-validation.md#experimental-ml-dsa-server-handshakes), OpenSSL confirmed which leaf it received after renewal between the two ClientHello messages. In-memory withdrawal still requires a separate source of durable revocation decisions across restarts and process handoff.
 
 ## 4. Certificate operations, privacy and trust signals
 
@@ -301,6 +316,7 @@ Use the existing [QUIC harness](../../tools/quic_interop.sh) and [browser harnes
 | Client ticket interoperability | `python3 -B tools/armor_resume_interop.py` | Repeat with ticket rotation and a change of credential generation. The [current check](../audit/armor-roadmap-validation.md#applications-and-handoff) uses a real ticket and in-memory storage. |
 | CLI behavior | `zig build test-cli` | Stable command help, invalid combinations, DNS checks, trust roots, JSON and text output, exit status and clean shutdown. |
 | Post-quantum peer | [OpenSSL](../../tools/armor_pq_interop.py), [Go](../../tools/armor_go_pq_interop.py) and [two-certificate chains](../../tools/armor_pq_compression_interop.py) | Both TCP roles now have [a second TLS peer](../audit/armor-roadmap-validation.md#go-tls-peer). Keep the [record-version regression](../audit/armor-roadmap-validation.md#record-version-on-a-retry) and distinguish offered compression from actual transmission. |
+| Experimental ML-DSA signing | [Credential rotation](../../tools/armor_mldsa_rotation_interop.py) and [server handshakes](../../tools/armor_mldsa_server_interop.py) | Verify each endpoint with independent peers, then test managed issuance, persistent revocation and handoff. |
 | ECH peer | `python3 -B tools/armor_ech_interop.py zig-out/bin/armor --openssl /path/to/openssl` | Repeat the [OpenSSL 4 checks](../audit/armor-roadmap-validation.md#encrypted-client-hello) during an ECH key rotation. |
 | Onyx daemon peer | `ONYX_INTEROP_STRICT=1 bash tools/openssl_interop.sh zig-out/bin/onyx-server` | Keep default ALPN refusal and compatibility opt-out distinct. Assert the IRC application result and exact failure reason. |
 | Independent conformance | [Pinned BoGo harness](../../tools/bogo.sh) | Reproduce the versioned baseline, classify each skip and record any supported profile changes. Never promote a historical count into new evidence. |

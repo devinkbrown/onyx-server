@@ -32,7 +32,8 @@ public final class ArmorMldsaVerify {
         verifier.initVerify(key);
         verifier.update(Files.readAllBytes(Path.of(args[2])));
         if (!verifier.verify(Files.readAllBytes(Path.of(args[3])))) {
-            throw new SecurityException("ML-DSA signature verification failed");
+            System.out.println("INVALID");
+            System.exit(1);
         }
         System.out.println("VERIFIED");
     }

@@ -19,13 +19,13 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 
 | Selection | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
-| Full Debug suite, three test binaries | 12,578 | 313 | 0 |
-| TLS and CLI, Debug | 1,462 | 19 | 0 |
-| TLS and CLI, ReleaseSafe | 1,462 | 19 | 0 |
+| Full Debug suite, three test binaries | 12,581 | 313 | 0 |
+| TLS and CLI, Debug | 1,465 | 19 | 0 |
+| TLS and CLI, ReleaseSafe | 1,465 | 19 | 0 |
 | Strict OpenSSL daemon checks | 64 | 0 | 0 |
 | Pinned BoGo selection | 207 | 3 | 0 |
 
-The full Debug runner accounted for all 12,891 discovered tests and reported zero leaks and zero log errors. The client engine and CLI source hashes matched before and after the run. In each build mode the focused results include 1,351 TLS passes, 19 TLS skips and 111 CLI passes. The final ReleaseSafe result covers TLS and CLI. An earlier full ReleaseSafe run preceded the latest group, early-data, retry and CLI changes.
+The full Debug runner accounted for all 12,894 discovered tests and reported zero leaks and zero log errors. The server engine source hash matched before and after the run. In both build modes the focused results include 1,354 TLS passes, 19 TLS skips and 111 CLI passes. The ReleaseSafe result covers TLS and CLI. An earlier full ReleaseSafe run preceded the latest group, early-data, retry and CLI changes.
 
 An earlier full run exposed a test helper that assumed both default clients had allocated the optional group 4587 key pair. The corrected default test asserts its absence. The four-group test requires both allocations and compares the public shares. Both focused tests and the complete rerun passed.
 
@@ -265,7 +265,7 @@ zig build test-mod -Dtest-filter='GAP-K5 verify-only' -Doptimize=safe --summary 
 
 ### Fixed-input signing with a test CA
 
-The [fixture signer](../../tools/armor_mldsa_sign.zig) is a standalone executable outside the Armor library, CLI and daemon. It accepts a root and a directly issued leaf in DER, checks validity and the issuing signature, then matches the role, DNS name, usage and public key. The [test harness](../../tools/armor_mldsa_sign_interop.py) uses a temporary Ed25519 CA and six distinct ML-DSA credentials. The signer reads only the 54-byte seed form of [RFC 9881 §6](https://www.rfc-editor.org/rfc/rfc9881.html#section-6) from stdin. Encrypted keys, expanded keys and combined encodings are outside this profile. The only message source is the [embedded public transcript](../../tools/fixtures/armor_mldsa_cv/README.md).
+The [fixture signer](../../tools/armor_mldsa_sign.zig) is a standalone executable outside the Armor library, CLI and daemon. Its [credential provider](../../tools/armor_mldsa_credential.zig) accepts a root and a directly issued leaf in DER, checks validity and the issuing signature, then matches the role, DNS name, usage and public key. The [test harness](../../tools/armor_mldsa_sign_interop.py) uses a temporary Ed25519 CA and six distinct ML-DSA credentials. The signer reads only the 54-byte seed form of [RFC 9881 §6](https://www.rfc-editor.org/rfc/rfc9881.html#section-6) from stdin. Encrypted keys, expanded keys and combined encodings are outside this profile. The command signs only the [embedded public transcript](../../tools/fixtures/armor_mldsa_cv/README.md).
 
 The Zig provider uses fresh OS randomness for each signature. Armor verifies the result before the subprocess writes it. The harness reconstructs the signed input separately and verifies the proof with both OpenSSL and [the OpenJDK SUN provider](../../tools/ArmorMldsaVerify.java).
 
@@ -277,7 +277,9 @@ The Zig provider uses fresh OS randomness for each signature. Armor verifies the
 
 Each run covers three parameter sets, two roles and two transcript hashes. The two additional proofs use a replacement ML-DSA-65 server credential and then the original credential again. Both mismatched key and leaf pairs failed. Other rejections covered a different CA with the same name, unsuitable or missing extended key usage, incorrect DNS identity, expiry, an end entity with certificate-signing usage, and invalid credential encodings. Each failure returned exit status 1 with empty stdout and the exact expected error. The harness requires an explicit success message from each verifier. Its negative controls check that an unrelated file error and an empty response from a verifier cannot pass.
 
-Each proof uses a new process. The experiment leaves concurrent rotation, key custody, cancellation, revocation, live handshake selection and process handoff open. The synthetic PKI is disposable. Never supply an operator key to these tests.
+Seven focused tests passed in all three builds after the provider extraction. A separate native ReleaseSafe check used a P-256 direct issuer and a one-day CA certificate. OpenSSL 3.5.9 and OpenJDK 25 verified another 12 fixed proofs. Each proof in this section uses a new process. The synthetic PKI is disposable. Never supply an operator key to these tests.
+
+The provider accepts a SHA-256 or SHA-384 transcript digest and constructs the role-specific [TLS input](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.5.2) itself. The separate [ML-DSA context](https://www.ietf.org/archive/id/draft-ietf-tls-mldsa-06.html) stays empty. The provider retains the intersection of the leaf and issuer validity periods and checks it at signing time. It wipes the mutable key input on exit from import and erases its owned seed on teardown. These checks cover the application's explicit buffers. They do not establish hardware-backed custody or formal erasure guarantees.
 
 ```sh
 mkdir -p .zig-cache
@@ -289,6 +291,65 @@ for mode in Debug ReleaseSafe; do
     -femit-bin=".zig-cache/armor-proof-$mode"
   python3 -B tools/armor_mldsa_sign_interop.py --signer ".zig-cache/armor-proof-$mode"
 done
+```
+
+### Credential rotation with outstanding handshakes
+
+The [experimental registry](../../tools/armor_mldsa_registry.zig) is synchronous and owned by one caller. It can hold one staged candidate, one active credential and one previous credential. Each credential stays at a stable address when those roles change. Only references move. The caller that selects a leaf receives its own copy of the public DER and a single-use identifier for the proof.
+
+Each registry allows eight concurrent selections and remembers up to 16 withdrawn certificate fingerprints. Staging reserves room to withdraw every resident credential. A full table refuses new candidates. The registry checks certificate validity against wall time and enforces the selection deadline against monotonic time. An expired or cancelled selection cannot sign. Withdrawing a generation invalidates outstanding selections and erases its seed. The table is process-local and applies to the exact certificate. Durable revocation, withdrawal of a key across reissued certificates and cross-process coordination still need an external policy.
+
+The [rotation driver](../../tools/armor_mldsa_rotation_interop.py) issued 18 distinct credentials under a disposable Ed25519 CA. It ran [the Zig scenario](../../tools/armor_mldsa_rotation.zig) for both TLS roles and all three ML-DSA parameter sets. Each scenario used SHA-256 of the public fixture for the first proofs from A, B and C. For A after rollback, both programs independently appended the ASCII bytes ` after rollback` to the fixture before hashing it. This distinguishes the second proof from the first even though both use A's key.
+
+| Event | Expected signing credential |
+| --- | --- |
+| A was selected before B became active. Trying to promote C while A still had a borrower failed. | A |
+| The next selection used the active credential. | B |
+| The registry rolled back to the retained, valid predecessor. | A |
+| C became active and A was withdrawn. An outstanding selection of A failed without changing the output buffer. | C |
+
+OpenSSL and OpenJDK 25 each verified all 24 proofs. Each rejected all 48 pairings with the other two credentials and all 12 swaps of the A proofs across transcripts. The harness requires a specific invalid-signature result from both verifiers. Truncated input, a trailing byte and a mismatched second key each produced a typed failure with no signature output. The runner checks that the first selections from two registries cannot cancel one another. It also injects an allocation failure at each step of registry initialization and candidate staging, checks allocation balance, confirms the active generation survives and retries staging.
+
+These results passed on Linux x86-64 in Debug and ReleaseSafe and on Linux AArch64 ReleaseSafe under QEMU 11.0.5. OpenSSL 3.5.9 or 4.1.1 and OpenJDK 25 ran on the host. The scenarios interleave operations on one owner. They do not exercise simultaneous mutation from multiple threads.
+
+```sh
+zig test -OReleaseSafe --dep onyx_server \
+  -Mroot=tools/armor_mldsa_registry.zig -Monyx_server=src/root.zig
+zig build-exe -OReleaseSafe --dep onyx_server \
+  -Mroot=tools/armor_mldsa_rotation.zig -Monyx_server=src/root.zig \
+  -femit-bin=.zig-cache/armor-rotation
+python3 -B tools/armor_mldsa_rotation_interop.py --runner .zig-cache/armor-rotation
+```
+
+### Experimental ML-DSA server handshakes
+
+The [loopback executable](../../tools/armor_mldsa_server.zig) declares `ArmorTlsV2ServerIdentity` at its Zig root. Only a root with that declaration has the [experimental server initializer](../../src/crypto/tls_server.zig). The regular Armor 1.x configuration, signing keys, CLI and Onyx Server listener retain their existing signing options. The test executable reads disposable seed-only credentials from stdin and binds an ephemeral IPv4 loopback port.
+
+The server selects one ML-DSA leaf for `localhost` during the first ClientHello. Across a HelloRetryRequest it checks the cipher suite, leaf fingerprint, proof scheme and transcript hash length. Before sending CertificateVerify, the engine verifies the provider's signature with the selected leaf. The test profile uses TLS 1.3, X25519MLKEM768, ALPN `irc` and a direct Ed25519 issuer.
+
+The [peer driver](../../tools/armor_mldsa_server_interop.py) ran each row below with ML-DSA-44, -65 and -87 unless a single scheme is specified. Counts are per run.
+
+| Client and case | Connections | Evidence |
+| --- | ---: | --- |
+| OpenSSL, steady credential | 18 | All three TLS 1.3 suites, both direct and retried. OpenSSL verified trust and hostname, reported the exact proof scheme, returned the expected leaf DER and received its application data back. |
+| OpenSSL, renewal between ClientHellos | 6 | The retried connection finished with A. On the same listener the next connection used B. OpenSSL compared both leaves and verified both echoes. |
+| OpenSSL, withdrawal between ClientHellos | 3 | The peer sent the second ClientHello and failed to connect. The server reported `WithdrawnCredential`. This check makes no assertion about the alert received by the peer. |
+| Armor 1.x client | 6 | Strict ML-DSA proof verification passed directly and after a retry. JSON reported the separate Ed25519 issuer signature. The client closed without sending application data. |
+| Armor 1.x, ML-DSA-65 server | 3 | The wrong server name, no ML-DSA offer and a policy requiring ML-DSA issuers each failed. The test checks both the client's refusal classification and the server's error. The provider maps a name mismatch to `InternalError`. |
+| Go 1.27.5 | 3 | The standard library verified the chain and hostname and checked a 22-byte echo. No client credential was requested. Go's local signature field gives no evidence of the server scheme. |
+
+The server ran natively on Linux x86-64 in Debug with OpenSSL 3.5.9 and 4.1.1, and in ReleaseSafe with OpenSSL 3.5.9. The Linux AArch64 ReleaseSafe server also passed under QEMU 11.0.5 with OpenSSL 3.5.9 on the host. All clients ran natively. These loopback checks cover one synchronous provider and a single identity per listener. They leave production key custody, mixed classical and ML-DSA selection, restart recovery and multi-node operation open.
+
+Build the regular Armor client using the [reproduction steps](#reproduction) and use only disposable test credentials.
+
+```sh
+zig build-exe -OReleaseSafe --dep onyx_server --dep tls_transport \
+  -Mroot=tools/armor_mldsa_server.zig -Monyx_server=src/root.zig \
+  --dep onyx_server -Mtls_transport=src/cli/tls_transport.zig \
+  -femit-bin=.zig-cache/armor-mldsa-server
+python3 -B tools/armor_mldsa_server_interop.py \
+  --server .zig-cache/armor-mldsa-server --armor zig-out/bin/armor \
+  --go /path/to/go --openssl /path/to/openssl
 ```
 
 ### Go TLS peer

@@ -41,6 +41,8 @@ const Sha256 = hkdf.Sha256;
 const Sha384 = hkdf.Sha384;
 /// Largest transcript-hash / traffic-secret length handled (SHA-384).
 const max_hash_len = Sha384.hash_len;
+/// ML-DSA-87 has the largest standardized signature supported by tls_mldsa.
+const max_mldsa_signature_len = 4627;
 
 /// Fail-closed caps on a client-flight handshake message's declared u24 body
 /// length (hardening against buffering a hostile ~16 MiB declared length
@@ -414,6 +416,17 @@ pub const Config = struct {
 // Keep the existing server API for config loaders and embedders.
 const tls_mldsa = @import("tls_mldsa.zig");
 const tls_policy = @import("tls.zig");
+const armor_tls_v2_enabled = @hasDecl(@import("root"), "ArmorTlsV2ServerIdentity");
+const ArmorTlsV2ServerIdentity = if (armor_tls_v2_enabled)
+    @import("root").ArmorTlsV2ServerIdentity
+else
+    void;
+const V2Selection = struct {
+    chain: []const []const u8,
+    scheme: tls_signature_scheme.SignatureScheme,
+    key: tls_mldsa.KeyView,
+    cert_sha256: [32]u8,
+};
 pub const default_groups = tls_policy.default_groups;
 pub const validateGroups = tls_policy.validateGroups;
 pub const groupFromName = tls_policy.groupFromName;
@@ -885,6 +898,13 @@ pub const Server = struct {
     /// certificates too, §4.2.3). Re-captured per ClientHello; freed on `deinit`.
     client_sig_algs_cert: ?[]u8 = null,
 
+    /// Next-major-only signing identity. Armor 1.x builds use `void` here, so
+    /// they contain neither a callable initializer nor a signer pointer.
+    v2_identity: if (armor_tls_v2_enabled) ?*ArmorTlsV2ServerIdentity else void = if (armor_tls_v2_enabled) null else {},
+    /// Pinned next-major identity metadata across the optional HRR round trip.
+    v2_hash_len: if (armor_tls_v2_enabled) usize else void = if (armor_tls_v2_enabled) 0 else {},
+    v2_pinned_leaf_sha256: if (armor_tls_v2_enabled) [32]u8 else void = if (armor_tls_v2_enabled) @splat(0) else {},
+
     // --- Encrypted Client Hello (ECH) acceptance state (roadmap 5.1) ---
     /// True once `maybeOpenEch` has successfully opened a ClientHelloInner and the
     /// handshake is proceeding over it. Drives the ServerHello.random acceptance
@@ -915,38 +935,74 @@ pub const Server = struct {
     ech_aead_id: u16 = 0,
 
     pub fn init(allocator: Allocator, config: Config) Error!Server {
+        const no_identity: if (armor_tls_v2_enabled) ?*ArmorTlsV2ServerIdentity else void = if (armor_tls_v2_enabled) null else {};
+        return initImpl(allocator, config, no_identity);
+    }
+
+    fn initImpl(
+        allocator: Allocator,
+        config: Config,
+        v2_identity: if (armor_tls_v2_enabled) ?*ArmorTlsV2ServerIdentity else void,
+    ) Error!Server {
         if (config.receive_record_size_limit < tls_record.record_size_limit_min or config.receive_record_size_limit > tls_record.record_size_limit_max) return error.InvalidRecordSizeLimit;
-        if (config.cert_chain.len == 0) return error.NoCertificate;
+        const next_major = if (armor_tls_v2_enabled) v2_identity != null else false;
+        if (next_major) {
+            if (config.cert_chain.len != 0 or
+                config.signing_key != null or
+                config.ecdsa_p256_signing_key != null or
+                config.rsa_signing_key != null or
+                config.sni_certs.len != 0 or
+                config.delegated_credential != null or
+                config.enable_raw_public_key or
+                config.ocsp_staple.len != 0 or
+                config.ech_keys.len != 0 or
+                config.ech_retry_config_list.len != 0 or
+                config.request_client_cert or
+                config.allow_mldsa_client_cert or
+                config.enable_session_tickets or
+                config.ticket_key != null or
+                config.previous_ticket_key != null or
+                config.max_early_data_size != 0 or
+                config.now_unix_seconds != null or
+                config.replay_guard != null or
+                !config.enforce_cert_signature_algorithms)
+            {
+                return error.BadState;
+            }
+        } else if (config.cert_chain.len == 0) {
+            return error.NoCertificate;
+        }
         try validateGroups(config.groups);
         if (config.allow_mldsa_client_cert and !config.request_client_cert) return error.BadState;
-        const default_key = activeSigningKey(config) orelse return error.NoSigningKey;
-        // Fail fast when the configured signing key's type can't match the leaf it
-        // must sign for — otherwise every handshake produces a CertificateVerify
-        // the client rejects (mismatched key vs presented leaf). A boot-time error
-        // is far clearer than a silent per-handshake failure.
-        if (!leafKeyKindMatches(config.cert_chain[0], default_key)) return error.LeafKeyMismatch;
-        // Every SNI cert must be independently presentable (chain + a signing key
-        // whose type matches its leaf's public key).
-        for (config.sni_certs) |entry| {
-            if (entry.cert_chain.len == 0) return error.NoCertificate;
-            const entry_key = sniEntrySigningKey(entry) orelse return error.NoSigningKey;
-            if (!leafKeyKindMatches(entry.cert_chain[0], entry_key)) return error.LeafKeyMismatch;
-        }
-        // RFC 9345: validate a configured delegated credential up front (invariant
-        // (e): reject bad config BEFORE any handshake wires it). The DC's wire must
-        // parse; its private key kind must match `dc_cert_verify_algorithm` (else
-        // CertificateVerify would name a scheme the key can't produce); and the
-        // leaf-signature `algorithm` must correspond to the DEFAULT leaf key (the
-        // only key that could have signed a DC bound to `cert_chain[0]`).
         var dc_scheme: ?u16 = null;
-        if (config.delegated_credential) |dc| {
-            dc_scheme = try validateDelegatedCredential(dc, default_key);
-        }
-        // The same checks for each SNI entry's own DC, against that entry's key
-        // (the only key that could have signed a DC bound to its leaf).
-        for (config.sni_certs) |entry| {
-            const dc = entry.delegated_credential orelse continue;
-            _ = try validateDelegatedCredential(dc, sniEntrySigningKey(entry).?);
+        if (!next_major) {
+            const default_key = activeSigningKey(config) orelse return error.NoSigningKey;
+            // Fail fast when the configured signing key's type can't match the leaf it
+            // must sign for — otherwise every handshake produces a CertificateVerify
+            // the client rejects (mismatched key vs presented leaf). A boot-time error
+            // is far clearer than a silent per-handshake failure.
+            if (!leafKeyKindMatches(config.cert_chain[0], default_key)) return error.LeafKeyMismatch;
+            // Every SNI cert must be independently presentable (chain + a signing key
+            // whose type matches its leaf's public key).
+            for (config.sni_certs) |entry| {
+                if (entry.cert_chain.len == 0) return error.NoCertificate;
+                const entry_key = sniEntrySigningKey(entry) orelse return error.NoSigningKey;
+                if (!leafKeyKindMatches(entry.cert_chain[0], entry_key)) return error.LeafKeyMismatch;
+            }
+            // RFC 9345: validate a configured delegated credential up front
+            // (invariant (e): reject bad config BEFORE any handshake wires it).
+            // The DC's wire must parse; its private key kind must match
+            // `dc_cert_verify_algorithm`; and its leaf-signature algorithm must
+            // correspond to the DEFAULT leaf key.
+            if (config.delegated_credential) |dc| {
+                dc_scheme = try validateDelegatedCredential(dc, default_key);
+            }
+            // The same checks for each SNI entry's own DC, against that entry's key
+            // (the only key that could have signed a DC bound to its leaf).
+            for (config.sni_certs) |entry| {
+                const dc = entry.delegated_credential orelse continue;
+                _ = try validateDelegatedCredential(dc, sniEntrySigningKey(entry).?);
+            }
         }
         // ECH (roadmap 5.1): every configured key must parse to one supported
         // ECHConfig whose public key the private key recovers to (fail-fast so a
@@ -976,6 +1032,7 @@ pub const Server = struct {
             .state = .wait_client_hello,
             .request_client_cert = config.request_client_cert,
             .dc_scheme = dc_scheme,
+            .v2_identity = if (armor_tls_v2_enabled) v2_identity else {},
             .x25519_pair = kx.X25519Kx.generateDeterministic(seed) catch return error.InternalError,
             .p256_pair = ecdh_p256.generate() catch return error.InternalError,
         };
@@ -983,6 +1040,7 @@ pub const Server = struct {
 
     pub fn deinit(self: *Server) void {
         std.debug.assert(self.app_write_active == null);
+        self.cancelV2Identity();
         if (self.owned_selected_alpn) |bytes| self.allocator.free(bytes);
         if (self.failed_flight) |flight| self.allocator.free(flight);
         self.x25519_pair.wipe();
@@ -1016,6 +1074,12 @@ pub const Server = struct {
         if (self.client_sig_algs) |s| self.allocator.free(s);
         if (self.client_sig_algs_cert) |s| self.allocator.free(s);
         self.* = undefined;
+    }
+
+    fn cancelV2Identity(self: *Server) void {
+        if (comptime armor_tls_v2_enabled) {
+            if (self.v2_identity) |provider| provider.cancel();
+        }
     }
 
     pub fn handshakeDone(self: *const Server) bool {
@@ -1362,6 +1426,7 @@ pub const Server = struct {
         if (self.read_failed or self.app_write_active != null) return error.BadState;
         return self.feedCandidate(received) catch |err| {
             self.read_failed = true;
+            self.cancelV2Identity();
             if (err == error.TlsAlert) self.discardPendingOutput();
             return err;
         };
@@ -2496,6 +2561,7 @@ pub const Server = struct {
         // handshake with an "illegal_parameter" alert."
         if (comp.len != 1 or comp[0] != 0) return error.IllegalParameter;
         const full_suite = pickSuite(suites_block) orelse return error.UnsupportedCipherSuite;
+        try validateHrrSuiteCommitment(self.hrr_sent, self.hrr_suite, full_suite);
 
         var offered_tls13 = false;
         var offered_key_share = false; // §9.2 key_share/supported_groups pairing
@@ -2707,6 +2773,10 @@ pub const Server = struct {
         }
         // RFC 8446 §4.2.9: "If clients offer "pre_shared_key" without a
         // "psk_key_exchange_modes" extension, servers MUST abort the handshake."
+        if (comptime armor_tls_v2_enabled) {
+            if (self.v2_identity != null and (psk_ext != null or offered_early_data))
+                return error.IllegalParameter;
+        }
         if (psk_ext != null and !offered_psk_modes) return error.MissingExtension;
         // RFC 7301 §3.2: with ALPN configured and offered but no protocol in
         // common, the server SHALL send a fatal "no_application_protocol" alert.
@@ -2731,6 +2801,10 @@ pub const Server = struct {
         } else {
             self.ch1_sni_digest = sniDigest(sni_name);
             self.sni_cert = self.selectSniCert(sni_name);
+        }
+        if (comptime armor_tls_v2_enabled) {
+            if (self.v2_identity != null)
+                try self.selectV2Identity(sni_name, full_suite.hashLen(), self.hrr_sent);
         }
         // RFC 9345: re-derived fresh per ClientHello (so ClientHello2 re-reads it)
         // against the DC bound to the selected certificate. Present it only if
@@ -2792,11 +2866,6 @@ pub const Server = struct {
             // §4.1.2: the client MUST remove early_data in ClientHello2 — 0-RTT is
             // not permitted after a HelloRetryRequest. Reject a peer that kept it.
             if (offered_early_data) return error.BadHandshake;
-            // §4.1.4: ClientHello2 must keep the cipher suite the HRR committed to;
-            // a changed suite could switch the transcript hash out from under the
-            // message_hash synthetic. `hrr_suite` was stamped when the HRR was sent.
-            const committed = self.hrr_suite orelse return error.BadHandshake;
-            if (committed != full_suite) return error.BadHandshake;
             const retry_present = switch (self.hrr_group) {
                 .x25519 => x25519_share != null,
                 .secp256r1 => p256_share != null,
@@ -2856,7 +2925,13 @@ pub const Server = struct {
         // RFC 8446 §4.4.3: pick the CertificateVerify scheme from the client's
         // signature_algorithms BEFORE any ServerHello, so a client whose list
         // this key cannot satisfy gets a plaintext handshake_failure.
-        if (!self.resumed) try self.selectCertVerifyScheme();
+        if (!self.resumed) {
+            if (comptime armor_tls_v2_enabled) {
+                if (self.v2_identity == null) try self.selectCertVerifyScheme();
+            } else {
+                try self.selectCertVerifyScheme();
+            }
+        }
         switch (group) {
             .x25519mlkem768 => {
                 const peer = hybrid_share.?;
@@ -3373,8 +3448,65 @@ pub const Server = struct {
 
     /// The cert chain to present for this handshake (SNI-selected or default).
     fn activeCertChain(self: *const Server) []const []const u8 {
+        if (comptime armor_tls_v2_enabled) {
+            if (self.v2_identity) |provider| return provider.chain();
+        }
         if (self.sni_cert) |i| return self.config.sni_certs[i].cert_chain;
         return self.config.cert_chain;
+    }
+
+    /// Select and pin the next-major ML-DSA identity on ClientHello1, then
+    /// validate the same name, suite hash, scheme and certificate after HRR.
+    /// The provider owns the pin; the server keeps a SHA-256 fingerprint so it
+    /// can detect a provider changing bytes in place on CH2 or before signing.
+    fn selectV2Identity(self: *Server, name: ?[]const u8, hash_len: usize, retry: bool) Error!void {
+        if (comptime armor_tls_v2_enabled) {
+            const provider = self.v2_identity orelse return error.BadState;
+            const offered = try checkedClientSignatureAlgorithms(self.client_sig_algs);
+            provider.select(name orelse "", hash_len, retry) catch return error.InternalError;
+            const selected = try self.inspectV2Identity(retry);
+            const scheme = selected.scheme;
+
+            if (!tls_signature_scheme.offers(offered, scheme)) return error.NoCommonSignatureAlgorithms;
+
+            if (retry) {
+                if (self.v2_hash_len != hash_len) return error.InternalError;
+            } else {
+                self.v2_hash_len = hash_len;
+                self.v2_pinned_leaf_sha256 = selected.cert_sha256;
+                self.cert_verify_scheme = scheme.toInt();
+            }
+
+            // This also checks the selected leaf's issuer-signature scheme
+            // against signature_algorithms_cert (or its RFC fallback).
+            try self.enforceCertChainSigAlgsFor(selected.chain);
+        } else return error.BadState;
+    }
+
+    /// Read and validate one provider selection. `check_pin` is false only on
+    /// ClientHello1, before the server stores the fingerprint and scheme.
+    fn inspectV2Identity(self: *const Server, check_pin: bool) Error!V2Selection {
+        if (comptime armor_tls_v2_enabled) {
+            const provider = self.v2_identity orelse return error.BadState;
+            const scheme = provider.scheme();
+            const chain = provider.chain();
+            if (chain.len != 1 or chain[0].len == 0) return error.NoCertificate;
+            const leaf = x509.parse(chain[0]) catch return error.InternalError;
+            switch (scheme) {
+                .mldsa44, .mldsa65, .mldsa87 => {},
+                else => return error.InternalError,
+            }
+            const key = tls_mldsa.parseSpki(leaf.spki_der) catch return error.InternalError;
+            if (key.scheme != scheme) return error.InternalError;
+            const cert_sha256 = leaf.certSha256();
+            if (check_pin and
+                (!std.mem.eql(u8, &self.v2_pinned_leaf_sha256, &cert_sha256) or
+                    scheme.toInt() != self.cert_verify_scheme))
+            {
+                return error.InternalError;
+            }
+            return .{ .chain = chain, .scheme = scheme, .key = key, .cert_sha256 = cert_sha256 };
+        } else return error.BadState;
     }
 
     /// RFC 8446 §4.2.3 / §4.4.2.2: when opted in, refuse to present an X.509 chain
@@ -3386,12 +3518,16 @@ pub const Server = struct {
     /// signatureAlgorithm this stack cannot classify as a TLS SignatureScheme is
     /// treated as non-conforming (fail-closed). Off by default ⇒ never runs.
     fn enforceCertChainSigAlgs(self: *Server) Error!void {
+        return self.enforceCertChainSigAlgsFor(self.activeCertChain());
+    }
+
+    fn enforceCertChainSigAlgsFor(self: *Server, chain: []const []const u8) Error!void {
         if (!self.config.enforce_cert_signature_algorithms) return;
         // signature_algorithms is mandatory in a TLS 1.3 ClientHello, so `effective`
         // is normally the cert list or the sig_algs list (§4.2.3 fallback); a client
         // that somehow sent neither cannot constrain us — nothing to enforce.
         const effective = self.client_sig_algs_cert orelse self.client_sig_algs orelse return;
-        if (!certChainConformsToSchemes(self.activeCertChain(), effective)) {
+        if (!certChainConformsToSchemes(chain, effective)) {
             return error.NoCompatibleCertificate;
         }
     }
@@ -3455,15 +3591,20 @@ pub const Server = struct {
     }
 
     fn writeCertificate(self: *Server, out: *std.ArrayList(u8)) Error!void {
+        var v2_selection: ?V2Selection = null;
+        if (comptime armor_tls_v2_enabled) {
+            if (self.v2_identity != null) v2_selection = try self.inspectV2Identity(true);
+        }
         // RFC 7250: when RawPublicKey was negotiated, present a bare SPKI instead
         // of the X.509 chain. Split out so the classic path below stays exactly as
         // it was (byte-identical when RPK is off / not negotiated). RPK carries no
         // certificate signatures, so signature_algorithms_cert does not apply.
         if (self.server_cert_type_rpk) return self.writeRawPublicKeyCertificate(out);
 
+        const chain = if (v2_selection) |selection| selection.chain else self.activeCertChain();
         // RFC 8446 §4.2.3: opt-in refusal to present a chain the client declared it
         // cannot validate (no-op / byte-identical unless enforcement is enabled).
-        try self.enforceCertChainSigAlgs();
+        try self.enforceCertChainSigAlgsFor(chain);
 
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(self.allocator);
@@ -3474,7 +3615,7 @@ pub const Server = struct {
         const present_dc = self.activeDelegatedCredential();
         var list: std.ArrayList(u8) = .empty;
         defer list.deinit(self.allocator);
-        for (self.activeCertChain(), 0..) |der, i| {
+        for (chain, 0..) |der, i| {
             try appendU24(self.allocator, &list, der.len);
             try list.appendSlice(self.allocator, der);
             if (i == 0 and (do_staple or present_dc != null)) {
@@ -3572,6 +3713,30 @@ pub const Server = struct {
         var in_buf: [cert_verify_input_max]u8 = undefined;
         const input = buildCertVerifyInput(&in_buf, certificate_verify_context, th[0..th_len]);
 
+        if (comptime armor_tls_v2_enabled) {
+            if (self.v2_identity) |provider| {
+                const selected = try self.inspectV2Identity(true);
+                const scheme = selected.scheme;
+
+                // The external provider receives only the transcript hash. It
+                // builds the TLS CertificateVerify context internally; verify
+                // its proof here against the exact input already built above.
+                var sig_buf: [max_mldsa_signature_len]u8 = undefined;
+                const sig_len = provider.sign(th[0..th_len], &sig_buf) catch return error.InternalError;
+                if (sig_len > sig_buf.len) return error.InternalError;
+                const signature = sig_buf[0..sig_len];
+                selected.key.verify(scheme, input, signature) catch return error.InternalError;
+
+                var body: std.ArrayList(u8) = .empty;
+                defer body.deinit(self.allocator);
+                try appendU16(self.allocator, &body, scheme.toInt());
+                try appendU16(self.allocator, &body, @intCast(signature.len));
+                try body.appendSlice(self.allocator, signature);
+                try self.emit(out, .certificate_verify, body.items);
+                return;
+            }
+        }
+
         // RFC 9345 §4: when a delegated credential is presented, sign
         // CertificateVerify with the DC's private key (its
         // dc_cert_verify_algorithm scheme, guaranteed to match the key kind at
@@ -3646,10 +3811,7 @@ pub const Server = struct {
     /// delegated_credential extension, so it skips this selection.
     fn selectCertVerifyScheme(self: *Server) Error!void {
         self.cert_verify_scheme = 0;
-        const offered = self.client_sig_algs orelse return error.MissingExtension;
-        var parsed = tls_signature_scheme.parse(offered) catch return error.BadHandshake;
-        // supported_signature_algorithms<2..2^16-2>: never empty.
-        if (parsed.remaining() == 0) return error.BadHandshake;
+        const offered = try checkedClientSignatureAlgorithms(self.client_sig_algs);
         if (self.activeDelegatedCredential() != null) return;
         const key = self.activeSigningKeyResolved() orelse return error.NoSigningKey;
         const candidates: []const u16 = switch (key) {
@@ -4055,11 +4217,70 @@ pub const Server = struct {
     }
 };
 
+/// The next-major server entry point exists only in a root that explicitly
+/// provides the isolated Armor v2 signing identity. Ordinary server callers
+/// and the shipped Armor 1.x root retain only the original `Server.init`.
+pub const Next = if (armor_tls_v2_enabled) struct {
+    pub fn init(
+        allocator: Allocator,
+        config: Config,
+        provider: *ArmorTlsV2ServerIdentity,
+    ) Error!Server {
+        return Server.initImpl(allocator, config, provider);
+    }
+} else struct {};
+
+test "Armor 1.x TLS server has no next-major initializer without a v2 root provider" {
+    try std.testing.expectEqual(armor_tls_v2_enabled, @hasDecl(Next, "init"));
+    if (!armor_tls_v2_enabled)
+        try std.testing.expect(@TypeOf(@as(Server, undefined).v2_identity) == void);
+}
+
 const scheme_ed25519: u16 = 0x0807;
 const scheme_ecdsa_secp256r1_sha256: u16 = 0x0403;
 const scheme_rsa_pss_rsae_sha256: u16 = 0x0804;
 const scheme_rsa_pss_rsae_sha384: u16 = 0x0805;
 const scheme_rsa_pss_rsae_sha512: u16 = 0x0806;
+
+fn validateHrrSuiteCommitment(hrr_sent: bool, committed: ?CipherSuite, selected: CipherSuite) Error!void {
+    if (!hrr_sent) return;
+    const hrr_suite = committed orelse return error.BadHandshake;
+    if (hrr_suite != selected) return error.BadHandshake;
+}
+
+/// Keep the RFC 8446 malformed/empty-list failure separate from a syntactically
+/// valid list that simply does not offer the selected signing scheme.
+fn checkedClientSignatureAlgorithms(block: ?[]const u8) Error![]const u8 {
+    const offered = block orelse return error.MissingExtension;
+    const parsed = tls_signature_scheme.parse(offered) catch return error.BadHandshake;
+    if (parsed.remaining() == 0) return error.BadHandshake;
+    return offered;
+}
+
+test "TLS signature_algorithms rejects an empty vector before scheme compatibility" {
+    const empty = [_]u8{ 0, 0 };
+    try std.testing.expectError(error.BadHandshake, checkedClientSignatureAlgorithms(&empty));
+
+    var storage: [8]u8 = undefined;
+    const offered = try tls_signature_scheme.build(&storage, &.{.ed25519});
+    const checked = try checkedClientSignatureAlgorithms(offered);
+    try std.testing.expect(tls_signature_scheme.offers(checked, .ed25519));
+    try std.testing.expect(!tls_signature_scheme.offers(checked, .mldsa65));
+}
+
+test "TLS HRR suite commitment rejects hash and same-hash suite changes" {
+    const sha256_suite = CipherSuite.tls_aes_128_gcm_sha256;
+    try validateHrrSuiteCommitment(true, sha256_suite, sha256_suite);
+    try std.testing.expectError(
+        error.BadHandshake,
+        validateHrrSuiteCommitment(true, sha256_suite, .tls_aes_256_gcm_sha384),
+    );
+    try std.testing.expectError(
+        error.BadHandshake,
+        validateHrrSuiteCommitment(true, sha256_suite, .tls_chacha20_poly1305_sha256),
+    );
+    try validateHrrSuiteCommitment(false, null, .tls_aes_256_gcm_sha384);
+}
 
 /// The hash of an `rsa_pss_rsae_*` SignatureScheme (RFC 8446 §4.2.3), or null.
 fn rsaPssHash(scheme: u16) ?rsa_verify.HashAlg {
