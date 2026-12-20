@@ -204,6 +204,8 @@ fn run(init: std.process.Init) !void {
     if (input_len != private_key_info_len) return error.InvalidPrivateKeyInfo;
 
     const now = wallNow(io);
+    var durable_state: ?crl_args.DurableState = null;
+    defer if (durable_state) |*state| state.close(io);
     var registry = try registry_mod.Registry.init(
         allocator,
         .{ .role = .client, .dns = client_dns_name, .scheme = scheme },
@@ -212,9 +214,16 @@ fn run(init: std.process.Init) !void {
         now,
     );
     defer registry.deinit();
-    try crl_options.installInitial(&registry, allocator, io, now);
-    const generation = try registry.stage(client_leaf_der, key_input[0..private_key_info_len], now);
-    try registry.activate(generation, now);
+    durable_state = try crl_options.openState(&registry, io);
+    try crl_options.installInitialWithState(
+        &registry,
+        allocator,
+        io,
+        wallNow(io),
+        if (durable_state) |*state| state else null,
+    );
+    const generation = try registry.stage(client_leaf_der, key_input[0..private_key_info_len], wallNow(io));
+    try registry.activate(generation, wallNow(io));
 
     var provider: ArmorTlsV2ClientIdentity = .{
         .registry = &registry,
@@ -229,7 +238,7 @@ fn run(init: std.process.Init) !void {
         .groups = &.{.x25519mlkem768},
         .initial_share_count = initial_shares,
         .alpn_protocols = &.{"irc"},
-        .now_unix_seconds = now,
+        .now_unix_seconds = wallNow(io),
         .offer_raw_public_key = false,
         .require_mldsa = true,
         .ech_config_list = null,
@@ -254,7 +263,8 @@ fn run(init: std.process.Init) !void {
         &records,
         &registry,
         generation,
-        crl_options.refresh,
+        crl_options,
+        if (durable_state) |*state| state else null,
     );
     if (crl_options.refresh != null and !crl_refresh_done) return error.ExpectedCrlRefresh;
     const session = client.sessionInfo() orelse return error.MissingVerifiedSession;
@@ -309,7 +319,8 @@ fn exchange(
     records: *transport.RecordReader,
     registry: *registry_mod.Registry,
     generation: registry_mod.GenerationId,
-    refresh_crl: ?crl_args.Source,
+    crl_options: crl_args.Options,
+    durable_state: ?*crl_args.DurableState,
 ) !bool {
     const hello = try client.start();
     defer allocator.free(hello);
@@ -331,13 +342,17 @@ fn exchange(
             .need_more => {},
             .bytes_to_send => |bytes| {
                 defer allocator.free(bytes);
-                if (refresh_crl) |options| {
-                    if (client.hrr_seen and !crl_refresh_done) {
-                        try options.install(registry, allocator, io, wallNow(io));
-                        if (registry.activeGeneration() != generation)
-                            return error.WithdrawnCredential;
-                        crl_refresh_done = true;
-                    }
+                if (crl_options.refresh != null and client.hrr_seen and !crl_refresh_done) {
+                    try crl_options.installRefreshWithState(
+                        registry,
+                        allocator,
+                        io,
+                        wallNow(io),
+                        durable_state,
+                    );
+                    if (registry.activeGeneration() != generation)
+                        return error.WithdrawnCredential;
+                    crl_refresh_done = true;
                 }
                 try transport.sendAll(io, stream, bytes);
             },
@@ -419,7 +434,7 @@ fn readSeedInput(io: std.Io, destination: *[private_key_info_len + 1]u8) !usize 
 }
 
 fn wallNow(io: std.Io) i64 {
-    return std.Io.Clock.real.now(io).toSeconds();
+    return std.Io.Timestamp.now(io, .real).toSeconds();
 }
 
 fn monotonicNow(io: std.Io) u64 {

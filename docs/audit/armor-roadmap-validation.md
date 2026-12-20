@@ -399,7 +399,7 @@ The first load attempt enables mandatory checks for the rest of that registry's 
 
 The validity window includes `thisUpdate` and ends just before `nextUpdate`. A replacement must have a strictly larger number. Neither time may decrease, so even a newly issued list that shortens the next publication deadline blocks signing. On a read, allocation or validation failure the registry retains the previous authenticated list and the highest requested minimum, cancels pending selections and blocks use until a valid update succeeds.
 
-These checks concern local signing authority. They do not retrieve revocation data, record a minimum in durable storage, change peer verification or implement an issuer's revocation service. A new process needs both the list and a trusted minimum from the operator. A local withdrawal never writes to the CA's database.
+These checks concern local signing authority. A new process needs both the list and a trusted minimum from the operator. The [optional Linux store](#local-crl-state-across-restarts) also retains a higher previously observed minimum. A local withdrawal never writes to the CA's database. Peer verification remains independent.
 
 The [loopback driver](../../tools/armor_mldsa_crl_interop.py) issued separate credentials for the two roles and used [OpenSSL's CA database](https://docs.openssl.org/3.5/man1/openssl-ca/) to publish two lists with consecutive 81-bit numbers. It revoked all six A certificates in the second list. Separate processes received the same credentials again. The table reports one run across ML-DSA-44, -65 and -87.
 
@@ -450,6 +450,35 @@ Build the experimental client and server as above and run the driver with the sa
 python3 -B tools/armor_mldsa_issuer_interop.py \
   --server .zig-cache/armor-mldsa-server --client .zig-cache/armor-mldsa-client \
   --openssl /path/to/openssl
+```
+
+### Local CRL state across restarts
+
+The experimental Linux peers accept one optional state directory after the CRL arguments. Create the directory with mode `0700` under a trusted path and run the peer as its owner. Use `--crl LIST.der MIN_NUMBER --bootstrap-crl-state DIR` only for initial enrollment. On every later start, use `--crl LIST.der MIN_NUMBER --crl-state DIR`. Both forms require the signed list and a trusted minimum. Neither form downloads a list or looks up a trust anchor.
+
+The [state record](../../tools/armor_mldsa_crl_floor.zig) stores the SHA-256 fingerprint of the issuing certificate, a minimum number, the last verified number and time window, a digest of the signed TBSCertList and a flag for unfinished refreshes. The file contains no key, session identifier, leaf certificate or CRL. The [Linux store](../../tools/armor_mldsa_crl_store_linux.zig) holds an [advisory lock](https://man7.org/linux/man-pages/man2/flock.2.html) on the directory. It writes a private file, syncs its contents, publishes it in the same directory and [syncs the directory](https://man7.org/linux/man-pages/man2/fsync.2.html). Use a local filesystem that supports these operations.
+
+If a read, validation or publication fails, the process must stop using that credential. Recover using the latest issuer list and an independent minimum. An unavailable disk cannot guarantee a new minimum was saved. A checksum cannot establish that a restored file is the latest version.
+
+The [restart driver](../../tools/armor_mldsa_state_interop.py) uses disposable Ed25519-issued ML-DSA-65 credentials. Eight retried handshakes exchanged application data, including reuse of the same issuer decision across the two roles and recovery with a newer list after a failed refresh. Both roles saved the new issuer decision when a list withdrew the credential in use. Before any further attempt, the driver compared each saved record byte for byte with a separate installation of that list using an unaffected credential.
+
+The driver also checked a missing record, a second bootstrap, a damaged record, contention, a higher floor followed by a failed read and the persistent requirement for a newer list. The issuer-change test deliberately supplies a missing CRL file. The expected issuer mismatch must therefore come from the saved state before the peer attempts to read the list.
+
+The [P-256 restart test](../../tools/armor_mldsa_state_restart.py) starts at 2¹⁵⁹ − 2. It accepts a second valid ECDSA signature over the same signed data. It rejects a different list with the same number, a higher number with earlier timestamps and an out-of-range minimum. During an update the driver waits until the server opens a private FIFO, checks that another owner cannot acquire the directory and stops the waiting process. The next owner refuses the older list, recovers with 2¹⁵⁹ − 1 and still refuses the original list. Three application echoes complete per run. This simulates a process interruption on a functioning filesystem. Loss of power or the filesystem was outside the test.
+
+Both drivers ran with OpenSSL 3.5.9 against native Linux x86-64 Debug and ReleaseSafe and emulated AArch64 ReleaseSafe, and with OpenSSL 4.1.1 against native ReleaseSafe. In each of the three builds, eight state tests, six storage tests and three option tests passed. A separate delayed-read check held back a valid list until it expired. Each server returned `CrlNotCurrent` without publishing that list or opening a listener.
+
+Use the same two experimental binaries as the direct issuer tests. The drivers create disposable authorities and private state directories. Repeat the unit tests with `-OReleaseSafe` for the optimized build.
+
+```sh
+zig test tools/armor_mldsa_crl_floor.zig
+zig test tools/armor_mldsa_crl_store_linux.zig
+zig test --dep onyx_server -Mroot=tools/armor_mldsa_crl_args.zig -Monyx_server=src/root.zig
+python3 -B tools/armor_mldsa_state_interop.py \
+  --server .zig-cache/armor-mldsa-server --client .zig-cache/armor-mldsa-client \
+  --openssl /path/to/openssl
+python3 -B tools/armor_mldsa_state_restart.py \
+  --server .zig-cache/armor-mldsa-server --openssl /path/to/openssl
 ```
 
 ### Go TLS peer

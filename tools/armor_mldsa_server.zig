@@ -185,7 +185,8 @@ const RunContext = struct {
     generation_b: ?registry_mod.GenerationId = null,
     leaf_b: ?[]const u8 = null,
     key_input: ?[]u8 = null,
-    refresh_crl: ?crl_args.Source = null,
+    crl_options: crl_args.Options = .{},
+    durable_state: ?*crl_args.DurableState = null,
     hrr_seen: bool = false,
     rotation_done: bool = false,
     withdrawal_done: bool = false,
@@ -232,6 +233,8 @@ fn run(init: std.process.Init) !void {
     const expected_len = if (action == .renew) max_private_input_len else private_key_info_len;
     if (input_len != expected_len) return error.InvalidPrivateKeyInfo;
 
+    var durable_state: ?crl_args.DurableState = null;
+    defer if (durable_state) |*state| state.close(io);
     var registry = try registry_mod.Registry.init(
         gpa,
         .{ .role = .server, .dns = localhost, .scheme = signature_scheme },
@@ -240,8 +243,14 @@ fn run(init: std.process.Init) !void {
         wallNow(io),
     );
     defer registry.deinit();
-
-    try crl_options.installInitial(&registry, gpa, io, wallNow(io));
+    durable_state = try crl_options.openState(&registry, io);
+    try crl_options.installInitialWithState(
+        &registry,
+        gpa,
+        io,
+        wallNow(io),
+        if (durable_state) |*state| state else null,
+    );
 
     const generation_a = try registry.stage(leaf_a_der, key_input[0..private_key_info_len], wallNow(io));
     try registry.activate(generation_a, wallNow(io));
@@ -267,7 +276,8 @@ fn run(init: std.process.Init) !void {
                 .generation_b = generation_b,
                 .leaf_b = leaf_b_der,
                 .key_input = if (action == .renew) key_input[private_key_info_len..max_private_input_len] else null,
-                .refresh_crl = crl_options.refresh,
+                .crl_options = crl_options,
+                .durable_state = if (durable_state) |*state| state else null,
             };
             const result = try serveConnection(gpa, io, stream, signature_scheme, &context);
             generation_b = context.generation_b;
@@ -423,8 +433,13 @@ fn observeHrr(provider: *ArmorTlsV2ServerIdentity, hrr_sent: bool, context: *Run
     } else if (context.action == .revoke) {
         if (provider.pinnedGeneration() != context.generation_a or context.crl_refresh_done)
             return error.InvalidWithdrawalState;
-        const source = context.refresh_crl orelse return error.MissingCrlRefresh;
-        try source.install(context.registry, context.allocator, provider.io, wallNow(provider.io));
+        try context.crl_options.installRefreshWithState(
+            context.registry,
+            context.allocator,
+            provider.io,
+            wallNow(provider.io),
+            context.durable_state,
+        );
         if (context.registry.activeGeneration() != null)
             return error.CrlDidNotRevokeExpectedGeneration;
         provider.markWithdrawn();
@@ -481,7 +496,7 @@ fn writeStdout(io: std.Io, comptime format: []const u8, args: anytype) !void {
 }
 
 fn wallNow(io: std.Io) i64 {
-    return std.Io.Clock.real.now(io).toSeconds();
+    return std.Io.Timestamp.now(io, .real).toSeconds();
 }
 
 fn monotonicNow(io: std.Io) u64 {
