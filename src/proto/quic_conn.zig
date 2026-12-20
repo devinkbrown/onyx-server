@@ -164,6 +164,9 @@ pub const default_idle_timeout_ns: u64 = 30 * std.time.ns_per_s;
 /// CONNECTION_CLOSE application/transport error codes we emit.
 pub const transport_error_no_error: u64 = 0x00;
 pub const transport_error_internal: u64 = 0x01;
+const transport_parameter_error: u64 = 0x08;
+const tls_crypto_error: u64 = 0x100;
+const AlertDescription = @import("tls_alert.zig").AlertDescription;
 pub const transport_error_aead_limit_reached: u64 = 0x0f;
 
 /// A peer UDP address (the connection's "path", RFC 9000 §9). This is a minimal
@@ -337,6 +340,10 @@ pub const ServerConfig = struct {
 pub const ClientConfig = struct {
     alpn_protocols: []const []const u8 = &.{},
     transport_params: quic_transport_params.TransportParameters = .{},
+    /// With a policy, require a fresh, verified server certificate path and
+    /// DNS identity. Borrow its name and anchors throughout the handshake.
+    /// Leaving this null preserves the loopback client's proof-only behavior.
+    server_trust: ?quic_handshake.ServerTrust = null,
     /// This client's source connection id (long-header SCID).
     local_cid: []const u8,
     /// The Destination Connection ID the client picks for the server's Initial
@@ -1250,6 +1257,9 @@ pub const Conn = struct {
     established: bool = false,
     /// Set when a CONNECTION_CLOSE was received or we initiated a close.
     closing: bool = false,
+    /// A failed initial TLS handshake is terminal. No established snapshot
+    /// can contain this state.
+    handshake_failed: bool = false,
     close_error: ?u64 = null,
     /// Whether a CONNECTION_CLOSE frame still needs to go on the wire (we send
     /// one once, in the highest available level).
@@ -1404,6 +1414,7 @@ pub const Conn = struct {
         var client = quic_handshake.Client.initConfig(allocator, .{
             .alpn_protocols = config.alpn_protocols,
             .transport_params = config.transport_params,
+            .server_trust = config.server_trust,
             .x25519_seed = config.x25519_seed,
             .offer_hybrid = config.offer_hybrid,
             .hybrid_seed = config.hybrid_seed,
@@ -1821,6 +1832,16 @@ pub const Conn = struct {
         return self.established;
     }
 
+    /// Verified leaf-to-root certificate signature schemes, excluding the
+    /// anchor. Only a client using server_trust can produce this evidence.
+    pub fn verifiedIssuerIds(self: *const Conn) ?[]const u16 {
+        if (!self.established) return null;
+        return switch (self.handshake) {
+            .client => |*client| client.verifiedIssuerIds(),
+            .server => null,
+        };
+    }
+
     /// Whether the peer's address is validated (RFC 9000 §8.1) and the 3×
     /// anti-amplification send limit no longer applies. Always true for a client.
     pub fn isAddressValidated(self: *const Conn) bool {
@@ -2006,6 +2027,7 @@ pub const Conn = struct {
     }
 
     fn recvDatagramImpl(self: *Conn, datagram: []const u8, src: ?PathAddress, now: u64) Error!void {
+        if (self.handshake_failed) return error.HandshakeFailed;
         self.last_recv_ns = now;
 
         // Thread the source address through to the 1-RTT intake so an off-path
@@ -2055,10 +2077,17 @@ pub const Conn = struct {
             // handshake, and may also send a packet at a level/version we cannot
             // yet process. We stop scanning the rest of this datagram (we cannot
             // know where the next coalesced packet begins once one fails to
-            // parse) but keep the connection alive. Truly fatal conditions
-            // (allocation failure) still propagate.
+            // parse) but keep the connection alive. A TLS rejection after
+            // CRYPTO reassembly is a fatal connection error (RFC 9001 §4.8).
             const consumed = self.recvOnePacket(datagram[pos..], now) catch |err| switch (err) {
                 error.OutOfMemory => return err,
+                error.HandshakeFailed => {
+                    if (!self.established) {
+                        self.handshake_failed = true;
+                        self.close(tls_crypto_error + @backingInt(AlertDescription.handshake_failure));
+                    }
+                    return err;
+                },
                 else => {
                     connDbg("recvOnePacket dropped at pos={d}/{d}: {s}", .{ pos, datagram.len, @errorName(err) });
                     if ((datagram[pos] & 0x80) == 0) self.recv_open_failed = true;
@@ -2598,6 +2627,11 @@ pub const Conn = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     connDbg("feedCrypto lvl={s} FAILED: {s}", .{ @tagName(level), @errorName(e) });
+                    switch (e) {
+                        error.ConnectionIdMismatch, error.DuplicateParameter => self.close(transport_parameter_error),
+                        error.MissingExtension => self.close(tls_crypto_error + @backingInt(AlertDescription.missing_extension)),
+                        else => {},
+                    }
                     return error.HandshakeFailed;
                 },
             };
@@ -2961,6 +2995,7 @@ pub const Conn = struct {
         now: u64,
         recovery_checkpoint: *quic_recovery.Recovery.SendCheckpoint,
     ) Error!void {
+        if (self.handshake_failed) return;
         var datagram: std.ArrayList(u8) = .empty;
         errdefer datagram.deinit(self.allocator);
 
@@ -4107,6 +4142,7 @@ pub const Conn = struct {
     /// caller should call `sendDatagrams` again). Drives the RFC 9002 loss /
     /// PTO timer and the idle timeout.
     pub fn onTimeout(self: *Conn, now: u64) Error!bool {
+        if (self.handshake_failed) return error.HandshakeFailed;
         // Idle timeout (RFC 9000 §10.1).
         if (self.last_recv_ns != 0 and now > self.last_recv_ns + self.idle_timeout_ns) {
             self.closing = true;
@@ -4424,7 +4460,16 @@ fn driveWithServerCids(alloc: Allocator, odcid: ?[]const u8, iscid: ?[]const u8)
     var rounds: usize = 0;
     while (rounds < 12) : (rounds += 1) {
         _ = try pump(alloc, &client, &server);
-        _ = try pump(alloc, &server, &client);
+        _ = pump(alloc, &server, &client) catch |err| {
+            if (err != error.HandshakeFailed) return err;
+            try testing.expect(client.isClosing() and !client.isEstablished());
+            try testing.expectEqual(@as(?u64, transport_parameter_error), client.close_error);
+            try testing.expectError(error.HandshakeFailed, client.recvDatagram(&.{}));
+            try testing.expectError(error.HandshakeFailed, client.onTimeout(std.time.ns_per_s));
+            try testing.expectError(error.NotEstablished, client.openStream());
+            try testing.expect(client.verifiedIssuerIds() == null);
+            return err;
+        };
         if (client.isEstablished() and server.isEstablished()) return;
     }
     return error.HandshakeDidNotComplete;
@@ -4434,14 +4479,13 @@ test "quic conn client authenticates the server's connection-id transport parame
     const alloc = testing.allocator;
     // Matching ODCID (our first Initial DCID) and ISCID (the server's SCID).
     try driveWithServerCids(alloc, &test_initial_dcid, &test_server_cid);
-    // A refused handshake is a per-packet drop at the datagram layer (RFC 9000
-    // §5.2), so the client simply never becomes established.
+    // RFC 9000 §7.3 requires a connection error for invalid authenticated IDs.
     // ODCID that is not our first Initial DCID.
-    try testing.expectError(error.HandshakeDidNotComplete, driveWithServerCids(alloc, &test_client_cid, &test_server_cid));
+    try testing.expectError(error.HandshakeFailed, driveWithServerCids(alloc, &test_client_cid, &test_server_cid));
     // ODCID omitted.
-    try testing.expectError(error.HandshakeDidNotComplete, driveWithServerCids(alloc, null, &test_server_cid));
+    try testing.expectError(error.HandshakeFailed, driveWithServerCids(alloc, null, &test_server_cid));
     // ISCID that is not the SCID on the server's packets.
-    try testing.expectError(error.HandshakeDidNotComplete, driveWithServerCids(alloc, &test_initial_dcid, &test_initial_dcid));
+    try testing.expectError(error.HandshakeFailed, driveWithServerCids(alloc, &test_initial_dcid, &test_initial_dcid));
 }
 
 test "quic conn snapshot restores established server stream loss and owned handshake state" {

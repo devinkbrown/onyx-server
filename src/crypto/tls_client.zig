@@ -4306,8 +4306,10 @@ fn applyKeyUpdateT(comptime KS: type, suite: CipherSuite, secret: *[max_hash_len
     try deriveTrafficKeys(suite, secret[0..KS.hash_len], keys);
 }
 
-fn buildSniBody(out: []u8, name: []const u8) Error![]const u8 {
-    if (name.len > std.math.maxInt(u16)) return error.BadHandshake;
+/// Encode one host_name in a TLS server_name extension. The caller validates
+/// the DNS reference identity. Both the entry and its list must fit on wire.
+pub fn buildSniBody(out: []u8, name: []const u8) Error![]const u8 {
+    if (name.len == 0 or name.len > std.math.maxInt(u16) - 5) return error.BadHandshake;
     const entry_len = 1 + 2 + name.len;
     const total = 2 + entry_len;
     if (out.len < total) return error.OutputTooSmall;
@@ -4888,9 +4890,9 @@ fn validateEncodedOid(oid: []const u8) Error!void {
     if (!at_component_start) return error.BadHandshake;
 }
 
-/// The provider profile supports one ML-DSA leaf directly issued by a
-/// supported classical issuer. The leaf's signature scheme is checked against
-/// signature_algorithms_cert, with RFC 8446's signature_algorithms fallback.
+/// The provider profile supports an ML-DSA leaf with a direct classical or
+/// ML-DSA issuer. Check the signature on the certificate independently of the
+/// leaf's proof, falling back to signature_algorithms when extension 50 is absent.
 fn validateV2ClientCertificateRequest(
     request: V2ClientCertificateRequest,
     proof_scheme: tls_signature_scheme.SignatureScheme,
@@ -5064,6 +5066,20 @@ fn verifyChainToTrustAnchorsPath(chain: []const []const u8, anchors: []const []c
     return (try verifyChainWithIssuerPolicy(chain, anchors, server_name, now, null)).path;
 }
 
+/// Authenticate a server certificate chain for another TLS transport. Require
+/// both a verification time and an issuer policy. The path borrows the input
+/// DER. CertificateVerify and Finished remain the transport's responsibility.
+pub fn verifyServerChainWithIssuerPolicy(
+    chain: []const []const u8,
+    anchors: []const []const u8,
+    server_name: []const u8,
+    now: i64,
+    allowed: []const u16,
+) Error!x509_verify.ValidatedPath {
+    if (server_name.len == 0 or allowed.len == 0) return error.BadCertificate;
+    return verifyChainWithIssuerPolicy(chain, anchors, server_name, now, allowed);
+}
+
 fn verifyChainWithIssuerPolicy(chain: []const []const u8, anchors: []const []const u8, server_name: []const u8, now: ?i64, allowed: ?[]const u16) Error!x509_verify.ValidatedPath {
     if (chain.len == 0) return error.EmptyCertificateChain;
     if (anchors.len == 0) return error.UnknownCa;
@@ -5082,7 +5098,7 @@ fn verifyChainWithIssuerPolicy(chain: []const []const u8, anchors: []const []con
     // validity, NameConstraints incl. the accepted name, pathLenConstraint,
     // and the anchor's own constraints) are shared with the TLS 1.2 client.
     // The signature primitive covers the full sig-alg set (RSA PKCS#1
-    // SHA-256/384/512, RSASSA-PSS, ECDSA P-256/P-384, Ed25519).
+    // SHA-256/384/512, RSASSA-PSS, ECDSA P-256/P-384, Ed25519 and ML-DSA).
     return x509_verify.buildServerPathWithIssuerPolicy(chain, anchors, server_name, now, allowed);
 }
 
@@ -5276,6 +5292,15 @@ fn secureZero(buf: []u8) void {
         const p: *volatile u8 = @ptrCast(b);
         p.* = 0;
     }
+}
+
+test "server name encoding rejects empty names and lengths exceeding the extension" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectError(error.BadHandshake, buildSniBody(&buf, ""));
+    const too_long: [std.math.maxInt(u16) - 4]u8 = @splat(0x61);
+    try std.testing.expectError(error.BadHandshake, buildSniBody(&buf, &too_long));
+    try std.testing.expectError(error.OutputTooSmall, buildSniBody(buf[0..13], "quic.test"));
+    try std.testing.expectEqualSlices(u8, "\x00\x0c\x00\x00\x09quic.test", try buildSniBody(&buf, "quic.test"));
 }
 
 test "ClientHello record carries SNI, TLS 1.3, suites, and key shares" {
@@ -6436,6 +6461,23 @@ fn wrapV2CertificateRequest(allocator: Allocator, extensions: []const u8) Error!
     try appendU16(allocator, &body, @intCast(extensions.len));
     try body.appendSlice(allocator, extensions);
     return try body.toOwnedSlice(allocator);
+}
+
+test "v2 CertificateRequest keeps disjoint ML-DSA proof and issuer lists separate" {
+    const allocator = std.testing.allocator;
+    var proof_buf: [4]u8 = undefined;
+    var cert_buf: [6]u8 = undefined;
+    var extensions: std.ArrayList(u8) = .empty;
+    defer extensions.deinit(allocator);
+    try appendV2RequestExtension(allocator, &extensions, 13, try tls_signature_scheme.build(&proof_buf, &.{.mldsa65}));
+    try appendV2RequestExtension(allocator, &extensions, 50, try tls_signature_scheme.build(&cert_buf, &.{ .mldsa44, .mldsa87 }));
+    const body = try wrapV2CertificateRequest(allocator, extensions.items);
+    defer allocator.free(body);
+    const request = try parseV2ClientCertificateRequest(body);
+    try validateV2ClientCertificateRequest(request, .mldsa65, .mldsa44, "");
+    try validateV2ClientCertificateRequest(request, .mldsa65, .mldsa87, "");
+    try std.testing.expectError(error.UnsupportedSignatureScheme, validateV2ClientCertificateRequest(request, .mldsa65, .mldsa65, ""));
+    try std.testing.expectError(error.UnsupportedSignatureScheme, validateV2ClientCertificateRequest(request, .mldsa44, .mldsa87, ""));
 }
 
 test "v2 CertificateRequest binds ML-DSA proof separately from Ed25519 or P-256 certificate signatures" {
