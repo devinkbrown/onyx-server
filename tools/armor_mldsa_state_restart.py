@@ -106,9 +106,15 @@ def refuse(
     crl: Path,
     reason: str,
     minimum: int = 0,
+    *,
+    checkpoint: bytes | None = None,
+    bootstrap: bool = False,
 ) -> None:
+    command_line = server_command(executable, ca_der, leaf_der, crl, minimum, state, bootstrap)
+    if checkpoint is not None:
+        command_line.extend(("--crl-checkpoint", checkpoint.hex()))
     result = subprocess.run(
-        server_command(executable, ca_der, leaf_der, crl, minimum, state),
+        command_line,
         input=key,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -289,13 +295,43 @@ def run_case(executable: Path, openssl: str, work: Path) -> int:
     refuse(executable, ca["der"], leaf_der, key, state, conflict, "CrlNumberConflict")
     refuse(executable, ca["der"], leaf_der, key, state, earlier, "CrlUpdateRollback")
 
+    # Verify each competing signed history independently. An absent input file
+    # distinguishes reconciliation failure from later list validation.
+    missing = work / "unavailable.der"
+    for name, alternate, reason in (
+        ("conflict", conflict, "CrlNumberConflict"),
+        ("regression", earlier, "CrlUpdateRollback"),
+    ):
+        other = work / name
+        other.mkdir(mode=0o700)
+        exchange(executable, openssl, work, ca, leaf_der, key, other, alternate, name, bootstrap=True)
+        other_record = other / STATE_RECORD_NAME
+        competing = other_record.read_bytes()
+        refuse(executable, ca["der"], leaf_der, key, state, missing, reason, checkpoint=competing)
+        refuse(executable, ca["der"], leaf_der, key, other, missing, reason, checkpoint=retained)
+        issuer.check(record.read_bytes() == retained and other_record.read_bytes() == competing,
+                     f"{name} reconciliation changed an issuer record")
+
     interrupt_during_list_read(
         executable, work, ca["der"], leaf_der, key, state, origin, number + 1,
     )
     refuse(executable, ca["der"], leaf_der, key, state, origin, "CrlNumberTooLow")
     exchange(executable, openssl, work, ca, leaf_der, key, state, next_good, "recovered")
     refuse(executable, ca["der"], leaf_der, key, state, origin, "CrlNumberTooLow")
-    return 3
+
+    # A checkpoint alone cannot bootstrap a missing store implicitly. Explicit
+    # recovery saves the known minimum even when the first list is unavailable.
+    latest = record.read_bytes()
+    recovered = work / "new-store"
+    recovered.mkdir(mode=0o700)
+    refuse(executable, ca["der"], leaf_der, key, recovered, next_good, "RecordMissing", checkpoint=latest)
+    refuse(executable, ca["der"], leaf_der, key, recovered, missing, "FileNotFound",
+           checkpoint=latest, bootstrap=True)
+    issuer.check((recovered / STATE_RECORD_NAME).read_bytes() == latest, "bootstrap lost its checkpoint")
+    refuse(executable, ca["der"], leaf_der, key, recovered, origin, "CrlNumberTooLow", checkpoint=retained)
+    exchange(executable, openssl, work, ca, leaf_der, key, recovered, next_good, "recovered-store")
+    issuer.check((recovered / STATE_RECORD_NAME).read_bytes() == latest, "older checkpoint lowered the floor")
+    return 6
 
 
 def main() -> None:
@@ -318,8 +354,9 @@ def main() -> None:
             work = Path(temporary)
             work.chmod(0o700)
             echoes = run_case(executable, openssl, work)
-        issuer.check(echoes == 3, "restart test did not complete all three HRR echoes")
-        print("PASS issuer CRL state restart: U159 boundary, TBS duplicate, rollback, interrupted floor persistence, and 3 HRR echoes")
+        issuer.check(echoes == 6, "restart test did not complete all six HRR echoes")
+        print("PASS issuer CRL state restart: U159 boundary, TBS duplicate, rollback, interrupted "
+              "floor persistence, incompatible histories, explicit recovery and 6 HRR echoes")
     finally:
         os.umask(old_umask)
 

@@ -43,6 +43,10 @@ def backlog_readable(listener: socket.socket, expected: bool, label: str, timeou
           f"expected={expected} ready={listener in ready}")
 
 
+def checkpoint_args(pq_record: bytes, ed_record: bytes) -> tuple[str, ...]:
+    return ("--pq-crl-checkpoint", pq_record.hex(), "--ed-crl-checkpoint", ed_record.hex())
+
+
 def spawn_peer(
     executable: Path,
     log: Path,
@@ -58,11 +62,14 @@ def spawn_peer(
     ed_state: Path,
     *,
     refresh: tuple[str, Path, int] | None = None,
+    checkpoints: tuple[bytes, bytes] | None = None,
 ) -> subprocess.Popen:
     argv = crl.server_args(
         executable, pq_identity, ed_identity, policy, 1, action,
         pq_crl, ed_crl, pq_state, ed_state, refresh=refresh,
     )
+    if checkpoints is not None:
+        argv.extend(checkpoint_args(*checkpoints))
     argv.extend(("--mixed-listener-fd", str(listener.fileno()), str(port)))
     with log.open("wb") as output:
         return subprocess.Popen(
@@ -120,11 +127,14 @@ def inherited_startup_failure(
     pq_state: Path,
     ed_state: Path,
     expected: str,
+    *,
+    extra: tuple[str, ...] = (),
 ) -> None:
     argv = crl.server_args(
         executable, pq_identity, ed_identity, policy, 1, action,
         pq_crl, ed_crl, pq_state, ed_state,
     )
+    argv.extend(extra)
     argv.extend(("--mixed-listener-fd", str(listener.fileno()), str(port)))
     result = subprocess.run(
         argv,
@@ -237,7 +247,7 @@ def case(
     revoked_side: str | None,
     label: str,
     successor_policy: str | None = None,
-) -> None:
+) -> tuple[bytes, bytes]:
     state_pq, state_ed = crl.clone_states(base_pq, base_ed, work / f"{label}-state")
 
     def snapshots() -> tuple[bytes, bytes]:
@@ -267,6 +277,7 @@ def case(
         with managed_peer(
             executable, a_log, supervisor, port, pq_a, ed_a, policy, action,
             clean_pq, clean_ed, state_pq, state_ed, refresh=refresh,
+            checkpoints=snapshots() if refresh is not None else None,
         ) as a_server:
             send_keys(a_server, pq_a, ed_a)
             wait_same_listener(a_server, a_log, port)
@@ -384,6 +395,93 @@ def case(
         )
     check(snapshots() == accepted, f"{label}: startup refusals changed saved issuer state")
     print(f"PASS {label} on one inherited listener")
+    return accepted
+
+
+def restore_listener(
+    executable: Path,
+    openssl: str,
+    work: Path,
+    identities: tuple[mixed.Identity, mixed.Identity],
+    backups: tuple[Path, Path],
+    checkpoints: tuple[bytes, bytes],
+    old_lists: tuple[Path, Path],
+    current_lists: tuple[Path, Path],
+) -> None:
+    """Restore both issuers from an older backup with a live client in the queue."""
+    flags = checkpoint_args(*checkpoints)
+    pq_record, ed_record = checkpoints
+    damaged_ed = ed_record[:-1] + bytes([ed_record[-1] ^ 1])
+    invalid = (
+        (flags[:2], "InvalidArguments"),
+        (flags[2:], "InvalidArguments"),
+        (flags + flags[:2], "InvalidArguments"),
+        (flags + flags[2:], "InvalidArguments"),
+        (checkpoint_args(ed_record, ed_record), "CrlIssuerMismatch"),
+        (checkpoint_args(pq_record, pq_record), "CrlIssuerMismatch"),
+        (checkpoint_args(pq_record, damaged_ed), "InvalidEncoding"),
+    )
+    for side, policy in enumerate(("prefer-pq", "prefer-ed")):
+        states = crl.clone_states(*backups, work / f"restored-{policy}")
+
+        def records() -> tuple[bytes, bytes]:
+            return crl.state_record(states[0]).read_bytes(), crl.state_record(states[1]).read_bytes()
+
+        before = records()
+        check(all(a != b for a, b in zip(before, checkpoints)), "restore fixture needs two older records")
+        selected = identities[side]
+        suite = server.SUITES[0]
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            client_log = work / f"restore-{policy}-client.log"
+            with managed_client(
+                openssl, client_log, address(listener.getsockname()), selected.ca["cert"], suite, retry=False,
+            ) as client:
+                backlog_readable(listener, True, "restore queue", 5.0)
+
+                def refuse(lists: tuple[Path, Path], extra: tuple[str, ...], reason: str,
+                           minima: tuple[int, int] = (0, 0)) -> None:
+                    inherited_startup_failure(
+                        executable, listener, port, *identities, policy, "stable",
+                        (lists[0], minima[0]), (lists[1], minima[1]), *states, reason, extra=extra,
+                    )
+                    backlog_readable(listener, True, f"restore after {reason}")
+
+                for bad_flags, reason in invalid:
+                    refuse(current_lists, bad_flags, reason)
+                    check(records() == before, f"{reason} changed a store before checking both issuers")
+                for minima in ((1 << 159, 0), (0, 1 << 159)):
+                    refuse(current_lists, flags, "CrlNumberTooHigh", minima)
+                    check(records() == before, "invalid minimum changed an issuer store")
+
+                # Pin both histories even when opening the first CRL fails. A
+                # later process with just the local files must retain both.
+                stale_pq = (old_lists[0], current_lists[1])
+                stale_ed = (current_lists[0], old_lists[1])
+                if side == 0:
+                    refuse((work / "missing-list.der", current_lists[1]), flags, "FileNotFound")
+                    check(records() == checkpoints, "missing first CRL lost a restored checkpoint")
+                refuse((stale_pq, stale_ed)[side], flags, "CrlNumberTooLow")
+                check(records() == checkpoints, "restore failed to retain both independent checkpoints")
+                for stale in (stale_pq, stale_ed):
+                    refuse(stale, (), "CrlNumberTooLow")
+                    check(records() == checkpoints, "unguarded restart changed a restored decision")
+
+                log = work / f"restore-{policy}-server.log"
+                with managed_peer(
+                    executable, log, listener, port, *identities, policy, "stable",
+                    (current_lists[0], 0), (current_lists[1], 0), *states, checkpoints=checkpoints,
+                ) as process:
+                    send_keys(process, *identities)
+                    wait_same_listener(process, log, port)
+                    complete_echo(client, client_log, selected, suite, retry=False, label=policy)
+                    expected = server.pass_line(selected.scheme, False, "A", len(server.ECHO))
+                    server.server_result(process, log, (expected,))
+                    backlog_readable(listener, False, "restore accepted client")
+                check(records() == checkpoints, "successful recovery changed a restored decision")
+        print(f"PASS {policy} checkpoint recovery preserved both histories and the original queued connection")
 
 
 def main() -> None:
@@ -432,14 +530,22 @@ def main() -> None:
                 ("prefer-pq", "stable", None, "pq-to-ed", "prefer-ed"),
                 ("prefer-ed", "stable", None, "ed-to-pq", "prefer-pq"),
             )
+            retained = None
             for policy, action, revoked_side, label, next_policy in cases:
-                case(
+                accepted = case(
                     executable, openssl, work, pq_a, ed_a, pq_b, ed_b,
                     clean_pq, clean_ed, updated_pq, updated_ed, base_pq, base_ed,
                     policy=policy, action=action, revoked_side=revoked_side, label=label,
                     successor_policy=next_policy,
                 )
+                if retained is None:
+                    retained = accepted
+                check(accepted == retained, f"{label}: handoffs disagreed on issuer history")
 
+            restore_listener(
+                executable, openssl, work, (pq_b, ed_b), (base_pq, base_ed), retained,
+                (clean_pq[0], clean_ed[0]), (updated_pq[0], updated_ed[0]),
+            )
             check((crl.state_record(base_pq).read_bytes(), crl.state_record(base_ed).read_bytes())
                   == base_bytes, "handoff cases changed the baseline CRL stores")
             print(

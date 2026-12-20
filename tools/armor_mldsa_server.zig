@@ -284,6 +284,8 @@ fn scopedCrlFlag(text: []const u8) ?ScopedCrlFlag {
     if (std.mem.eql(u8, text, "--ed-crl-state")) return .{ .side = .ed, .normalized = "--crl-state", .value_count = 1 };
     if (std.mem.eql(u8, text, "--pq-bootstrap-crl-state")) return .{ .side = .pq, .normalized = "--bootstrap-crl-state", .value_count = 1 };
     if (std.mem.eql(u8, text, "--ed-bootstrap-crl-state")) return .{ .side = .ed, .normalized = "--bootstrap-crl-state", .value_count = 1 };
+    if (std.mem.eql(u8, text, "--pq-crl-checkpoint")) return .{ .side = .pq, .normalized = "--crl-checkpoint", .value_count = 1 };
+    if (std.mem.eql(u8, text, "--ed-crl-checkpoint")) return .{ .side = .ed, .normalized = "--crl-checkpoint", .value_count = 1 };
     return null;
 }
 
@@ -301,9 +303,9 @@ const ArgSlice = struct {
 fn parseTrailingOptions(args: anytype) !TrailingOptions {
     var crl_values: [16][]const u8 = undefined;
     var crl_len: usize = 0;
-    var pq_values: [8][]const u8 = undefined;
+    var pq_values: [10][]const u8 = undefined;
     var pq_len: usize = 0;
-    var ed_values: [8][]const u8 = undefined;
+    var ed_values: [10][]const u8 = undefined;
     var ed_len: usize = 0;
     var mixed: ?MixedOptions = null;
     var inherited_listener: ?mixed_listener.Options = null;
@@ -338,7 +340,7 @@ fn parseTrailingOptions(args: anytype) !TrailingOptions {
 
         if (scopedCrlFlag(arg)) |scoped| {
             has_scoped_crl = true;
-            const values: *[8][]const u8 = if (scoped.side == .pq) &pq_values else &ed_values;
+            const values: *[10][]const u8 = if (scoped.side == .pq) &pq_values else &ed_values;
             const len: *usize = if (scoped.side == .pq) &pq_len else &ed_len;
             try appendArg(values, len, scoped.normalized);
             for (0..scoped.value_count) |_|
@@ -350,7 +352,8 @@ fn parseTrailingOptions(args: anytype) !TrailingOptions {
         try appendArg(&crl_values, &crl_len, arg);
         const extra: usize = if (std.mem.eql(u8, arg, "--crl") or
             std.mem.eql(u8, arg, "--refresh-crl")) 2 else if (std.mem.eql(u8, arg, "--crl-state") or
-            std.mem.eql(u8, arg, "--bootstrap-crl-state")) 1 else 0;
+            std.mem.eql(u8, arg, "--bootstrap-crl-state") or
+            std.mem.eql(u8, arg, "--crl-checkpoint")) 1 else 0;
         for (0..extra) |_| try appendArg(&crl_values, &crl_len, args.next() orelse return error.InvalidArguments);
     }
 
@@ -362,6 +365,8 @@ fn parseTrailingOptions(args: anytype) !TrailingOptions {
         const pq = try crl_args.Options.parse(&pq_iter);
         const ed = try crl_args.Options.parse(&ed_iter);
         if (pq.initial == null or ed.initial == null or pq.state == null or ed.state == null)
+            return error.InvalidArguments;
+        if ((pq.state.?.checkpoint == null) != (ed.state.?.checkpoint == null))
             return error.InvalidArguments;
         return .{
             .crl = .{},
@@ -536,6 +541,15 @@ fn run(init: std.process.Init) !void {
     if (trailing.scoped_crl) |scoped| {
         durable_state = try scoped.pq.openState(&registry, io);
         ed_durable_state = try scoped.ed.openState(&ed_registry, io);
+        if (scoped.pq.state.?.checkpoint != null) {
+            try crl_args.DurableState.preparePair(
+                io,
+                if (durable_state) |*state| state else return error.CrlStateRequired,
+                scoped.pq.initial.?.min_number,
+                if (ed_durable_state) |*state| state else return error.CrlStateRequired,
+                scoped.ed.initial.?.min_number,
+            );
+        }
         try scoped.pq.installInitialWithState(
             &registry,
             gpa,

@@ -49,6 +49,7 @@ pub const Source = struct {
 pub const StateOptions = struct {
     path: []const u8,
     bootstrap: bool,
+    checkpoint: ?[floor_mod.encoded_len]u8 = null,
 };
 
 /// One stable store handle and its decoded state for the full peer lifetime.
@@ -57,8 +58,15 @@ pub const StateOptions = struct {
 pub const DurableState = struct {
     _store: Store,
     _floor: floor_mod.State,
+    _initial_persisted: bool = false,
 
-    pub fn open(io: std.Io, path: []const u8, bootstrap: bool, issuer_der: []const u8) !DurableState {
+    pub fn open(
+        io: std.Io,
+        path: []const u8,
+        bootstrap: bool,
+        issuer_der: []const u8,
+        checkpoint_bytes: ?[floor_mod.encoded_len]u8,
+    ) !DurableState {
         if (comptime builtin.os.tag == .linux) {
             const issuer_sha256 = sha256(issuer_der);
             var store = try store_mod.Store.open(io, path, bootstrap);
@@ -69,7 +77,11 @@ pub const DurableState = struct {
                 try store.read(io, &bytes);
                 break :blk try floor_mod.State.decode(&bytes, issuer_sha256);
             };
-            return .{ ._store = store, ._floor = state };
+            const reconciled = if (checkpoint_bytes) |bytes| blk: {
+                const checkpoint = try floor_mod.State.decode(&bytes, issuer_sha256);
+                break :blk try state.reconcile(checkpoint);
+            } else state;
+            return .{ ._store = store, ._floor = reconciled };
         } else return error.UnsupportedCrlState;
     }
 
@@ -95,7 +107,11 @@ pub const DurableState = struct {
 
         const begun = try self._floor.begin(source.min_number, refresh);
         max_floor = begun.minimum;
-        try self.persist(io, begun);
+        // A mixed recovery has already committed both initial floors. Consume
+        // that fact once. A refresh or a higher minimum always needs a write.
+        const reuse = self._initial_persisted and !refresh and begun.minimum == self._floor.minimum;
+        self._initial_persisted = false;
+        if (!reuse) try self.persist(io, begun);
         self._floor = begun;
 
         const der = try readBounded(allocator, io, source.path);
@@ -132,6 +148,26 @@ pub const DurableState = struct {
             try self._store.persist(io, &encoded);
         } else return error.UnsupportedCrlState;
     }
+
+    /// Both histories and caller minima must validate before either write.
+    /// The files are independent. If the second write fails, startup must
+    /// stop and the supervisor must supply both checkpoints on the retry.
+    pub fn preparePair(
+        io: std.Io,
+        pq: *DurableState,
+        pq_minimum: u160,
+        ed: *DurableState,
+        ed_minimum: u160,
+    ) !void {
+        const pq_floor = try pq._floor.begin(pq_minimum, false);
+        const ed_floor = try ed._floor.begin(ed_minimum, false);
+        try pq.persist(io, pq_floor);
+        pq._floor = pq_floor;
+        try ed.persist(io, ed_floor);
+        ed._floor = ed_floor;
+        pq._initial_persisted = true;
+        ed._initial_persisted = true;
+    }
 };
 
 pub const Options = struct {
@@ -143,6 +179,7 @@ pub const Options = struct {
     /// flags, missing values, and refresh-before-initial all fail closed.
     pub fn parse(args: anytype) !Options {
         var options: Options = .{};
+        var checkpoint: ?[floor_mod.encoded_len]u8 = null;
         while (args.next()) |option| {
             if (std.mem.eql(u8, option, "--crl")) {
                 if (options.initial != null) return error.InvalidArguments;
@@ -162,9 +199,15 @@ pub const Options = struct {
             } else if (std.mem.eql(u8, option, "--bootstrap-crl-state")) {
                 if (options.state != null) return error.InvalidArguments;
                 options.state = .{ .path = try nextValue(args), .bootstrap = true };
+            } else if (std.mem.eql(u8, option, "--crl-checkpoint")) {
+                if (checkpoint != null) return error.InvalidArguments;
+                checkpoint = try parseCheckpoint(try nextValue(args));
             } else return error.InvalidArguments;
         }
         if (options.state != null and options.initial == null) return error.InvalidArguments;
+        if (checkpoint != null and (options.state == null or options.initial == null))
+            return error.InvalidArguments;
+        if (options.state) |*state| state.checkpoint = checkpoint;
         if (options.state != null and builtin.os.tag != .linux) return error.UnsupportedCrlState;
         return options;
     }
@@ -172,7 +215,13 @@ pub const Options = struct {
     pub fn openState(self: Options, registry: anytype, io: std.Io) !?DurableState {
         const state_options = self.state orelse return null;
         const source = self.initial orelse return error.InvalidArguments;
-        return DurableState.open(io, state_options.path, state_options.bootstrap, registry.issuerDer()) catch |err| {
+        return DurableState.open(
+            io,
+            state_options.path,
+            state_options.bootstrap,
+            registry.issuerDer(),
+            state_options.checkpoint,
+        ) catch |err| {
             registry.rejectCrl(source.min_number);
             return err;
         };
@@ -228,6 +277,17 @@ fn parseNumber(text: []const u8) !u160 {
     if (text.len == 0) return error.InvalidCrlNumber;
     for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidCrlNumber;
     return std.fmt.parseInt(u160, text, 10) catch return error.InvalidCrlNumber;
+}
+
+fn parseCheckpoint(text: []const u8) ![floor_mod.encoded_len]u8 {
+    if (text.len != 2 * floor_mod.encoded_len) return error.InvalidArguments;
+    for (text) |byte| {
+        if (!((byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f')))
+            return error.InvalidArguments;
+    }
+    var decoded: [floor_mod.encoded_len]u8 = undefined;
+    _ = std.fmt.hexToBytes(&decoded, text) catch return error.InvalidArguments;
+    return decoded;
 }
 
 fn nextValue(args: anytype) ![]const u8 {
@@ -295,6 +355,47 @@ test "CRL trailing options retain refresh ordering and duplicate checks" {
         &.{ "--refresh-crl", "refresh.der", "5" },
         &.{ "--crl", "base.der", "4", "--crl", "other.der", "5" },
         &.{ "--crl", "base.der", "4", "--refresh-crl", "refresh.der", "5", "--refresh-crl", "later.der", "6" },
+    };
+    inline for (invalid) |values| {
+        var args = TestArgs{ .values = values };
+        try std.testing.expectError(error.InvalidArguments, Options.parse(&args));
+    }
+}
+
+test "CRL checkpoint accepts exact lowercase encoded state with explicit storage" {
+    const checkpoint_text: [2 * floor_mod.encoded_len]u8 = @splat('0');
+    var args = TestArgs{ .values = &.{
+        "--crl-checkpoint",
+        &checkpoint_text,
+        "--bootstrap-crl-state",
+        "fresh",
+        "--crl",
+        "base.der",
+        "0",
+    } };
+    if (builtin.os.tag != .linux) {
+        try std.testing.expectError(error.UnsupportedCrlState, Options.parse(&args));
+        return;
+    }
+    const parsed = try Options.parse(&args);
+    try std.testing.expect(parsed.state.?.bootstrap);
+    try std.testing.expect(parsed.state.?.checkpoint != null);
+    for (parsed.state.?.checkpoint.?) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+}
+
+test "CRL checkpoint rejects malformed, duplicate, or missing state options" {
+    const checkpoint_text: [2 * floor_mod.encoded_len]u8 = @splat('0');
+    var uppercase_text = checkpoint_text;
+    uppercase_text[0] = 'A';
+    var invalid_hex_text = checkpoint_text;
+    invalid_hex_text[0] = 'g';
+    const invalid = .{
+        &.{ "--crl-checkpoint", "00" },
+        &.{ "--crl", "base.der", "0", "--crl-checkpoint", &uppercase_text, "--crl-state", "state" },
+        &.{ "--crl", "base.der", "0", "--crl-checkpoint", &invalid_hex_text, "--crl-state", "state" },
+        &.{ "--crl-checkpoint", &checkpoint_text },
+        &.{ "--crl-state", "state", "--crl-checkpoint", &checkpoint_text },
+        &.{ "--crl", "base.der", "0", "--crl-state", "state", "--crl-checkpoint", &checkpoint_text, "--crl-checkpoint", &checkpoint_text },
     };
     inline for (invalid) |values| {
         var args = TestArgs{ .values = values };

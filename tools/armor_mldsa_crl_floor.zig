@@ -110,6 +110,47 @@ pub const State = struct {
         return result;
     }
 
+    /// Reconcile a locally restored state with an independently retained,
+    /// trusted checkpoint. The checkpoint contains only metadata that was
+    /// already verified by its caller; this method performs no CRL or
+    /// signature verification.
+    pub fn reconcile(self: State, checkpoint: State) Error!State {
+        try self.validate();
+        try checkpoint.validate();
+        if (!std.mem.eql(u8, &self.issuer_sha256, &checkpoint.issuer_sha256))
+            return error.CrlIssuerMismatch;
+
+        const newest = if (self.last_verified) |local_snapshot| blk: {
+            if (checkpoint.last_verified) |checkpoint_snapshot| {
+                if (local_snapshot.number == checkpoint_snapshot.number) {
+                    if (!sameSnapshotContent(local_snapshot, checkpoint_snapshot))
+                        return error.CrlNumberConflict;
+                    break :blk local_snapshot;
+                }
+
+                const older, const newer = if (local_snapshot.number < checkpoint_snapshot.number)
+                    .{ local_snapshot, checkpoint_snapshot }
+                else
+                    .{ checkpoint_snapshot, local_snapshot };
+                if (newer.this_update < older.this_update or
+                    newer.next_update < older.next_update)
+                    return error.CrlUpdateRollback;
+                break :blk newer;
+            }
+            break :blk local_snapshot;
+        } else checkpoint.last_verified;
+
+        const refresh_pending = pendingRefreshUnresolved(self, newest) or
+            pendingRefreshUnresolved(checkpoint, newest);
+
+        return .{
+            .issuer_sha256 = self.issuer_sha256,
+            .minimum = @max(self.minimum, checkpoint.minimum),
+            .last_verified = newest,
+            .refresh_pending = refresh_pending,
+        };
+    }
+
     /// Encode a canonical, fixed-size record. An invalid manually-mutated
     /// State value is still encoded, but `decode` will reject it.
     pub fn encode(self: State) [encoded_len]u8 {
@@ -194,6 +235,13 @@ fn sameSnapshotContent(left: Snapshot, right: Snapshot) bool {
         std.mem.eql(u8, &left.tbs_sha256, &right.tbs_sha256);
 }
 
+fn pendingRefreshUnresolved(state: State, newest: ?Snapshot) bool {
+    if (!state.refresh_pending) return false;
+    const baseline = state.last_verified orelse return true;
+    const newest_snapshot = newest orelse return true;
+    return newest_snapshot.number <= baseline.number;
+}
+
 fn writeNumber(out: []u8, value: u160) void {
     var remaining = value;
     var index = out.len;
@@ -235,6 +283,12 @@ fn makeSnapshot(number: u160, this_update: i64, next_update: i64, tag: u8) Snaps
         .next_update = next_update,
         .tbs_sha256 = tbs_sha256,
     };
+}
+
+fn expectSameState(left: State, right: State) !void {
+    const left_bytes = left.encode();
+    const right_bytes = right.encode();
+    try std.testing.expectEqualSlices(u8, &left_bytes, &right_bytes);
 }
 
 test "floor is raised before acquisition and refresh pending survives restart" {
@@ -361,4 +415,85 @@ test "codec rejects damaged bytes, lengths, flags, impossible metadata, and issu
     too_large_state.minimum = max_number + 1;
     const too_large = too_large_state.encode();
     try std.testing.expectError(error.InvalidEncoding, State.decode(&too_large, issuer));
+}
+
+test "reconciliation is commutative and idempotent for empty and minimum-only history" {
+    const issuer: [hash_len]u8 = @splat(0x8a);
+    const empty = State.init(issuer);
+    const low_floor = try empty.begin(4, false);
+    const high_floor = try empty.begin(9, false);
+
+    const empty_merged = try empty.reconcile(empty);
+    try expectSameState(empty, empty_merged);
+    try expectSameState(try empty.reconcile(low_floor), try low_floor.reconcile(empty));
+
+    const forward = try low_floor.reconcile(high_floor);
+    const reverse = try high_floor.reconcile(low_floor);
+    try expectSameState(forward, reverse);
+    try expectSameState(forward, try forward.reconcile(forward));
+    try std.testing.expectEqual(@as(u160, 9), forward.minimum);
+    try std.testing.expect(forward.last_verified == null);
+    try std.testing.expect(!forward.refresh_pending);
+}
+
+test "reconciliation retains maximum floor and newest nonregressing snapshot" {
+    const issuer: [hash_len]u8 = @splat(0x9b);
+    const old_state = try State.init(issuer).accept(makeSnapshot(4, 20, 30, 1));
+    const newer_snapshot_state = try State.init(issuer).accept(makeSnapshot(7, 21, 31, 2));
+    const checkpoint = try newer_snapshot_state.begin(12, false);
+
+    const forward = try old_state.reconcile(checkpoint);
+    const reverse = try checkpoint.reconcile(old_state);
+    try expectSameState(forward, reverse);
+    try expectSameState(forward, try forward.reconcile(forward));
+    try std.testing.expectEqual(@as(u160, 12), forward.minimum);
+    try std.testing.expectEqual(@as(u160, 7), forward.last_verified.?.number);
+    try std.testing.expectEqual(@as(i64, 21), forward.last_verified.?.this_update);
+
+    const max_state = try State.init(issuer).accept(makeSnapshot(max_number, 40, 50, 3));
+    const max_floor = try State.init(issuer).begin(max_number, false);
+    const max_forward = try max_state.reconcile(max_floor);
+    const max_reverse = try max_floor.reconcile(max_state);
+    try expectSameState(max_forward, max_reverse);
+    try std.testing.expectEqual(max_number, max_forward.minimum);
+    try std.testing.expectEqual(max_number, max_forward.last_verified.?.number);
+}
+
+test "reconciliation keeps equal-number refresh pending and clears it only with newer verification" {
+    const issuer: [hash_len]u8 = @splat(0xac);
+    const baseline = try State.init(issuer).accept(makeSnapshot(8, 100, 110, 4));
+    const pending = try baseline.begin(8, true);
+    const equal_checkpoint = try State.init(issuer).accept(makeSnapshot(8, 100, 110, 4));
+
+    const equal_forward = try pending.reconcile(equal_checkpoint);
+    const equal_reverse = try equal_checkpoint.reconcile(pending);
+    try expectSameState(equal_forward, equal_reverse);
+    try std.testing.expect(equal_forward.refresh_pending);
+    try expectSameState(equal_forward, try equal_forward.reconcile(equal_forward));
+
+    const newer_checkpoint = try State.init(issuer).accept(makeSnapshot(9, 101, 111, 5));
+    const newer_forward = try pending.reconcile(newer_checkpoint);
+    const newer_reverse = try newer_checkpoint.reconcile(pending);
+    try expectSameState(newer_forward, newer_reverse);
+    try std.testing.expect(!newer_forward.refresh_pending);
+    try std.testing.expectEqual(@as(u160, 9), newer_forward.last_verified.?.number);
+}
+
+test "reconciliation rejects issuer mismatch, same-number conflict, and time rollback" {
+    const issuer: [hash_len]u8 = @splat(0xbd);
+    const state = try State.init(issuer).accept(makeSnapshot(4, 20, 30, 6));
+    const other_issuer = try State.init(@as([hash_len]u8, @splat(0xbe))).accept(makeSnapshot(4, 20, 30, 6));
+    try std.testing.expectError(error.CrlIssuerMismatch, state.reconcile(other_issuer));
+
+    const conflicting_tbs = try State.init(issuer).accept(makeSnapshot(4, 20, 30, 7));
+    try std.testing.expectError(error.CrlNumberConflict, state.reconcile(conflicting_tbs));
+    const conflicting_window = try State.init(issuer).accept(makeSnapshot(4, 20, 31, 6));
+    try std.testing.expectError(error.CrlNumberConflict, state.reconcile(conflicting_window));
+
+    const rolled_back = try State.init(issuer).accept(makeSnapshot(5, 19, 31, 8));
+    try std.testing.expectError(error.CrlUpdateRollback, state.reconcile(rolled_back));
+
+    var invalid = State.init(issuer);
+    invalid.minimum = max_number + 1;
+    try std.testing.expectError(error.InvalidState, state.reconcile(invalid));
 }

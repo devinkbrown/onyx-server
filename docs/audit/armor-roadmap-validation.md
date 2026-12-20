@@ -552,9 +552,9 @@ The [restart driver](../../tools/armor_mldsa_state_interop.py) uses disposable E
 
 The driver also checked a missing record, a second bootstrap, a damaged record, contention, a higher floor followed by a failed read and the persistent requirement for a newer list. The issuer-change test deliberately supplies a missing CRL file. The expected issuer mismatch must therefore come from the saved state before the peer attempts to read the list.
 
-The [P-256 restart test](../../tools/armor_mldsa_state_restart.py) starts at 2¹⁵⁹ − 2. It accepts a second valid ECDSA signature over the same signed data. It rejects a different list with the same number, a higher number with earlier timestamps and an out-of-range minimum. During an update the driver waits until the server opens a private FIFO, checks that another owner cannot acquire the directory and stops the waiting process. The next owner refuses the older list, recovers with 2¹⁵⁹ − 1 and still refuses the original list. Three application echoes complete per run. This simulates a process interruption on a functioning filesystem. Loss of power or the filesystem was outside the test.
+The [P-256 restart test](../../tools/armor_mldsa_state_restart.py) starts at 2¹⁵⁹ − 2. It accepts a second valid ECDSA signature over the same signed data. It rejects a different list with the same number, a higher number with earlier timestamps and an out-of-range minimum. During an update the driver waits until the server opens a private FIFO, checks that another owner cannot acquire the directory and stops the waiting process. The next owner refuses the older list, recovers with 2¹⁵⁹ − 1 and still refuses the original list. The driver also verifies two separate histories with the same number and different contents, and a later number with earlier times. It rejects each incompatible pair in both orders before reading another list. Explicit recovery to an empty store preserves the checkpoint even when the first list is unavailable. Six retried application echoes complete per run. This simulates a process interruption on a functioning filesystem. Loss of power or the filesystem was outside the test.
 
-Both drivers ran with OpenSSL 3.5.9 against native Linux x86-64 Debug and ReleaseSafe and emulated AArch64 ReleaseSafe, and with OpenSSL 4.1.1 against native ReleaseSafe. In each of the three builds, eight state tests, six storage tests and three option tests passed. A separate delayed-read check held back a valid list until it expired. Each server returned `CrlNotCurrent` without publishing that list or opening a listener.
+Both drivers ran with OpenSSL 3.5.9 against native Linux x86-64 Debug and ReleaseSafe and emulated AArch64 ReleaseSafe, and with OpenSSL 4.1.1 against native ReleaseSafe. In each of the three builds, 12 state tests, six storage tests and five option tests passed. The option test root includes the 12 state tests. A separate delayed-read check held back a valid list until it expired. Each server returned `CrlNotCurrent` without publishing that list or opening a listener.
 
 Use the same two experimental binaries as the direct issuer tests. The drivers create disposable authorities and private state directories. Repeat the unit tests with `-OReleaseSafe` for the optimized build.
 
@@ -567,6 +567,28 @@ python3 -B tools/armor_mldsa_state_interop.py \
   --openssl /path/to/openssl
 python3 -B tools/armor_mldsa_state_restart.py \
   --server .zig-cache/armor-mldsa-server --openssl /path/to/openssl
+```
+
+### Restoring an issuer checkpoint
+
+A Linux supervisor can retain the exact `issuer-crl-state` bytes outside a machine backup. Capture them under exclusive ownership after the prior writer stops, including after a failed refresh. Keep each record with the correct issuer. Supply it as 316 lowercase hexadecimal characters using `--crl-checkpoint HEX` alongside the signed list, trusted minimum and state directory. For a mixed server, use both `--pq-crl-checkpoint HEX` and `--ed-crl-checkpoint HEX`. The arguments contain public revocation metadata. Keep all private key material out of the command line.
+
+The [option parser](../../tools/armor_mldsa_crl_args.zig) requires an existing private store or explicit bootstrap into an empty directory. A checkpoint never repairs a corrupt record in place. The [reconciliation rules](../../tools/armor_mldsa_crl_floor.zig) require the same issuer, identical signed contents and times for equal numbers, and nondecreasing update times for a newer number. A higher minimum survives even without a verified snapshot. Only a later verified number satisfies an unfinished refresh. The signed list supplied on this start must independently pass signature, validity, number and revocation checks.
+
+The [recovery driver](../../tools/armor_mldsa_recovery_interop.py) starts with a working server and a backup of its original state. The issuer revokes the old server and client identities. A separate supervisor retains the updated decision and then encounters a failed refresh without raising the minimum. After restoring the original backup, both roles reject the old signed list. Both persist the pending refresh and refuse an exact repeat of the previously verified list on a restart without the external record. A newer signed list allows the replacement identities to complete retried handshakes and exchange data. Both original credentials remain withdrawn.
+
+The [listener driver](../../tools/armor_mixed_handoff.py) restores two older issuer stores with a client already queued. An incomplete, duplicate, damaged or mismatched pair and either out-of-range caller minimum leave both files unchanged. Both restored decisions survive a missing first CRL. Each issuer independently rejects its old list on a later start. With current lists, the original queued client completes under either credential preference. Each guarded start validates both histories and minimum numbers before committing either baseline. Each issuer file is durable separately. If the second write fails the supervisor must retry with both checkpoints.
+
+Both recovery drivers passed with OpenSSL 3.5.9 on native Linux x86-64 Debug and ReleaseSafe and emulated Linux AArch64 ReleaseSafe, plus OpenSSL 4.1.1 on native ReleaseSafe. For both credential preferences a native Debug trace limited to filesystem operations recorded four file replacements and eight syncs during successful recovery. Each issuer publishes its reconciled baseline once and its newly verified decision once.
+
+The accompanying credential rotation check with OpenSSL 3.5.9 and native ReleaseSafe saw an unexpected Java success marker during parallel execution. The original output was unavailable for diagnosis. A retry using `JAVA_TOOL_OPTIONS` produced a startup notice on standard error, which the invalid-signature check correctly rejected. An isolated run passing `-XX:ActiveProcessorCount=2` directly to Java passed all 24 positive, 48 cross-generation and 12 transcript-swap checks with the original exact output requirements.
+
+The supervisor is the source of trust and freshness for the external record. A checksum alone provides neither. If both copies predate a withdrawal, this mechanism cannot establish that a newer decision exists. A production supervisor would also have to guarantee that its copy survives loss of a host, including failure between a local update and external publication.
+
+```sh
+python3 -B tools/armor_mldsa_recovery_interop.py \
+  --server .zig-cache/armor-mldsa-server --client .zig-cache/armor-mldsa-client \
+  --openssl /path/to/openssl
 ```
 
 ### Go TLS peer
