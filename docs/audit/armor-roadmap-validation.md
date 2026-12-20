@@ -19,13 +19,13 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 
 | Selection | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
-| Full Debug suite, three test binaries | 12,581 | 313 | 0 |
-| TLS and CLI, Debug | 1,465 | 19 | 0 |
-| TLS and CLI, ReleaseSafe | 1,465 | 19 | 0 |
+| Full Debug suite, three test binaries | 12,584 | 313 | 0 |
+| TLS and CLI, Debug | 1,468 | 19 | 0 |
+| TLS and CLI, ReleaseSafe | 1,468 | 19 | 0 |
 | Strict OpenSSL daemon checks | 64 | 0 | 0 |
 | Pinned BoGo selection | 207 | 3 | 0 |
 
-The full Debug runner accounted for all 12,894 discovered tests and reported zero leaks and zero log errors. The server engine source hash matched before and after the run. In both build modes the focused results include 1,354 TLS passes, 19 TLS skips and 111 CLI passes. The ReleaseSafe result covers TLS and CLI. An earlier full ReleaseSafe run preceded the latest group, early-data, retry and CLI changes.
+The full Debug runner accounted for all 12,897 discovered tests and reported zero leaks and zero log errors. The client and server engine source hashes matched before and after the run. In both build modes the focused results include 1,357 TLS passes, 19 TLS skips and 111 CLI passes. The ReleaseSafe result covers TLS and CLI. An earlier full ReleaseSafe run preceded the latest group, early-data, retry and CLI changes.
 
 An earlier full run exposed a test helper that assumed both default clients had allocated the optional group 4587 key pair. The corrected default test asserts its absence. The four-group test requires both allocations and compares the public shares. Both focused tests and the complete rerun passed.
 
@@ -350,6 +350,44 @@ zig build-exe -OReleaseSafe --dep onyx_server --dep tls_transport \
 python3 -B tools/armor_mldsa_server_interop.py \
   --server .zig-cache/armor-mldsa-server --armor zig-out/bin/armor \
   --go /path/to/go --openssl /path/to/openssl
+```
+
+### Experimental ML-DSA client handshakes
+
+The [experimental client](../../tools/armor_mldsa_client.zig) opts into the [client initializer](../../src/crypto/tls_client.zig) with its own root declaration, `ArmorTlsV2ClientIdentity`. This test requires a new mutually authenticated TLS 1.3 connection. The regular client retains its existing options. The two test endpoints have separate names, credentials and trust roots.
+
+| Direction | Credential | What the verifier checks |
+| --- | --- | --- |
+| Server to Armor | ML-DSA-65 for `localhost`, signed by an ML-DSA-65 CA | The client checks the path, time, name, signature and Finished. This provider accepts only an ML-DSA-65 server proof before it will select a client credential. |
+| Armor to server | ML-DSA-44, -65 or -87 for `client.armor.test`, signed by an Ed25519 CA | OpenSSL requires client verification and checks the name. The Go server requires a verified client chain and checks the name and exact leaf. The client issuer is classical in this test. |
+
+The client retains the position of CertificateRequest in the transcript. After authenticating the server it checks the request against the proposed signing scheme, issuer algorithm and CA names. If the certificate algorithm list is absent, the signature algorithm list also constrains the issuer. The provider signs the transcript including the client Certificate message. Armor verifies the result against its own copy of the public leaf before sending the client flight. This profile discards tickets and skips the resumption secret.
+
+The [peer driver](../../tools/armor_mldsa_client_interop.py) ran the following checks on each build. All successful sessions negotiated X25519MLKEM768 and ALPN `irc`. The client required the correct reversal of a 24-byte line after Finished.
+
+| Peer | Cases | Result |
+| --- | ---: | --- |
+| OpenSSL | 18 | Three client proof schemes, three TLS 1.3 cipher suites and both direct and retried handshakes. The incoming Certificate and CertificateVerify showed the expected DER and exact scheme. |
+| [Go 1.27.5](../../tools/armor_go_mldsa_mtls.go) | 6 | Each scheme completed directly and after a retry. Go generated its own ML-DSA server identity and trust root. Its verified-chain and echo results establish client authentication. OpenSSL provides the independent observation of the wire signature scheme. |
+| OpenSSL refusals | 4 | No certificate request, a different requested client CA, a list allowing the client proof but excluding its Ed25519 issuer, and a trusted server using ML-DSA-44. Each failed without an outgoing client leaf or CertificateVerify. |
+
+The last two refusals return the same local error. To distinguish them the driver decodes the server proof and the requested signature algorithms, including the issuer fallback. A control feeds a successful exchange into the check for an absent client identity and requires that check to fail.
+
+The driver requests one session ticket from OpenSSL. This client offers neither a PSK nor a [PSK key exchange mode](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.9). OpenSSL 3.5.9 sent one nonempty ticket with a 7,200-second lifetime after client Finished and before reading the application request. OpenSSL 4.1.1 sent none. After the response the client had no ticket to export in either case. These are two separate observations of [ticket handling](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.7.1). Neither run attempted resumption.
+
+The Linux x86-64 client used OpenSSL 3.5.9 in Debug and ReleaseSafe and OpenSSL 4.1.1 in ReleaseSafe. The Linux AArch64 ReleaseSafe client ran under QEMU 11.0.5 against OpenSSL 3.5.9. OpenSSL and Go ran natively on the host. Source and executable hashes matched across the final runs. The checks cover disposable loopback credentials and do not establish interoperability with a managed issuer or the Onyx account service.
+
+The [separate profile checks](../../tools/armor_mldsa_client_profile.zig) used an inert provider in all three builds. Five groups passed. They cover ten invalid initialization choices, changes to verification and legacy credentials, a raw-key offer before or after the initial ClientHello, ticket and early-data refusal, and allocation failures through initialization and startup. The provider counted one cancellation after cleanup and zero selections or signatures in each of these paths. The allocation sweep ends at the first ClientHello. It does not cover the later signing flight.
+
+```sh
+zig run -OReleaseSafe --dep onyx_server \
+  -Mroot=tools/armor_mldsa_client_profile.zig -Monyx_server=src/root.zig
+zig build-exe -OReleaseSafe --dep onyx_server --dep tls_transport \
+  -Mroot=tools/armor_mldsa_client.zig -Monyx_server=src/root.zig \
+  --dep onyx_server -Mtls_transport=src/cli/tls_transport.zig \
+  -femit-bin=.zig-cache/armor-mldsa-client
+python3 -B tools/armor_mldsa_client_interop.py \
+  --client .zig-cache/armor-mldsa-client --go /path/to/go --openssl /path/to/openssl
 ```
 
 ### Go TLS peer

@@ -54,6 +54,7 @@ const delegated_credential = @import("../proto/delegated_credential.zig");
 const supported_groups = @import("../proto/supported_groups.zig");
 const tls_policy = @import("tls.zig");
 const tls_mldsa = @import("tls_mldsa.zig");
+const cert_sig_scheme = @import("../proto/cert_sig_scheme.zig");
 const cert_compression = @import("../proto/cert_compression.zig");
 const sni = @import("../proto/sni.zig");
 // ECH: `ech_seal` (this package) does the HPKE seal + acceptance confirmation;
@@ -73,6 +74,12 @@ const toml = @import("../proto/toml.zig");
 const x509_selfsign = @import("../proto/x509_selfsign.zig");
 
 const Allocator = std.mem.Allocator;
+const armor_tls_v2_client_enabled = @hasDecl(@import("root"), "ArmorTlsV2ClientIdentity");
+const ArmorTlsV2ClientIdentity = if (armor_tls_v2_client_enabled)
+    @import("root").ArmorTlsV2ClientIdentity
+else
+    void;
+const max_v2_mldsa_signature_len: usize = 4627;
 const Sha256 = hkdf_tls13.Sha256;
 const Sha384 = hkdf_tls13.Sha384;
 /// Largest TLS 1.3 transcript-hash / traffic-secret length we handle (SHA-384).
@@ -637,8 +644,15 @@ pub const Client = struct {
     /// ML-DSA leaf verifier, present only in strict ML-DSA mode. Owns its
     /// verification state and is released by `deinit`.
     mldsa_leaf: ?tls_mldsa.Leaf = null,
+    /// Next-major-only client identity. Armor 1.x builds have `void` storage,
+    /// with no callable `Next.init` entry point and no provider pointer.
+    v2_mode: if (armor_tls_v2_client_enabled) bool else void = if (armor_tls_v2_client_enabled) false else {},
+    v2_identity: if (armor_tls_v2_client_enabled) ?*ArmorTlsV2ClientIdentity else void = if (armor_tls_v2_client_enabled) null else {},
+    v2_identity_cancelled: if (armor_tls_v2_client_enabled) bool else void = if (armor_tls_v2_client_enabled) false else {},
     /// Signature scheme actually used by the verified server CertificateVerify.
     verified_peer_signature_scheme: ?tls_signature_scheme.SignatureScheme = null,
+    /// True only after the server Finished and key schedule have both passed.
+    server_finished_verified: if (armor_tls_v2_client_enabled) bool else void = if (armor_tls_v2_client_enabled) false else {},
     verified_certificate: ?VerifiedCertificate = null,
     selected_alpn: ?[]const u8 = null,
     /// Owned storage for `selected_alpn`: the negotiated protocol is read from the
@@ -696,6 +710,10 @@ pub const Client = struct {
     // the tls_server mTLS loopback tests, never by the production HTTPS path.
     /// Set true once the server's CertificateRequest is seen.
     cert_requested: bool = false,
+    /// Only the transcript offset is retained. `hs_plain` is consumed after
+    /// parsing; the request body is reparsed from the transcript after the
+    /// server's certificate, CertificateVerify and Finished have authenticated.
+    v2_request_transcript_offset: if (armor_tls_v2_client_enabled) ?usize else void = if (armor_tls_v2_client_enabled) null else {},
     /// RFC 7250: opt-in offer that this test client can present a raw public key
     /// as its client certificate. Default false keeps ClientHello byte-identical.
     offer_client_raw_public_key: bool = false,
@@ -934,6 +952,7 @@ pub const Client = struct {
     }
 
     pub fn deinit(self: *Client) void {
+        self.cancelV2Identity();
         self.x25519_pair.wipe();
         self.hybrid_pair.wipe();
         secureZero(&self.p256_pair.secret);
@@ -988,8 +1007,48 @@ pub const Client = struct {
         self.allocator.destroy(pair);
     }
 
+    fn cancelV2Identity(self: *Client) void {
+        if (comptime armor_tls_v2_client_enabled) {
+            if (self.v2_identity) |provider| {
+                if (!self.v2_identity_cancelled) {
+                    self.v2_identity_cancelled = true;
+                    provider.cancel();
+                }
+            }
+        }
+    }
+
+    fn validateV2RuntimeState(self: *Client) Error!void {
+        if (comptime armor_tls_v2_client_enabled) {
+            if (!self.v2_mode) return;
+            if (self.v2_identity == null) {
+                self.cancelV2Identity();
+                return error.BadState;
+            }
+            if (self.require_mldsa == false or self.enforce_cert_signature_schemes == false or
+                self.verify_time == null or self.trust_anchors.len == 0 or self.server_name.len == 0)
+            {
+                self.cancelV2Identity();
+                return error.BadState;
+            }
+            if (self.offer_raw_public_key or self.server_cert_type != .x509 or
+                self.ech_config_list != null or self.require_ech or self.ech_grease or self.ech_active or
+                self.ech_grease_ext != null or self.offer_delegated_credential or self.skip_cert_verify_for_test or
+                self.offer_client_raw_public_key or
+                self.resume_offer != null or self.psk_accepted or self.early_data != null or
+                self.early_data_accepted != null or self.captured_session_ticket != null or
+                self.client_cert_der != null or self.client_key_pair != null)
+            {
+                self.cancelV2Identity();
+                return error.BadState;
+            }
+            if (self.v2_identity_cancelled) return error.BadState;
+        }
+    }
+
     pub fn start(self: *Client) Error![]u8 {
         if (self.read_failed or self.state != .idle) return error.BadState;
+        try self.validateV2RuntimeState();
         // These void test helpers predate the strict policy surface. Preserve
         // their API, but reject their request before committing a strict
         // ML-DSA handshake.
@@ -997,6 +1056,7 @@ pub const Client = struct {
         if ((self.require_mldsa or self.enforce_cert_signature_schemes) and self.skip_cert_verify_for_test) return error.BadState;
         errdefer self.read_failed = true;
         errdefer self.releaseP256MlKemPair();
+        errdefer self.cancelV2Identity();
         var handshake: std.ArrayList(u8) = .empty;
         defer handshake.deinit(self.allocator);
         if (try self.prepareEch()) {
@@ -1039,6 +1099,8 @@ pub const Client = struct {
         // Handshake transcript/key publication is not a replayable operation.
         errdefer self.read_failed = true;
         errdefer self.releaseP256MlKemPair();
+        errdefer self.cancelV2Identity();
+        if (comptime armor_tls_v2_client_enabled) try self.validateV2RuntimeState();
         try self.recv_buf.appendSlice(self.allocator, received);
 
         if (self.state == .wait_server_hello) {
@@ -1661,6 +1723,7 @@ pub const Client = struct {
         var rx_seq = next_seq;
         var tx_seq = self.app_write_seq;
         const suite = self.selected_suite orelse return error.BadState;
+        const v2_mode = if (comptime armor_tls_v2_client_enabled) self.v2_mode else false;
         var off: usize = 0;
         var seen: usize = 0;
         while (off < self.post_handshake_recv.items.len) {
@@ -1688,6 +1751,11 @@ pub const Client = struct {
                     try self.updateCandidateKey(&tx_secret, &tx_keys);
                     tx_seq = 0;
                 }
+            } else if (v2_mode) {
+                // The v2 client proof is deliberately fresh for each
+                // connection. Validate the message shape but do not derive or
+                // retain a resumption PSK from a received ticket.
+                _ = try tls_session_ticket.parse(msg.body);
             } else if (try self.stageSessionTicket(msg.body)) |encoded| {
                 if (ticket) |old| self.allocator.free(old);
                 ticket = encoded;
@@ -2812,6 +2880,9 @@ pub const Client = struct {
                     if (self.cert_requested) return error.BadHandshake;
                     self.client_cert_type = try validateCertificateRequest(msg.body, self.offer_client_raw_public_key);
                     self.cert_requested = true;
+                    if (comptime armor_tls_v2_client_enabled) {
+                        if (self.v2_mode) self.v2_request_transcript_offset = self.transcript.items.len;
+                    }
                     try self.appendTranscript(msg.raw);
                 } else if (msg.typ == .compressed_certificate) {
                     // RFC 8879 §4: a CompressedCertificate we never solicited is a
@@ -2844,6 +2915,9 @@ pub const Client = struct {
                 try self.verifyFinished(msg.body);
                 try self.appendTranscript(msg.raw);
                 try self.deriveApplicationKeys();
+                if (comptime armor_tls_v2_client_enabled) {
+                    if (self.v2_mode) self.server_finished_verified = true;
+                }
                 if (self.ech_active and self.ech_accepted == false) {
                     if (self.verified_certificate == null or self.verified_peer_signature_scheme == null) return error.BadCertificate;
                     self.state = .ech_rejected;
@@ -3413,8 +3487,104 @@ pub const Client = struct {
         if (!self.finishedVerify(&self.server_hs_secret, body)) return error.FinishedMismatch;
     }
 
+    fn reparseV2ClientCertificateRequest(self: *const Client) Error!V2ClientCertificateRequest {
+        if (!self.cert_requested) return error.BadHandshake;
+        if (comptime armor_tls_v2_client_enabled) {
+            if (!self.v2_mode) return error.BadState;
+            const request_offset = self.v2_request_transcript_offset orelse return error.BadHandshake;
+            if (request_offset > self.transcript.items.len) return error.BadHandshake;
+            var consumed: usize = 0;
+            const msg = parseHandshakeMaybe(self.transcript.items[request_offset..], &consumed) orelse return error.BadHandshake;
+            if (consumed == 0 or msg.typ != .certificate_request) return error.BadHandshake;
+            return parseV2ClientCertificateRequest(msg.body);
+        } else return error.BadState;
+    }
+
+    fn appendV2ClientIdentity(
+        self: *Client,
+        out: *std.ArrayList(u8),
+        suite: CipherSuite,
+        sequence: *u64,
+    ) Error!void {
+        if (comptime armor_tls_v2_client_enabled) {
+            if (!self.v2_mode or self.v2_identity_cancelled) return error.BadState;
+            if (!self.server_finished_verified or self.verified_certificate == null or
+                self.verified_peer_signature_scheme == null or self.psk_accepted)
+            {
+                return error.BadCertificate;
+            }
+            if (self.client_cert_der != null or self.client_key_pair != null or
+                self.resume_offer != null or self.early_data != null or self.early_data_accepted != null)
+            {
+                return error.BadState;
+            }
+            const provider = self.v2_identity orelse return error.BadState;
+            const verified_server_scheme = self.verified_peer_signature_scheme orelse return error.BadCertificate;
+            if (!provider.acceptsServerProof(verified_server_scheme)) return error.UnsupportedSignatureScheme;
+            const request = try self.reparseV2ClientCertificateRequest();
+            provider.select(self.server_name, suite.hashLen()) catch return error.InternalError;
+            const scheme_before = provider.scheme();
+            switch (scheme_before) {
+                .mldsa44, .mldsa65, .mldsa87 => {},
+                else => return error.InternalError,
+            }
+            const chain = provider.chain();
+            if (chain.len != 1 or chain[0].len == 0) return error.BadCertificate;
+            // The provider may invalidate a borrowed chain on every subsequent
+            // call. Copy its sole leaf before calling `scheme` again or `sign`,
+            // and keep this one engine-owned copy until proof verification ends.
+            const leaf_der = try self.allocator.dupe(u8, chain[0]);
+            defer self.allocator.free(leaf_der);
+            const scheme_after = provider.scheme();
+            if (scheme_after != scheme_before) return error.InternalError;
+
+            const leaf = x509.parse(leaf_der) catch return error.InternalError;
+            const key = tls_mldsa.parseSpki(leaf.spki_der) catch return error.InternalError;
+            if (key.scheme != scheme_before) return error.InternalError;
+            const leaf_parts = extractCertParts(leaf_der) catch return error.InternalError;
+            const issuer_wire = cert_sig_scheme.schemeForCertAlgorithm(leaf_parts.signature_algorithm_oid, leaf_parts.signature_algorithm_params) orelse
+                return error.InternalError;
+            const issuer_scheme = tls_signature_scheme.SignatureScheme.fromInt(issuer_wire);
+            if (issuer_scheme != .ed25519) return error.InternalError;
+            try validateV2ClientCertificateRequest(request, scheme_before, issuer_scheme, leaf_parts.issuer_der);
+
+            if (leaf_der.len > 0x00ff_ffff - 5) return error.InternalError;
+
+            var cert_body: std.ArrayList(u8) = .empty;
+            defer cert_body.deinit(self.allocator);
+            try cert_body.append(self.allocator, 0); // empty request context
+            const entry_len = 3 + leaf_der.len + 2;
+            try appendU24(self.allocator, &cert_body, entry_len);
+            try appendU24(self.allocator, &cert_body, leaf_der.len);
+            try cert_body.appendSlice(self.allocator, leaf_der);
+            try appendU16(self.allocator, &cert_body, 0); // no CertificateEntry extensions
+            try self.appendClientHandshakeRecord(out, suite, .certificate, cert_body.items, sequence);
+
+            var transcript_hash: [max_hash_len]u8 = undefined;
+            const transcript_hash_len = self.transcriptHash(&transcript_hash);
+            var input_buf: [cert_verify_input_max]u8 = undefined;
+            const input = buildCertVerifyInput(&input_buf, client_certificate_verify_context, transcript_hash[0..transcript_hash_len]);
+            var signature_buf: [max_v2_mldsa_signature_len]u8 = undefined;
+            const signature_len = provider.sign(transcript_hash[0..transcript_hash_len], &signature_buf) catch return error.InternalError;
+            if (signature_len > signature_buf.len) return error.InternalError;
+            const signature = signature_buf[0..signature_len];
+            key.verify(scheme_before, input, signature) catch return error.InternalError;
+
+            var verify_body: std.ArrayList(u8) = .empty;
+            defer verify_body.deinit(self.allocator);
+            try appendU16(self.allocator, &verify_body, scheme_before.toInt());
+            try appendU16(self.allocator, &verify_body, @intCast(signature.len));
+            try verify_body.appendSlice(self.allocator, signature);
+            try self.appendClientHandshakeRecord(out, suite, .certificate_verify, verify_body.items, sequence);
+            return;
+        } else return error.BadState;
+    }
+
     fn writeClientFinishedRecord(self: *Client) Error![]u8 {
+        errdefer self.cancelV2Identity();
+        try self.validateV2RuntimeState();
         const suite = self.selected_suite orelse return error.BadState;
+        const v2_mode = if (comptime armor_tls_v2_client_enabled) self.v2_mode else false;
         var sequence = self.hs_write_seq;
         var early_sequence = self.early_write_seq;
         var out: std.ArrayList(u8) = .empty;
@@ -3448,7 +3618,12 @@ pub const Client = struct {
         // CertificateVerify when a key pair is configured. Each goes out as its
         // own encrypted handshake record and is folded into the transcript
         // before the client Finished MAC is computed.
-        if (self.cert_requested) {
+        if (comptime armor_tls_v2_client_enabled) {
+            if (self.v2_mode) {
+                try self.appendV2ClientIdentity(&out, suite, &sequence);
+            }
+        }
+        if (self.cert_requested and !v2_mode) {
             const decline_for_ech_rejection = self.ech_active and self.ech_accepted == false;
             try self.appendClientCertificate(&out, suite, &sequence, decline_for_ech_rejection);
             if (!decline_for_ech_rejection and self.client_cert_der != null and self.client_key_pair != null) {
@@ -3463,7 +3638,7 @@ pub const Client = struct {
         defer hs.deinit(self.allocator);
         try writeHandshake(self.allocator, &hs, .finished, verify_data);
         try self.appendTranscript(hs.items);
-        try self.deriveResumptionMasterSecret();
+        if (!v2_mode) try self.deriveResumptionMasterSecret();
         const encrypted = try sealRecordBatchAlloc(self.allocator, suite, &self.client_hs_keys, sequence, .handshake, hs.items, self.peer_record_size_limit);
         defer self.allocator.free(encrypted.bytes);
         try out.ensureUnusedCapacity(self.allocator, encrypted.bytes.len);
@@ -3749,6 +3924,45 @@ pub const Client = struct {
         try self.transcript.appendSlice(self.allocator, bytes);
     }
 };
+
+/// The next-major client entry point exists only in a root that explicitly
+/// provides the isolated Armor v2 client identity. Ordinary `Client.init`
+/// remains unchanged in every root, and Armor 1.x has no callable initializer.
+pub const Next = if (armor_tls_v2_client_enabled) struct {
+    pub fn init(
+        allocator: Allocator,
+        options: Options,
+        provider: *ArmorTlsV2ClientIdentity,
+    ) Error!Client {
+        errdefer provider.cancel();
+        try validateV2ClientOptions(options);
+        var client = try Client.init(allocator, options);
+        client.v2_mode = true;
+        client.v2_identity = provider;
+        client.v2_identity_cancelled = false;
+        return client;
+    }
+} else struct {};
+
+fn validateV2ClientOptions(options: Options) Error!void {
+    if (options.server_name.len == 0) return error.BadHandshake;
+    if (options.trust_anchors.len == 0) return error.UnknownCa;
+    if (options.now_unix_seconds == null) return error.BadState;
+    if (!options.require_mldsa or !options.enforce_cert_signature_schemes or options.cert_signature_schemes == null) {
+        return error.BadState;
+    }
+    if (options.offer_raw_public_key or options.ech_config_list != null or options.require_ech or options.ech_grease) {
+        return error.BadState;
+    }
+}
+
+test "Armor 1.x TLS client has no next-major initializer without a v2 root provider" {
+    try std.testing.expectEqual(armor_tls_v2_client_enabled, @hasDecl(Next, "init"));
+    if (!armor_tls_v2_client_enabled) {
+        try std.testing.expect(@TypeOf(@as(Client, undefined).v2_identity) == void);
+        try std.testing.expect(@TypeOf(@as(Client, undefined).v2_request_transcript_offset) == void);
+    }
+}
 
 const P256MlKemClientPair = struct {
     p256: ecdh_p256.KeyPair,
@@ -4575,6 +4789,155 @@ fn buildCertVerifyInput(out: *[cert_verify_input_max]u8, context: []const u8, tr
     const tail = 64 + context.len + 1;
     @memcpy(out[tail..][0..transcript_hash.len], transcript_hash);
     return out[0 .. tail + transcript_hash.len];
+}
+
+const V2ClientCertificateRequest = struct {
+    signature_algorithms: []const u8,
+    signature_algorithms_cert: ?[]const u8,
+    certificate_authorities: ?[]const u8,
+};
+
+/// Parse the main-handshake request needed by the opt-in client-proof path.
+/// Unknown extensions remain ignorable per RFC 8446; known outer framing is
+/// strict and duplicate extension types are rejected before their payloads are
+/// interpreted. Extension 48 (OID filters) is accepted only when its
+/// filter vector is empty, which has no identity-selection effect.
+fn parseV2ClientCertificateRequest(body: []const u8) Error!V2ClientCertificateRequest {
+    if (body.len < 3 or body[0] != 0) return error.BadHandshake;
+    var block_cursor = Cursor.init(body[1..]);
+    const block_len = try block_cursor.readU16();
+    if (block_len != block_cursor.remaining()) return error.BadHandshake;
+    const extensions = try block_cursor.take(block_len);
+    try block_cursor.expectEmpty();
+
+    var signature_algorithms: ?[]const u8 = null;
+    var signature_algorithms_cert: ?[]const u8 = null;
+    var certificate_authorities: ?[]const u8 = null;
+    var seen: [128]u16 = undefined;
+    var seen_len: usize = 0;
+    var it = tls_extension.Iterator.init(extensions);
+    while (it.next() catch return error.BadHandshake) |ext| {
+        if (seen_len == seen.len) return error.BadHandshake;
+        for (seen[0..seen_len]) |previous| {
+            if (previous == ext.ext_type) return error.BadHandshake;
+        }
+        seen[seen_len] = ext.ext_type;
+        seen_len += 1;
+
+        switch (ext.ext_type) {
+            5, 27, 34 => {}, // recognized CertificateRequest extensions with no selection effect here
+            13 => {
+                const schemes = tls_signature_scheme.parse(ext.data) catch return error.BadHandshake;
+                if (schemes.remaining() == 0) return error.BadHandshake;
+                signature_algorithms = ext.data;
+            },
+            47 => certificate_authorities = ext.data,
+            48 => try validateV2OidFilters(ext.data),
+            50 => {
+                const schemes = tls_signature_scheme.parse(ext.data) catch return error.BadHandshake;
+                if (schemes.remaining() == 0) return error.BadHandshake;
+                signature_algorithms_cert = ext.data;
+            },
+            // RFC 8446 / RFC 9846 extensions whose context excludes
+            // CertificateRequest. The caller's ordinary TLS error path turns
+            // this into fatal illegal_parameter.
+            0, 10, 16, 19, 20, 21, 28, 41, 42, 43, 44, 45, 49, 51, 57, 0xfe0d => return error.IllegalParameter,
+            else => {},
+        }
+    }
+    return .{
+        .signature_algorithms = signature_algorithms orelse return error.BadHandshake,
+        .signature_algorithms_cert = signature_algorithms_cert,
+        .certificate_authorities = certificate_authorities,
+    };
+}
+
+/// RFC 8446 §4.2.5 OIDFilter list. Empty is valid and imposes no filter. A
+/// nonempty, correctly framed list is rejected as an unsupported selection
+/// policy; malformed OID/value framing is a malformed handshake.
+fn validateV2OidFilters(data: []const u8) Error!void {
+    var c = Cursor.init(data);
+    const vector_len = try c.readU16();
+    if (vector_len != c.remaining()) return error.BadHandshake;
+    const filters = try c.take(vector_len);
+    try c.expectEmpty();
+    if (filters.len == 0) return;
+
+    var entries = Cursor.init(filters);
+    while (entries.remaining() != 0) {
+        const oid_len = try entries.readU8();
+        if (oid_len == 0) return error.BadHandshake;
+        try validateEncodedOid(try entries.take(oid_len));
+        const values_len = try entries.readU16();
+        _ = try entries.take(values_len);
+    }
+    return error.IllegalParameter;
+}
+
+/// Validate DER OBJECT IDENTIFIER content bytes (without the tag or length).
+fn validateEncodedOid(oid: []const u8) Error!void {
+    if (oid.len == 0) return error.BadHandshake;
+    var at_component_start = true;
+    for (oid) |byte| {
+        if (at_component_start and byte == 0x80) return error.BadHandshake;
+        at_component_start = (byte & 0x80) == 0;
+    }
+    if (!at_component_start) return error.BadHandshake;
+}
+
+/// The provider profile supports one ML-DSA leaf directly issued by an
+/// Ed25519 issuer. The leaf's signature scheme is checked against
+/// signature_algorithms_cert, with RFC 8446's signature_algorithms fallback.
+fn validateV2ClientCertificateRequest(
+    request: V2ClientCertificateRequest,
+    proof_scheme: tls_signature_scheme.SignatureScheme,
+    issuer_signature_scheme: tls_signature_scheme.SignatureScheme,
+    issuer_der: []const u8,
+) Error!void {
+    if (!tls_signature_scheme.offers(request.signature_algorithms, proof_scheme)) return error.UnsupportedSignatureScheme;
+    const cert_schemes = request.signature_algorithms_cert orelse request.signature_algorithms;
+    if (!tls_signature_scheme.offers(cert_schemes, issuer_signature_scheme)) return error.UnsupportedSignatureScheme;
+    if (request.certificate_authorities) |names| try validateV2CertificateAuthorities(names, issuer_der);
+}
+
+fn validateV2CertificateAuthorities(data: []const u8, issuer_der: []const u8) Error!void {
+    var c = Cursor.init(data);
+    const vector_len = try c.readU16();
+    if (vector_len != c.remaining()) return error.BadHandshake;
+    if (vector_len == 0) return error.BadHandshake;
+
+    var found_issuer = false;
+    const names = try c.take(vector_len);
+    try c.expectEmpty();
+    var list = Cursor.init(names);
+    while (list.remaining() != 0) {
+        const name_len = try list.readU16();
+        if (name_len == 0) return error.BadHandshake;
+        const name = try list.take(name_len);
+        try validateDistinguishedName(name);
+        if (std.mem.eql(u8, name, issuer_der)) found_issuer = true;
+    }
+    if (!found_issuer) return error.BadCertificate;
+}
+
+fn validateDistinguishedName(der: []const u8) Error!void {
+    var top = x509.DerReader.init(der);
+    const sequence = top.readExpected(x509.Tag.sequence) catch return error.BadHandshake;
+    top.expectEmpty() catch return error.BadHandshake;
+    var rdns = top.child(sequence) catch return error.BadHandshake;
+    if (!rdns.hasRemaining()) return error.BadHandshake;
+    while (rdns.hasRemaining()) {
+        const set = rdns.readExpected(0x31) catch return error.BadHandshake;
+        var attributes = rdns.child(set) catch return error.BadHandshake;
+        if (!attributes.hasRemaining()) return error.BadHandshake;
+        while (attributes.hasRemaining()) {
+            const attribute = attributes.readExpected(x509.Tag.sequence) catch return error.BadHandshake;
+            var pair = attributes.child(attribute) catch return error.BadHandshake;
+            _ = pair.readExpected(x509.Tag.oid) catch return error.BadHandshake;
+            _ = pair.readTlv() catch return error.BadHandshake;
+            pair.expectEmpty() catch return error.BadHandshake;
+        }
+    }
 }
 
 /// Strictly validate a TLS 1.3 CertificateRequest body (RFC 8446 §4.3.2):
@@ -6042,6 +6405,113 @@ test "HelloRetryRequest: client echoes the cookie, reuses its random, rejects a 
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+fn appendV2RequestExtension(allocator: Allocator, out: *std.ArrayList(u8), ext_type: u16, data: []const u8) Error!void {
+    try appendU16(allocator, out, ext_type);
+    try appendU16(allocator, out, @intCast(data.len));
+    try out.appendSlice(allocator, data);
+}
+
+fn wrapV2CertificateRequest(allocator: Allocator, extensions: []const u8) Error![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    errdefer body.deinit(allocator);
+    try body.append(allocator, 0); // empty main-handshake request context
+    try appendU16(allocator, &body, @intCast(extensions.len));
+    try body.appendSlice(allocator, extensions);
+    return try body.toOwnedSlice(allocator);
+}
+
+test "v2 CertificateRequest parser binds ML-DSA proof separately from Ed25519 certificate signatures" {
+    const allocator = std.testing.allocator;
+    var sigs_buf: [6]u8 = undefined;
+    const sigs = try tls_signature_scheme.build(&sigs_buf, &.{ .mldsa65, .ed25519 });
+    var issuer_sigs_buf: [4]u8 = undefined;
+    const issuer_sigs = try tls_signature_scheme.build(&issuer_sigs_buf, &.{.ed25519});
+    const issuer_name = [_]u8{
+        0x30, 0x0c, // Name SEQUENCE
+        0x31, 0x0a, // RelativeDistinguishedName SET
+        0x30, 0x08, // AttributeTypeAndValue SEQUENCE
+        0x06, 0x03, 0x55, 0x04, 0x03, // commonName OID
+        0x13, 0x01, 'A',
+    };
+
+    var authorities: std.ArrayList(u8) = .empty;
+    defer authorities.deinit(allocator);
+    try appendU16(allocator, &authorities, @intCast(2 + issuer_name.len));
+    try appendU16(allocator, &authorities, @intCast(issuer_name.len));
+    try authorities.appendSlice(allocator, &issuer_name);
+
+    var extensions: std.ArrayList(u8) = .empty;
+    defer extensions.deinit(allocator);
+    try appendV2RequestExtension(allocator, &extensions, 13, sigs);
+    try appendV2RequestExtension(allocator, &extensions, 50, issuer_sigs);
+    try appendV2RequestExtension(allocator, &extensions, 47, authorities.items);
+    try appendV2RequestExtension(allocator, &extensions, 48, &.{ 0, 0 }); // empty OID filters are valid
+    try appendV2RequestExtension(allocator, &extensions, 0x7ffe, "ignored unknown extension");
+    const body = try wrapV2CertificateRequest(allocator, extensions.items);
+    defer allocator.free(body);
+    const parsed = try parseV2ClientCertificateRequest(body);
+    try validateV2ClientCertificateRequest(parsed, .mldsa65, .ed25519, &issuer_name);
+    try std.testing.expectError(error.BadCertificate, validateV2ClientCertificateRequest(parsed, .mldsa65, .ed25519, "different issuer"));
+    try std.testing.expectError(error.UnsupportedSignatureScheme, validateV2ClientCertificateRequest(parsed, .mldsa44, .ed25519, &issuer_name));
+
+    // When signature_algorithms_cert is absent, the request's signature_algorithms
+    // list is the RFC fallback for the direct Ed25519 issuer signature.
+    var fallback_extensions: std.ArrayList(u8) = .empty;
+    defer fallback_extensions.deinit(allocator);
+    try appendV2RequestExtension(allocator, &fallback_extensions, 13, sigs);
+    const fallback_body = try wrapV2CertificateRequest(allocator, fallback_extensions.items);
+    defer allocator.free(fallback_body);
+    const fallback = try parseV2ClientCertificateRequest(fallback_body);
+    try validateV2ClientCertificateRequest(fallback, .mldsa65, .ed25519, &issuer_name);
+
+    var only_mldsa_buf: [4]u8 = undefined;
+    const only_mldsa = try tls_signature_scheme.build(&only_mldsa_buf, &.{.mldsa65});
+    var only_mldsa_extensions: std.ArrayList(u8) = .empty;
+    defer only_mldsa_extensions.deinit(allocator);
+    try appendV2RequestExtension(allocator, &only_mldsa_extensions, 13, only_mldsa);
+    const only_mldsa_body = try wrapV2CertificateRequest(allocator, only_mldsa_extensions.items);
+    defer allocator.free(only_mldsa_body);
+    const only_mldsa_request = try parseV2ClientCertificateRequest(only_mldsa_body);
+    try std.testing.expectError(error.UnsupportedSignatureScheme, validateV2ClientCertificateRequest(only_mldsa_request, .mldsa65, .ed25519, &issuer_name));
+
+    var empty_authorities_extensions: std.ArrayList(u8) = .empty;
+    defer empty_authorities_extensions.deinit(allocator);
+    try appendV2RequestExtension(allocator, &empty_authorities_extensions, 13, sigs);
+    try appendV2RequestExtension(allocator, &empty_authorities_extensions, 47, &.{ 0, 0 });
+    const empty_authorities_body = try wrapV2CertificateRequest(allocator, empty_authorities_extensions.items);
+    defer allocator.free(empty_authorities_body);
+    const empty_authorities = try parseV2ClientCertificateRequest(empty_authorities_body);
+    try std.testing.expectError(error.BadHandshake, validateV2ClientCertificateRequest(empty_authorities, .mldsa65, .ed25519, &issuer_name));
+}
+
+test "v2 CertificateRequest rejects duplicates, disallowed context extensions and nonempty OID filters" {
+    const allocator = std.testing.allocator;
+    var sigs_buf: [6]u8 = undefined;
+    const sigs = try tls_signature_scheme.build(&sigs_buf, &.{ .mldsa65, .ed25519 });
+
+    var duplicate: std.ArrayList(u8) = .empty;
+    defer duplicate.deinit(allocator);
+    try appendV2RequestExtension(allocator, &duplicate, 13, sigs);
+    try appendV2RequestExtension(allocator, &duplicate, 13, sigs);
+    const duplicate_body = try wrapV2CertificateRequest(allocator, duplicate.items);
+    defer allocator.free(duplicate_body);
+    try std.testing.expectError(error.BadHandshake, parseV2ClientCertificateRequest(duplicate_body));
+
+    for ([_]u16{ 0, 19, 51 }) |disallowed_type| {
+        var extensions: std.ArrayList(u8) = .empty;
+        defer extensions.deinit(allocator);
+        try appendV2RequestExtension(allocator, &extensions, disallowed_type, &.{});
+        const body = try wrapV2CertificateRequest(allocator, extensions.items);
+        defer allocator.free(body);
+        try std.testing.expectError(error.IllegalParameter, parseV2ClientCertificateRequest(body));
+    }
+
+    try validateV2OidFilters(&.{ 0, 0 });
+    // One valid OID filter entry: OID length 1, OID 1.3, empty value vector.
+    try std.testing.expectError(error.IllegalParameter, validateV2OidFilters(&.{ 0, 4, 1, 0x2b, 0, 0 }));
+    try std.testing.expectError(error.BadHandshake, validateV2OidFilters(&.{ 0, 3, 1, 0x80, 0 }));
 }
 
 test "validateCertificateRequest enforces RFC 8446 §4.3.2 framing" {
