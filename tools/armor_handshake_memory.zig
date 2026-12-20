@@ -6,8 +6,9 @@
 //!     -Monyx_server=src/root.zig
 //!
 //! Measurements are live requested allocator bytes, not RSS. Each worker owns
-//! separate forwarding allocators for its client and server, while all peers
-//! share one immutable trusted Ed25519 certificate fixture.
+//! separate forwarding allocators for its client and server. Every run shares
+//! immutable certificate DER, with the signing key kept outside the measured
+//! engines.
 
 const std = @import("std");
 const onyx_server = @import("onyx_server");
@@ -15,6 +16,9 @@ const onyx_server = @import("onyx_server");
 const tls_client = onyx_server.crypto.tls_client;
 const tls_server = onyx_server.crypto.tls_server;
 const tls_policy = onyx_server.crypto.tls;
+const tls_cert_message = onyx_server.proto.tls_cert_message;
+const x509 = onyx_server.crypto.x509;
+const x509_verify = onyx_server.crypto.x509_verify;
 const Group = onyx_server.proto.supported_groups.NamedGroup;
 const Ed25519 = std.crypto.sign.Ed25519;
 
@@ -25,6 +29,7 @@ const ROUNDS = 3;
 const BARRIER_TIMEOUT_NS: i96 = 60 * std.time.ns_per_s;
 const CLIENT_ECHO = "armor-memory-client-to-server";
 const SERVER_ECHO = "armor-memory-server-to-client";
+const ED25519_SCHEME: u16 = 0x0807;
 
 const Profiles = struct {
     const x25519_only = [_]Group{.x25519};
@@ -90,9 +95,29 @@ const Case = struct {
 const CASE_COUNT = Profiles.values.len * 2;
 const CONCURRENCY = [_]usize{ 1, 4, 8 };
 
-const Fixture = struct {
-    der: []const u8,
+pub const Fixture = struct {
+    label: []const u8,
+    server_name: []const u8,
+    presented_storage: [9][]const u8 = undefined,
+    presented_count: usize,
+    trust_anchor_storage: [1][]const u8 = undefined,
+    trust_anchor_count: usize = 1,
     key_pair: Ed25519.KeyPair,
+    verify_time: i64,
+    expected_issuer_signature_storage: [9]u16 = undefined,
+    expected_issuer_signature_count: usize,
+
+    pub fn presented(self: *const Fixture) []const []const u8 {
+        return self.presented_storage[0..self.presented_count];
+    }
+
+    pub fn trustAnchors(self: *const Fixture) []const []const u8 {
+        return self.trust_anchor_storage[0..self.trust_anchor_count];
+    }
+
+    pub fn expectedIssuerIds(self: *const Fixture) []const u16 {
+        return self.expected_issuer_signature_storage[0..self.expected_issuer_signature_count];
+    }
 };
 
 /// Counts and bounds bytes requested from the backing allocator. Resize and
@@ -262,7 +287,7 @@ const Worker = struct {
     round: usize,
     gate: *StartGate,
     barrier: *Barrier,
-    certificate_chain: [1][]const u8 = undefined,
+    expected_leaf_not_after: i64,
     client_allocator: TrackingAllocator = .{},
     server_allocator: TrackingAllocator = .{},
     client: tls_client.Client = undefined,
@@ -278,23 +303,22 @@ const Worker = struct {
     residual_server_bytes: usize = 0,
 
     fn execute(self: *Worker) !void {
-        self.certificate_chain = .{self.fixture.der};
         self.server = try tls_server.Server.init(self.server_allocator.allocator(), .{
-            .cert_chain = &self.certificate_chain,
+            .cert_chain = self.fixture.presented(),
             .signing_key = self.fixture.key_pair,
             .groups = self.case.profile.server_groups,
             .alpn_protocols = &.{"irc"},
             .enable_session_tickets = false,
-            .now_unix_seconds = FIXED_VERIFY_TIME,
+            .now_unix_seconds = self.fixture.verify_time,
         });
         self.server_ready = true;
         self.client = try tls_client.Client.init(self.client_allocator.allocator(), .{
-            .server_name = "localhost",
-            .trust_anchors = &self.certificate_chain,
+            .server_name = self.fixture.server_name,
+            .trust_anchors = self.fixture.trustAnchors(),
             .groups = self.case.profile.client_groups,
             .initial_share_count = if (self.case.mode == .empty_share_hrr) 0 else self.case.profile.client_groups.len,
             .alpn_protocols = &.{"irc"},
-            .now_unix_seconds = FIXED_VERIFY_TIME,
+            .now_unix_seconds = self.fixture.verify_time,
             .grease = true,
         });
         self.client_ready = true;
@@ -354,8 +378,17 @@ const Worker = struct {
             self.server.hrr_sent != (self.case.mode == .empty_share_hrr)) return error.WrongRetryState;
         if (session.proof_source != .x509 or session.peer_signature != .ed25519) return error.UnverifiedX509Peer;
         const certificate = session.certificate orelse return error.MissingVerifiedCertificate;
-        if (certificate.presented_count != 1 or certificate.leaf_not_after_unix <= FIXED_VERIFY_TIME)
+        if (certificate.backend != .native or
+            certificate.presented_count != self.fixture.presented_count or
+            certificate.leaf_not_after_unix != self.expected_leaf_not_after or
+            certificate.leaf_not_after_unix <= self.fixture.verify_time or
+            certificate.issuer_signature_count != self.fixture.expected_issuer_signature_count)
             return error.InvalidVerifiedCertificate;
+        for (self.fixture.expectedIssuerIds(), 0..) |expected_id, i| {
+            if (certificate.issuer_signature_ids[i] == null or certificate.issuer_signature_ids[i].? != expected_id)
+                return error.WrongIssuerSignatureIds;
+        }
+        try verifyCertificateTranscript(&self.client, self.fixture.presented());
         if (session.resumed or session.alpn == null or !std.mem.eql(u8, session.alpn.?, "irc"))
             return error.UnexpectedSessionPolicy;
         const selected_alpn = self.server.selectedAlpn() orelse return error.MissingServerAlpn;
@@ -413,7 +446,42 @@ fn workerMain(worker: *Worker) void {
     worker.residual_server_bytes = worker.server_allocator.live_bytes;
 }
 
-fn createFixture(cert_buf: []u8) !Fixture {
+fn readU24(bytes: []const u8) usize {
+    return (@as(usize, bytes[0]) << 16) | (@as(usize, bytes[1]) << 8) | bytes[2];
+}
+
+fn clientCertificateBody(client: *const tls_client.Client) ![]const u8 {
+    const transcript = client.transcript.items;
+    var offset: usize = 0;
+    while (offset < transcript.len) {
+        if (transcript.len - offset < 4) return error.TruncatedHandshakeTranscript;
+        const message_type = transcript[offset];
+        const body_len = readU24(transcript[offset + 1 ..][0..3]);
+        offset += 4;
+        if (body_len > transcript.len - offset) return error.TruncatedHandshakeTranscript;
+        if (message_type == tls_cert_message.certificate_msg_type) return transcript[offset .. offset + body_len];
+        offset += body_len;
+    }
+    return error.CertificateMessageMissingFromTranscript;
+}
+
+fn verifyCertificateTranscript(client: *const tls_client.Client, expected_chain: []const []const u8) !void {
+    var iterator = try tls_cert_message.parseCertificate(try clientCertificateBody(client));
+    var count: usize = 0;
+    while (try iterator.next()) |der| {
+        if (count >= expected_chain.len) return error.CertificateTranscriptHadExtraEntries;
+        if (!std.mem.eql(u8, der, expected_chain[count])) return error.CertificateTranscriptDerMismatch;
+        count += 1;
+    }
+    if (count != expected_chain.len) return error.CertificateTranscriptMissingEntries;
+}
+
+const ShortMaterial = struct {
+    der: []const u8,
+    key_pair: Ed25519.KeyPair,
+};
+
+fn createShortFixture(cert_buf: []u8) !ShortMaterial {
     const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x5c)));
     const der = try onyx_server.proto.x509_selfsign.buildSelfSigned(cert_buf, .{
         .common_name = "localhost",
@@ -427,7 +495,147 @@ fn createFixture(cert_buf: []u8) !Fixture {
     return .{ .der = der, .key_pair = kp };
 }
 
-fn runBatch(io: std.Io, fixture: *const Fixture, concurrency: usize, round: usize, case_index: usize) !usize {
+fn createLongEdFixture(cert_buffers: *[10][2048]u8) !Fixture {
+    const names = [_][]const u8{
+        "Armor-QUIC-Root-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghij-uvwxyzab",
+        "Armor-QUIC-CA01-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghij-uvwxyzab",
+        "Armor-QUIC-CA02-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghij-uvwxyzab",
+        "Armor-QUIC-CA03-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghij-uvwxyzab",
+        "Armor-QUIC-CA04-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghij-uvwxyzab",
+        "Armor-QUIC-CA05-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghij-uvwxyzab",
+        "Armor-QUIC-CA06-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghij-uvwxyzab",
+        "Armor-QUIC-CA07-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghij-uvwxyzab",
+        "Armor-QUIC-CA08-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789-abcdefghij-uvwxyzab",
+        "localhost",
+    };
+    const not_before: i64 = 1_704_067_200;
+    const not_after: i64 = 1_924_991_999;
+    const verify_at: i64 = 1_800_000_000;
+    var keys: [10]Ed25519.KeyPair = undefined;
+    var certs: [10][]const u8 = undefined;
+    for (&keys, 0..) |*key, i| {
+        key.* = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(@intCast(0x30 + i))));
+    }
+
+    certs[0] = try x509_verify.mintEd25519CertExt(
+        &cert_buffers[0],
+        names[0],
+        names[0],
+        keys[0].public_key.toBytes(),
+        keys[0],
+        not_before,
+        not_after,
+        .{ .is_ca = true, .path_len = 8 },
+    );
+    for (1..9) |i| {
+        certs[i] = try x509_verify.mintEd25519CertExt(
+            &cert_buffers[i],
+            names[i - 1],
+            names[i],
+            keys[i].public_key.toBytes(),
+            keys[i - 1],
+            not_before,
+            not_after,
+            .{ .is_ca = true, .path_len = @intCast(8 - i) },
+        );
+    }
+    certs[9] = try x509_verify.mintEd25519CertExt(
+        &cert_buffers[9],
+        names[8],
+        names[9],
+        keys[9].public_key.toBytes(),
+        keys[8],
+        not_before,
+        not_after,
+        .{ .dns_names = &.{"localhost"}, .key_usage_digital_signature = true },
+    );
+
+    var fixture = Fixture{
+        .label = "long-ed25519",
+        .server_name = "localhost",
+        .presented_count = 9,
+        .trust_anchor_count = 1,
+        .key_pair = keys[9],
+        .verify_time = verify_at,
+        .expected_issuer_signature_count = 9,
+    };
+    fixture.presented_storage[0] = certs[9];
+    for (0..8) |i| fixture.presented_storage[i + 1] = certs[8 - i];
+    fixture.trust_anchor_storage[0] = certs[0];
+    @memset(fixture.expected_issuer_signature_storage[0..9], ED25519_SCHEME);
+    return fixture;
+}
+
+fn fixtureDerBytes(certs: []const []const u8) usize {
+    var total: usize = 0;
+    for (certs) |der| total += der.len;
+    return total;
+}
+
+fn preflightFixture(fixture: *const Fixture) !i64 {
+    const presented = fixture.presented();
+    const anchors = fixture.trustAnchors();
+    if (presented.len == 0 or anchors.len != 1 or fixture.expectedIssuerIds().len > x509_verify.max_path_certs)
+        return error.InvalidFixtureShape;
+
+    for (presented, 0..) |der, i| {
+        const cert = try x509.parse(der);
+        if (cert.der.len != der.len or !std.mem.eql(u8, cert.der, der)) return error.CertificateDerMismatch;
+        if (fixture.verify_time < cert.not_before.epoch_seconds or fixture.verify_time > cert.not_after.epoch_seconds)
+            return error.CertificateOutsideVerificationTime;
+        if (i == 0) {
+            var name_match = false;
+            for (cert.san_dns[0..cert.san_dns_count]) |name| {
+                if (std.mem.eql(u8, name, fixture.server_name)) name_match = true;
+            }
+            if (!name_match) return error.CertificateSanMismatch;
+            const leaf_key = try x509.extractPublicKey(cert.spki_der);
+            const expected_public = fixture.key_pair.public_key.toBytes();
+            switch (leaf_key) {
+                .ed25519 => |public| {
+                    if (!std.mem.eql(u8, public, &expected_public)) return error.CertificateSigningKeyMismatch;
+                },
+                else => return error.CertificateSigningKeyMismatch,
+            }
+        } else if (!cert.basic_constraints_ca) {
+            return error.IntermediateNotCa;
+        }
+    }
+    const anchor = try x509.parse(anchors[0]);
+    if (anchor.der.len != anchors[0].len or !std.mem.eql(u8, anchor.der, anchors[0])) return error.TrustAnchorDerMismatch;
+    if (fixture.verify_time < anchor.not_before.epoch_seconds or fixture.verify_time > anchor.not_after.epoch_seconds)
+        return error.TrustAnchorOutsideVerificationTime;
+
+    if (fixture.expectedIssuerIds().len == 0) {
+        if (presented.len != 1 or !std.mem.eql(u8, presented[0], anchors[0])) return error.InvalidDirectTrustFixture;
+    } else {
+        const validated = try tls_client.verifyServerChainWithIssuerPolicy(
+            presented,
+            anchors,
+            fixture.server_name,
+            fixture.verify_time,
+            fixture.expectedIssuerIds(),
+        );
+        if (!std.mem.eql(u8, validated.path.anchor, anchors[0]) or validated.path.len != presented.len)
+            return error.ValidatedPathMismatch;
+        for (presented, 0..) |der, i| {
+            if (!std.mem.eql(u8, validated.path.certs[i], der)) return error.ValidatedPathMismatch;
+        }
+        if (validated.signature_count != fixture.expectedIssuerIds().len) return error.IssuerSignatureCountMismatch;
+        for (fixture.expectedIssuerIds(), 0..) |expected, i| {
+            if (validated.signatures[i].scheme == null or validated.signatures[i].scheme.? != expected)
+                return error.IssuerSignatureIdMismatch;
+        }
+    }
+
+    std.debug.print(
+        "preflight chain={s} presented_count={d} issuer_signature_ids_count={d} presented_der_bytes={d} trust_der_bytes={d} verify_time={d}\n",
+        .{ fixture.label, presented.len, fixture.expectedIssuerIds().len, fixtureDerBytes(presented), fixtureDerBytes(anchors), fixture.verify_time },
+    );
+    return (try x509.parse(presented[0])).not_after.epoch_seconds;
+}
+
+fn runBatch(io: std.Io, fixture: *const Fixture, expected_leaf_not_after: i64, case: Case, concurrency: usize, round: usize) !usize {
     const count = concurrency;
     var gate: StartGate = .{};
     var barrier = Barrier{ .participants = count };
@@ -439,12 +647,13 @@ fn runBatch(io: std.Io, fixture: *const Fixture, concurrency: usize, round: usiz
         workers[index] = .{
             .io = io,
             .fixture = fixture,
-            .case = Case.at(case_index),
+            .case = case,
             .worker_index = index,
             .concurrency = concurrency,
             .round = round,
             .gate = &gate,
             .barrier = &barrier,
+            .expected_leaf_not_after = expected_leaf_not_after,
         };
         threads[index] = std.Thread.spawn(.{}, workerMain, .{&workers[index]}) catch |err| {
             gate.cancel();
@@ -460,8 +669,8 @@ fn runBatch(io: std.Io, fixture: *const Fixture, concurrency: usize, round: usiz
     for (workers[0..count]) |*worker| {
         if (worker.failure) |err| {
             std.debug.print(
-                "FAIL profile={s} mode={s} concurrency={d} round={d} worker={d} error={s}\n",
-                .{ worker.case.profile.name, @tagName(worker.case.mode), concurrency, round, worker.worker_index, @errorName(err) },
+                "FAIL chain={s} profile={s} mode={s} concurrency={d} round={d} worker={d} error={s}\n",
+                .{ fixture.label, worker.case.profile.name, @tagName(worker.case.mode), concurrency, round, worker.worker_index, @errorName(err) },
             );
             return error.PairRoundFailed;
         }
@@ -482,9 +691,29 @@ fn runBatch(io: std.Io, fixture: *const Fixture, concurrency: usize, round: usiz
         printRole(worker, "server", &worker.server_allocator, worker.retained_server_bytes, worker.residual_server_bytes, @sizeOf(tls_server.Server));
     }
     std.debug.print(
-        "barrier profile={s} mode={s} concurrency={d} round={d} workers={d} verified_count={d} elapsed_max_us={d} retained_requested_heap_bytes={d}\n",
-        .{ workers[0].case.profile.name, @tagName(workers[0].case.mode), concurrency, round, count, verified_total, elapsed_max / std.time.ns_per_us, retained_total },
+        "barrier chain={s} profile={s} mode={s} concurrency={d} round={d} workers={d} verified_count={d} elapsed_max_us={d} retained_requested_heap_bytes={d}\n",
+        .{ fixture.label, workers[0].case.profile.name, @tagName(workers[0].case.mode), concurrency, round, count, verified_total, elapsed_max / std.time.ns_per_us, retained_total },
     );
+    return verified_total;
+}
+
+pub fn measureLongFixture(io: std.Io, fixture: *const Fixture) !usize {
+    const expected_leaf_not_after = try preflightFixture(fixture);
+    var verified_total: usize = 0;
+    for (CONCURRENCY) |concurrency| {
+        for (0..ROUNDS) |round| {
+            for (0..2) |mode_index| {
+                const case: Case = .{
+                    .profile = &Profiles.values[0],
+                    .mode = if (mode_index == 0) .direct else .empty_share_hrr,
+                };
+                verified_total += try runBatch(io, fixture, expected_leaf_not_after, case, concurrency, round);
+            }
+        }
+    }
+    const expected = ROUNDS * 2 * (CONCURRENCY[0] + CONCURRENCY[1] + CONCURRENCY[2]);
+    if (verified_total != expected) return error.IncompleteLongChainSampleSet;
+    std.debug.print("complete chain={s} verified_pairs={d} residual_after_deinit_bytes=0\n", .{ fixture.label, verified_total });
     return verified_total;
 }
 
@@ -498,8 +727,11 @@ fn printRole(
 ) void {
     const group = worker.case.profile.expected_group;
     std.debug.print(
-        "sample profile={s} mode={s} group={s} group_id=0x{x:0>4} role={s} concurrency={d} round={d} worker={d} verified_count={d} elapsed_us={d} peak_requested_heap_bytes={d} retained_requested_heap_bytes={d} object_bytes={d} residual_after_deinit_bytes={d} alloc_calls={d} resize_calls={d} remap_calls={d} free_calls={d}\n",
+        "sample chain={s} presented_der_bytes={d} trust_der_bytes={d} profile={s} mode={s} group={s} group_id=0x{x:0>4} role={s} concurrency={d} round={d} worker={d} verified_count={d} elapsed_us={d} peak_requested_heap_bytes={d} retained_requested_heap_bytes={d} object_bytes={d} residual_after_deinit_bytes={d} alloc_calls={d} resize_calls={d} remap_calls={d} free_calls={d}\n",
         .{
+            worker.fixture.label,
+            fixtureDerBytes(worker.fixture.presented()),
+            fixtureDerBytes(worker.fixture.trustAnchors()),
             worker.case.profile.name,
             @tagName(worker.case.mode),
             groupName(group),
@@ -533,23 +765,45 @@ fn groupName(group: Group) []const u8 {
 }
 
 fn run(io: std.Io) !void {
-    var cert_buf: [1024]u8 = undefined;
-    const fixture = try createFixture(&cert_buf);
+    var short_cert_buf: [1024]u8 = undefined;
+    const short_material = try createShortFixture(&short_cert_buf);
+    var short_fixture = Fixture{
+        .label = "short-ed25519",
+        .server_name = "localhost",
+        .presented_count = 1,
+        .trust_anchor_count = 1,
+        .key_pair = short_material.key_pair,
+        .verify_time = FIXED_VERIFY_TIME,
+        .expected_issuer_signature_count = 0,
+    };
+    short_fixture.presented_storage[0] = short_material.der;
+    short_fixture.trust_anchor_storage[0] = short_material.der;
+
     std.debug.print(
         "armor_handshake_memory rounds={d} allocator_limit_bytes={d} client_object_bytes={d} server_object_bytes={d}\n",
         .{ ROUNDS, MAX_ALLOCATOR_BYTES, @sizeOf(tls_client.Client), @sizeOf(tls_server.Server) },
     );
+    const short_leaf_not_after = try preflightFixture(&short_fixture);
     var total_samples: usize = 0;
     for (CONCURRENCY) |concurrency| {
         for (0..ROUNDS) |round| {
             for (0..CASE_COUNT) |case_index| {
-                total_samples += try runBatch(io, &fixture, concurrency, round, case_index);
+                total_samples += try runBatch(io, &short_fixture, short_leaf_not_after, Case.at(case_index), concurrency, round);
             }
         }
     }
     const expected_samples = ROUNDS * CASE_COUNT * (CONCURRENCY[0] + CONCURRENCY[1] + CONCURRENCY[2]);
     if (total_samples == 0 or total_samples != expected_samples) return error.IncompleteSampleSet;
-    std.debug.print("complete verified_count={d} residual_after_deinit_bytes=0\n", .{total_samples});
+    std.debug.print("complete chain=short-ed25519 verified_pairs={d} residual_after_deinit_bytes=0\n", .{total_samples});
+
+    var ed_cert_buffers: [10][2048]u8 = undefined;
+    const long_ed_fixture = try createLongEdFixture(&ed_cert_buffers);
+    const long_ed_total = try measureLongFixture(io, &long_ed_fixture);
+    const expected_long = ROUNDS * 2 * (CONCURRENCY[0] + CONCURRENCY[1] + CONCURRENCY[2]);
+    if (long_ed_total != expected_long) return error.IncompleteLongEdSampleSet;
+    const all_samples = total_samples + long_ed_total;
+    if (all_samples != 468) return error.IncompleteCombinedSampleSet;
+    std.debug.print("complete chain=all-ed25519 verified_pairs={d} residual_after_deinit_bytes=0\n", .{all_samples});
 }
 
 pub fn main(init: std.process.Init) void {
