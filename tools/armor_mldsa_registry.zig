@@ -473,6 +473,24 @@ pub const Registry = struct {
         return self._anchor_der;
     }
 
+    /// Return the TLS certificate-signature scheme used by the active leaf's
+    /// bound direct issuer. Credential admission authenticates both DER values;
+    /// this classification only chooses among the server engine's supported
+    /// issuer-signature paths.
+    pub fn activeIssuerScheme(self: *const Registry) !SignatureScheme {
+        const active = self.active orelse return error.NoActiveGeneration;
+        if (!active.value.initialized) return error.UninitializedCredential;
+        if (self._anchor_der.len == 0) return error.MissingIssuerCertificate;
+
+        const classification = try x509_verify.classifyCertificateSignature(active.value.leaf_der, self._anchor_der);
+        const raw_scheme = classification.scheme orelse return error.UnsupportedIssuerSignatureScheme;
+        const scheme = SignatureScheme.fromInt(raw_scheme);
+        return switch (scheme) {
+            .ed25519, .ecdsa_secp256r1_sha256 => scheme,
+            else => error.UnsupportedIssuerSignatureScheme,
+        };
+    }
+
     fn requireCrlCurrent(self: *const Registry, now: i64) !void {
         if (!self._crl_required) return;
         if (self._crl_blocked) return error.CrlUnavailable;
@@ -589,7 +607,7 @@ fn validateConfig(identity: Identity, expected_server_sni: []const u8, anchor_de
         return error.InvalidServiceScope;
     if (identity.role == .server and !std.mem.eql(u8, identity.dns, expected_server_sni))
         return error.ServerNameMismatch;
-    if (!isMldsaScheme(identity.scheme)) return error.UnsupportedSignatureScheme;
+    if (!isSupportedSchemeForRole(identity.role, identity.scheme)) return error.UnsupportedSignatureScheme;
     if (anchor_der.len == 0) return error.InvalidTrustAnchor;
     if (anchor_der.len > x509.MaxDerLen) return error.CertificateTooLarge;
 
@@ -604,8 +622,9 @@ fn hasWithdrawalCapacity(denied_count: usize, live_slots_after_stage: usize) boo
     return denied_count <= max_withdrawn and live_slots_after_stage <= max_withdrawn - denied_count;
 }
 
-fn isMldsaScheme(scheme: SignatureScheme) bool {
-    return scheme == .mldsa44 or scheme == .mldsa65 or scheme == .mldsa87;
+fn isSupportedSchemeForRole(role: Role, scheme: SignatureScheme) bool {
+    return scheme == .mldsa44 or scheme == .mldsa65 or scheme == .mldsa87 or
+        (role == .server and scheme == .ed25519);
 }
 
 test "registry ID source never wraps or reuses identifiers" {
@@ -619,6 +638,74 @@ test "withdrawal capacity is reserved for every live generation before stage" {
     try std.testing.expect(hasWithdrawalCapacity(max_withdrawn - 3, 3));
     try std.testing.expect(!hasWithdrawalCapacity(max_withdrawn - 2, 3));
     try std.testing.expect(!hasWithdrawalCapacity(max_withdrawn + 1, 0));
+}
+
+test "registry allows Ed25519 only for server credential scope" {
+    try std.testing.expectError(
+        error.UnsupportedSignatureScheme,
+        validateConfig(.{ .role = .client, .dns = "client.armor.test", .scheme = .ed25519 }, "localhost", &.{}, 1_800_000_000),
+    );
+    try std.testing.expectError(
+        error.InvalidTrustAnchor,
+        validateConfig(.{ .role = .server, .dns = "localhost", .scheme = .ed25519 }, "localhost", &.{}, 1_800_000_000),
+    );
+}
+
+test "active issuer scheme classifies only supported signatures from the bound issuer" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const now: i64 = 1_800_000_000;
+    const issuer_key = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x61)));
+    const leaf_key = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x62)));
+
+    var issuer_buf: [1024]u8 = undefined;
+    const issuer_der = try x509_verify.mintEd25519CertExt(
+        &issuer_buf,
+        "Armor test issuer",
+        "Armor test issuer",
+        issuer_key.public_key.toBytes(),
+        issuer_key,
+        now - 1000,
+        now + 100_000,
+        .{ .is_ca = true },
+    );
+    var leaf_buf: [1024]u8 = undefined;
+    const leaf_der = try x509_verify.mintEd25519CertExt(
+        &leaf_buf,
+        "Armor test issuer",
+        "localhost",
+        leaf_key.public_key.toBytes(),
+        issuer_key,
+        now - 1000,
+        now + 100_000,
+        .{ .dns_names = &.{"localhost"} },
+    );
+
+    var accepted: credential.Credential = .{
+        .identity = .{ .role = .server, .dns = "localhost", .scheme = .ed25519 },
+        .leaf_der = leaf_der,
+        .initialized = true,
+    };
+    var registry: Registry = undefined;
+    registry._anchor_der = &.{};
+    registry.active = .{ .id = 1, .value = &accepted };
+    try std.testing.expectError(error.MissingIssuerCertificate, registry.activeIssuerScheme());
+    registry._anchor_der = issuer_buf[0..issuer_der.len];
+    try std.testing.expectEqual(SignatureScheme.ed25519, try registry.activeIssuerScheme());
+
+    var unsupported_leaf_buf: [1024]u8 = undefined;
+    @memcpy(unsupported_leaf_buf[0..leaf_der.len], leaf_der);
+    const parsed_leaf = try x509.parse(leaf_der);
+    const oid_offset = @intFromPtr(parsed_leaf.signature_algorithm_oid.ptr) - @intFromPtr(leaf_der.ptr);
+    unsupported_leaf_buf[oid_offset + 2] = 0x71;
+    const ed25519_oid_tlv = [_]u8{ 0x06, 0x03, 0x2B, 0x65, 0x70 };
+    const tbs_oid_offset = std.mem.indexOf(u8, parsed_leaf.tbs_der, &ed25519_oid_tlv).?;
+    const tbs_offset = @intFromPtr(parsed_leaf.tbs_der.ptr) - @intFromPtr(leaf_der.ptr);
+    unsupported_leaf_buf[tbs_offset + tbs_oid_offset + 4] = 0x71;
+    accepted.leaf_der = unsupported_leaf_buf[0..leaf_der.len];
+    try std.testing.expectError(error.UnsupportedIssuerSignatureScheme, registry.activeIssuerScheme());
+
+    registry.active = null;
+    try std.testing.expectError(error.NoActiveGeneration, registry.activeIssuerScheme());
 }
 
 test {

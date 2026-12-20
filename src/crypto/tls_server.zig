@@ -422,10 +422,31 @@ const ArmorTlsV2ServerIdentity = if (armor_tls_v2_enabled)
     @import("root").ArmorTlsV2ServerIdentity
 else
     void;
+const armor_tls_v2_has_select_offered = if (armor_tls_v2_enabled)
+    @hasDecl(ArmorTlsV2ServerIdentity, "selectOffered")
+else
+    false;
+const V2PublicKey = union(enum) {
+    mldsa: tls_mldsa.KeyView,
+    ed25519: Ed25519.PublicKey,
+
+    fn verify(self: V2PublicKey, scheme: tls_signature_scheme.SignatureScheme, input: []const u8, signature: []const u8) error{ UnsupportedSignatureScheme, BadSignature }!void {
+        switch (self) {
+            .mldsa => |key| try key.verify(scheme, input, signature),
+            .ed25519 => |key| {
+                if (scheme != .ed25519) return error.UnsupportedSignatureScheme;
+                if (signature.len != Ed25519.Signature.encoded_length) return error.BadSignature;
+                var bytes: [Ed25519.Signature.encoded_length]u8 = undefined;
+                @memcpy(&bytes, signature[0..Ed25519.Signature.encoded_length]);
+                Ed25519.Signature.fromBytes(bytes).verify(input, key) catch return error.BadSignature;
+            },
+        }
+    }
+};
 const V2Selection = struct {
     chain: []const []const u8,
     scheme: tls_signature_scheme.SignatureScheme,
-    key: tls_mldsa.KeyView,
+    key: V2PublicKey,
     cert_sha256: [32]u8,
     issuer_sha256: [32]u8,
     issuer_signature_scheme: tls_signature_scheme.SignatureScheme,
@@ -3467,10 +3488,20 @@ pub const Server = struct {
     fn selectV2Identity(self: *Server, name: ?[]const u8, hash_len: usize, retry: bool) Error!void {
         if (comptime armor_tls_v2_enabled) {
             const provider = self.v2_identity orelse return error.BadState;
-            const offered = try checkedClientSignatureAlgorithms(self.client_sig_algs);
-            provider.select(name orelse "", hash_len, retry) catch return error.InternalError;
+            const offers = try checkedV2OfferLists(self.client_sig_algs, self.client_sig_algs_cert);
+            if (comptime armor_tls_v2_has_select_offered) {
+                provider.selectOffered(name orelse "", hash_len, retry, offers.proofs, offers.certs) catch |err| {
+                    return switch (@as(anyerror, err)) {
+                        error.NoCommonSignatureAlgorithms => error.NoCommonSignatureAlgorithms,
+                        error.NoCompatibleCertificate => error.NoCompatibleCertificate,
+                        else => error.InternalError,
+                    };
+                };
+            } else {
+                provider.select(name orelse "", hash_len, retry) catch return error.InternalError;
+            }
             const selected = try self.inspectV2Identity(retry);
-            try requireV2ProofScheme(offered, selected.scheme);
+            try requireV2ProofScheme(offers.proofs, selected.scheme);
             try self.enforceV2IssuerScheme(selected.issuer_signature_scheme);
 
             if (retry) {
@@ -3496,12 +3527,8 @@ pub const Server = struct {
             const issuer_der = provider.directIssuer();
             if (issuer_der.len == 0) return error.InternalError;
             const leaf = x509.parse(chain[0]) catch return error.InternalError;
-            switch (scheme) {
-                .mldsa44, .mldsa65, .mldsa87 => {},
-                else => return error.InternalError,
-            }
-            const key = tls_mldsa.parseSpki(leaf.spki_der) catch return error.InternalError;
-            if (key.scheme != scheme) return error.InternalError;
+            if (scheme == .ed25519 and !armor_tls_v2_has_select_offered) return error.InternalError;
+            const key = try v2PublicKeyFromSpki(leaf.spki_der, scheme);
             const cert_sha256 = leaf.certSha256();
             var issuer_sha256: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(issuer_der, &issuer_sha256, .{});
@@ -3537,7 +3564,7 @@ pub const Server = struct {
     /// client's mandatory proof list is the RFC fallback.
     fn enforceV2IssuerScheme(self: *const Server, scheme: tls_signature_scheme.SignatureScheme) Error!void {
         const effective = self.client_sig_algs_cert orelse self.client_sig_algs orelse return error.MissingExtension;
-        if (!tls_signature_scheme.offers(effective, scheme)) return error.NoCompatibleCertificate;
+        try requireV2IssuerScheme(effective, scheme);
     }
 
     /// RFC 8446 §4.2.3 / §4.4.2.2: when opted in, refuse to present an X.509 chain
@@ -4298,11 +4325,32 @@ fn checkedClientSignatureAlgorithms(block: ?[]const u8) Error![]const u8 {
     return offered;
 }
 
+const V2OfferLists = struct {
+    proofs: []const u8,
+    certs: []const u8,
+};
+
+/// Next-major identity selection receives two independently framed offers:
+/// `proofs` governs CertificateVerify, while `certs` governs the direct issuer
+/// certificate and falls back to `proofs` only when the client omitted the
+/// optional signature_algorithms_cert extension.
+fn checkedV2OfferLists(proofs_block: ?[]const u8, certs_block: ?[]const u8) Error!V2OfferLists {
+    const proofs = try checkedClientSignatureAlgorithms(proofs_block);
+    const certs = try checkedClientSignatureAlgorithms(certs_block orelse proofs);
+    return .{ .proofs = proofs, .certs = certs };
+}
+
 /// Armor v2's ML-DSA proof is independent of the signature scheme on its
 /// direct issuer certificate. Check the proof offer separately wherever the
 /// local certificate is selected or emitted.
 fn requireV2ProofScheme(offered: []const u8, scheme: tls_signature_scheme.SignatureScheme) Error!void {
     if (!tls_signature_scheme.offers(offered, scheme)) return error.NoCommonSignatureAlgorithms;
+}
+
+/// The next-major issuer is not carried on the wire, but the server must only
+/// select it when the client's certificate signature offer permits its scheme.
+fn requireV2IssuerScheme(offered: []const u8, scheme: tls_signature_scheme.SignatureScheme) Error!void {
+    if (!tls_signature_scheme.offers(offered, scheme)) return error.NoCompatibleCertificate;
 }
 
 test "TLS signature_algorithms rejects an empty vector before scheme compatibility" {
@@ -4314,6 +4362,27 @@ test "TLS signature_algorithms rejects an empty vector before scheme compatibili
     const checked = try checkedClientSignatureAlgorithms(offered);
     try std.testing.expect(tls_signature_scheme.offers(checked, .ed25519));
     try std.testing.expect(!tls_signature_scheme.offers(checked, .mldsa65));
+}
+
+test "mixed v2: proof and certificate offers are framed and enforced independently" {
+    var proofs_buf: [8]u8 = undefined;
+    var certs_buf: [8]u8 = undefined;
+    const proofs = try tls_signature_scheme.build(&proofs_buf, &.{ .ed25519, .mldsa65 });
+    const certs = try tls_signature_scheme.build(&certs_buf, &.{.ecdsa_secp256r1_sha256});
+    const offers = try checkedV2OfferLists(proofs, certs);
+    try std.testing.expectEqualSlices(u8, proofs, offers.proofs);
+    try std.testing.expectEqualSlices(u8, certs, offers.certs);
+    try requireV2ProofScheme(offers.proofs, .ed25519);
+    try requireV2IssuerScheme(offers.certs, .ecdsa_secp256r1_sha256);
+    try std.testing.expectError(error.NoCommonSignatureAlgorithms, requireV2ProofScheme(offers.proofs, .ecdsa_secp256r1_sha256));
+    try std.testing.expectError(error.NoCompatibleCertificate, requireV2IssuerScheme(offers.certs, .mldsa65));
+
+    const fallback = try checkedV2OfferLists(proofs, null);
+    try std.testing.expectEqualSlices(u8, proofs, fallback.certs);
+    const malformed = [_]u8{ 0, 3, 0, 1, 2 };
+    try std.testing.expectError(error.BadHandshake, checkedV2OfferLists(proofs, &malformed));
+    const empty = [_]u8{ 0, 0 };
+    try std.testing.expectError(error.BadHandshake, checkedV2OfferLists(proofs, &empty));
 }
 
 test "TLS HRR suite commitment rejects hash and same-hash suite changes" {
@@ -4555,6 +4624,7 @@ const oid_ed25519_spki = [_]u8{ 0x2B, 0x65, 0x70 }; // 1.3.101.112
 const oid_ec_public_key_spki = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 }; // 1.2.840.10045.2.1
 const oid_prime256v1_spki = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 }; // 1.2.840.10045.3.1.7
 const oid_rsa_encryption_spki = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 }; // 1.2.840.113549.1.1.1
+const ed25519_spki_prefix = [_]u8{ 0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00 };
 
 /// Extract a supported public key from DER SubjectPublicKeyInfo. Used for both
 /// X.509 client cert leaves and RFC 7250 raw-client-public-key certificates.
@@ -4600,6 +4670,73 @@ fn clientKeyFromSpki(spki_der: []const u8) Error!ClientLeafKey {
         return .{ .rsa = .{ .n = n, .e = e } };
     }
     return error.BadHandshake;
+}
+
+/// Bind the provider's declared proof scheme to the exact leaf SPKI. Ed25519
+/// is accepted only through the opt-in selectOffered provider path and only in
+/// its canonical RFC 8410 form with absent AlgorithmIdentifier parameters.
+fn v2PublicKeyFromSpki(spki_der: []const u8, scheme: tls_signature_scheme.SignatureScheme) Error!V2PublicKey {
+    switch (scheme) {
+        .mldsa44, .mldsa65, .mldsa87 => {
+            const key = tls_mldsa.parseSpki(spki_der) catch return error.InternalError;
+            if (key.scheme != scheme) return error.InternalError;
+            return .{ .mldsa = key };
+        },
+        .ed25519 => {
+            if (spki_der.len != ed25519_spki_prefix.len + Ed25519.PublicKey.encoded_length or
+                !std.mem.eql(u8, spki_der[0..ed25519_spki_prefix.len], &ed25519_spki_prefix))
+            {
+                return error.InternalError;
+            }
+            const key = clientKeyFromSpki(spki_der) catch return error.InternalError;
+            return switch (key) {
+                .ed25519 => |public_key| .{ .ed25519 = public_key },
+                else => error.InternalError,
+            };
+        },
+        else => return error.InternalError,
+    }
+}
+
+test "mixed v2: Ed25519 leaf binding verifies the TLS CertificateVerify proof" {
+    const x509_selfsign = @import("../proto/x509_selfsign.zig");
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0xA7)));
+    var cert_buf: [1024]u8 = undefined;
+    const der = try x509_selfsign.buildSelfSigned(&cert_buf, .{
+        .common_name = "mixed-v2.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{ 0xA7, 0x01 },
+        .key_pair = kp,
+        .dns_names = &.{"mixed-v2.test"},
+        .is_ca = true,
+    });
+    const leaf = try x509.parse(der);
+    const key = try v2PublicKeyFromSpki(leaf.spki_der, .ed25519);
+
+    const transcript_hash: [std.crypto.hash.sha2.Sha256.digest_length]u8 = @splat(0x5c);
+    var input_buf: [cert_verify_input_max]u8 = undefined;
+    const input = buildCertVerifyInput(&input_buf, certificate_verify_context, &transcript_hash);
+    const signature = (try kp.sign(input, null)).toBytes();
+    try key.verify(.ed25519, input, &signature);
+    try std.testing.expectError(error.UnsupportedSignatureScheme, key.verify(.mldsa65, input, &signature));
+
+    var wrong_signature = signature;
+    wrong_signature[0] ^= 1;
+    try std.testing.expectError(error.BadSignature, key.verify(.ed25519, input, &wrong_signature));
+    const wrong_key = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0xA8)));
+    const wrong_key_signature = (try wrong_key.sign(input, null)).toBytes();
+    try std.testing.expectError(error.BadSignature, key.verify(.ed25519, input, &wrong_key_signature));
+}
+
+test "mixed v2: Ed25519 leaf requires canonical absent-parameter SPKI" {
+    const key = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0xA9)));
+    var with_null_parameters: [46]u8 = undefined;
+    const prefix = [_]u8{ 0x30, 0x2C, 0x30, 0x07, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x05, 0x00, 0x03, 0x21, 0x00 };
+    @memcpy(with_null_parameters[0..prefix.len], &prefix);
+    @memcpy(with_null_parameters[prefix.len..], &key.public_key.bytes);
+    try std.testing.expectError(error.InternalError, v2PublicKeyFromSpki(&with_null_parameters, .ed25519));
+    try std.testing.expectError(error.InternalError, v2PublicKeyFromSpki(&key.public_key.bytes, .mldsa65));
 }
 
 /// ML-DSA is limited to explicitly enabled X.509 client proofs. The raw

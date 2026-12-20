@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Isolated seed-only ML-DSA TLS credential validation and CertificateVerify.
+//! Isolated seed-only ML-DSA / server Ed25519 TLS credential validation and
+//! CertificateVerify.
 //!
 //! This fixture-facing provider owns its DNS name, leaf DER, and private seed.
-//! It accepts only canonical seed-only RFC 9881 PrivateKeyInfo and never
-//! exposes a generic signing operation.
+//! It accepts only canonical seed-only RFC 9881 ML-DSA or RFC 8410 Ed25519
+//! PrivateKeyInfo (Ed25519 is server-only) and never exposes a generic signing
+//! operation.
 
 const std = @import("std");
 const onyx_server = @import("onyx_server");
@@ -19,6 +21,10 @@ const Seed = onyx_server.crypto.secret.Secret(32);
 
 const private_key_info_len = 54;
 const private_key_info_prefix_len = 22;
+const ed25519_private_key_info_len = 48;
+const ed25519_private_key_info_prefix_len = 16;
+const ed25519_spki_len = 44;
+const ed25519_spki_prefix_len = 12;
 const max_cv_input_len = 64 + "TLS 1.3, server CertificateVerify".len + 1 + 48;
 
 pub const Role = enum {
@@ -90,7 +96,7 @@ pub const Credential = struct {
         errdefer self.deinit();
 
         if (!validDnsName(identity.dns)) return error.InvalidDnsName;
-        if (!isMldsaScheme(identity.scheme)) return error.UnsupportedScheme;
+        if (!isSupportedSchemeForRole(identity.role, identity.scheme)) return error.UnsupportedScheme;
         if (anchor_der.len > x509.MaxDerLen or leaf_der.len > x509.MaxDerLen)
             return error.CertificateTooLarge;
 
@@ -115,10 +121,20 @@ pub const Credential = struct {
         try x509_verify.verifySimpleChainAt(&.{ self.leaf_der, anchor_der }, now);
         try x509_verify.enforceExternalAnchorFor(&.{self.leaf_der}, anchor_der, self.identity.dns);
 
-        const leaf_key = try tls_mldsa.parseSpki(leaf.spki_der);
-        if (leaf_key.scheme != self.identity.scheme) return error.LeafKeySchemeMismatch;
-        try parseSeedOnlyKey(key_info, self.identity.scheme, &self.seed);
-        try verifySeedMatchesLeaf(self.identity.scheme, &self.seed, leaf_key);
+        switch (self.identity.scheme) {
+            .ed25519 => {
+                if (self.identity.role != .server) return error.UnsupportedScheme;
+                const leaf_key = try parseCanonicalEd25519Spki(leaf.spki_der);
+                try parseEd25519SeedOnlyKey(key_info, &self.seed);
+                try verifyEd25519SeedMatchesLeaf(&self.seed, leaf_key);
+            },
+            else => {
+                const leaf_key = try tls_mldsa.parseSpki(leaf.spki_der);
+                if (leaf_key.scheme != self.identity.scheme) return error.LeafKeySchemeMismatch;
+                try parseSeedOnlyKey(key_info, self.identity.scheme, &self.seed);
+                try verifySeedMatchesLeaf(self.identity.scheme, &self.seed, leaf_key);
+            },
+        }
 
         self.fingerprint = leaf.certSha256();
         self.valid_from = @max(leaf.not_before.epoch_seconds, anchor.not_before.epoch_seconds);
@@ -144,9 +160,18 @@ pub const Credential = struct {
         var cv_buf: [max_cv_input_len]u8 = undefined;
         const cv_input = certificateVerifyInput(&cv_buf, self.identity.role, digest);
         const leaf = try x509.parse(self.leaf_der);
+
+        switch (self.identity.scheme) {
+            .ed25519 => {
+                if (self.identity.role != .server) return error.UnsupportedScheme;
+                const leaf_key = try parseCanonicalEd25519Spki(leaf.spki_der);
+                return signEd25519Verified(&self.seed, leaf_key, cv_input, out);
+            },
+            else => {},
+        }
+
         const leaf_key = try tls_mldsa.parseSpki(leaf.spki_der);
         if (leaf_key.scheme != self.identity.scheme) return error.LeafKeySchemeMismatch;
-
         return switch (self.identity.scheme) {
             .mldsa44 => signVerified(std.crypto.sign.mldsa.MLDSA44, .mldsa44, &self.seed, leaf_key, cv_input, out),
             .mldsa65 => signVerified(std.crypto.sign.mldsa.MLDSA65, .mldsa65, &self.seed, leaf_key, cv_input, out),
@@ -170,6 +195,10 @@ fn isMldsaScheme(scheme: SignatureScheme) bool {
         .mldsa44, .mldsa65, .mldsa87 => true,
         else => false,
     };
+}
+
+fn isSupportedSchemeForRole(role: Role, scheme: SignatureScheme) bool {
+    return isMldsaScheme(scheme) or (role == .server and scheme == .ed25519);
 }
 
 pub fn validDnsName(name: []const u8) bool {
@@ -206,6 +235,40 @@ fn parseSeedOnlyKey(key_info: []const u8, scheme: SignatureScheme, seed: *Seed) 
     if (!std.mem.eql(u8, key_info[0..private_key_info_prefix_len], &expected_prefix))
         return error.InvalidPrivateKeyInfo;
     @memcpy(&seed.value, key_info[private_key_info_prefix_len..private_key_info_len]);
+}
+
+fn parseEd25519SeedOnlyKey(key_info: []const u8, seed: *Seed) !void {
+    const expected_prefix = ed25519PrivateKeyInfoPrefix();
+    if (key_info.len != ed25519_private_key_info_len or
+        !std.mem.eql(u8, key_info[0..ed25519_private_key_info_prefix_len], &expected_prefix))
+        return error.InvalidPrivateKeyInfo;
+    @memcpy(&seed.value, key_info[ed25519_private_key_info_prefix_len..ed25519_private_key_info_len]);
+}
+
+fn ed25519PrivateKeyInfoPrefix() [ed25519_private_key_info_prefix_len]u8 {
+    return .{
+        0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+        0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    };
+}
+
+fn parseCanonicalEd25519Spki(spki_der: []const u8) ![]const u8 {
+    const expected_prefix = ed25519SpkiPrefix();
+    if (spki_der.len != ed25519_spki_len or
+        !std.mem.eql(u8, spki_der[0..ed25519_spki_prefix_len], &expected_prefix))
+        return error.InvalidEd25519SubjectPublicKeyInfo;
+    const key = try x509.extractPublicKey(spki_der);
+    return switch (key) {
+        .ed25519 => |raw| raw,
+        else => error.InvalidEd25519SubjectPublicKeyInfo,
+    };
+}
+
+fn ed25519SpkiPrefix() [ed25519_spki_prefix_len]u8 {
+    return .{
+        0x30, 0x2A, 0x30, 0x05, 0x06, 0x03,
+        0x2B, 0x65, 0x70, 0x03, 0x21, 0x00,
+    };
 }
 
 fn privateKeyInfoPrefix(scheme: SignatureScheme) [private_key_info_prefix_len]u8 {
@@ -352,6 +415,16 @@ fn verifySeedFor(comptime MLDSA: type, seed: *const Seed, leaf_key: tls_mldsa.Ke
     if (!std.mem.eql(u8, &derived_public, leaf_key.bytes)) return error.PublicKeyMismatch;
 }
 
+fn verifyEd25519SeedMatchesLeaf(seed: *const Seed, leaf_key: []const u8) !void {
+    if (leaf_key.len != std.crypto.sign.Ed25519.PublicKey.encoded_length)
+        return error.InvalidEd25519SubjectPublicKeyInfo;
+    var keys = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seedBytes(seed).*);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+    var derived_public = keys.public_key.toBytes();
+    defer std.crypto.secureZero(u8, &derived_public);
+    if (!std.mem.eql(u8, &derived_public, leaf_key)) return error.PublicKeyMismatch;
+}
+
 fn signVerified(
     comptime MLDSA: type,
     scheme: SignatureScheme,
@@ -385,6 +458,28 @@ fn signVerified(
     return signature_bytes.len;
 }
 
+fn signEd25519Verified(seed: *const Seed, leaf_key: []const u8, message: []const u8, out: []u8) !usize {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    if (leaf_key.len != Ed25519.PublicKey.encoded_length)
+        return error.InvalidEd25519SubjectPublicKeyInfo;
+    if (out.len < Ed25519.Signature.encoded_length) return error.OutputTooSmall;
+
+    var keys = try Ed25519.KeyPair.generateDeterministic(seedBytes(seed).*);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+    var derived_public = keys.public_key.toBytes();
+    defer std.crypto.secureZero(u8, &derived_public);
+    if (!std.mem.eql(u8, &derived_public, leaf_key)) return error.PublicKeyMismatch;
+
+    var signature = try Ed25519.KeyPair.sign(keys, message, null);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&signature));
+    var signature_bytes = signature.toBytes();
+    defer std.crypto.secureZero(u8, &signature_bytes);
+
+    try Ed25519.Signature.fromBytes(signature_bytes).verify(message, keys.public_key);
+    @memcpy(out[0..signature_bytes.len], &signature_bytes);
+    return signature_bytes.len;
+}
+
 test "ML-DSA PrivateKeyInfo prefixes bind all three RFC 9881 OIDs" {
     const schemes = [_]SignatureScheme{ .mldsa44, .mldsa65, .mldsa87 };
     const tails = [_]u8{ 0x11, 0x12, 0x13 };
@@ -393,6 +488,90 @@ test "ML-DSA PrivateKeyInfo prefixes bind all three RFC 9881 OIDs" {
         try std.testing.expectEqual(tail, prefix[17]);
         try std.testing.expectEqual(@as(usize, private_key_info_prefix_len), prefix.len);
         try std.testing.expectEqualSlices(u8, &.{ 0x04, 0x22, 0x80, 0x20 }, prefix[18..]);
+    }
+}
+
+test "Ed25519 admits only server credentials and canonical seed-only RFC 8410 encodings" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const seed_bytes: [32]u8 = @splat(0x5A);
+    var pair = try Ed25519.KeyPair.generateDeterministic(seed_bytes);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
+
+    var key_info: [ed25519_private_key_info_len]u8 = undefined;
+    @memcpy(key_info[0..ed25519_private_key_info_prefix_len], &ed25519PrivateKeyInfoPrefix());
+    @memcpy(key_info[ed25519_private_key_info_prefix_len..], &seed_bytes);
+    var parsed_seed = Seed.init(@splat(0));
+    defer parsed_seed.wipe();
+    try parseEd25519SeedOnlyKey(&key_info, &parsed_seed);
+    try verifyEd25519SeedMatchesLeaf(&parsed_seed, &pair.public_key.toBytes());
+    try std.testing.expect(isSupportedSchemeForRole(.server, .ed25519));
+    try std.testing.expect(!isSupportedSchemeForRole(.client, .ed25519));
+
+    var parameterized: [50]u8 = undefined;
+    parameterized[0..18].* = .{
+        0x30, 0x30, 0x02, 0x01, 0x00, 0x30, 0x07, 0x06, 0x03,
+        0x2B, 0x65, 0x70, 0x05, 0x00, 0x04, 0x22, 0x04, 0x20,
+    };
+    @memcpy(parameterized[18..], &seed_bytes);
+    try std.testing.expectError(error.InvalidPrivateKeyInfo, parseEd25519SeedOnlyKey(&parameterized, &parsed_seed));
+
+    var expanded: [80]u8 = undefined;
+    expanded[0..16].* = ed25519PrivateKeyInfoPrefix();
+    expanded[0] = 0x30;
+    expanded[1] = 0x4E;
+    expanded[12..16].* = .{ 0x04, 0x42, 0x04, 0x40 };
+    @memcpy(expanded[16..48], &seed_bytes);
+    @memset(expanded[48..], 0xA5);
+    try std.testing.expectError(error.InvalidPrivateKeyInfo, parseEd25519SeedOnlyKey(&expanded, &parsed_seed));
+    try std.testing.expectError(error.InvalidPrivateKeyInfo, parseEd25519SeedOnlyKey(&seed_bytes, &parsed_seed));
+
+    var canonical_spki: [ed25519_spki_len]u8 = undefined;
+    @memcpy(canonical_spki[0..ed25519_spki_prefix_len], &ed25519SpkiPrefix());
+    @memcpy(canonical_spki[ed25519_spki_prefix_len..], &pair.public_key.toBytes());
+    try std.testing.expectEqualSlices(u8, &pair.public_key.toBytes(), try parseCanonicalEd25519Spki(&canonical_spki));
+
+    var parameterized_spki: [46]u8 = undefined;
+    parameterized_spki[0..12].* = .{ 0x30, 0x2C, 0x30, 0x07, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x05, 0x00, 0x03 };
+    parameterized_spki[12] = 0x21;
+    parameterized_spki[13] = 0x00;
+    @memcpy(parameterized_spki[14..], &pair.public_key.toBytes());
+    try std.testing.expectError(error.InvalidEd25519SubjectPublicKeyInfo, parseCanonicalEd25519Spki(&parameterized_spki));
+    canonical_spki[11] = 0x01;
+    try std.testing.expectError(error.InvalidEd25519SubjectPublicKeyInfo, parseCanonicalEd25519Spki(&canonical_spki));
+
+    var client_key_info: [ed25519_private_key_info_len]u8 = @splat(0xA5);
+    var client_credential: Credential = .{};
+    try std.testing.expectError(
+        error.UnsupportedScheme,
+        client_credential.init(std.testing.allocator, .{ .role = .client, .dns = "client.armor.test", .scheme = .ed25519 }, &.{}, &.{}, &client_key_info, 0),
+    );
+    try std.testing.expectEqualSlices(u8, &@as([ed25519_private_key_info_len]u8, @splat(0)), &client_key_info);
+}
+
+test "server Ed25519 CertificateVerify signs complete SHA-256 and SHA-384 inputs" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const seed_bytes: [32]u8 = @splat(0x6B);
+    var seed = Seed.init(seed_bytes);
+    defer seed.wipe();
+    var pair = try Ed25519.KeyPair.generateDeterministic(seed_bytes);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
+    const leaf_public = pair.public_key.toBytes();
+
+    const digests = [_]Digest{
+        .{ .sha256 = @splat(0x23) },
+        .{ .sha384 = @splat(0x47) },
+    };
+    for (digests) |digest| {
+        var input_buffer: [max_cv_input_len]u8 = undefined;
+        const input = certificateVerifyInput(&input_buffer, .server, digest);
+        var signature_bytes: [Ed25519.Signature.encoded_length]u8 = undefined;
+        const signature_len = try signEd25519Verified(&seed, &leaf_public, input, &signature_bytes);
+        try std.testing.expectEqual(@as(usize, Ed25519.Signature.encoded_length), signature_len);
+        const signature = Ed25519.Signature.fromBytes(signature_bytes);
+        try signature.verify(input, pair.public_key);
+        var wrong_role_input_buffer: [max_cv_input_len]u8 = undefined;
+        const wrong_role_input = certificateVerifyInput(&wrong_role_input_buffer, .client, digest);
+        try std.testing.expectError(error.SignatureVerificationFailed, signature.verify(wrong_role_input, pair.public_key));
     }
 }
 

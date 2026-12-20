@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! One-shot loopback acceptance peer for the next-major TLS server provider.
+//! Bounded loopback acceptance peer for the next-major TLS server provider.
 //!
-//! Its only private input is canonical seed-only RFC 9881 PrivateKeyInfo on
-//! stdin. The registry owns accepted keys and performs every CertificateVerify
-//! signature. This tool never exports a key into the TLS engine.
+//! Its private input is canonical seed-only RFC 9881 ML-DSA PrivateKeyInfo on
+//! stdin, followed in mixed mode by RFC 8410 Ed25519 PrivateKeyInfo. Registries
+//! own accepted keys and perform every CertificateVerify signature. This tool
+//! never exports a key into the TLS engine.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,15 +14,18 @@ const onyx_server = @import("onyx_server");
 const transport = @import("tls_transport");
 const registry_mod = @import("armor_mldsa_registry.zig");
 const crl_args = @import("armor_mldsa_crl_args.zig");
+const mixed_selection = @import("armor_mixed_selection.zig");
 
 const tls_server = onyx_server.crypto.tls_server;
-const SignatureScheme = onyx_server.proto.tls_signature_scheme.SignatureScheme;
+const tls_signature_scheme = onyx_server.proto.tls_signature_scheme;
+const SignatureScheme = tls_signature_scheme.SignatureScheme;
 const x509 = onyx_server.crypto.x509;
 const net = std.Io.net;
 const Allocator = std.mem.Allocator;
 
 const private_key_info_len: usize = 54;
-const max_private_input_len: usize = 2 * private_key_info_len;
+const ed_private_key_info_len: usize = 48;
+const max_private_input_len: usize = 2 * private_key_info_len + ed_private_key_info_len;
 const provider_leaf_capacity: usize = 64 * 1024;
 const localhost = "localhost";
 const handshake_timeout_ms: i64 = 10_000;
@@ -36,9 +40,13 @@ const Action = enum { stable, renew, withdraw, revoke };
 /// inline buffer so `chain()` always returns stable storage.
 pub const ArmorTlsV2ServerIdentity = struct {
     registry: *registry_mod.Registry,
+    ed_registry: ?*registry_mod.Registry = null,
+    mixed_policy: ?mixed_selection.Policy = null,
     io: std.Io,
     owner: registry_mod.OwnerId = 1,
+    pq_signature_scheme: SignatureScheme,
     signature_scheme: SignatureScheme,
+    selected_registry: ?*registry_mod.Registry = null,
     pin: ?registry_mod.Pinned = null,
     pin_live: bool = false,
     pin_cancelled: bool = false,
@@ -55,9 +63,61 @@ pub const ArmorTlsV2ServerIdentity = struct {
         return self.signature_scheme;
     }
 
-    /// Pin exactly once on ClientHello1. A retry checks and retains the first
-    /// pin even after the registry's active generation has changed.
+    /// Existing ML-DSA-only path: pin exactly once on ClientHello1. A retry
+    /// checks and retains the first pin even after the registry's active
+    /// generation has changed.
     pub fn select(self: *ArmorTlsV2ServerIdentity, sni: []const u8, hash_len: usize, retry: bool) !void {
+        self.selected_registry = self.registry;
+        try self.selectPinned(sni, hash_len, retry);
+    }
+
+    /// Mixed mode chooses one proof and its own independently offered issuer
+    /// scheme on ClientHello1. ClientHello2 reuses that exact registry and
+    /// scheme even if the new offer or active registry state differs.
+    pub fn selectOffered(
+        self: *ArmorTlsV2ServerIdentity,
+        sni: []const u8,
+        hash_len: usize,
+        retry: bool,
+        proofs: []const u8,
+        certs: []const u8,
+    ) !void {
+        if ((self.mixed_policy == null) != (self.ed_registry == null))
+            return error.MixedSelectionUnavailable;
+        if (self.mixed_policy == null) return self.select(sni, hash_len, retry);
+        if (!std.mem.eql(u8, sni, localhost)) return error.ServerNameMismatch;
+
+        if (self.selected_registry != null) {
+            try self.selectPinned(sni, hash_len, retry);
+            return;
+        }
+        if (retry) return error.RetryBeforeSelection;
+
+        const policy = self.mixed_policy orelse return error.MixedSelectionUnavailable;
+        const ed_registry = self.ed_registry orelse return error.MixedSelectionUnavailable;
+
+        const choice = try mixed_selection.select(
+            policy,
+            self.pq_signature_scheme,
+            try self.registry.activeIssuerScheme(),
+            try ed_registry.activeIssuerScheme(),
+            proofs,
+            certs,
+        );
+        switch (choice) {
+            .pq => {
+                self.selected_registry = self.registry;
+                self.signature_scheme = self.pq_signature_scheme;
+            },
+            .ed => {
+                self.selected_registry = ed_registry;
+                self.signature_scheme = .ed25519;
+            },
+        }
+        try self.selectPinned(sni, hash_len, false);
+    }
+
+    fn selectPinned(self: *ArmorTlsV2ServerIdentity, sni: []const u8, hash_len: usize, retry: bool) !void {
         if (!std.mem.eql(u8, sni, localhost)) return error.ServerNameMismatch;
         if (hash_len != 32 and hash_len != 48) return error.UnsupportedDigestLength;
 
@@ -77,7 +137,7 @@ pub const ArmorTlsV2ServerIdentity = struct {
         const mono_now = monotonicNow(self.io);
         const deadline = std.math.add(u64, mono_now, lease_timeout_ms) catch return error.InvalidDeadline;
         const digest_kind: registry_mod.DigestKind = if (hash_len == 32) .sha256 else .sha384;
-        const pinned = try self.registry.pin(.{
+        const pinned = try self.activeRegistry().pin(.{
             .owner = self.owner,
             .role = .server,
             .name = localhost,
@@ -112,7 +172,7 @@ pub const ArmorTlsV2ServerIdentity = struct {
     pub fn directIssuer(self: *const ArmorTlsV2ServerIdentity) []const u8 {
         if (self.pin == null or self.leaf_len == 0 or
             monotonicNow(self.io) >= self.lease_deadline_ms) return &.{};
-        return self.registry.issuerDer();
+        return self.activeRegistry().issuerDer();
     }
 
     /// Sign only through the pinned registry entry, and reject a result whose
@@ -127,7 +187,7 @@ pub const ArmorTlsV2ServerIdentity = struct {
             48 => .{ .sha384 = digest[0..48].* },
             else => return error.UnsupportedDigestLength,
         };
-        const signed = self.registry.sign(.{
+        const signed = self.activeRegistry().sign(.{
             .pin_id = pinned.id,
             .owner = self.owner,
             .role = .server,
@@ -151,7 +211,7 @@ pub const ArmorTlsV2ServerIdentity = struct {
         self.pin_cancelled = true;
         if (self.pin_live) {
             if (self.pin) |pinned|
-                self.registry.cancel(pinned.id, self.owner, monotonicNow(self.io)) catch {};
+                self.activeRegistry().cancel(pinned.id, self.owner, monotonicNow(self.io)) catch {};
             self.pin_live = false;
         }
     }
@@ -163,10 +223,21 @@ pub const ArmorTlsV2ServerIdentity = struct {
     fn pinnedGeneration(self: *const ArmorTlsV2ServerIdentity) ?registry_mod.GenerationId {
         return if (self.pin) |pinned| pinned.generation else null;
     }
+
+    fn activeRegistry(self: *const ArmorTlsV2ServerIdentity) *registry_mod.Registry {
+        return self.selected_registry orelse self.registry;
+    }
+
+    fn isMldsaSelected(self: *const ArmorTlsV2ServerIdentity) bool {
+        return self.signature_scheme == .mldsa44 or self.signature_scheme == .mldsa65 or
+            self.signature_scheme == .mldsa87;
+    }
 };
 
 const VerifiedConnection = struct {
     hrr: bool,
+    scheme: SignatureScheme,
+    selected_registry: *registry_mod.Registry,
     generation: registry_mod.GenerationId,
     echoed: usize,
 };
@@ -176,17 +247,153 @@ const ConnectionResult = union(enum) {
     withdrawal_rejected,
 };
 
+const MixedOptions = struct {
+    policy: mixed_selection.Policy,
+    ed_root_path: []const u8,
+    ed_leaf_path: []const u8,
+    count: usize,
+};
+
+const TrailingOptions = struct {
+    crl: crl_args.Options,
+    mixed: ?MixedOptions = null,
+    scoped_crl: ?ScopedCrlOptions = null,
+};
+
+const ScopedCrlOptions = struct {
+    pq: crl_args.Options,
+    ed: crl_args.Options,
+};
+
+const ScopedCrlSide = enum { pq, ed };
+
+const ScopedCrlFlag = struct {
+    side: ScopedCrlSide,
+    normalized: []const u8,
+    value_count: usize,
+};
+
+fn scopedCrlFlag(text: []const u8) ?ScopedCrlFlag {
+    if (std.mem.eql(u8, text, "--pq-crl")) return .{ .side = .pq, .normalized = "--crl", .value_count = 2 };
+    if (std.mem.eql(u8, text, "--ed-crl")) return .{ .side = .ed, .normalized = "--crl", .value_count = 2 };
+    if (std.mem.eql(u8, text, "--pq-refresh-crl")) return .{ .side = .pq, .normalized = "--refresh-crl", .value_count = 2 };
+    if (std.mem.eql(u8, text, "--ed-refresh-crl")) return .{ .side = .ed, .normalized = "--refresh-crl", .value_count = 2 };
+    if (std.mem.eql(u8, text, "--pq-crl-state")) return .{ .side = .pq, .normalized = "--crl-state", .value_count = 1 };
+    if (std.mem.eql(u8, text, "--ed-crl-state")) return .{ .side = .ed, .normalized = "--crl-state", .value_count = 1 };
+    if (std.mem.eql(u8, text, "--pq-bootstrap-crl-state")) return .{ .side = .pq, .normalized = "--bootstrap-crl-state", .value_count = 1 };
+    if (std.mem.eql(u8, text, "--ed-bootstrap-crl-state")) return .{ .side = .ed, .normalized = "--bootstrap-crl-state", .value_count = 1 };
+    return null;
+}
+
+const ArgSlice = struct {
+    values: []const []const u8,
+    index: usize = 0,
+
+    pub fn next(self: *ArgSlice) ?[]const u8 {
+        if (self.index == self.values.len) return null;
+        defer self.index += 1;
+        return self.values[self.index];
+    }
+};
+
+fn parseTrailingOptions(args: anytype) !TrailingOptions {
+    var crl_values: [16][]const u8 = undefined;
+    var crl_len: usize = 0;
+    var pq_values: [8][]const u8 = undefined;
+    var pq_len: usize = 0;
+    var ed_values: [8][]const u8 = undefined;
+    var ed_len: usize = 0;
+    var mixed: ?MixedOptions = null;
+    var has_scoped_crl = false;
+    var has_other_trailing = false;
+
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--mixed")) {
+            if (mixed != null) return error.InvalidArguments;
+            const policy_text = args.next() orelse return error.InvalidArguments;
+            const ed_root_path = args.next() orelse return error.InvalidArguments;
+            const ed_leaf_path = args.next() orelse return error.InvalidArguments;
+            const count_text = args.next() orelse return error.InvalidArguments;
+            if (std.mem.startsWith(u8, ed_root_path, "--") or
+                std.mem.startsWith(u8, ed_leaf_path, "--")) return error.InvalidArguments;
+            mixed = .{
+                .policy = mixed_selection.parsePolicy(policy_text) orelse return error.InvalidMixedPolicy,
+                .ed_root_path = ed_root_path,
+                .ed_leaf_path = ed_leaf_path,
+                .count = try parseMixedCount(count_text),
+            };
+            continue;
+        }
+
+        if (scopedCrlFlag(arg)) |scoped| {
+            has_scoped_crl = true;
+            const values: *[8][]const u8 = if (scoped.side == .pq) &pq_values else &ed_values;
+            const len: *usize = if (scoped.side == .pq) &pq_len else &ed_len;
+            try appendArg(values, len, scoped.normalized);
+            for (0..scoped.value_count) |_|
+                try appendArg(values, len, args.next() orelse return error.InvalidArguments);
+            continue;
+        }
+
+        has_other_trailing = true;
+        try appendArg(&crl_values, &crl_len, arg);
+        const extra: usize = if (std.mem.eql(u8, arg, "--crl") or
+            std.mem.eql(u8, arg, "--refresh-crl")) 2 else if (std.mem.eql(u8, arg, "--crl-state") or
+            std.mem.eql(u8, arg, "--bootstrap-crl-state")) 1 else 0;
+        for (0..extra) |_| try appendArg(&crl_values, &crl_len, args.next() orelse return error.InvalidArguments);
+    }
+
+    if (has_scoped_crl) {
+        if (builtin.os.tag != .linux) return error.UnsupportedCrlState;
+        if (mixed == null or has_other_trailing) return error.InvalidArguments;
+        var pq_iter = ArgSlice{ .values = pq_values[0..pq_len] };
+        var ed_iter = ArgSlice{ .values = ed_values[0..ed_len] };
+        const pq = try crl_args.Options.parse(&pq_iter);
+        const ed = try crl_args.Options.parse(&ed_iter);
+        if (pq.initial == null or ed.initial == null or pq.state == null or ed.state == null)
+            return error.InvalidArguments;
+        return .{
+            .crl = .{},
+            .mixed = mixed,
+            .scoped_crl = .{ .pq = pq, .ed = ed },
+        };
+    }
+
+    if (mixed != null and has_other_trailing) return error.InvalidArguments;
+    var crl_iter = ArgSlice{ .values = crl_values[0..crl_len] };
+    return .{ .crl = try crl_args.Options.parse(&crl_iter), .mixed = mixed };
+}
+
+fn appendArg(values: anytype, len: *usize, value: []const u8) !void {
+    if (len.* == values.len) return error.InvalidArguments;
+    values[len.*] = value;
+    len.* += 1;
+}
+
+fn parseMixedCount(text: []const u8) !usize {
+    if (text.len == 0) return error.InvalidMixedCount;
+    for (text) |byte| if (byte < '0' or byte > '9') return error.InvalidMixedCount;
+    const count = std.fmt.parseInt(usize, text, 10) catch return error.InvalidMixedCount;
+    if (count == 0 or count > 16) return error.InvalidMixedCount;
+    return count;
+}
+
 const RunContext = struct {
     allocator: Allocator,
     action: Action,
     connection_index: usize,
     registry: *registry_mod.Registry,
+    ed_registry: ?*registry_mod.Registry = null,
     generation_a: registry_mod.GenerationId,
+    ed_generation_a: ?registry_mod.GenerationId = null,
     generation_b: ?registry_mod.GenerationId = null,
     leaf_b: ?[]const u8 = null,
     key_input: ?[]u8 = null,
+    mixed_policy: ?mixed_selection.Policy = null,
+    scoped_crl_options: ?ScopedCrlOptions = null,
     crl_options: crl_args.Options = .{},
     durable_state: ?*crl_args.DurableState = null,
+    ed_durable_state: ?*crl_args.DurableState = null,
     hrr_seen: bool = false,
     rotation_done: bool = false,
     withdrawal_done: bool = false,
@@ -217,8 +424,28 @@ fn run(init: std.process.Init) !void {
     const leaf_b_path: ?[]const u8 = if (action == .renew) blk: {
         break :blk args.next() orelse return error.InvalidArguments;
     } else null;
-    const crl_options = try crl_args.Options.parse(&args);
-    if ((action == .revoke) != (crl_options.refresh != null)) return error.InvalidArguments;
+    const trailing = try parseTrailingOptions(&args);
+    const crl_options = trailing.crl;
+    if (trailing.mixed) |mixed| {
+        switch (action) {
+            .stable => {},
+            .renew => if (mixed.count != 2) return error.InvalidMixedCount,
+            .withdraw => if (mixed.count != 1) return error.InvalidMixedCount,
+            .revoke => if (mixed.count != 1) return error.InvalidMixedCount,
+        }
+        if (crl_options.initial != null or crl_options.refresh != null or crl_options.state != null)
+            return error.InvalidArguments;
+        const scoped_refreshes = if (trailing.scoped_crl) |scoped|
+            @as(usize, @intFromBool(scoped.pq.refresh != null)) + @as(usize, @intFromBool(scoped.ed.refresh != null))
+        else
+            0;
+        if (action == .revoke) {
+            if (trailing.scoped_crl == null or scoped_refreshes != 1) return error.InvalidArguments;
+        } else if (scoped_refreshes != 0) return error.InvalidArguments;
+    } else {
+        if (trailing.scoped_crl != null) return error.InvalidArguments;
+        if ((action == .revoke) != (crl_options.refresh != null)) return error.InvalidArguments;
+    }
 
     const root_der = try readBoundedDer(gpa, io, root_path);
     defer gpa.free(root_der);
@@ -226,15 +453,19 @@ fn run(init: std.process.Init) !void {
     defer gpa.free(leaf_a_der);
     const leaf_b_der = if (leaf_b_path) |path| try readBoundedDer(gpa, io, path) else null;
     defer if (leaf_b_der) |der| gpa.free(der);
+    const ed_root_der = if (trailing.mixed) |mixed| try readBoundedDer(gpa, io, mixed.ed_root_path) else null;
+    defer if (ed_root_der) |der| gpa.free(der);
+    const ed_leaf_der = if (trailing.mixed) |mixed| try readBoundedDer(gpa, io, mixed.ed_leaf_path) else null;
+    defer if (ed_leaf_der) |der| gpa.free(der);
 
     var key_input: [max_private_input_len + 1]u8 = undefined;
     defer std.crypto.secureZero(u8, &key_input);
     const input_len = try readSeedInput(io, &key_input);
-    const expected_len = if (action == .renew) max_private_input_len else private_key_info_len;
+    const mldsa_input_len = if (action == .renew) 2 * private_key_info_len else private_key_info_len;
+    const expected_len = mldsa_input_len +
+        (if (trailing.mixed != null) ed_private_key_info_len else 0);
     if (input_len != expected_len) return error.InvalidPrivateKeyInfo;
 
-    var durable_state: ?crl_args.DurableState = null;
-    defer if (durable_state) |*state| state.close(io);
     var registry = try registry_mod.Registry.init(
         gpa,
         .{ .role = .server, .dns = localhost, .scheme = signature_scheme },
@@ -243,24 +474,81 @@ fn run(init: std.process.Init) !void {
         wallNow(io),
     );
     defer registry.deinit();
-    durable_state = try crl_options.openState(&registry, io);
-    try crl_options.installInitialWithState(
-        &registry,
-        gpa,
-        io,
-        wallNow(io),
-        if (durable_state) |*state| state else null,
-    );
+    var ed_registry: registry_mod.Registry = undefined;
+    var ed_registry_initialized = false;
+    defer if (ed_registry_initialized) ed_registry.deinit();
+    var ed_generation_a: ?registry_mod.GenerationId = null;
+    if (trailing.mixed != null) {
+        ed_registry = try registry_mod.Registry.init(
+            gpa,
+            .{ .role = .server, .dns = localhost, .scheme = .ed25519 },
+            localhost,
+            ed_root_der orelse return error.InvalidArguments,
+            wallNow(io),
+        );
+        ed_registry_initialized = true;
+    }
+    if (trailing.scoped_crl != null) {
+        const pq_root = try x509.parse(root_der);
+        const ed_root = try x509.parse(ed_root_der orelse return error.InvalidArguments);
+        try mixed_selection.requireDistinctIssuerKeys(pq_root.spki_der, ed_root.spki_der);
+    }
+    const ed_registry_ptr: ?*registry_mod.Registry = if (trailing.mixed != null) &ed_registry else null;
+
+    var durable_state: ?crl_args.DurableState = null;
+    defer if (durable_state) |*state| state.close(io);
+    var ed_durable_state: ?crl_args.DurableState = null;
+    defer if (ed_durable_state) |*state| state.close(io);
+    if (trailing.scoped_crl) |scoped| {
+        durable_state = try scoped.pq.openState(&registry, io);
+        ed_durable_state = try scoped.ed.openState(&ed_registry, io);
+        try scoped.pq.installInitialWithState(
+            &registry,
+            gpa,
+            io,
+            wallNow(io),
+            if (durable_state) |*state| state else null,
+        );
+        try scoped.ed.installInitialWithState(
+            &ed_registry,
+            gpa,
+            io,
+            wallNow(io),
+            if (ed_durable_state) |*state| state else null,
+        );
+    } else if (trailing.mixed == null) {
+        durable_state = try crl_options.openState(&registry, io);
+        try crl_options.installInitialWithState(
+            &registry,
+            gpa,
+            io,
+            wallNow(io),
+            if (durable_state) |*state| state else null,
+        );
+    }
 
     const generation_a = try registry.stage(leaf_a_der, key_input[0..private_key_info_len], wallNow(io));
     try registry.activate(generation_a, wallNow(io));
+    if (trailing.mixed != null) {
+        const ed_key_start = mldsa_input_len;
+        const ed_generation = try ed_registry.stage(
+            ed_leaf_der orelse return error.InvalidArguments,
+            key_input[ed_key_start .. ed_key_start + ed_private_key_info_len],
+            wallNow(io),
+        );
+        try ed_registry.activate(ed_generation, wallNow(io));
+        ed_generation_a = ed_generation;
+        // A strict policy still requires a usable configuration on both sides.
+        _ = try registry.activeIssuerScheme();
+        _ = try ed_registry.activeIssuerScheme();
+    }
 
     const loopback = net.IpAddress{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } };
     var listener = try loopback.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     try writeStdout(io, "LISTENING 127.0.0.1:{d}\n", .{listener.socket.address.getPort()});
 
-    const connection_count: usize = if (action == .renew) 2 else 1;
+    const connection_count: usize = if (trailing.mixed) |mixed| mixed.count else if (action == .renew) 2 else 1;
     var generation_b: ?registry_mod.GenerationId = null;
     for (0..connection_count) |connection_index| {
         {
@@ -272,12 +560,17 @@ fn run(init: std.process.Init) !void {
                 .action = action,
                 .connection_index = connection_index,
                 .registry = &registry,
+                .ed_registry = ed_registry_ptr,
                 .generation_a = generation_a,
+                .ed_generation_a = ed_generation_a,
                 .generation_b = generation_b,
                 .leaf_b = leaf_b_der,
-                .key_input = if (action == .renew) key_input[private_key_info_len..max_private_input_len] else null,
+                .key_input = if (action == .renew) key_input[private_key_info_len .. 2 * private_key_info_len] else null,
+                .mixed_policy = if (trailing.mixed) |mixed| mixed.policy else null,
+                .scoped_crl_options = trailing.scoped_crl,
                 .crl_options = crl_options,
                 .durable_state = if (durable_state) |*state| state else null,
+                .ed_durable_state = if (ed_durable_state) |*state| state else null,
             };
             const result = try serveConnection(gpa, io, stream, signature_scheme, &context);
             generation_b = context.generation_b;
@@ -285,17 +578,27 @@ fn run(init: std.process.Init) !void {
                 .verified => |verified| {
                     if (action == .withdraw) return error.WithdrawalUnexpectedlySucceeded;
                     if (action == .revoke) return error.CrlDidNotRevokeExpectedGeneration;
-                    const expected_generation = if (action == .renew and connection_index == 1)
-                        context.generation_b orelse return error.RotationNotActivated
-                    else
-                        generation_a;
+                    const expected_generation = if (verified.selected_registry == &registry)
+                        if (action == .renew and connection_index == 1)
+                            context.generation_b orelse return error.RotationNotActivated
+                        else
+                            generation_a
+                    else if (ed_registry_ptr) |ed_ptr| blk: {
+                        if (verified.selected_registry != ed_ptr) return error.UnknownGeneration;
+                        break :blk context.ed_generation_a orelse return error.UnknownGeneration;
+                    } else return error.UnknownGeneration;
                     if (verified.generation != expected_generation) return error.WrongGeneration;
-                    const label = generationLabel(verified.generation, generation_a, context.generation_b) orelse
-                        return error.UnknownGeneration;
+                    const label: ?[]const u8 = if (verified.selected_registry == &registry)
+                        generationLabel(verified.generation, generation_a, context.generation_b)
+                    else if (context.ed_generation_a != null and verified.generation == context.ed_generation_a.?)
+                        "A"
+                    else
+                        null;
+                    const generation_label = label orelse return error.UnknownGeneration;
                     try writeStdout(io, "PASS scheme={s} hrr={s} generation={s} echoed={d}\n", .{
-                        scheme_text,
+                        if (verified.scheme == .ed25519) "ed25519" else scheme_text,
                         if (verified.hrr) "true" else "false",
-                        label,
+                        generation_label,
                         verified.echoed,
                     });
                 },
@@ -319,7 +622,10 @@ fn serveConnection(
 ) !ConnectionResult {
     var provider: ArmorTlsV2ServerIdentity = .{
         .registry = context.registry,
+        .ed_registry = context.ed_registry,
+        .mixed_policy = context.mixed_policy,
         .io = io,
+        .pq_signature_scheme = signature_scheme,
         .signature_scheme = signature_scheme,
     };
     defer provider.cancel();
@@ -383,7 +689,13 @@ fn serveConnection(
                 const close = try engine.closeNotify();
                 defer gpa.free(close);
                 try transport.sendAll(io, stream, close);
-                return .{ .verified = .{ .hrr = context.hrr_seen, .generation = generation, .echoed = 0 } };
+                return .{ .verified = .{
+                    .hrr = context.hrr_seen,
+                    .scheme = provider.scheme(),
+                    .selected_registry = provider.activeRegistry(),
+                    .generation = generation,
+                    .echoed = 0,
+                } };
             }
             if (engine.takeAlert(err)) |alert| {
                 defer gpa.free(alert);
@@ -403,21 +715,38 @@ fn serveConnection(
         const close = try engine.closeNotify();
         defer gpa.free(close);
         try transport.sendAll(io, stream, close);
-        return .{ .verified = .{ .hrr = context.hrr_seen, .generation = generation, .echoed = echoed } };
+        return .{ .verified = .{
+            .hrr = context.hrr_seen,
+            .scheme = provider.scheme(),
+            .selected_registry = provider.activeRegistry(),
+            .generation = generation,
+            .echoed = echoed,
+        } };
     }
 }
 
 fn observeHrr(provider: *ArmorTlsV2ServerIdentity, hrr_sent: bool, context: *RunContext) !void {
     if (!hrr_sent or context.hrr_seen) return;
+    if (context.connection_index == 0 and context.ed_registry != null and
+        (context.action == .renew or context.action == .withdraw) and
+        (!provider.isMldsaSelected() or provider.activeRegistry() != context.registry))
+        return error.MixedActionRequiresMldsa;
+    const mixed_refresh_side: ?ScopedCrlSide = if (context.connection_index == 0 and
+        context.action == .revoke and context.scoped_crl_options != null)
+        try validateMixedRefreshTarget(provider, context)
+    else
+        null;
     context.hrr_seen = true;
     if (context.connection_index != 0) return;
     if (context.action == .renew) {
-        if (provider.pinnedGeneration() != context.generation_a or context.rotation_done)
+        if (provider.activeRegistry() != context.registry or
+            provider.pinnedGeneration() != context.generation_a or context.rotation_done)
             return error.InvalidRotationState;
         const leaf_b = context.leaf_b orelse return error.MissingRenewalLeaf;
         const key_b = context.key_input orelse return error.MissingRenewalKey;
         const generation_b = try context.registry.stage(leaf_b, key_b, wallNow(provider.io));
         try context.registry.activate(generation_b, wallNow(provider.io));
+        if (context.mixed_policy != null) _ = try context.registry.activeIssuerScheme();
         if (context.registry.activeGeneration() != generation_b or
             context.registry.drainingGeneration() != context.generation_a or
             provider.pinnedGeneration() != context.generation_a)
@@ -425,26 +754,74 @@ fn observeHrr(provider: *ArmorTlsV2ServerIdentity, hrr_sent: bool, context: *Run
         context.generation_b = generation_b;
         context.rotation_done = true;
     } else if (context.action == .withdraw) {
-        if (provider.pinnedGeneration() != context.generation_a or context.withdrawal_done)
+        if (provider.activeRegistry() != context.registry or
+            provider.pinnedGeneration() != context.generation_a or context.withdrawal_done)
             return error.InvalidWithdrawalState;
         provider.markWithdrawn();
         try context.registry.withdraw(context.generation_a);
         context.withdrawal_done = true;
     } else if (context.action == .revoke) {
-        if (provider.pinnedGeneration() != context.generation_a or context.crl_refresh_done)
-            return error.InvalidWithdrawalState;
-        try context.crl_options.installRefreshWithState(
-            context.registry,
-            context.allocator,
-            provider.io,
-            wallNow(provider.io),
-            context.durable_state,
-        );
-        if (context.registry.activeGeneration() != null)
-            return error.CrlDidNotRevokeExpectedGeneration;
+        if (context.crl_refresh_done) return error.InvalidWithdrawalState;
+        if (mixed_refresh_side) |side| {
+            const scoped = context.scoped_crl_options orelse return error.MixedRefreshTargetMismatch;
+            // validateMixedRefreshTarget bound the refresh to this exact pin.
+            const target = provider.activeRegistry();
+            const ed = side == .ed;
+            const sibling = if (ed) context.registry else context.ed_registry orelse return error.MixedRefreshTargetMismatch;
+            const sibling_generation = if (ed) context.generation_a else context.ed_generation_a orelse return error.InvalidWithdrawalState;
+            if (sibling.activeGeneration() != sibling_generation) return error.InvalidWithdrawalState;
+            const options = if (ed) scoped.ed else scoped.pq;
+            try options.installRefreshWithState(
+                target,
+                context.allocator,
+                provider.io,
+                wallNow(provider.io),
+                if (ed) context.ed_durable_state else context.durable_state,
+            );
+            if (target.activeGeneration() != null) return error.CrlDidNotRevokeExpectedGeneration;
+            if (sibling.activeGeneration() != sibling_generation) return error.InvalidWithdrawalState;
+        } else {
+            if (provider.activeRegistry() != context.registry or
+                provider.pinnedGeneration() != context.generation_a)
+                return error.InvalidWithdrawalState;
+            try context.crl_options.installRefreshWithState(
+                context.registry,
+                context.allocator,
+                provider.io,
+                wallNow(provider.io),
+                context.durable_state,
+            );
+            if (context.registry.activeGeneration() != null)
+                return error.CrlDidNotRevokeExpectedGeneration;
+        }
         provider.markWithdrawn();
         context.crl_refresh_done = true;
     }
+}
+
+fn validateMixedRefreshTarget(
+    provider: *ArmorTlsV2ServerIdentity,
+    context: *RunContext,
+) error{MixedRefreshTargetMismatch}!ScopedCrlSide {
+    const scoped = context.scoped_crl_options orelse return error.MixedRefreshTargetMismatch;
+    const pq_refresh = scoped.pq.refresh != null;
+    const ed_refresh = scoped.ed.refresh != null;
+    if (pq_refresh == ed_refresh) return error.MixedRefreshTargetMismatch;
+
+    const pinned_generation = provider.pinnedGeneration() orelse return error.MixedRefreshTargetMismatch;
+    if (pq_refresh) {
+        if (provider.activeRegistry() != context.registry or pinned_generation != context.generation_a or
+            context.registry.activeGeneration() != pinned_generation)
+            return error.MixedRefreshTargetMismatch;
+        return .pq;
+    }
+
+    const ed_registry = context.ed_registry orelse return error.MixedRefreshTargetMismatch;
+    const ed_generation = context.ed_generation_a orelse return error.MixedRefreshTargetMismatch;
+    if (provider.activeRegistry() != ed_registry or pinned_generation != ed_generation or
+        ed_registry.activeGeneration() != pinned_generation)
+        return error.MixedRefreshTargetMismatch;
+    return .ed;
 }
 
 fn flushPending(gpa: Allocator, io: std.Io, stream: net.Stream, engine: anytype) !void {

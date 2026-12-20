@@ -19,14 +19,14 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 
 | Selection | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
-| Full Debug suite, three test binaries | 12,587 | 313 | 0 |
-| TLS and CLI, Debug | 1,471 | 19 | 0 |
-| TLS and CLI, ReleaseSafe | 1,471 | 19 | 0 |
+| Full Debug suite, three test binaries | 12,590 | 313 | 0 |
+| TLS and CLI, Debug | 1,474 | 19 | 0 |
+| TLS and CLI, ReleaseSafe | 1,474 | 19 | 0 |
 | Separate fail-closed tests, each of Debug and ReleaseSafe | 179 | 0 | 0 |
 | Strict OpenSSL daemon checks | 64 | 0 | 0 |
 | Pinned BoGo selection | 207 | 3 | 0 |
 
-The full Debug runner accounted for all 12,900 discovered tests and reported zero leaks and zero log errors. The client, server and local issuer source hashes matched before and after the run. In both build modes the focused results include 1,360 TLS passes, 19 TLS skips and 111 CLI passes. The separate fail-closed tests overlap the TLS selection. An earlier full ReleaseSafe run preceded the latest group, early-data, retry and CLI changes.
+The full Debug runner accounted for all 12,903 discovered tests and reported zero leaks and zero log errors. The client, server and local issuer source hashes matched before and after the run. In both build modes the focused results include 1,363 TLS passes, 19 TLS skips and 111 CLI passes. The separate fail-closed tests overlap the TLS selection. An earlier full ReleaseSafe run preceded the latest group, early-data, retry and CLI changes.
 
 An earlier full run exposed a test helper that assumed both default clients had allocated the optional group 4587 key pair. The corrected default test asserts its absence. The four-group test requires both allocations and compares the public shares. Both focused tests and the complete rerun passed.
 
@@ -339,7 +339,7 @@ The [peer driver](../../tools/armor_mldsa_server_interop.py) ran each row below 
 | Armor 1.x, ML-DSA-65 server | 3 | The wrong server name, no ML-DSA offer and a policy requiring ML-DSA issuers each failed. The test checks both the client's refusal classification and the server's error. The provider maps a name mismatch to `InternalError`. |
 | Go 1.27.5 | 3 | The standard library verified the chain and hostname and checked a 22-byte echo. No client credential was requested. Go's local signature field gives no evidence of the server scheme. |
 
-The server ran natively on Linux x86-64 in Debug with OpenSSL 3.5.9 and 4.1.1, and in ReleaseSafe with OpenSSL 3.5.9. The Linux AArch64 ReleaseSafe server also passed under QEMU 11.0.5 with OpenSSL 3.5.9 on the host. All clients ran natively. These loopback checks cover one synchronous provider and a single identity per listener. They leave production key custody, mixed classical and ML-DSA selection, restart recovery and multi-node operation open.
+The server ran natively on Linux x86-64 in Debug with OpenSSL 3.5.9 and 4.1.1, and in ReleaseSafe with OpenSSL 3.5.9 and 4.1.1. The Linux AArch64 ReleaseSafe server also passed under QEMU 11.0.5 with OpenSSL 3.5.9 on the host. All clients ran natively. This matrix covers the single-identity mode. The [mixed mode](#mixed-server-credentials) and [CRL restart checks](#local-crl-state-across-restarts) use separate drivers.
 
 Build the regular Armor client using the [reproduction steps](#reproduction) and use only disposable test credentials.
 
@@ -351,6 +351,70 @@ zig build-exe -OReleaseSafe --dep onyx_server --dep tls_transport \
 python3 -B tools/armor_mldsa_server_interop.py \
   --server .zig-cache/armor-mldsa-server --armor zig-out/bin/armor \
   --go /path/to/go --openssl /path/to/openssl
+```
+
+### Mixed server credentials
+
+The [mixed driver](../../tools/armor_mixed_interop.py) gives the same loopback listener an ML-DSA server credential and an Ed25519 server credential for `localhost`. Each registry holds its leaf and direct issuer. The experimental server accepts `--mixed POLICY ED_CA.der ED_LEAF.der COUNT` after its normal positional arguments. Supply the ML-DSA seed-only PrivateKeyInfo on stdin, then the renewal key if requested, then the 48-byte Ed25519 PrivateKeyInfo. The server validates both identities before opening its socket, including the unused identity under a strict policy.
+
+| Policy | Eligible server proof |
+| --- | --- |
+| `prefer-pq` | ML-DSA first, then Ed25519 if only the latter has a compatible proof and issuer |
+| `prefer-ed` | Ed25519 first, then ML-DSA under the same rule |
+| `require-pq` | Only the configured ML-DSA parameter set |
+| `require-ed` | Only Ed25519 |
+
+Stable listeners accept 1–16 sequential connections. The renewal test takes two and the withdrawal test one. These two actions apply to an ML-DSA selection at the first ClientHello. The client can still offer both proofs. An error after selection ends that handshake. The [TLS engine](../../src/crypto/tls_server.zig) rechecks the selected proof and the signature on the leaf against the two effective offers.
+
+| Check | Result per run |
+| --- | --- |
+| OpenSSL, both orders and both preferences | 60 verified echoes with direct and retried connections. ML-DSA-44, -65 and -87 used a P-256 issuer. Ed25519 used an Ed25519 issuer. The driver compared the exact leaf DER, wire proof scheme, hostname, trust decision, group, suite, ALPN and application data. |
+| OpenSSL, renewal | Six echoes. For each parameter set the retried connection finished with A and a fresh connection used B. |
+| OpenSSL, reversed issuers | Four echoes. With both proofs offered, omitting P-256 excluded the preferred Ed25519 credential. Restoring P-256 allowed it again. |
+| OpenSSL, common issuer | Two echoes. The same Ed25519 issuer signed both leaves. The client received ML-DSA-65 after retry and Ed25519 on a fresh connection with only that proof offered. |
+| OpenSSL, refusal | 15 refusals. The server distinguished an unavailable proof, an incompatible issuer and a credential withdrawn during a retry. No rejected connection delivered a certificate or proof. |
+| Go 1.27.5 and Armor 1.x | Six Go echoes with only the selected CA trusted. Nine verified Armor connections and six refusals for a wrong name or disallowed issuer. |
+| Startup | Nine refusals before listen, including a mismatched unused key, invalid key encodings, ambiguous options and out-of-range counts. |
+
+The original experimental provider implements only `select`. As a compatibility check, the server, credential, registry and CRL modules from `6d21f971` were built against the updated engine in Debug. The [single-identity suite](#experimental-ml-dsa-server-handshakes) passed with OpenSSL 3.5.9, Go 1.27.5 and the regular Armor client. This exercises the older callback separately from the new provider's single-identity mode.
+
+The [in-memory retry check](../../tools/armor_mixed_retry.zig) confirmed that a provider keeps the original selection with a replacement offer permitting only Ed25519. A complete retried TLS handshake with ML-DSA-65 and a P-256 issuer served as the control. In separate runs the client changed just the issuer list or just the proof list before generating its second ClientHello. The engine refused each change with its corresponding error and retained the original pin. Neither failure queued a server proof.
+
+Use the server build above and the regular Armor executable. The test uses disposable credentials and never sends them off the local machine.
+
+```sh
+zig test --dep onyx_server -Mroot=tools/armor_mixed_selection.zig -Monyx_server=src/root.zig
+zig build-exe -OReleaseSafe --dep onyx_server --dep tls_transport \
+  -Mroot=tools/armor_mixed_retry.zig -Monyx_server=src/root.zig \
+  --dep onyx_server -Mtls_transport=src/cli/tls_transport.zig \
+  -femit-bin=.zig-cache/armor-mixed-retry
+python3 -B tools/armor_mixed_interop.py \
+  --server .zig-cache/armor-mldsa-server --armor zig-out/bin/armor \
+  --retry-check .zig-cache/armor-mixed-retry \
+  --go /path/to/go --openssl /path/to/openssl
+```
+
+### Separate revocation histories on a mixed listener
+
+The [Linux driver](../../tools/armor_mixed_crl_interop.py) uses two issuers. Each issued a credential A with the same serial number as the other issuer's A, and likewise for B. The P-256 issuer of the ML-DSA-65 leaf and the Ed25519 issuer of the Ed25519 leaf used different initial CRL numbers. Every peer offered both proofs.
+
+The prefix on each option identifies the **leaf registry**. To enable this mode supply both `--pq-crl PATH MIN` and `--ed-crl PATH MIN`. Each side requires its own private directory. Use `--pq-bootstrap-crl-state DIR` or `--ed-bootstrap-crl-state DIR` for its first use and `--pq-crl-state DIR` or `--ed-crl-state DIR` on restart. The listener compares decoded issuer keys and opens both stores before installing either list. Each store commits independently. If a later step fails, preserve any minimum already advanced. A restart can reopen one store and bootstrap the other.
+
+| Test | Evidence per run |
+| --- | --- |
+| Both preferences | Four authenticated echoes on direct and retried handshakes. |
+| Revoke the pinned credential | With action `revoke`, count 1 and one of `--pq-refresh-crl PATH MIN` or `--ed-refresh-crl PATH MIN`, each issuer revoked its own A. Both connections reached the second ClientHello and ended without Certificate, CertificateVerify or application data. The other issuer's record remained byte-identical. |
+| Restart | An older CRL was refused. The current CRL still denied A. After a separate interrupted refresh, each B completed a retried echo and the recovered record matched the corresponding withdrawal record byte for byte. |
+| Incorrect target or unavailable refresh | Both errors stopped the exchange before HelloRetryRequest went on the wire. Only a failed acquisition for the correct target left a pending minimum. |
+| Startup | Four incomplete or misplaced configurations and seven store failures were refused. The latter covered shared, swapped, damaged, locked and absent storage plus incorrect file or directory permissions on the unused side. A common issuer key, an invalid secondary key and a missing required refresh also failed before listening. |
+
+With no scoped options the test server uses plain mixed selection. Unscoped CRL flags are rejected in mixed mode. An external policy must require the scoped options on every restart. These tests leave management of that policy, recovery from older host snapshots and concurrent process handoff open.
+
+Both mixed drivers passed on Linux x86-64 in Debug and ReleaseSafe with OpenSSL 3.5.9, in ReleaseSafe with OpenSSL 4.1.1, and on Linux AArch64 ReleaseSafe under QEMU 11.0.5 with OpenSSL 3.5.9 on the host. In each build, both selection tests and all 15 registry tests passed. The registry count includes seven credential tests. The optional state store is Linux-only.
+
+```sh
+python3 -B tools/armor_mixed_crl_interop.py \
+  --server .zig-cache/armor-mldsa-server --openssl /path/to/openssl
 ```
 
 ### Experimental ML-DSA client handshakes
