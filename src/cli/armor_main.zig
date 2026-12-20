@@ -26,11 +26,11 @@ fn topUsage(w: *Writer) Writer.Error!void {
         \\  dgst        SHA-256/384/512 digest or HMAC (key from file, never argv)
         \\  verify      verify a certificate chain against a CA bundle
         \\  rand        cryptographically-random bytes (raw/-hex/-base64)
-        \\  ciphers     list supported TLS suites, groups, signature schemes
+        \\  ciphers     list TLS suites, groups and signature offers (optional -json)
         \\  asn1parse   dump a DER structure
         \\  ocsp        display/verify an OCSP response, or -fetch one online
         \\  crl         display/verify an X.509 CRL (no HTTP fetch)
-        \\  s_client    TLS 1.3 client: -connect host:port, prints session, relays stdin
+        \\  s_client    verify a TLS 1.3 peer, then relay stdin or report with -json
         \\  s_server    TLS 1.3 echo server: -accept port -cert -key
         \\  enc         AEAD file encryption (Argon2id passphrase file; never argv)
         \\  ech-gen     generate an ECH key + ECHConfigList for [[tls.ech_keys]]
@@ -79,8 +79,7 @@ fn dispatch(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const [
     }
     if (std.mem.eql(u8, cmd, "ciphers")) {
         if (wantsHelp(args)) return cli.ciphers_cmd.usage(out);
-        try cli.ciphers_cmd.parseArgs(args);
-        return cli.ciphers_cmd.run(out);
+        return cli.ciphers_cmd.run(try cli.ciphers_cmd.parseArgs(args), out);
     }
     if (std.mem.eql(u8, cmd, "asn1parse")) {
         if (wantsHelp(args)) return cli.asn1parse_cmd.usage(out);

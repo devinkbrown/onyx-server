@@ -17,6 +17,30 @@ const x509 = onyx_server.crypto.x509;
 const Allocator = std.mem.Allocator;
 pub const Writer = std.Io.Writer;
 
+/// Escape non-printable bytes in terminal diagnostics, never in application data.
+pub fn writePrintable(out: *Writer, bytes: []const u8) !void {
+    for (bytes) |b| {
+        if (b >= 0x20 and b < 0x7f) {
+            try out.writeByte(b);
+        } else {
+            try out.print("\\x{x:0>2}", .{b});
+        }
+    }
+}
+
+pub fn writeDisplayLine(out: *Writer, label: []const u8, bytes: []const u8) !void {
+    try out.writeAll(label);
+    try writePrintable(out, bytes);
+    try out.writeByte('\n');
+}
+
+test "armorcli diagnostic line preserves printable text and escapes opaque bytes" {
+    var aw = Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+    try writeDisplayLine(&aw.writer, "ALPN      : ", "ir\x1bc\r\n\xff");
+    try std.testing.expectEqualStrings("ALPN      : ir\\x1bc\\x0d\\x0a\\xff\n", aw.written());
+}
+
 /// Cap on any input file/stdin read. Matches the substrate's own DER ceiling
 /// (x509.MaxDerLen = 1 MiB) so nothing the parsers reject is ever buffered.
 pub const max_input_bytes: usize = x509.MaxDerLen;

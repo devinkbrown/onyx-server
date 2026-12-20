@@ -9,7 +9,8 @@
 //! side closes. Not the daemon reactor.
 //!
 //! The engine reports the group and peer signature after Finished.
-//! The verified transcript supplies the certificate chain and OCSP staple.
+//! The engine records the verified OCSP result. The transcript provides
+//! uncompressed certificate details for the interactive display only.
 //!
 //! On stdin EOF the client emits a `close_notify` alert (RFC 8446 §6.1),
 //! half-closes TCP, and keeps reading until the server closes.
@@ -24,7 +25,7 @@ const x509_cmd = @import("x509_cmd.zig");
 const tls_client = onyx_server.crypto.tls_client;
 const tls_server = onyx_server.crypto.tls_server;
 const x509 = onyx_server.crypto.x509;
-const ocsp = onyx_server.crypto.ocsp;
+const report = @import("tls_report.zig");
 const acme_cli = onyx_server.daemon.acme_cli;
 
 const Allocator = std.mem.Allocator;
@@ -40,6 +41,8 @@ pub const Input = union(enum) {
     bytes: []const u8,
     /// Handshake and summary only (`-brief`).
     none,
+    /// Write a single JSON object after a verified handshake. Never relay.
+    json,
 };
 
 pub const Options = struct {
@@ -61,21 +64,22 @@ pub const Options = struct {
 pub fn usage(w: *Writer) Writer.Error!void {
     try w.writeAll(
         \\usage: armor s_client -connect host:port -CAfile <bundle> [options]
-        \\  -connect host:port  TCP peer
-        \\  -servername <dns>   SNI (default: the connect host)
-        \\  -name <dns>         hostname to verify (default: SNI)
-        \\  -CAfile <bundle>    PEM trust anchors (required)
-        \\  -groups g1:g2        ordered TLS 1.3 groups (X25519MLKEM768, X25519, P-256)
-        \\  -alpn p1,p2         offer ALPN protocols, in preference order
-        \\  -ech <file>         ECHConfigList (binary or base64) to encrypt the ClientHello;
-        \\                      fails if no config is usable or the server rejects ECH
-        \\  -require-mldsa      require an ML-DSA server handshake signature (no -dc)
-        \\  -dc                 offer delegated credentials (RFC 9345)
-        \\  -ign_eof            on stdin EOF, wait for the server to close (no half-close)
-        \\  -brief             print the session and exit (no stdin relay)
+        \\  -connect host:port   TCP endpoint (use [address]:port for IPv6)
+        \\  -CAfile <bundle>     PEM trust anchors (required)
+        \\  -servername <dns>    SNI and verified name (default is the connect host)
+        \\  -name <dns>          override both names, including -servername
+        \\  -groups g1:g2        ordered groups from X25519MLKEM768, X25519, P-256
+        \\  -require-mldsa       require an ML-DSA handshake signature (excludes -dc)
+        \\  -alpn p1,p2          offer ALPN protocols in preference order
+        \\  -ech <file>          require ECH using a binary or base64 ECHConfigList
+        \\  -dc                  offer delegated credentials
+        \\  -ign_eof             keep reading after stdin closes
+        \\  -brief               print the session and exit without relaying stdin
+        \\  -json                print one verified session as JSON and exit
         \\
-        \\Prints version, suite, group, ALPN, ECH, chain, and OCSP status, then
-        \\relays stdin <-> server until either side closes.
+        \\By default, print the verified session and relay application data.
+        \\Use -groups X25519MLKEM768 to require hybrid key exchange independently
+        \\of the certificate signature. See "armor ciphers" for supported values.
         \\
     );
 }
@@ -106,12 +110,15 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
         } else if (std.mem.eql(u8, a, "-ign_eof")) {
             opts.ign_eof = true;
         } else if (std.mem.eql(u8, a, "-brief")) {
-            opts.input = .none;
+            if (opts.input != .json) opts.input = .none;
+        } else if (std.mem.eql(u8, a, "-json")) {
+            opts.input = .json;
         } else {
             return error.Usage;
         }
     }
     if (opts.require_mldsa and opts.offer_dc) return error.Usage;
+    if (opts.input == .json and opts.ign_eof) return error.Usage;
     return opts;
 }
 
@@ -157,8 +164,10 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
 
     const stream = try transport.connect(io, hp.host, hp.port);
     defer stream.close(io);
-    try out.print("CONNECTED {s}:{d}\n", .{ hp.host, hp.port });
-    try out.flush();
+    if (opts.input != .json) {
+        try common.writeDisplayLine(out, "CONNECTED ", spec);
+        try out.flush();
+    }
 
     // One reader spans handshake and relay: records the server sent right
     // after its Finished (0.5-RTT data, RFC 8446 §4.4.4 / §2.3) may share a
@@ -166,6 +175,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
     var rr: transport.RecordReader = .{};
     defer rr.deinit(gpa);
     handshake(gpa, io, stream, &client, &rr, .{ .require_ech = ech_list != null }) catch |err| {
+        if (opts.input == .json) return err;
         switch (err) {
             error.EchNotUsable => try out.writeAll("ECH       : no usable ECHConfig in -ech file; ClientHello not sent\n"),
             error.EchRejected => try writeEchRejection(&client, out),
@@ -174,11 +184,11 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
         try out.flush();
         return err;
     };
-    try writeSession(&client, out);
+    if (opts.input == .json) try report.writeSession(&client, out) else try writeSession(&client, out);
     try out.flush();
 
     switch (opts.input) {
-        .none => sendCloseNotify(gpa, io, stream, &client),
+        .none, .json => sendCloseNotify(gpa, io, stream, &client),
         .bytes => |b| try relayBytes(gpa, io, stream, &client, &rr, b, out),
         .stdin => try relayStdin(gpa, io, stream, &client, &rr, opts.ign_eof, out),
     }
@@ -465,7 +475,6 @@ pub const TranscriptInfo = struct {
 
 /// Locate certificate messages in the verified handshake transcript.
 pub fn scanTranscript(t: []const u8) TranscriptInfo {
-    var info: TranscriptInfo = .{};
     var off: usize = 0;
     while (off + 4 <= t.len) {
         const typ = t[off];
@@ -473,21 +482,21 @@ pub fn scanTranscript(t: []const u8) TranscriptInfo {
         if (off + 4 + len > t.len) break;
         const body = t[off + 4 ..][0..len];
         switch (typ) {
-            11 => info.certificate = body,
-            25 => info.compressed_certificate = true,
+            // The first certificate flight belongs to the server. A later
+            // client Certificate (possibly empty) must never replace it.
+            11 => return .{ .certificate = body },
+            25 => return .{ .compressed_certificate = true },
             else => {},
         }
         off += 4 + len;
     }
-    return info;
+    return .{};
 }
 
 /// Iterates a Certificate message body's CertificateEntry list.
 pub const CertIterator = struct {
     list: []const u8,
     off: usize = 0,
-
-    pub const Entry = struct { der: []const u8, ocsp_staple: ?[]const u8 };
 
     pub fn init(body: []const u8) ?CertIterator {
         if (body.len < 1) return null;
@@ -499,7 +508,7 @@ pub const CertIterator = struct {
         return .{ .list = body[p + 3 ..] };
     }
 
-    pub fn next(self: *CertIterator) ?Entry {
+    pub fn next(self: *CertIterator) ?[]const u8 {
         const l = self.list;
         if (self.off + 3 > l.len) return null;
         const der_len: usize = std.mem.readInt(u24, l[self.off..][0..3], .big);
@@ -509,69 +518,32 @@ pub const CertIterator = struct {
         const ext_start = der_start + der_len + 2;
         if (ext_start + ext_len > l.len) return null;
         self.off = ext_start + ext_len;
-        return .{ .der = l[der_start..][0..der_len], .ocsp_staple = stapleFromExtensions(l[ext_start..][0..ext_len]) };
-    }
-
-    /// status_request (5) CertificateStatus: status_type ocsp(1) || uint24 len
-    /// || OCSPResponse (RFC 8446 §4.4.2.1, RFC 6066 §8).
-    fn stapleFromExtensions(ext: []const u8) ?[]const u8 {
-        var c: usize = 0;
-        while (c + 4 <= ext.len) {
-            const et = std.mem.readInt(u16, ext[c..][0..2], .big);
-            const el: usize = std.mem.readInt(u16, ext[c + 2 ..][0..2], .big);
-            c += 4;
-            if (c + el > ext.len) return null;
-            if (et == 5 and el >= 4 and ext[c] == 1) {
-                const rl: usize = std.mem.readInt(u24, ext[c + 1 ..][0..3], .big);
-                if (4 + rl == el) return ext[c + 4 ..][0..rl];
-                return null;
-            }
-            c += el;
-        }
-        return null;
+        return l[der_start..][0..der_len];
     }
 };
 
 pub fn writeSession(client: *const tls_client.Client, out: *Writer) !void {
+    const session = try report.checkedSession(client);
     const info = scanTranscript(client.transcript.items);
     try out.writeAll("Protocol  : TLSv1.3\n");
-    try out.writeAll("Cipher    : ");
-    if (client.selected_suite) |suite| {
-        try out.writeAll(suiteIanaName(suite));
-    } else {
-        try out.writeAll("(none)");
-    }
-    try out.writeByte('\n');
-    if (client.negotiatedGroup()) |group| {
-        const g = group.toInt();
-        try out.print("Group     : {s} (0x{x:0>4})\n", .{ transport.groupName(g), g });
-    } else {
-        try out.writeAll("Group     : (unknown)\n");
-    }
-    if (client.peerSignatureScheme()) |scheme|
-        try out.print("Peer signature: {s}\n", .{@tagName(scheme)});
-    try out.print("SNI       : {s}\n", .{client.server_name});
-    try out.print("ALPN      : {s}\n", .{client.selected_alpn orelse "(none)"});
-    try out.writeAll("ECH       : ");
-    if (client.echAccepted()) |accepted| {
-        try out.writeAll(if (accepted) "accepted\n" else "rejected (outer ClientHello used)\n");
-        if (!accepted and client.echRetryConfigs() != null) try out.writeAll("            server sent retry_configs\n");
-    } else {
-        try out.writeAll("not offered\n");
-    }
+    try out.print("Cipher    : {s}\n", .{report.cipher(session.cipher).name});
+    const g = session.group.toInt();
+    try out.print("Group     : {s} (0x{x:0>4})\n", .{ transport.groupName(g), g });
+    try out.print("Peer signature: {s}\n", .{@tagName(session.peer_signature.?)});
+    try common.writeDisplayLine(out, "SNI       : ", client.server_name);
+    try common.writeDisplayLine(out, "ALPN      : ", session.alpn orelse "(none)");
+    try out.print("ECH       : {s}\n", .{if (session.ech_accepted == true) "accepted" else "not offered"});
     if (client.offer_delegated_credential) {
-        try out.print("Delegated : {s}\n", .{if (client.dc_verified_key != null) "used (CertificateVerify by DC key)" else "not presented"});
+        try out.print("Delegated : {s}\n", .{if (session.proof_source == .delegated_credential) "used (CertificateVerify by DC key)" else "not presented"});
     }
 
-    var leaf_serial: ?[]const u8 = null;
-    var staple: ?[]const u8 = null;
     if (info.certificate) |body| {
         try out.writeAll("Certificate chain\n");
         if (CertIterator.init(body)) |it_init| {
             var it = it_init;
             var i: usize = 0;
-            while (it.next()) |entry| : (i += 1) {
-                const cert = x509.parse(entry.der) catch {
+            while (it.next()) |der| : (i += 1) {
+                const cert = x509.parse(der) catch {
                     try out.print(" {d} <unparsable certificate>\n", .{i});
                     continue;
                 };
@@ -580,43 +552,15 @@ pub fn writeSession(client: *const tls_client.Client, out: *Writer) !void {
                 try out.writeAll("\n   i:");
                 try x509_cmd.writeNameTlv(cert.issuer_der, out);
                 try out.print("\n   v:{d} .. {d}\n", .{ cert.not_before.epoch_seconds, cert.not_after.epoch_seconds });
-                if (i == 0) {
-                    leaf_serial = cert.serial_der;
-                    staple = entry.ocsp_staple;
-                }
             }
         }
     } else if (info.compressed_certificate) {
-        try out.writeAll("Certificate chain: (compressed, RFC 8879)\n");
+        try out.print("Certificate chain: {d} presented (compressed, RFC 8879)\n", .{session.certificate.?.presented_count});
     } else {
-        try out.writeAll("Certificate chain: (none; PSK or raw public key)\n");
+        try out.writeAll("Certificate chain: details unavailable\n");
     }
-
-    try out.writeAll("OCSP      : ");
-    if (staple) |der| {
-        // tls_client already authenticated this response against the issuer
-        // and rejected a revoked or stale one, so only the status is reported.
-        const status: ?ocsp.CertStatus = if (ocsp.parse(der)) |parsed|
-            if (leaf_serial) |s| ocsp.statusForSerial(parsed, s) else null
-        else |_|
-            null;
-        if (status) |s| {
-            try out.print("{s} (stapled, verified)\n", .{@tagName(s)});
-        } else {
-            try out.writeAll("stapled (status not found)\n");
-        }
-    } else {
-        try out.writeAll("no response sent\n");
-    }
+    try out.print("OCSP      : {s}\n", .{if (session.certificate.?.ocsp_stapled) "good (stapled, verified)" else "no response sent"});
     try out.writeAll("Verify return code: 0 (ok)\n");
-}
-
-fn suiteIanaName(suite: anytype) []const u8 {
-    return switch (suite) {
-        .tls_aes_128_gcm_sha256 => "TLS_AES_128_GCM_SHA256",
-        .tls_aes_256_gcm_sha384 => "TLS_AES_256_GCM_SHA384",
-        .tls_chacha20_poly1305_sha256 => "TLS_CHACHA20_POLY1305_SHA256",
-    };
 }
 
 // ===========================================================================
@@ -634,6 +578,10 @@ test "armorcli s_client parseArgs accepts connect, SNI, ALPN, ECH and DC flags" 
     try testing.expectError(error.Usage, parseArgs(&.{"-bogus"}));
     try testing.expectError(error.Usage, parseArgs(&.{ "-groups", "X25519", "-groups", "P256" }));
     try testing.expectError(error.Usage, parseArgs(&.{ "-require-mldsa", "-dc" }));
+    try testing.expectError(error.Usage, parseArgs(&.{ "-json", "-ign_eof" }));
+    try testing.expectError(error.Usage, parseArgs(&.{ "-ign_eof", "-json" }));
+    try testing.expect((try parseArgs(&.{ "-brief", "-json" })).input == .json);
+    try testing.expect((try parseArgs(&.{ "-json", "-brief" })).input == .json);
     const strict = try parseArgs(&.{ "-groups", "X25519MLKEM768", "-require-mldsa" });
     try testing.expect(strict.require_mldsa);
     try testing.expectEqualSlices(onyx_server.proto.supported_groups.NamedGroup, &.{.x25519mlkem768}, strict.groups.?.slice());
@@ -698,6 +646,78 @@ test "armorcli s_client scanTranscript handles a truncated Certificate and compr
     try testing.expect(scanTranscript(&.{ 11, 0, 0, 9 }).certificate == null);
     try testing.expect(scanTranscript(&.{ 25, 0, 0, 1, 0 }).compressed_certificate);
     try testing.expect(CertIterator.init(&.{ 0, 0, 0, 5 }) == null);
+    const client_empty = [_]u8{ 11, 0, 0, 4, 0, 0, 0, 0 };
+    const server_cert = [_]u8{ 11, 0, 0, 1, 7 };
+    try testing.expectEqualSlices(u8, &.{7}, scanTranscript(&(server_cert ++ client_empty)).certificate.?);
+    const compressed = scanTranscript(&([_]u8{ 25, 0, 0, 1, 1 } ++ client_empty));
+    try testing.expect(compressed.compressed_certificate and compressed.certificate == null);
+}
+
+test "armorcli s_client reports only a verified session and preserves opaque ALPN bytes" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    var fx = try writeFixture(gpa, &tmp, &buf, 0x66);
+    defer fx.deinit(gpa);
+    for ([_][]const u8{ "ir\"c\n", "\xff\x00" }, 0..) |alpn, i| {
+        var server = try tls_server.Server.init(gpa, .{
+            .cert_chain = &.{fx.der},
+            .signing_key = fx.kp,
+            .alpn_protocols = &.{alpn},
+            .groups = &.{.x25519},
+        });
+        defer server.deinit();
+        var client = try tls_client.Client.init(gpa, .{
+            .server_name = "localhost",
+            .trust_anchors = &.{fx.der},
+            .alpn_protocols = &.{alpn},
+        });
+        defer client.deinit();
+        var aw = Writer.Allocating.init(gpa);
+        defer aw.deinit();
+        try testing.expectError(error.HandshakeIncomplete, report.writeSession(&client, &aw.writer));
+        try testing.expectEqual(@as(usize, 0), aw.written().len);
+        try handshakeInMemory(gpa, &server, &client);
+        try report.writeSession(&client, &aw.writer);
+        try testing.expectEqual(@as(usize, 1), std.mem.countScalar(u8, aw.written(), '\n'));
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, aw.written(), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try testing.expectEqual(@as(i64, 1), obj.get("schema_version").?.integer);
+        try testing.expectEqualStrings("X25519", obj.get("group").?.object.get("name").?.string);
+        try testing.expectEqualStrings("ed25519", obj.get("peer_signature").?.object.get("name").?.string);
+        try testing.expect(obj.get("ech_accepted").? == .null);
+        try testing.expect(!obj.get("resumed").?.bool);
+        if (i == 0) {
+            try testing.expectEqualStrings(alpn, obj.get("alpn").?.string);
+            try testing.expect(obj.get("alpn_hex").? == .null);
+        } else {
+            try testing.expect(obj.get("alpn").? == .null);
+            try testing.expectEqualStrings("ff00", obj.get("alpn_hex").?.string);
+        }
+        try testing.expect(std.mem.indexOf(u8, aw.written(), "localhost") == null);
+    }
+}
+
+test "armorcli s_client verification bypass cannot produce a verified session" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    var fx = try writeFixture(gpa, &tmp, &buf, 0x67);
+    defer fx.deinit(gpa);
+    var server = try tls_server.Server.init(gpa, .{ .cert_chain = &.{fx.der}, .signing_key = fx.kp });
+    defer server.deinit();
+    var client = try tls_client.Client.init(gpa, .{ .server_name = "localhost", .trust_anchors = &.{} });
+    defer client.deinit();
+    client.disableServerCertVerification();
+    try handshakeInMemory(gpa, &server, &client);
+    var aw = Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try testing.expectError(error.UnverifiedPeer, report.writeSession(&client, &aw.writer));
+    try testing.expectError(error.UnverifiedPeer, writeSession(&client, &aw.writer));
+    try testing.expectEqual(@as(usize, 0), aw.written().len);
 }
 
 /// Mint a fixture cert + key on disk and return its pieces.

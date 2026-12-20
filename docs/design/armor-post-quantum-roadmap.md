@@ -75,9 +75,11 @@ A caller should be able to answer four questions before connecting. Which versio
 | Optional client proof | `request_client_cert` and `allow_mldsa_client_cert` on a TLS 1.3 server | A client may present a supported classical or ML-DSA X.509 proof or decline. |
 | Full PQ chain | No dedicated end-to-end profile | Require a future validated-path policy and managed trust anchors. No current toggle implies this guarantee. |
 
-**Next, S.** Expose a stable typed summary after completion with version, suite, group, peer signature if present, resumption, accepted early data, ALPN, ECH outcome, identity backend and proof source. Keep unobserved fields optional. Never infer a signer from a key type, a configured preference or an inherited session.
+**Landed.** [`Client.sessionInfo()`](../architecture/crypto.md#tls-client-session-information) exposes completed client negotiations, including the identity backend, proof source, retry, resumption and optional early-data decision. A resumed PSK reports no fresh certificate or signature. The hybrid ECH tests cover both direct and retried delegated credentials.
 
-**Next, S.** Add machine-readable CLI output with a schema version and stable error classes. Keep diagnostic output separate from relayed application bytes. Test disabled verification combinations at option validation time and again at handshake boundaries.
+**Landed.** [`armor s_client -json` and `armor ciphers -json`](../reference/armor-cli.md#json-output) separate one verified session from the local capability list. Both provide schema version 1 with registry IDs and names. The CLI requires a fresh X.509 proof, checks the expected identity and writes no success record on rejection.
+
+**Next, S.** Keep the major schema stable for existing consumers. Add a documented mapping of operational failures into stable diagnostic classes. Include the failed stage, avoid private input values and retain the current exit codes. Test unknown future fields and distinguish failure to write a report from a peer refusal.
 
 **Next, M.** Audit every caller that retries using a new connection. Carry the original minimum policy and identity through each attempt. A caller requiring hybrid exchange must never enter a TLS 1.2 compatibility retry. Retain the current outbound behavior until each service has an explicit configuration and test.
 
@@ -270,7 +272,7 @@ Use the existing [QUIC harness](../../tools/quic_interop.sh) and [browser harnes
 | --- | --- | --- |
 | Independent primitive vectors | `zig build test-tls` | Record exact provenance, parameter coverage and positive/negative counts separately for each primitive. Include verification in both optimization modes. |
 | TLS engine loopback | `zig build test-tls` | Require policy assertions at handshake completion, after HRR, resumed with a fresh group, and under failure or allocation cancellation. |
-| CLI behavior | `zig build test-cli` | Stable command help, invalid combinations, DNS checks, trust roots, metadata, exit status and clean shutdown. |
+| CLI behavior | `zig build test-cli` | Stable command help, invalid combinations, DNS checks, trust roots, JSON and text output, exit status and clean shutdown. |
 | Post-quantum peer | `python3 -B tools/armor_pq_interop.py zig-out/bin/armor --sizes` | Extend the current three-by-three verification matrix in both roles to compressed multi-certificate flights and a second peer family. |
 | Onyx daemon peer | `ONYX_INTEROP_STRICT=1 bash tools/openssl_interop.sh zig-out/bin/onyx-server` | Keep default ALPN refusal and compatibility opt-out distinct. Assert the IRC application result and exact failure reason. |
 | Independent conformance | [Pinned BoGo harness](../../tools/bogo.sh) | Reproduce the versioned baseline, classify each skip and record any supported profile changes. Never promote a historical count into new evidence. |

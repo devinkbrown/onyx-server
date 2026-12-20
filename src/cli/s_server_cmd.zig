@@ -60,21 +60,22 @@ pub const Limits = struct {
 pub fn usage(w: *Writer) Writer.Error!void {
     try w.writeAll(
         \\usage: armor s_server -accept [host:]port -cert <chain.pem> -key <key.pem> [options]
-        \\  -accept [host:]port   listen address (default host 0.0.0.0)
-        \\  -cert <chain.pem>     leaf-first certificate chain (PEM or DER)
-        \\  -key <key.pem>        leaf private key (Ed25519, P-256, or RSA)
-        \\  -groups g1:g2        ordered TLS 1.3 groups (X25519MLKEM768, X25519, P-256)
-        \\  -request-client-cert  request optional client proof of possession (no CA validation)
-        \\  -allow-mldsa-client-cert  also accept ML-DSA proofs with -request-client-cert
-        \\  -alpn p1,p2           ALPN protocols to select from, in preference order
-        \\  -naccept <n>          exit after n connections (default: serve forever)
-        \\  -status_file <der>    OCSP response to staple (RFC 6066 / RFC 8446 4.4.2.1)
-        \\  -ech-config <file>    ECHConfigList from `armor ech-gen`  (with -ech-key)
-        \\  -ech-key <file>       matching hex X25519 key file        (with -ech-config)
-        \\  -dc <file>            delegated credential from `armor dc mint` (with -dc-key)
-        \\  -dc-key <pem>         the delegated credential's private key
+        \\  -accept [host:]port       listen address (default host 0.0.0.0)
+        \\  -cert <chain.pem>         leaf-first certificate chain (PEM or DER)
+        \\  -key <key.pem>            leaf private key (Ed25519, P-256 or RSA)
+        \\  -groups g1:g2             ordered groups from X25519MLKEM768, X25519, P-256
+        \\  -alpn p1,p2               preferred protocols, reject disjoint offers
+        \\  -request-client-cert      request an optional X.509 client proof
+        \\  -allow-mldsa-client-cert  allow ML-DSA with -request-client-cert
+        \\  -naccept <n>              exit after n connections (default is unlimited)
+        \\  -status_file <der>        OCSP response to staple
+        \\  -ech-config <file>        ECHConfigList from "armor ech-gen"
+        \\  -ech-key <file>           matching hex X25519 key file
+        \\  -dc <file>                delegated credential from "armor dc mint"
+        \\  -dc-key <pem>             matching delegated credential private key
         \\
-        \\TLS 1.3 echo server: every byte received is sent back.
+        \\This TLS 1.3 echo server verifies possession of a client key. It does
+        \\not check a client CA or require a certificate for access.
         \\
     );
 }
@@ -368,7 +369,7 @@ pub fn writeServerSession(engine: *const tls_server.Server, out: *Writer) !void 
     try out.print("Cipher    : {s}\n", .{engine.cipherName() orelse "(none)"});
     try out.print("Group     : {s}\n", .{transport.groupName(@backingInt(engine.selected_group))});
     if (engine.clientSignatureScheme()) |scheme| try out.print("Client proof: {s}\n", .{@tagName(scheme)});
-    try out.print("ALPN      : {s}\n", .{engine.selectedAlpn() orelse "(none)"});
+    try common.writeDisplayLine(out, "ALPN      : ", engine.selectedAlpn() orelse "(none)");
     try out.print("ECH       : {s}\n", .{if (engine.ech_accepted) "accepted" else "not accepted"});
 }
 

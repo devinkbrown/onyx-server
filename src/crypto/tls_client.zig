@@ -588,6 +588,7 @@ pub const Client = struct {
     mldsa_leaf: ?tls_mldsa.Leaf = null,
     /// Signature scheme actually used by the verified server CertificateVerify.
     verified_peer_signature_scheme: ?tls_signature_scheme.SignatureScheme = null,
+    verified_certificate: ?VerifiedCertificate = null,
     selected_alpn: ?[]const u8 = null,
     /// Owned storage for `selected_alpn`: the negotiated protocol is read from the
     /// EncryptedExtensions body in `hs_plain`, which is consumed after the message,
@@ -960,6 +961,60 @@ pub const Client = struct {
 
     pub fn handshakeDone(self: *const Client) bool {
         return self.state == .connected and !self.read_failed;
+    }
+
+    /// A fresh X.509 path and name check on this handshake. The count is the
+    /// number of entries sent by the peer, not the length of the trust path.
+    pub const VerifiedCertificate = struct {
+        presented_count: u8,
+        leaf_not_after_unix: i64,
+        ocsp_stapled: bool,
+        backend: enum { native, native_and_windows },
+    };
+
+    /// Observations for this connection only. A resumed PSK carries no fresh
+    /// certificate or proof. On ECH rejection only the cover name was checked.
+    /// The ALPN slice borrows the client and expires at deinit.
+    pub const SessionInfo = struct {
+        version: tls_policy.ProtocolVersion,
+        cipher: tls_policy.CipherSuite,
+        group: supported_groups.NamedGroup,
+        peer_signature: ?tls_signature_scheme.SignatureScheme,
+        proof_source: enum { x509, delegated_credential, raw_public_key, resumed_psk },
+        certificate: ?VerifiedCertificate,
+        certificate_compressed: bool,
+        alpn: ?[]const u8,
+        ech_accepted: ?bool,
+        early_data_accepted: ?bool,
+        resumed: bool,
+        hello_retry_request: bool,
+    };
+
+    /// No provisional result while waiting for Finished or after a fatal error.
+    pub fn sessionInfo(self: *const Client) ?SessionInfo {
+        if (!self.handshakeDone()) return null;
+        const suite = self.selected_suite orelse return null;
+        return .{
+            .version = .tls13,
+            .cipher = @fromBackingInt(@backingInt(suite)),
+            .group = self.selected_group orelse return null,
+            .peer_signature = self.verified_peer_signature_scheme,
+            .proof_source = if (self.psk_accepted)
+                .resumed_psk
+            else if (self.server_cert_type == .raw_public_key)
+                .raw_public_key
+            else if (self.dc_verified_key != null)
+                .delegated_credential
+            else
+                .x509,
+            .certificate = self.verified_certificate,
+            .certificate_compressed = self.received_compressed_cert,
+            .alpn = self.selected_alpn,
+            .ech_accepted = self.echAccepted(),
+            .early_data_accepted = self.earlyDataAccepted(),
+            .resumed = self.psk_accepted,
+            .hello_retry_request = self.hrr_seen,
+        };
     }
 
     /// The typed NamedGroup selected in the successful ServerHello. Returns
@@ -1750,6 +1805,14 @@ pub const Client = struct {
         return hybrid_share;
     }
 
+    /// RFC 9345. Offer only schemes accepted for the credential's live proof.
+    fn appendDelegatedCredentialOffer(self: *const Client, eb: *tls_extension.Builder) Error!void {
+        if (!self.offer_delegated_credential) return;
+        var buf: [16]u8 = undefined;
+        const body = try tls_signature_scheme.build(&buf, &dc_accepted_schemes);
+        try eb.add(delegated_credential.extension_type, body);
+    }
+
     /// Append a ClientHello *body* (legacy_version … extensions, no handshake
     /// header) for the ECH path. `sni`, `session_id`, and `random` differ between
     /// the inner and outer hellos; `ech_ext_data` is the `encrypted_client_hello`
@@ -1823,6 +1886,10 @@ pub const Client = struct {
         if (self.offer_cert_compression) {
             try eb.addTyped(.compress_certificate, &[_]u8{ 2, 0x00, 0x01 });
         }
+        // The backend's delegated credential is relevant to the inner name.
+        // Use the same offer for the transcript, encrypted body and retry.
+        if (std.mem.eql(u8, ech_ext_data, &ech.inner_ext_body))
+            try self.appendDelegatedCredentialOffer(&eb);
         try self.appendCookieExtension(&eb);
         try self.appendGreaseExtension(&eb, .extension2);
 
@@ -2210,15 +2277,7 @@ pub const Client = struct {
             try ext_builder.addTyped(.client_certificate_type, ct_body);
         }
 
-        // RFC 9345 delegated_credential: a SignatureSchemeList naming the schemes
-        // we accept for the DC's dc_cert_verify_algorithm (i.e. the schemes we can
-        // verify the DC-key CertificateVerify with). Opt-in so the ClientHello is
-        // byte-identical by default.
-        if (self.offer_delegated_credential) {
-            var dc_buf: [16]u8 = undefined;
-            const dc_body = try tls_signature_scheme.build(&dc_buf, &dc_accepted_schemes);
-            try ext_builder.add(delegated_credential.extension_type, dc_body);
-        }
+        try self.appendDelegatedCredentialOffer(&ext_builder);
 
         // Echo a HelloRetryRequest cookie in the retried ClientHello.
         try self.appendCookieExtension(&ext_builder);
@@ -2907,7 +2966,8 @@ pub const Client = struct {
         // (which may be out of wire order, or the external anchor itself).
         // Without verification only the wire order is available.
         var leaf_issuer_der: []const u8 = if (chain.len > 1) chain[1] else chain[0];
-        if (!self.skip_cert_verify_for_test or self.windows_chain_policy) {
+        const verify_path = !self.skip_cert_verify_for_test or self.windows_chain_policy;
+        if (verify_path) {
             const path = try verifyChainToTrustAnchorsPath(chain, self.trust_anchors, self.effectiveVerifyName(), self.verify_time);
             leaf_issuer_der = path.leafIssuer();
             if (self.windows_chain_policy) {
@@ -2917,12 +2977,9 @@ pub const Client = struct {
                 try windows_chain_policy.verify(&path, self.effectiveVerifyName());
             }
         }
-        {
-            const leaf = try x509.parse(chain[0]);
-            try enforceOcspMustStaplePolicy(leaf.must_staple, leaf_ocsp_staple);
-        }
+        const leaf = try x509.parse(chain[0]);
+        try enforceOcspMustStaplePolicy(leaf.must_staple, leaf_ocsp_staple);
         if (leaf_ocsp_staple) |staple| {
-            const leaf = try x509.parse(chain[0]);
             const issuer = try x509.parse(leaf_issuer_der);
             try verifyOcspStapleForLeaf(staple, issuer.spki_der, .{
                 .issuer_name_der = issuer.subject_der,
@@ -2931,7 +2988,6 @@ pub const Client = struct {
             }, self.verify_time);
         }
         if (self.crl) |crl_der| {
-            const leaf = try x509.parse(chain[0]);
             const issuer_parts = try extractCertParts(leaf_issuer_der);
             try checkCrlRevocation(crl_der, issuer_parts.spki_der, leaf.serial_der, self.verify_time, self.require_crl);
         }
@@ -2962,6 +3018,12 @@ pub const Client = struct {
         if (leaf_dc_raw) |dc_raw| {
             try self.verifyDelegatedCredential(chain[0], dc_raw);
         }
+        if (verify_path) self.verified_certificate = .{
+            .presented_count = @intCast(count),
+            .leaf_not_after_unix = leaf.not_after.epoch_seconds,
+            .ocsp_stapled = leaf_ocsp_staple != null,
+            .backend = if (self.windows_chain_policy) .native_and_windows else .native,
+        };
     }
 
     /// After `leaf_key` is parsed from SPKI bytes that alias `hs_plain`, copy any
@@ -8214,6 +8276,11 @@ test "GAP-K8 an HRR resumption with a correct binder resumes and an omitting bin
     defer alloc.free(resumed_fin);
     try std.testing.expect(resumed_client.handshakeDone());
     try std.testing.expect(resumed_client.leaf_key == null);
+    const info = resumed_client.sessionInfo() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(info.resumed and info.hello_retry_request);
+    try std.testing.expect(info.proof_source == .resumed_psk);
+    try std.testing.expect(info.peer_signature == null and info.certificate == null);
+    try std.testing.expectEqual(resumed_server.selected_group.toInt(), info.group.toInt());
     _ = try resumed_server.feed(resumed_fin);
     try std.testing.expect(resumed_server.handshakeDone());
 
@@ -8400,6 +8467,9 @@ test "GAP-K9 accepted 0-RTT puts EndOfEarlyData on both transcripts" {
     defer alloc.free(efin);
     try std.testing.expectEqual(@as(?bool, true), early_client.earlyDataAccepted());
     try std.testing.expect(early_client.handshakeDone());
+    const early_info = early_client.sessionInfo() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(early_info.resumed and early_info.early_data_accepted == true);
+    try std.testing.expect(early_info.certificate == null and early_info.peer_signature == null);
     _ = try early_server.feed(efin);
     try std.testing.expect(early_server.handshakeDone());
     try std.testing.expect(std.mem.eql(u8, early_client.transcript.items, early_server.transcript.items));
@@ -8963,6 +9033,7 @@ test "TLS AES128-only fixture offers exact wire suite and exchanges authenticate
     defer client.deinit();
     try std.testing.expect(client.negotiatedGroup() == null);
     try std.testing.expect(client.peerSignatureScheme() == null);
+    try std.testing.expect(client.sessionInfo() == null);
     Client.TestSuiteOffer.aes128(&client);
     const ch = try client.start();
     defer a.free(ch);
@@ -8988,6 +9059,14 @@ test "TLS AES128-only fixture offers exact wire suite and exchanges authenticate
     try std.testing.expect(server.handshakeDone() and client.handshakeDone());
     try std.testing.expectEqual(server.selected_group.toInt(), client.negotiatedGroup().?.toInt());
     try std.testing.expectEqual(tls_signature_scheme.SignatureScheme.ed25519, client.peerSignatureScheme().?);
+    const info = client.sessionInfo() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(info.version == .tls13 and info.cipher == .tls_aes_128_gcm_sha256);
+    try std.testing.expect(info.proof_source == .x509 and info.peer_signature == .ed25519);
+    try std.testing.expect(!info.resumed and !info.hello_retry_request);
+    try std.testing.expect(info.ech_accepted == null and info.early_data_accepted == null);
+    const cert_info = info.certificate orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, 4_102_444_800), cert_info.leaf_not_after_unix);
+    try std.testing.expect(cert_info.backend == .native and cert_info.presented_count == 1 and !cert_info.ocsp_stapled);
     try std.testing.expectEqual(CipherSuite.tls_aes_128_gcm_sha256, client.selected_suite.?);
     try std.testing.expectEqualStrings("TLS_AES_128_GCM_SHA256", server.cipherName().?);
     const down = try server.encrypt("AES128 server");

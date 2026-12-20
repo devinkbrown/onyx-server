@@ -845,26 +845,27 @@ pub const Config = struct {
         key_path: ?[]const u8 = null,
         /// CN/SAN used for the self-signed bootstrap leaf when no files are set.
         dns_name: []const u8 = "localhost",
-        /// Request a client certificate (mutual TLS) so SASL EXTERNAL can match
-        /// the presented fingerprint to an account. Off by default.
+        /// Request (but do not require) a client certificate so SASL EXTERNAL
+        /// can match its fingerprint to an account. Off by default.
         request_client_cert: bool = false,
-        /// Also accept an ML-DSA X.509 client possession proof on TLS 1.3.
+        /// Also accept ML-DSA X.509 client proofs on TLS 1.3. Requires
+        /// `request_client_cert`; clients may still decline to present a cert.
         allow_mldsa_client_cert: bool = false,
-        /// New handshakes must use X25519MLKEM768. Incompatible with TLS 1.2
-        /// and early application data on either TCP or QUIC.
+        /// Require X25519MLKEM768 for new TLS 1.3 and WebTransport handshakes.
+        /// Requires TLS 1.2 and TCP/QUIC early data to be off. `groups` may be
+        /// omitted or contain only X25519MLKEM768. Existing sessions are kept.
         require_hybrid_kex: bool = false,
-        /// Also accept hardened TLS 1.2 (ECDHE-AEAD) clients on the same listener,
-        /// via version-dispatch. Off by default to keep the modern TLS-1.3-only
-        /// posture; enabling it widens the accepted protocol surface. The 1.2 leg
-        /// always presents a freshly bootstrapped ECDSA-P256 leaf (the 1.2 engine
-        /// signs ServerKeyExchange with ecdsa_secp256r1_sha256).
+        /// Also accept ECDHE-AEAD TLS 1.2 on the same listener. Reuse the
+        /// configured ECDSA P-256 or RSA identity. An Ed25519 identity needs
+        /// a separate ECDSA P-256 leaf generated at boot.
         enable_tls12: bool = false,
         /// Enable TLS 1.3 session tickets and PSK resumption on the live TLS
         /// listener. Off by default so existing deployments keep full-handshake
         /// behavior unless they explicitly opt in.
         enable_resumption: bool = false,
-        /// Maximum accepted TLS 1.3 0-RTT early application bytes advertised in
-        /// issued tickets. Zero disables early data while keeping PSK resumption.
+        /// Maximum TLS 1.3 0-RTT application bytes advertised in issued tickets.
+        /// Zero disables early data while keeping PSK resumption. Must be zero
+        /// when `require_hybrid_kex` is enabled.
         early_data_max_size: u32 = 0,
         /// RFC 7250 raw public keys. When true, a client that offers
         /// `server_certificate_type = RawPublicKey` may receive the leaf SPKI
@@ -912,11 +913,11 @@ pub const Config = struct {
         /// to stderr: states, message types, lengths and error names only,
         /// never key material. Applied once at process start. Default off.
         debug_log: bool = false,
-        /// `[tls] groups`: ordered key-exchange group preference for the TLS
-        /// 1.3 listener (RFC 8446 §4.2.7 / §4.2.8), owned. Null keeps
-        /// `tls_server.default_groups`. Validated at parse time with
-        /// `tls_server.validateGroups`. The QUIC listener uses the subset it
-        /// implements (X25519MLKEM768, x25519) in the same order.
+        /// `[tls] groups`: ordered key-exchange group preference for TLS 1.3
+        /// (RFC 8446 §4.2.7 / §4.2.8), owned. Null keeps
+        /// `tls_server.default_groups`. Entries must be supported and distinct;
+        /// the QUIC listener uses its supported subset (X25519MLKEM768, x25519)
+        /// in the same order. Hybrid-only mode accepts only X25519MLKEM768.
         groups: ?[]const supported_groups.NamedGroup = null,
         /// `[tls] delegated_credentials`: automatic RFC 9345 delegated
         /// credential rotation. Null (the default) presents no DC.
@@ -1359,6 +1360,22 @@ pub const TomlError = toml.ParseError || error{
     @"tls.ratchet_max_skip was removed: it never applied to the daemon",
     @"tls.treekem_max_members was removed: it never applied to the daemon",
 } || std.mem.Allocator.Error;
+
+/// Return a concise operator hint for semantic TLS policy errors. The error
+/// names remain the stable diagnostic keys; callers can append this text when
+/// they want to explain how to fix the rejected setting.
+pub fn tlsPolicyHint(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.@"tls.require_hybrid_kex" => "Set require_hybrid_kex to true or false. When true, use enable_tls12 = false, early_data_max_size = 0 and webtransport.early_data = false. Omit groups or list only X25519MLKEM768.",
+        error.@"tls.groups" => "Choose 1 to 3 distinct groups from X25519MLKEM768, x25519 and secp256r1 (P-256 or P256). WebTransport requires X25519MLKEM768 or x25519.",
+        error.@"tls.allow_mldsa_client_cert" => "Set allow_mldsa_client_cert to true or false. When true, also set request_client_cert to true. Clients may still decline the certificate request.",
+        error.@"tls.strict_alpn" => "Set strict_alpn to true or false. The default rejects unmatched ALPN offers. Clients that omit ALPN can still connect.",
+        error.@"tls.alpn" => std.fmt.comptimePrint("List up to {d} distinct protocol names of 1 to 255 bytes each. Use alpn = [] to disable ALPN.", .{Config.max_tls_alpn_protocols}),
+        error.@"webtransport.early_data" => "Set early_data to true or false. Enabling it requires resumption = true. Leave it off with require_hybrid_kex.",
+        error.@"webtransport.resumption" => "Set resumption to true or false. You can resume a session while keeping early_data = false.",
+        else => null,
+    };
+}
 
 /// Conservative fail-closed hint for normal boot: if a supplied config appears
 /// to mention the OCG2 section but typed projection fails, main must not fall
@@ -5608,6 +5625,34 @@ test "parseToml: hybrid-only TLS excludes TLS 1.2, alternative groups and early 
     var good = try parseToml(testing.allocator, strict ++ "groups=['X25519MLKEM768']\nenable_resumption=true\nrequest_client_cert=true\nallow_mldsa_client_cert=true\n", .{});
     defer good.deinit(testing.allocator);
     try testing.expect(good.tls.require_hybrid_kex and good.tls.allow_mldsa_client_cert);
+}
+
+test "tlsPolicyHint: rejected policy keys keep actionable repair guidance" {
+    const hybrid = error.@"tls.require_hybrid_kex";
+    const groups = error.@"tls.groups";
+    const mldsa = error.@"tls.allow_mldsa_client_cert";
+    const strict_alpn = error.@"tls.strict_alpn";
+
+    const hybrid_hint = tlsPolicyHint(hybrid) orelse "";
+    for ([_][]const u8{ "require_hybrid_kex", "enable_tls12", "early_data_max_size", "webtransport.early_data", "X25519MLKEM768" }) |part|
+        try testing.expect(std.mem.indexOf(u8, hybrid_hint, part) != null);
+
+    const groups_hint = tlsPolicyHint(groups) orelse "";
+    for ([_][]const u8{ "1 to 3", "X25519MLKEM768", "x25519", "WebTransport", "P-256" }) |part|
+        try testing.expect(std.mem.indexOf(u8, groups_hint, part) != null);
+
+    const mldsa_hint = tlsPolicyHint(mldsa) orelse "";
+    for ([_][]const u8{ "allow_mldsa_client_cert", "request_client_cert", "decline" }) |part|
+        try testing.expect(std.mem.indexOf(u8, mldsa_hint, part) != null);
+
+    const alpn_hint = tlsPolicyHint(strict_alpn) orelse "";
+    for ([_][]const u8{ "true or false", "unmatched ALPN", "omit ALPN" }) |part|
+        try testing.expect(std.mem.indexOf(u8, alpn_hint, part) != null);
+
+    try testing.expect(std.mem.indexOf(u8, tlsPolicyHint(error.@"tls.alpn").?, "distinct") != null);
+    try testing.expect(std.mem.indexOf(u8, tlsPolicyHint(error.@"webtransport.early_data").?, "resumption = true") != null);
+    try testing.expect(std.mem.indexOf(u8, tlsPolicyHint(error.@"webtransport.resumption").?, "early_data = false") != null);
+    try testing.expect(tlsPolicyHint(error.ParseError) == null);
 }
 
 test "parseToml: tls.groups maps IANA names in order and rejects bad lists" {

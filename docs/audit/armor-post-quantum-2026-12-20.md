@@ -28,7 +28,7 @@ Evidence is divided into source inspection, Zig test execution, and interoperati
 | --- | --- | --- | --- |
 | A01 | TLS 1.3 already had hybrid-first selection. The client offered a fixed set of groups. | [Shared policy](../../src/crypto/tls.zig) validates one to three distinct groups. [Client](../../src/crypto/tls_client.zig) copies the caller's order. Both CLI roles accept `-groups`. | Measure the cost of first-flight shares before changing default generation. |
 | A02 | How does policy survive a retry or ECH? | Supported groups and key shares follow the configured list. The client checks the requested retry group. Tests complete direct and retried ECH with the singleton hybrid offer against a server preferring X25519. | Independent ECH interoperability and authenticated retry-config refresh. |
-| A03 | The CLI inferred the group from captured handshake bytes. | The engine reports the group chosen by the final ServerHello after successful completion. The CLI uses that observation and the verified scheme. | Add machine-readable negotiated session output before relying on CLI parsing for monitoring. |
+| A03 | The CLI inferred the group from captured handshake bytes. | The engine reports the group chosen by the final ServerHello after successful completion. The CLI uses that observation and the verified scheme. | Use [schema version 1](../reference/armor-cli.md#json-output) for automated checks. Operational errors still use the CLI exit code and stderr. |
 | A04 | The native X.509 verifier supported PQ certificate signatures. The TLS CertificateVerify path supported classical keys. | [TLS adapter](../../src/crypto/tls_mldsa.zig) binds an exact SPKI variant to one IANA scheme. ML-DSA-44, -65 and -87 all interoperate with OpenSSL as server. | Keep opt-in until the TLS specification and multiple peer implementations agree. |
 | A05 | A first strict implementation applied an ML-DSA-only offer to both the TLS proof and issuer signatures. | Independent review identified the interaction. A separate `signature_algorithms_cert` list now allows classical and ML-DSA issuers. A caller-supplied list takes precedence. An Ed25519-issued ML-DSA-65 peer completes. | The extension advertises issuer capabilities. It is insufficient as a local path-wide compliance policy. |
 | A06 | A proof requirement needs a fresh authenticated handshake. | `require_mldsa` rejects ticket reuse, early data, raw server keys, delegated credentials and the test verification bypass. It requires an authenticated X.509 ML-DSA leaf and a verified signature before Finished. | Normal resumption continues in the ordinary profile. Do not infer the original signer from a resumed session. |
@@ -40,6 +40,8 @@ Evidence is divided into source inspection, Zig test execution, and interoperati
 | A12 | TLS 1.3 has KeyUpdate, sequence accounting and record-size helpers. | [Record code](../../src/crypto/tls_record.zig) and the two engines were included in the source inventory. No usage threshold was changed. | Establish a suite-specific usage budget and evidence for userspace, kTLS and handoff. A sequence wrap check answers a different question. |
 | A13 | X.509, delegated credentials, SCT, CRL and OCSP support is broader than any one default. | Record the effective caller settings, including trusted time, root source, revocation policy and pinned CT logs. | Inventory platform backend and native decisions for the same certificate fixtures. Do not infer a mandatory revocation or CT policy from parser availability. |
 | A14 | The project keeps TLS signing and mesh identity signing separate. | [Verification module](../../src/crypto/ml_dsa.zig) and [GAP-K5 tests](../../src/crypto/ml_dsa_kat.zig) retain verification-only TLS scope. [Node signing](../../src/crypto/pq_sign.zig) remains a separate use of the Zig library. | Any future TLS signer needs its own key custody, generation vectors, identity matching and independent acceptance. Never reuse a mesh key as a TLS identity. |
+| A15 | The text report walked the transcript to infer staple status and could display a later client certificate instead of the server flight. | The [client summary](../architecture/crypto.md#tls-client-session-information) carries the verified staple result, peer entry count and leaf expiry. Text output reads only the first certificate flight. Both report formats require a verified X.509 path and a fresh proof. | Check the same observations on the Windows policy backend. |
+| A16 | A live combination of `-ech -dc` accepted ECH but used the leaf key even when the server had a compatible delegated credential. | The client now sends the delegated credential offer in the inner ClientHello and retains it through a retry. The four combinations of ECH and delegation are checked on loopback. See [RFC 9849 §6.1](https://www.rfc-editor.org/rfc/rfc9849.html#section-6.1) and [RFC 9345 §4](https://www.rfc-editor.org/rfc/rfc9345.html#section-4). | The peer decides whether to present a delegated credential. The two endpoints in this combined check both use Armor. |
 
 ## Standards and wire evidence
 
@@ -121,7 +123,9 @@ The original ALPN mismatch observation is retained here for traceability. A coun
 
 No deployment, public CA issuance, live mesh acceptance, native Windows handoff, multi-browser matrix, public QUIC network acceptance, full ReleaseSafe repository run or formal cryptographic validation is implied. See the [release conditions](../design/armor-post-quantum-roadmap.md#release-and-rollback) before promoting a build.
 
-## Verification record
+## Verification record for the first implementation
+
+The following counts describe `7ebcaf9d`. The reporting and ECH follow-up has a separate verification record below.
 
 Local Linux x86-64, Zig 0.17.0, OpenSSL 3.5.9 and Chromium 156.0.8078.79. The counts below overlap because the focused filters select cases from the full inventory. They must be read separately.
 
@@ -145,3 +149,30 @@ The browser checks trust disposable certificate pins. The WebTransport harness u
 `zig build test --summary all` exited 0 with all 7 build steps successful. The harness ran all 12,776 discovered cases across the module, executable and CLI test binaries. It reported 12,463 passes, 313 skips, zero failures, zero leaks and zero log errors. The module accounted for 12,292 passes and all skips. The executable passed 74 cases and the CLI passed 97. The three runs took 953.243 s, 24.870 s and 0.867 s respectively with four workers and seed 0.
 
 Two earlier attempts need to be read separately. A worker exited on signal 9 during the kTLS backpressure case. A subsequent run completed with one failure when the mesh compaction test timed out waiting for a child. Both cases passed individually with the same module binary and seed, then passed in the complete run above. The compaction test covered all 556 successor write prefixes. No timeout, assertion or test selection was changed to get that result. The cause of the earlier interruptions remains unconfirmed.
+
+## Follow-up verification for reporting and ECH
+
+A separate read-only review checked [the typed summary](../../src/crypto/tls_client.zig) and [the CLI report](../../src/cli/tls_report.zig). The review asked for direct JSON coverage of ECH and delegated credentials. Running the two options together produced A16. The original full run for this follow-up was stopped when the source changed. Evidence below uses the corrected client for the combined handshake.
+
+| Observation | Evidence |
+| --- | --- |
+| Which key proved possession? | The [interoperability harness](../../tools/armor_pq_interop.py) uses a disposable Ed25519 leaf and an ECDSA P-256 delegated key. With and without ECH the reported proof switches from `x509` and `ed25519` to `delegated_credential` and `ecdsa_secp256r1_sha256` only when `-dc` is offered to the configured server. All four runs select the hybrid group and `irc`. |
+| What about a retry? | `zig build test-mod -Dtest-filter="delegated_credential: loopback" --summary all` selected and passed one case. Its hybrid-only ECH flights require a delegated signature both directly and after one HelloRetryRequest. |
+| Can a failed connection look like a valid report? | Wrong CA, wrong DNS name, incompatible group, missing ML-DSA opt-in, a classical proof under strict policy and a disjoint ALPN offer all exit 1 without a JSON record. Tests also check an incomplete handshake and the test-only path verification bypass. |
+| Can scripts distinguish binary ALPN from omission? | A text protocol with a quote and newline survives a JSON round trip. Non-UTF-8 bytes `ff00` use `alpn_hex`. With no selection the protocol fields are absent in meaning and represented by `null`. Terminal output escapes non-printable bytes. |
+| Is the certificate result fresh? | Full and resumed tests check the group and proof separately. A resumed PSK carries no new certificate metadata or peer signature. The fresh-client CLI offers no ticket import. A compressed-certificate test using the verification bypass retains the compression flag and omits certificate validation metadata. |
+| Does the configuration diagnostic identify a repair? | Twelve temporary `--check-config` files exercised two valid profiles and ten expected rejections. The checks include overlapping aliases, typed values, early data with and without WebTransport resumption, group conflicts, TLS 1.2 and the optional ML-DSA request prerequisite. Each rejection kept its key and supplied a matching repair hint. |
+| Are independent endpoints compatible? | The OpenSSL client and server matrix passed all 18 ML-DSA role, variant and suite combinations, plus mixed and classical issuer controls. Each successful Armor client case ran in both text and JSON mode. The separate strict daemon harness passed 43 checks with no failures or skips. |
+
+These checks used local temporary credentials. No trust store, live listener, public endpoint or fleet policy was changed.
+
+### Final local test results
+
+| Gate | Passed | Skipped | Failed |
+| --- | ---: | ---: | ---: |
+| Full Debug suite, `zig build test --summary all` | 12,468 | 313 | 0 |
+| `test-tls` in each of Debug and ReleaseSafe | 1,284 | 19 | 0 |
+| `test-cli` in each of Debug and ReleaseSafe | 101 | 0 | 0 |
+| `test-config` in each of Debug and ReleaseSafe | 600 | 4 | 0 |
+
+The full Debug harness accounted for 12,781 cases across three test roots with no leaks or log errors. The focused results overlap the full suite. The configuration runs covered the final policy and hints. TLS and CLI were rebuilt and rerun in both modes after A16. `zig build check`, Debug installation, formatting and diff checks passed. ReleaseSafe coverage was focused. Production deployment and fleet acceptance remain separate.

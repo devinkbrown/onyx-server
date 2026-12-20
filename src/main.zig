@@ -1371,6 +1371,8 @@ fn runSetup(init: std.process.Init, base: onyx_server.daemon.server.Config, reso
     if (prepared == null) {
         var loaded = onyx_server.daemon.config_boot.loadFromTextQuiet(allocator, text, base, resolver) catch |err| {
             try setupDiagnostic(init, opts.interactive, "setup: invalid candidate: {s}\n", .{@errorName(err)});
+            if (onyx_server.daemon.config_format.tlsPolicyHint(err)) |hint|
+                try setupDiagnostic(init, opts.interactive, "  {s}\n", .{hint});
             std.process.exit(1);
         };
         defer loaded.deinit(allocator);
@@ -1606,6 +1608,11 @@ test "termination signal ownership excludes offline commands and retains daemon 
         try std.testing.expect(!daemonOwnsTerminationSignals(offline));
     for ([_]?[]const u8{ null, "onyx-server.local.toml", "--supervisor", "--strict-existing-identity" }) |daemon|
         try std.testing.expect(daemonOwnsTerminationSignals(daemon));
+}
+
+fn printTlsPolicyHint(err: anyerror) void {
+    if (onyx_server.daemon.config_format.tlsPolicyHint(err)) |hint|
+        std.debug.print("  {s}\n", .{hint});
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -1996,6 +2003,7 @@ pub fn main(init: std.process.Init) !void {
             defer allocator.free(config_text);
             var loaded = onyx_server.daemon.config_boot.loadFromTextQuiet(allocator, config_text, srv_cfg, resolver) catch |err| {
                 std.debug.print("doctor: cannot load candidate: {s}\n", .{@errorName(err)});
+                printTlsPolicyHint(err);
                 std.process.exit(1);
             };
             defer loaded.deinit(allocator);
@@ -2231,6 +2239,7 @@ pub fn main(init: std.process.Init) !void {
                         defer allocator.free(base_text);
                         var base_loaded = onyx_server.daemon.config_boot.loadFromText(allocator, base_text, srv_cfg, resolver) catch |err| {
                             std.debug.print("config ERROR in {s}: {s}\n", .{ base_path, @errorName(err) });
+                            printTlsPolicyHint(err);
                             std.process.exit(1);
                         };
                         defer base_loaded.deinit(allocator);
@@ -2257,6 +2266,7 @@ pub fn main(init: std.process.Init) !void {
                     return;
                 } else |err| {
                     std.debug.print("config ERROR in {s}: {s}\n", .{ path, @errorName(err) });
+                    printTlsPolicyHint(err);
                     std.process.exit(1);
                 }
             } else |err| {
@@ -2560,6 +2570,7 @@ pub fn main(init: std.process.Init) !void {
                     std.debug.print("onyx-server: loaded config from {s}\n", .{path});
                 } else |err| {
                     std.debug.print("onyx-server: fatal config error in {s} ({s})\n", .{ path, @errorName(err) });
+                    printTlsPolicyHint(err);
                     return err;
                 }
             } else |err| {

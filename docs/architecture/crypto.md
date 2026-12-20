@@ -36,6 +36,20 @@ only; policy rejects RSA key exchange, CBC, RC4, export, NULL, TLS 1.0/1.1,
 compression, and renegotiation (`src/crypto/tls12_server.zig`, `src/crypto/tls.zig`). The source above is the authority for what is
 implemented.
 
+## TLS client session information
+
+[`Client.sessionInfo()`](../../src/crypto/tls_client.zig) returns a typed summary after the TLS 1.3 state machine reaches the connected state. It returns `null` before then or after a terminal read failure. The ALPN bytes borrow the client. Copy them before releasing it if the report needs to outlive the connection.
+
+| Question | Read | Interpretation |
+| --- | --- | --- |
+| Which parameters did both sides agree on? | `version`, `cipher`, `group`, `alpn`, `hello_retry_request` | A retry reports the final choice. The group can be hybrid even with a classical signer. |
+| What authenticated this handshake? | `proof_source`, `peer_signature` | The proof source is `x509`, `delegated_credential`, `raw_public_key` or `resumed_psk`. A resumed PSK has no fresh peer signature. |
+| What did the certificate verifier check? | `certificate`, `certificate_compressed` | Certificate details require a fresh path and name check. The backend is `native` or `native_and_windows`. The count is the number presented on the wire. `ocsp_stapled` records a successful leaf staple check. Time checks depend on the caller's clock. |
+| Which name did ECH authenticate? | `ech_accepted` | `null` means ECH was absent. On acceptance the inner name applies. Rejection authenticates only the cover identity. The CLI aborts without a success report. |
+| Did a ticket or early data participate? | `resumed`, `early_data_accepted` | Resumption can negotiate a fresh group. An absent early-data offer produces `null`. A rejected offer produces `false`. |
+
+The verified summary retains no certificate or OCSP buffers. The interactive display reads the first certificate flight for subject and issuer names. A later client certificate cannot replace that flight. [`s_client -json`](../reference/armor-cli.md#json-output) requires a fresh X.509 path and live proof and prints no relay data.
+
 ## Primitive inventory
 
 | Surface | Implemented primitive / format | Source evidence |

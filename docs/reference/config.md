@@ -972,6 +972,20 @@ on cold start and on every Helix candidate.
 | `ticket_lifetime` | integer seconds or duration | `"24h"` | `1..604800` | Advertised ticket lifetime (RFC 8446 §4.6.1). |
 | `stateless_reset_key` | string or null | unset | 64 hex characters, not all zero; `env:`/`@file:` allowed | Static stateless-reset key (RFC 9000 §10.3.2). Unset derives it from the TLS signing key, so a restarted process serving the same key emits the same tokens. |
 
+### Troubleshooting TLS policy errors
+
+Run `onyx-server --check-config candidate.toml` before applying listener changes. The diagnostic includes a stable key and a repair hint for these errors. Fix the reported setting and run the check again. One conflict can mask another.
+
+| Diagnostic key | What to check |
+| --- | --- |
+| `tls.require_hybrid_kex` | Use a boolean. When enabled, disable TLS 1.2 and early data on TCP and WebTransport. Omit `groups` or list only `X25519MLKEM768`. |
+| `tls.groups` | Use distinct group names. `P256`, `P-256` and `secp256r1` all refer to one group. WebTransport requires at least one of `X25519MLKEM768` and `x25519`. |
+| `tls.allow_mldsa_client_cert` | Set `request_client_cert = true` when allowing ML-DSA client proofs. This still permits a client to decline the request. |
+| `tls.alpn`, `tls.strict_alpn` | Give each protocol a distinct nonempty name. Use an unquoted boolean for strict mode. The default permits clients to omit ALPN. |
+| `webtransport.early_data`, `webtransport.resumption` | Use booleans. Enabling early data requires resumption and conflicts with hybrid-only mode. Resumption can stay enabled with early data off. |
+
+A successful configuration check cannot establish what a peer will negotiate. [Check a fresh handshake](../guide/tls.md#check-a-candidate-and-a-listener) on an isolated listener before rollout.
+
 ### TLS metrics
 
 When `[metrics] listen` is set, `/metrics` carries these series for the client

@@ -226,7 +226,7 @@ native_media = 0
 media_host = "127.0.0.1"
 
 
-# --- [tls] — TLS listener (modern-only; no STARTTLS) -------------------------
+# --- [tls] — implicit TLS listener (TLS 1.3 by default, no STARTTLS) ---------
 [tls]
 # Stand up a TLS listener. When enabled with no cert_path/key_path, the daemon
 # bootstraps a self-signed Ed25519 leaf using dns_name as the CN/SAN.
@@ -238,25 +238,27 @@ port = 6697
 # key_path  = "/etc/onyx-server/tls/key.pem"
 # CN/SAN for the self-signed bootstrap leaf.
 dns_name = "irc.example.net"
-# Request a client certificate (mTLS) so SASL EXTERNAL can match the presented
-# fingerprint to an account.
+# Ask clients for a certificate so SASL EXTERNAL can match its fingerprint to
+# an account. Clients may decline to present one.
 request_client_cert = false
-# Allow ML-DSA-44/65/87 X.509 client proofs on the TLS 1.3 IRC listener.
-# Requires request_client_cert. Client certificates remain optional.
+# Allow TLS 1.3 IRC clients to prove possession of an ML-DSA-44, -65 or -87
+# key using an X.509 identity. Also set request_client_cert = true.
 allow_mldsa_client_cert = false
-# Require X25519MLKEM768 on new TLS 1.3 and WebTransport handshakes.
-# Leave groups unset or list only that group. Requires enable_tls12 = false,
-# early_data_max_size = 0 and [webtransport] early_data = false.
-# This does not enable TLS or change the server certificate signature.
+# Require X25519MLKEM768 on new TLS 1.3 TCP and WebTransport handshakes. Clients
+# without that group cannot connect. When true, keep enable_tls12 = false,
+# early_data_max_size = 0 and early_data = false in [webtransport]. Omit
+# groups or set groups = ["X25519MLKEM768"]. TLS activation, the server
+# certificate and established connections keep their existing settings.
 require_hybrid_kex = false
 # Also accept hardened TLS 1.2 (ECDHE-AEAD over secp256r1) clients on this
-# listener via version-dispatch. Off by default to keep the TLS 1.3-only posture;
-# when on, the 1.2 leg presents a bootstrapped ECDSA-P256 leaf.
+# listener. This conflicts with require_hybrid_kex. TLS 1.2 reuses a configured
+# ECDSA P-256 or RSA leaf. An Ed25519 identity needs a separate ECDSA P-256
+# leaf, generated at boot.
 enable_tls12 = false
 # Enable TLS 1.3 PSK session tickets/resumption. Off by default.
 enable_resumption = false
-# Maximum 0-RTT early data bytes advertised in tickets. 0 disables early data
-# while still allowing resumption when enable_resumption is true.
+# Maximum TLS 1.3 0-RTT bytes advertised in tickets. 0 disables early data but
+# still allows resumption. Set this to 0 when require_hybrid_kex is true.
 early_data_max_size = 0
 # RFC 7250 raw public keys. Off keeps the normal X.509 Certificate path; on lets
 # clients that explicitly offer RawPublicKey receive the server leaf SPKI. When
@@ -269,11 +271,10 @@ raw_public_key = false
 # survive Helix on the same descriptor. A TLS 1.2 connection whose client
 # negotiated a record_size_limit below 16384 stays in userspace.
 ktls = "off"
-# Key-exchange group preference for the TLS 1.3 listener (RFC 8446 §4.2.7),
-# most preferred first. Names: "X25519MLKEM768", "x25519", "secp256r1" (or
-# "P-256"). Omit for the default below. The QUIC/WebTransport listener uses the
-# subset it implements (X25519MLKEM768, x25519) in the same order, so when
-# [listen] webtransport is set the list must name at least one of those.
+# Key-exchange groups for TLS 1.3, most preferred first. Supported names are
+# "X25519MLKEM768", "x25519" and "secp256r1" (also "P-256" or "P256"). Omit
+# for the default. WebTransport needs X25519MLKEM768 or x25519 in the list.
+# With require_hybrid_kex, omit groups or list only X25519MLKEM768.
 # groups = ["X25519MLKEM768", "x25519", "secp256r1"]
 # RFC 9345 delegated credentials: mint a short-lived credential from the
 # default leaf on boot, renew it before expiry and whenever the leaf changes
@@ -328,7 +329,8 @@ debug_log = false
 # and per node, distinct from the TCP TLS ticket key: a ticket only resumes on
 # the node that issued it, and a Helix successor issues new tickets.
 resumption = false
-# QUIC 0-RTT (RFC 9001 §4.6). Requires resumption. 0-RTT data is replayable
+# QUIC 0-RTT (RFC 9001 §4.6). Requires resumption and is incompatible with
+# [tls].require_hybrid_kex. 0-RTT data is replayable
 # (RFC 8446 §8); a per-process replay guard plus the ticket-age window bound it,
 # and tickets from another node never decrypt here. Leave off unless needed.
 early_data = false

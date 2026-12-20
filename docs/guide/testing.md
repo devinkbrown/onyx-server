@@ -226,7 +226,7 @@ They need external tools, so they stay out of `zig build test`.
 | `tools/bogo.sh` | BoringSSL `ssl/test/runner`, pinned commit | Exact pass/skip baseline in `tools/bogo/expected-baseline.txt` (207 pass, 3 skip). |
 | `tools/bogo.sh -test '*'` | same | Exploratory full run, for triage. On 2026-11-07 it had no failures (see below). |
 | `tools/openssl_interop.sh [onyx-server]` | system `openssl` 3.x, `s_client` and `s_server` | Default ALPN mismatch must yield alert 120 on both versions. Hybrid-only policy and ML-DSA client proof are checked when the peer supports them. With `ONYX_INTEROP_STRICT=1`, any `SKIP` counts as a failure. |
-| `python3 -B tools/armor_pq_interop.py zig-out/bin/armor` | OpenSSL 3.5+ on loopback | Hybrid exchange, strict ML-DSA proof, mixed issuers, trust and DNS checks, server echo and optional client proof. |
+| `python3 -B tools/armor_pq_interop.py zig-out/bin/armor` | OpenSSL 3.5+ on loopback | Hybrid exchange, ML-DSA proof, mixed issuers, trust and DNS checks, echo, text and [JSON reports](../reference/armor-cli.md#json-output). The Armor pair covers ECH with and without delegation and the ALPN mismatch response. |
 | `python3 tools/browser_tls_smoke.py [onyx-server]` | headless Chromium over `wss://` | The IRC session registers, and the NetLog shows TLS 1.3 with group `X25519MLKEM768` (4588). Set `ONYX_SMOKE_HYBRID_ONLY=1` to require that group and enable client proof requests on the separate IRC listener. |
 
 **BoGo.** The shim (`tools/bogo_shim.zig`) drives the daemon's `TlsConn`, the

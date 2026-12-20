@@ -177,6 +177,19 @@ during migration. Use `strict_alpn = false` only for explicit legacy compatibili
 See the [Armor migration roadmap](../design/armor-post-quantum-roadmap.md)
 for rollout, metrics and rollback.
 
+### Check a candidate and a listener
+
+Run `onyx-server --check-config candidate.toml` before restart. For a policy conflict the error names the rejected key and lists the settings to adjust. For example, WebTransport early data requires resumption. A hybrid-only profile requires early data off even when resumption is enabled.
+
+After starting an isolated listener, verify a fresh connection with the CA and name for that listener.
+
+```sh
+armor s_client -connect 127.0.0.1:6697 -servername irc.example.net \
+  -CAfile ca.pem -groups X25519MLKEM768 -alpn irc -json
+```
+
+Check for exit status 0, `group.id` equal to `4588` and `alpn` equal to `irc`. The `peer_signature` field reports the signing algorithm separately. This command checks the TLS handshake only. Use the [interoperability tests](testing.md) to check IRC registration and message exchange. See the [JSON field reference](../reference/armor-cli.md#json-output).
+
 ### TLS 1.3 server handshake checks
 
 - **HelloRetryRequest is single-shot and pinned.** When a ClientHello offers no usable `key_share` but does advertise a supported group, the server sends exactly one HRR requesting that group, choosing by the server preference above. The cipher suite committed in the HRR may not change in the second ClientHello, and that ClientHello's `key_share` must supply exactly the requested group (`src/crypto/tls_server.zig`, `src/crypto/tls_client.zig`).

@@ -173,7 +173,7 @@ fn dumpText(cert: *const x509.Certificate, out: *Writer) !void {
     if (cert.must_staple) try out.writeAll("  TLS Feature: status_request (OCSP must-staple)\n");
     if (cert.aia_ocsp_url.len > 0) {
         try out.writeAll("  OCSP Responder: ");
-        try writePrintable(out, cert.aia_ocsp_url);
+        try common.writePrintable(out, cert.aia_ocsp_url);
         try out.writeByte('\n');
     }
 }
@@ -280,7 +280,7 @@ pub fn writeNameTlv(name_der: []const u8, out: *Writer) !void {
             if (!first) try out.writeAll(", ");
             first = false;
             try out.print("{s}=", .{rdnAttrName(oid.value)});
-            try writePrintable(out, value.value);
+            try common.writePrintable(out, value.value);
         }
     }
     if (first) try out.writeAll("<empty>");
@@ -301,19 +301,6 @@ fn rdnAttrName(oid: []const u8) []const u8 {
         if (std.mem.eql(u8, entry.oid, oid)) return entry.name;
     }
     return "?";
-}
-
-/// Print a directory-string value, escaping non-printable bytes as `\xNN` so
-/// attacker-controlled subject bytes can never smuggle control sequences into
-/// a terminal.
-fn writePrintable(out: *Writer, bytes: []const u8) !void {
-    for (bytes) |b| {
-        if (b >= 0x20 and b < 0x7f) {
-            try out.writeByte(b);
-        } else {
-            try out.print("\\x{x:0>2}", .{b});
-        }
-    }
 }
 
 fn rsaModulusBits(modulus: []const u8) usize {

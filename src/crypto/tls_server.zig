@@ -5574,6 +5574,7 @@ test "loopback: ECH with an unknown config_id falls back to the ClientHelloOuter
     try std.testing.expect(client.handshakeDone());
     // The client observed the rejection and authenticated the public_name instead.
     try std.testing.expectEqual(@as(?bool, false), client.echAccepted());
+    try std.testing.expect(client.sessionInfo().?.ech_accepted == false);
 
     _ = try server.feed(cfin);
     try std.testing.expect(server.handshakeDone());
@@ -6239,6 +6240,9 @@ test "delegated_credential: loopback — server presents a DC and the client com
 
         // The client bound CertificateVerify to the DC key (not the leaf key).
         try std.testing.expect(client.dc_verified_key != null);
+        const session = client.sessionInfo() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(session.proof_source == .delegated_credential);
+        try std.testing.expect(session.peer_signature == .ecdsa_secp256r1_sha256);
         try std.testing.expectEqual(
             @as(?u16, tls_signature_scheme.SignatureScheme.ecdsa_secp256r1_sha256.toInt()),
             client.dc_expected_scheme,
@@ -6249,6 +6253,34 @@ test "delegated_credential: loopback — server presents a DC and the client com
         const got = try client.decrypt(s2c);
         defer alloc.free(got);
         try std.testing.expectEqualStrings("dc ok", got);
+    }
+
+    // The same opt-in must reach the inner server with and without a retry.
+    var ech_fixture = EchHrrFixture{};
+    try ech_fixture.init(0x3d);
+    for ([_]bool{ false, true }) |retry| {
+        var server = try Server.init(alloc, .{
+            .cert_chain = &.{leaf_der},
+            .ecdsa_p256_signing_key = leaf_kp,
+            .delegated_credential = .{ .wire = dc_wire, .private_key = .{ .ecdsa_p256 = dc_kp } },
+            .ech_keys = &ech_fixture.ech_keys,
+        });
+        defer server.deinit();
+        var client = try tls_client.Client.init(alloc, .{
+            .server_name = "dc-leaf.example",
+            .trust_anchors = &.{leaf_der},
+            .now_unix_seconds = now,
+            .ech_config_list = ech_fixture.ech_list,
+            .groups = &tls_policy.hybrid_only_groups,
+        });
+        defer client.deinit();
+        client.offerDelegatedCredentials();
+        if (retry) client.offerNoSharesForTest();
+        try std.testing.expectEqual(@as(usize, if (retry) 2 else 1), try groupTestDrive(&server, &client));
+        const session = client.sessionInfo() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(session.ech_accepted == true and session.hello_retry_request == retry);
+        try std.testing.expect(session.proof_source == .delegated_credential);
+        try std.testing.expect(session.group == .x25519mlkem768 and session.certificate != null);
     }
 
     // Case 2: the SAME DC-configured server, but a client that does NOT offer the
@@ -8834,6 +8866,9 @@ test "loopback: RFC 8879 cert compression — server sends CompressedCertificate
     defer alloc.free(cfin);
     try std.testing.expect(client.handshakeDone());
     try std.testing.expect(client.received_compressed_cert);
+    const session = client.sessionInfo() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(session.certificate_compressed);
+    try std.testing.expect(session.certificate == null); // This fixture skips path verification.
     _ = try server.feed(cfin);
     try std.testing.expect(server.handshakeDone());
 
@@ -11625,6 +11660,9 @@ test "TLS hybrid-only policy survives ECH and HRR without classical fallback" {
         if (retry) client.offerNoSharesForTest();
         try std.testing.expectEqual(@as(usize, if (retry) 2 else 1), try groupTestDrive(&server, &client));
         try std.testing.expect(server.ech_accepted and client.echAccepted().?);
+        const session = client.sessionInfo() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(session.ech_accepted == true and session.hello_retry_request == retry);
+        try std.testing.expect(session.group == .x25519mlkem768 and session.certificate != null);
         try std.testing.expectEqual(supported_groups.NamedGroup.x25519mlkem768, client.negotiatedGroup().?);
         try std.testing.expectEqual(tls_keyshare.NamedGroup.x25519mlkem768, server.selected_group);
         try std.testing.expectEqual(tls_signature_scheme.SignatureScheme.ed25519, client.peerSignatureScheme().?);
