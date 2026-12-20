@@ -1348,12 +1348,32 @@ pub const WebTransportListener = struct {
             // A malformed/undecryptable datagram is dropped by the lower layer;
             // a hard error means the connection is unusable → tear it down.
             dbg("recvDatagramFrom error: {s} → teardown", .{@errorName(err)});
+            // A local TLS rejection before establishment leaves one pending
+            // CONNECTION_CLOSE at the highest available encryption level. Give
+            // the QUIC core exactly one chance to emit it before releasing the
+            // connection. Other errors (especially OOM) never trigger a close.
+            if (err == error.HandshakeFailed and !conn.conn.isEstablished() and conn.conn.close_pending) {
+                self.flush(conn, now);
+            }
             self.teardownConnection(conn);
             return;
         };
         // Follow a validated migration: the core only changes its primary path on
         // a matching PATH_RESPONSE, so this address is already validated.
         conn.peer = addrFromPath(conn.conn.currentPath());
+        // A pre-establishment close is terminal and skips H3, timers, and bridge
+        // handling. A local protocol close still needs its one owed datagram;
+        // a received peer close has no pending reply and stays silent.
+        if (!conn.conn.isEstablished() and conn.conn.isClosing()) {
+            if (conn.conn.close_pending) {
+                dbg("pre-establishment local close → flush then teardown", .{});
+                self.flush(conn, now);
+            } else {
+                dbg("pre-establishment peer close → teardown", .{});
+            }
+            self.teardownConnection(conn);
+            return;
+        }
         noteHandshakeOutcome(conn);
         self.serviceConnection(conn, now);
     }
@@ -2926,9 +2946,9 @@ const PolicyFixture = struct {
         }, 0);
         self.lst.retry_policy = policy;
         // Bind the listener's DUAL-STACK UDP socket WITHOUT spawning the pump
-        // thread (so we can call `handleDatagram` directly). It binds [::] but
-        // serves the v4 peer below as an IPv4-mapped source.
-        var sock = try DualStackUdpSocket.bind(.any, 0);
+        // thread (so we can call `handleDatagram` directly). Restrict it to
+        // mapped IPv4 loopback because every fixture peer below is loopback.
+        var sock = try DualStackUdpSocket.bind(.{ .v4_mapped = .{ 127, 0, 0, 1 } }, 0);
         self.lst.port = try sock.localPort();
         sock.setRecvTimeoutMs(200);
         self.lst.socket = sock;
@@ -2955,6 +2975,116 @@ const PolicyFixture = struct {
         return got.data.len;
     }
 };
+
+test "pre-establishment unsupported proof sends one Initial CONNECTION_CLOSE before teardown" {
+    var fx: PolicyFixture = undefined;
+    try fx.init(.never);
+    defer fx.deinit();
+
+    // The client advertises Ed25519 CertificateVerify only. A valid P-256
+    // server certificate/key therefore makes the server reject the ClientHello
+    // before ServerHello, while the client also offers the hybrid key share.
+    const ecdsa_p256 = @import("../crypto/ecdsa_p256.zig");
+    const server_key = try ecdsa_p256.KeyPair.generateDeterministic(@splat(0x6b));
+    var server_cert_buf: [2048]u8 = undefined;
+    const server_cert = try x509_selfsign.buildSelfSignedEcdsaP256(&server_cert_buf, .{
+        .common_name = "wt.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{ 0x62, 0x19 },
+        .key_pair = server_key,
+        .dns_names = &.{"wt.test"},
+        .is_ca = true,
+    });
+    const server_cert_chain = [_][]const u8{server_cert};
+    fx.lst.tls = .{
+        .cert_chain = &server_cert_chain,
+        .signing_key = .{ .ecdsa_p256 = server_key },
+    };
+
+    const client_cid = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
+    const initial_dcid = [_]u8{ 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8 };
+    var client = try quic_conn.Conn.initClient(testing.allocator, .{
+        .alpn_protocols = &.{"h3"},
+        .transport_params = .{
+            .initial_source_connection_id = &client_cid,
+            .initial_max_data = 1 << 20,
+            .initial_max_stream_data_bidi_local = 256 * 1024,
+            .initial_max_stream_data_bidi_remote = 256 * 1024,
+            .initial_max_streams_bidi = 100,
+        },
+        .local_cid = &client_cid,
+        .initial_dcid = &initial_dcid,
+        .x25519_seed = @splat(0x42),
+        .offer_hybrid = true,
+        .hybrid_seed = @splat(0x43),
+        .client_random = @splat(0x11),
+    });
+    defer client.deinit();
+
+    const stats_before = .{
+        .groups = [_]u64{
+            quic_stats.groups[0].load(.acquire),
+            quic_stats.groups[1].load(.acquire),
+        },
+        .resumed_groups = [_]u64{
+            quic_stats.resumed_groups[0].load(.acquire),
+            quic_stats.resumed_groups[1].load(.acquire),
+        },
+        .resumptions = quic_stats.resumptions.load(.acquire),
+        .early_data_accepted = quic_stats.early_data_accepted.load(.acquire),
+        .early_data_rejected = quic_stats.early_data_rejected.load(.acquire),
+    };
+
+    // Drive the real UDP flight through the unstarted fixture. The hybrid share
+    // can split the ClientHello across Initial packets, so feed ACKs back to the
+    // client and continue until the server rejects the proof.
+    var inbound_buf: [recv_buf_len]u8 = undefined;
+    var inbound_count: usize = 0;
+    var reply_buf: [recv_buf_len]u8 = undefined;
+    var reply_count: usize = 0;
+    var close_count: usize = 0;
+    var round: usize = 0;
+    while (round < 12 and !client.isClosing()) : (round += 1) {
+        try sendQuic(testing.allocator, &client, &fx.peer, fx.server_addr);
+        while (fx.lst.socket.?.recvFrom(&inbound_buf)) |inbound| {
+            inbound_count += 1;
+            fx.lst.handleDatagram(inbound.data, inbound.from);
+        }
+        while (fx.peer.recvFrom(&reply_buf)) |reply| {
+            reply_count += 1;
+            const long_header = try quic_packet.decodeLongHeader(reply.data);
+            try testing.expectEqual(quic_packet.LongPacketType.initial, long_header.header.packet_type);
+            try testing.expectEqual(quic_retry.quic_version_1, long_header.header.version);
+
+            const closing_before = client.isClosing();
+            try client.recvDatagram(reply.data);
+            if (!closing_before and client.isClosing()) close_count += 1;
+        }
+        if (!client.isClosing()) sleepMs(2);
+    }
+    try testing.expect(inbound_count > 0);
+    try testing.expect(reply_count > 0);
+    try testing.expectEqual(@as(usize, 1), close_count);
+    try testing.expect(client.isClosing());
+    try testing.expect(!client.isEstablished());
+    try testing.expectEqual(@as(?u64, 0x128), client.close_error);
+    try testing.expect(client.handshake_keys == null);
+    try testing.expect(client.app_keys == null);
+    try testing.expectEqual(@as(usize, 0), client.recv_datagrams.items.len);
+    var app_buf: [1]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), client.readStream(0, &app_buf));
+
+    try testing.expectEqual(@as(usize, 0), fx.lst.liveCount());
+    try testing.expectEqual(@as(usize, 0), fx.lst.by_cid.count());
+    try testing.expectEqual(stats_before.groups[0], quic_stats.groups[0].load(.acquire));
+    try testing.expectEqual(stats_before.groups[1], quic_stats.groups[1].load(.acquire));
+    try testing.expectEqual(stats_before.resumed_groups[0], quic_stats.resumed_groups[0].load(.acquire));
+    try testing.expectEqual(stats_before.resumed_groups[1], quic_stats.resumed_groups[1].load(.acquire));
+    try testing.expectEqual(stats_before.resumptions, quic_stats.resumptions.load(.acquire));
+    try testing.expectEqual(stats_before.early_data_accepted, quic_stats.early_data_accepted.load(.acquire));
+    try testing.expectEqual(stats_before.early_data_rejected, quic_stats.early_data_rejected.load(.acquire));
+}
 
 test "version negotiation — an Initial with version 0xff000099 yields a VN listing v1 and no connection" {
     var fx: PolicyFixture = undefined;

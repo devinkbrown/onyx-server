@@ -2028,6 +2028,7 @@ pub const Conn = struct {
 
     fn recvDatagramImpl(self: *Conn, datagram: []const u8, src: ?PathAddress, now: u64) Error!void {
         if (self.handshake_failed) return error.HandshakeFailed;
+        if (self.closing) return error.PeerClosed;
         self.last_recv_ns = now;
 
         // Thread the source address through to the 1-RTT intake so an off-path
@@ -2095,6 +2096,7 @@ pub const Conn = struct {
                 },
             };
             if (consumed == 0) break; // defensive: never loop forever
+            if (self.closing) return;
             pos += consumed;
         }
         if (self.role == .client and self.recv_open_failed) self.detectStatelessReset(datagram);
@@ -2530,6 +2532,16 @@ pub const Conn = struct {
         if (result.duplicate) return;
 
         self.last_recv_ns = now;
+        // A CONNECTION_CLOSE is terminal. Do not feed co-carried CRYPTO into
+        // the TLS state machine, install keys, or replay buffered packets after
+        // the peer has ended the connection.
+        if (result.connection_close) |code| {
+            connDbg("CONNECTION_CLOSE received from peer: error_code=0x{x}", .{code});
+            self.closing = true;
+            self.close_error = code;
+            self.close_pending = false;
+            return;
+        }
 
         // Anti-amplification (RFC 9000 §8.1): a server validates the peer's
         // address on the first *successfully decrypted* Handshake packet — the
@@ -2588,14 +2600,6 @@ pub const Conn = struct {
 
         // Drain readable CRYPTO into the handshake (per level).
         try self.pumpCryptoToHandshake(level);
-
-        if (result.connection_close) |code| {
-            connDbg("CONNECTION_CLOSE received from peer: error_code=0x{x}", .{code});
-            self.closing = true;
-            self.close_error = code;
-            // Do not return an error here — let the caller observe via
-            // isClosing(); a CONNECTION_CLOSE is a normal teardown signal.
-        }
 
         // The handshake may have just installed new keys; latch the server's
         // Initial SCID on the client now that the server Initial packet has
@@ -2684,6 +2688,7 @@ pub const Conn = struct {
             }
             const pn_offset = self.pnOffsetForBuffered(b.level, b.bytes) catch continue;
             try self.openAndIntake(b.level, b.bytes, pn_offset, null, now);
+            if (self.closing) break;
         }
     }
 
@@ -2847,7 +2852,12 @@ pub const Conn = struct {
     pub fn sendDatagramsAt(self: *Conn, out: *std.ArrayList(OutDatagram), now: u64) Error!usize {
         // RFC 9000 §10.3.1: after a Stateless Reset nothing more is sent.
         if (self.stateless_reset_received) return 0;
-        // The client must emit its ClientHello before the first send.
+        // Closing is terminal. Flush only its one pending CONNECTION_CLOSE,
+        // before a client can start a new handshake or any flight generator can
+        // consume ACK, CRYPTO, application, or path-validation work.
+        if (self.close_pending and !self.established) return self.sendCloseOnly(out, now);
+        if (self.closing and !self.close_pending) return 0;
+        // A normal client first send emits its ClientHello.
         if (self.role == .client and !self.started) {
             switch (self.handshake) {
                 .client => |*c| c.startHandshake() catch return error.HandshakeFailed,
@@ -2911,6 +2921,32 @@ pub const Conn = struct {
         return out.items.len - before;
     }
 
+    /// Emit a terminal CONNECTION_CLOSE without running any of the regular
+    /// handshake or application flight builders. A withheld close stays pending
+    /// so a later send can retry it after the caller's budget accounting changes.
+    fn sendCloseOnly(self: *Conn, out: *std.ArrayList(OutDatagram), now: u64) Error!usize {
+        const before = out.items.len;
+        var attempt = SendAttemptCheckpoint.init(self);
+
+        var staged: std.ArrayList(OutDatagram) = .empty;
+        defer staged.deinit(self.allocator);
+        errdefer for (staged.items) |datagram| {
+            if (datagram.bytes.len > 0) self.allocator.free(datagram.bytes);
+        };
+
+        self.buildCloseDatagram(&staged, now) catch |err| {
+            self.rollbackFailedSendAttempt(out, before, &attempt);
+            return err;
+        };
+        self.emitWithinBudget(&staged, out) catch |err| {
+            self.rollbackFailedSendAttempt(out, before, &attempt);
+            return err;
+        };
+
+        if (out.items.len == before) self.close_pending = true;
+        return out.items.len - before;
+    }
+
     /// A local allocation failure after one or more packets were staged means
     /// none of this call's output reaches the socket. Keep successful seals and
     /// flow-control charges consumed, but make their STREAM ranges retryable.
@@ -2941,6 +2977,16 @@ pub const Conn = struct {
         self.engine.space(.application).ack_eliciting_pending = attempt.ack_pending[2];
         self.pto_probe_pending = attempt.pto_probe_pending;
         self.close_pending = attempt.close_pending;
+        // `prepareAppPacket` can discover the forced close during this send
+        // attempt. If allocation failed before sealing that close, the attempt
+        // checkpoint predates the new pending bit. Preserve it only while the
+        // current key still has a packet slot; after exhaustion a retry must not
+        // reuse that key/nonce pair.
+        if (!self.close_pending and self.closing and self.appPacketsSentForLimit() < KeyUpdate.confidentiality_limit) {
+            if (self.close_error) |code| {
+                if (code == transport_error_aead_limit_reached) self.close_pending = true;
+            }
+        }
         self.timer_kind = attempt.timer_kind;
         self.timer_deadline_ns = attempt.timer_deadline_ns;
     }
@@ -3626,6 +3672,15 @@ pub const Conn = struct {
             .reason = "",
         } });
 
+        // A client Initial must be at least 1200 bytes on the wire. Keep the
+        // padding inside the AEAD-protected payload so its length is covered by
+        // the Initial packet's Length field and authentication tag.
+        if (self.role == .client and level == .initial) {
+            const overhead = self.longHeaderLen(level) + quic_protect.aead_tag_len;
+            const target_payload = if (min_initial_datagram > overhead) min_initial_datagram - overhead else 0;
+            while (payload.items.len < target_payload) try payload.append(self.allocator, 0x00);
+        }
+
         const pn = self.engine.space(level).nextPacketNumber();
         const pn_len: usize = 4;
         var header_buf: [long_header_max]u8 = undefined;
@@ -4143,6 +4198,7 @@ pub const Conn = struct {
     /// PTO timer and the idle timeout.
     pub fn onTimeout(self: *Conn, now: u64) Error!bool {
         if (self.handshake_failed) return error.HandshakeFailed;
+        if (self.closing and !self.established) return false;
         // Idle timeout (RFC 9000 §10.1).
         if (self.last_recv_ns != 0 and now > self.last_recv_ns + self.idle_timeout_ns) {
             self.closing = true;
@@ -4323,6 +4379,7 @@ const long_header_max: usize = 64;
 const testing = std.testing;
 const Ed25519 = std.crypto.sign.Ed25519;
 const x509_selfsign = @import("x509_selfsign.zig");
+const x509_verify = @import("../crypto/x509_verify.zig");
 
 const test_client_cid = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
 const test_server_cid = [_]u8{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
@@ -4462,12 +4519,16 @@ fn driveWithServerCids(alloc: Allocator, odcid: ?[]const u8, iscid: ?[]const u8)
         _ = try pump(alloc, &client, &server);
         _ = pump(alloc, &server, &client) catch |err| {
             if (err != error.HandshakeFailed) return err;
-            try testing.expect(client.isClosing() and !client.isEstablished());
-            try testing.expectEqual(@as(?u64, transport_parameter_error), client.close_error);
-            try testing.expectError(error.HandshakeFailed, client.recvDatagram(&.{}));
-            try testing.expectError(error.HandshakeFailed, client.onTimeout(std.time.ns_per_s));
-            try testing.expectError(error.NotEstablished, client.openStream());
-            try testing.expect(client.verifiedIssuerIds() == null);
+            try testing.expect(client.handshake_keys != null);
+            try expectHandshakeFailureClose(
+                alloc,
+                &client,
+                &server,
+                .handshake,
+                transport_parameter_error,
+                false,
+                2 * std.time.ns_per_s,
+            );
             return err;
         };
         if (client.isEstablished() and server.isEstablished()) return;
@@ -4486,6 +4547,243 @@ test "quic conn client authenticates the server's connection-id transport parame
     try testing.expectError(error.HandshakeFailed, driveWithServerCids(alloc, null, &test_server_cid));
     // ISCID that is not the SCID on the server's packets.
     try testing.expectError(error.HandshakeFailed, driveWithServerCids(alloc, &test_initial_dcid, &test_initial_dcid));
+}
+
+fn driveStrictTrustFailure(
+    alloc: Allocator,
+    root: []const u8,
+    leaf: []const u8,
+    leaf_key: Ed25519.KeyPair,
+    server_name: []const u8,
+) !void {
+    const cert_chain = [_][]const u8{leaf};
+    const anchors = [_][]const u8{root};
+    const trust = quic_handshake.ServerTrust{
+        .trust_anchors = &anchors,
+        .server_name = server_name,
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .ed25519_only,
+    };
+    var server = try Conn.initServer(alloc, .{
+        .cert_chain = &cert_chain,
+        .signing_key = .{ .ed25519 = leaf_key },
+        .alpn_protocols = &test_alpn,
+        .transport_params = test_server_params,
+        .local_cid = &test_server_cid,
+        .x25519_seed = @as([32]u8, @splat(0x21)),
+        .server_random = @as([32]u8, @splat(0x55)),
+    });
+    defer server.deinit();
+    var client = try Conn.initClient(alloc, .{
+        .alpn_protocols = &test_alpn,
+        .transport_params = test_client_params,
+        .server_trust = trust,
+        .local_cid = &test_client_cid,
+        .initial_dcid = &test_initial_dcid,
+        .x25519_seed = @as([32]u8, @splat(0x42)),
+        .client_random = @as([32]u8, @splat(0x11)),
+    });
+    defer client.deinit();
+
+    var failed = false;
+    for (0..12) |_| {
+        _ = try pump(alloc, &client, &server);
+        _ = pump(alloc, &server, &client) catch |err| {
+            if (err != error.HandshakeFailed) return err;
+            failed = true;
+            break;
+        };
+        if (client.isEstablished() or server.isEstablished()) return error.TestUnexpectedResult;
+    }
+    try testing.expect(failed);
+    try testing.expect(client.handshake_keys != null);
+    try expectHandshakeFailureClose(alloc, &client, &server, .handshake, 0x128, false, 4 * std.time.ns_per_s);
+}
+
+test "quic conn strict server trust keeps controls and sends a Handshake close for name or Must-Staple rejection" {
+    const alloc = testing.allocator;
+    const root_key = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x61)));
+    const leaf_key = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x62)));
+    var root_buf: [768]u8 = undefined;
+    var leaf_buf: [768]u8 = undefined;
+    var must_staple_buf: [768]u8 = undefined;
+    const root = try x509_verify.mintEd25519CertExt(
+        &root_buf,
+        "QUIC Test Root",
+        "QUIC Test Root",
+        root_key.public_key.toBytes(),
+        root_key,
+        1_704_067_200,
+        1_924_991_999,
+        .{ .is_ca = true },
+    );
+    const leaf = try x509_verify.mintEd25519CertExt(
+        &leaf_buf,
+        "QUIC Test Root",
+        "quic.example.test",
+        leaf_key.public_key.toBytes(),
+        root_key,
+        1_704_067_200,
+        1_924_991_999,
+        .{ .dns_names = &.{"quic.example.test"}, .key_usage_digital_signature = true },
+    );
+
+    // A valid strict-trust control completes and reports its authenticated
+    // issuer scheme.
+    {
+        const cert_chain = [_][]const u8{leaf};
+        const anchors = [_][]const u8{root};
+        var server = try Conn.initServer(alloc, .{
+            .cert_chain = &cert_chain,
+            .signing_key = .{ .ed25519 = leaf_key },
+            .alpn_protocols = &test_alpn,
+            .transport_params = test_server_params,
+            .local_cid = &test_server_cid,
+            .x25519_seed = @as([32]u8, @splat(0x21)),
+            .server_random = @as([32]u8, @splat(0x55)),
+        });
+        defer server.deinit();
+        var client = try Conn.initClient(alloc, .{
+            .alpn_protocols = &test_alpn,
+            .transport_params = test_client_params,
+            .server_trust = .{
+                .trust_anchors = &anchors,
+                .server_name = "quic.example.test",
+                .now_unix_seconds = 1_800_000_000,
+                .issuer_policy = .ed25519_only,
+            },
+            .local_cid = &test_client_cid,
+            .initial_dcid = &test_initial_dcid,
+            .x25519_seed = @as([32]u8, @splat(0x42)),
+            .client_random = @as([32]u8, @splat(0x11)),
+        });
+        defer client.deinit();
+        // Drive these separately constructed peers through the same real Conn
+        // transport path as the negative cases below.
+        var rounds: usize = 0;
+        while (rounds < 12) : (rounds += 1) {
+            _ = try pump(alloc, &client, &server);
+            _ = try pump(alloc, &server, &client);
+            if (client.isEstablished() and server.isEstablished()) break;
+        }
+        try testing.expect(client.isEstablished() and server.isEstablished());
+        const issuer_ids = client.verifiedIssuerIds() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 1), issuer_ids.len);
+    }
+
+    try driveStrictTrustFailure(alloc, root, leaf, leaf_key, "wrong.quic.example.test");
+
+    const tls_feature_oid = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18 };
+    const must_staple_value = [_]u8{ 0x30, 0x03, 0x02, 0x01, 0x05 };
+    const must_staple_leaf = try x509_verify.mintEd25519CertExt(
+        &must_staple_buf,
+        "QUIC Test Root",
+        "quic.example.test",
+        leaf_key.public_key.toBytes(),
+        root_key,
+        1_704_067_200,
+        1_924_991_999,
+        .{
+            .dns_names = &.{"quic.example.test"},
+            .key_usage_digital_signature = true,
+            .extra_oid = &tls_feature_oid,
+            .extra_value = &must_staple_value,
+        },
+    );
+    try driveStrictTrustFailure(alloc, root, must_staple_leaf, leaf_key, "quic.example.test");
+}
+
+test "quic conn server pre-ServerHello rejection emits a budgeted Initial close and rolls back OOM" {
+    const alloc = testing.allocator;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x37)));
+    var cert_buf: [1024]u8 = undefined;
+    const cert = try mintCert(&cert_buf, kp);
+    const cert_chain = [_][]const u8{cert};
+    var server = try Conn.initServer(alloc, .{
+        .cert_chain = &cert_chain,
+        .signing_key = .{ .ed25519 = kp },
+        .alpn_protocols = &test_alpn,
+        .transport_params = test_server_params,
+        .local_cid = &test_server_cid,
+        .group_order = &.{.x25519mlkem768},
+        .x25519_seed = @as([32]u8, @splat(0x21)),
+        .server_random = @as([32]u8, @splat(0x55)),
+    });
+    defer server.deinit();
+    var client = try Conn.initClient(alloc, .{
+        .alpn_protocols = &test_alpn,
+        .transport_params = test_client_params,
+        .local_cid = &test_client_cid,
+        .initial_dcid = &test_initial_dcid,
+        .x25519_seed = @as([32]u8, @splat(0x42)),
+        .client_random = @as([32]u8, @splat(0x11)),
+    });
+    defer client.deinit();
+
+    try testing.expectError(error.HandshakeFailed, pump(alloc, &client, &server));
+    try testing.expect(server.handshake_failed and server.close_pending);
+    try testing.expect(server.handshake_keys == null and !server.isEstablished());
+    try testing.expectEqual(@as(?u64, 0x128), server.close_error);
+    try testing.expect(server.engine.space(.initial).ackPending());
+
+    const bytes_received = server.bytes_received;
+    const bytes_sent = server.bytes_sent_unvalidated;
+    server.address_validated = false;
+    server.bytes_received = 0;
+    var withheld: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &withheld);
+    _ = try server.sendDatagramsAt(&withheld, std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 0), withheld.items.len);
+    try testing.expect(server.close_pending);
+    try testing.expectEqual(bytes_sent, server.bytes_sent_unvalidated);
+
+    server.bytes_received = bytes_received;
+    var close_out: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &close_out);
+    var sent_close = false;
+    for (0..16) |fail_index| {
+        var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const original_allocator = server.allocator;
+        server.allocator = failing.allocator();
+        const sent = server.sendDatagramsAt(&close_out, 2 * std.time.ns_per_s);
+        server.allocator = original_allocator;
+        if (sent) |count| {
+            try testing.expectEqual(@as(usize, 1), count);
+            sent_close = true;
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(failing.has_induced_failure);
+            try testing.expectEqual(@as(usize, 0), close_out.items.len);
+            try testing.expect(server.close_pending);
+            try testing.expectEqual(@as(?u64, 0x128), server.close_error);
+            try testing.expectEqual(bytes_sent, server.bytes_sent_unvalidated);
+            try testing.expect(!server.isEstablished());
+        }
+    }
+    try testing.expect(sent_close);
+    try expectCloseDatagram(alloc, &client, &close_out, .initial, 0x128, false);
+    try testing.expect(!server.close_pending);
+    try testing.expectEqual(@as(usize, 0), server.recovery.sent[0].packets.items.len);
+    try testing.expect(server.engine.space(.initial).ackPending());
+
+    // The exact packet sent above is left untouched for the peer's real receive
+    // path. The close carries no ACK or TLS flight even though the server still
+    // had an Initial ACK obligation.
+    try client.recvDatagram(close_out.items[0].bytes);
+    try testing.expect(client.isClosing() and !client.isEstablished());
+    try testing.expectEqual(@as(?u64, 0x128), client.close_error);
+    try testing.expectError(error.NotEstablished, server.openStream());
+    try testing.expectError(error.NotEstablished, client.openStream());
+
+    var server_after: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &server_after);
+    _ = try server.sendDatagramsAt(&server_after, 3 * std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 0), server_after.items.len);
+    var client_after: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &client_after);
+    _ = try client.sendDatagramsAt(&client_after, 3 * std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 0), client_after.items.len);
 }
 
 test "quic conn snapshot restores established server stream loss and owned handshake state" {
@@ -5378,6 +5676,191 @@ fn collectSend(conn: *Conn, now: u64) !std.ArrayList(OutDatagram) {
 fn freeOut(alloc: Allocator, out: *std.ArrayList(OutDatagram)) void {
     for (out.items) |d| alloc.free(d.bytes);
     out.deinit(alloc);
+}
+
+/// Decrypt and inspect a single close-only datagram with the real peer's keys.
+/// It must contain exactly one long-header packet and exactly one transport
+/// CONNECTION_CLOSE frame, followed only by optional PADDING frames.
+fn expectCloseDatagram(
+    alloc: Allocator,
+    peer: *Conn,
+    out: *const std.ArrayList(OutDatagram),
+    expected_level: EncryptionLevel,
+    expected_code: u64,
+    expect_client_initial_padding: bool,
+) !void {
+    try testing.expectEqual(@as(usize, 1), out.items.len);
+    const wire = out.items[0].bytes;
+    try testing.expect(wire.len > 0 and (wire[0] & 0x80) != 0);
+
+    const dec = try quic_packet.decodeLongHeader(wire);
+    const packet_type: quic_packet.LongPacketType = switch (expected_level) {
+        .initial => .initial,
+        .handshake => .handshake,
+        .application => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(packet_type, dec.header.packet_type);
+
+    var cursor = dec.consumed;
+    if (expected_level == .initial) {
+        const token_len = try decodeVarIntAt(wire, cursor);
+        cursor += token_len.len;
+        const token_bytes = std.math.cast(usize, token_len.value) orelse return error.TestUnexpectedResult;
+        cursor += token_bytes;
+    }
+    const length = try decodeVarIntAt(wire, cursor);
+    cursor += length.len;
+    const pn_offset = cursor;
+    const packet_len = std.math.cast(usize, length.value) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(wire.len, pn_offset + packet_len);
+
+    const keys = peer.keysFor(expected_level) orelse return error.TestUnexpectedResult;
+    const packet = try alloc.dupe(u8, wire);
+    defer alloc.free(packet);
+    const pn_len = try quic_protect.removeHeaderProtection(
+        packet,
+        pn_offset,
+        keys.read.suite,
+        keys.read.hpBytes(),
+    );
+    try testing.expectEqual(@as(usize, 4), pn_len);
+    var packet_number: u64 = 0;
+    for (packet[pn_offset .. pn_offset + pn_len]) |byte| packet_number = (packet_number << 8) | byte;
+
+    const ciphertext_start = pn_offset + pn_len;
+    const ciphertext_end = pn_offset + packet_len;
+    try testing.expect(ciphertext_end >= ciphertext_start + quic_protect.aead_tag_len);
+    const plaintext_len = ciphertext_end - ciphertext_start - quic_protect.aead_tag_len;
+    const plaintext = try alloc.alloc(u8, plaintext_len);
+    defer alloc.free(plaintext);
+    try quic_protect.unprotectPayload(
+        keys.read.suite,
+        plaintext,
+        packet[ciphertext_start..ciphertext_end],
+        keys.read.keyBytes(),
+        keys.read.iv,
+        packet_number,
+        packet[0 .. pn_offset + pn_len],
+    );
+
+    try testing.expect(plaintext.len > 0);
+    try testing.expectEqual(@as(u8, 0x1c), plaintext[0]);
+    var frames = try quic_frame.decodeFrames(alloc, plaintext);
+    defer frames.deinit();
+    var close_count: usize = 0;
+    var padding_count: usize = 0;
+    for (frames.frames) |frame| switch (frame) {
+        .CONNECTION_CLOSE => |close_frame| {
+            close_count += 1;
+            try testing.expectEqual(expected_code, close_frame.error_code);
+            try testing.expectEqual(@as(u64, 0), close_frame.reason_len);
+            try testing.expectEqual(@as(usize, 0), close_frame.reason.len);
+        },
+        .PADDING => padding_count += 1,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 1), close_count);
+    if (expect_client_initial_padding) {
+        try testing.expectEqual(EncryptionLevel.initial, expected_level);
+        try testing.expect(wire.len >= min_initial_datagram);
+        try testing.expect(padding_count > 0);
+    } else {
+        try testing.expectEqual(@as(usize, 0), padding_count);
+    }
+}
+
+fn expectHandshakeFailureClose(
+    alloc: Allocator,
+    local: *Conn,
+    peer: *Conn,
+    expected_level: EncryptionLevel,
+    expected_code: u64,
+    expect_client_initial_padding: bool,
+    now: u64,
+) !void {
+    try testing.expect(local.handshake_failed);
+    try testing.expect(local.isClosing() and !local.isEstablished());
+    try testing.expect(local.close_pending);
+    try testing.expectEqual(@as(?u64, expected_code), local.close_error);
+    try testing.expectError(error.HandshakeFailed, local.recvDatagram(&.{}));
+    try testing.expectError(error.HandshakeFailed, local.onTimeout(now));
+    try testing.expectError(error.NotEstablished, local.openStream());
+    try testing.expect(local.verifiedIssuerIds() == null);
+
+    var close_out = try collectAt(alloc, local, now);
+    defer freeOut(alloc, &close_out);
+    try expectCloseDatagram(alloc, peer, &close_out, expected_level, expected_code, expect_client_initial_padding);
+    try testing.expect(!local.close_pending);
+
+    // Pass the original, untouched ciphertext through the peer's real receive
+    // path so its own packet protection and frame parser observe the close.
+    try peer.recvDatagram(close_out.items[0].bytes);
+    try testing.expect(peer.isClosing() and !peer.isEstablished());
+    try testing.expectEqual(@as(?u64, expected_code), peer.close_error);
+    try testing.expect(peer.verifiedIssuerIds() == null);
+    try testing.expectError(error.NotEstablished, peer.openStream());
+    const peer_deadline = peer.timer_deadline_ns orelse return error.TestUnexpectedResult;
+    try testing.expect(!(try peer.onTimeout(peer_deadline)));
+    try testing.expectEqual(peer_deadline, peer.timer_deadline_ns);
+
+    var local_after: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &local_after);
+    _ = try local.sendDatagramsAt(&local_after, now + 1);
+    try testing.expectEqual(@as(usize, 0), local_after.items.len);
+    var peer_after: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &peer_after);
+    _ = try peer.sendDatagramsAt(&peer_after, now + 1);
+    try testing.expectEqual(@as(usize, 0), peer_after.items.len);
+}
+
+test "quic conn sends a pending client Initial close before starting any TLS flight" {
+    const alloc = testing.allocator;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x37)));
+    var cert_buf: [1024]u8 = undefined;
+    const cert = try mintCert(&cert_buf, kp);
+    const cert_chain = [_][]const u8{cert};
+    var server = try Conn.initServer(alloc, .{
+        .cert_chain = &cert_chain,
+        .signing_key = .{ .ed25519 = kp },
+        .alpn_protocols = &test_alpn,
+        .transport_params = test_server_params,
+        .local_cid = &test_server_cid,
+        .x25519_seed = @as([32]u8, @splat(0x21)),
+        .server_random = @as([32]u8, @splat(0x55)),
+    });
+    defer server.deinit();
+    var client = try Conn.initClient(alloc, .{
+        .alpn_protocols = &test_alpn,
+        .transport_params = test_client_params,
+        .local_cid = &test_client_cid,
+        .initial_dcid = &test_initial_dcid,
+        .x25519_seed = @as([32]u8, @splat(0x42)),
+        .client_random = @as([32]u8, @splat(0x11)),
+    });
+    defer client.deinit();
+
+    client.close(0x128);
+    try testing.expect(!client.started);
+    server.setInitialKeys(&test_initial_dcid, true);
+    var close_out = try collectAt(alloc, &client, std.time.ns_per_s);
+    defer freeOut(alloc, &close_out);
+    try expectCloseDatagram(alloc, &server, &close_out, .initial, 0x128, true);
+    try testing.expect(!client.started and !client.close_pending);
+
+    try server.recvDatagram(close_out.items[0].bytes);
+    try testing.expect(server.isClosing() and !server.isEstablished());
+    try testing.expectEqual(@as(?u64, 0x128), server.close_error);
+    try testing.expectError(error.NotEstablished, client.openStream());
+    try testing.expectError(error.NotEstablished, server.openStream());
+
+    var client_after: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &client_after);
+    _ = try client.sendDatagramsAt(&client_after, 2 * std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 0), client_after.items.len);
+    var server_after: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &server_after);
+    _ = try server.sendDatagramsAt(&server_after, 2 * std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 0), server_after.items.len);
 }
 
 fn totalBytes(out: *const std.ArrayList(OutDatagram)) usize {
@@ -6825,11 +7308,41 @@ test "quic conn AEAD limit closes at the final slot when update is unconfirmed a
     unconfirmed.client.key_update.packets_sent_epoch = KeyUpdate.confidentiality_limit - 1;
     const unconfirmed_sid = try unconfirmed.client.openStream();
     try unconfirmed.client.sendStream(unconfirmed_sid, "no-update-before-confirm", true);
+
+    // The forced close is first discovered inside buildAppDatagram. An OOM
+    // before the close is sealed must keep the still-affordable final slot
+    // pending so the next send can emit it.
+    var failed_unconfirmed_out: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &failed_unconfirmed_out);
+    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    const original_allocator = unconfirmed.client.allocator;
+    unconfirmed.client.allocator = failing.allocator();
+    const failed_send = unconfirmed.client.sendDatagramsAt(&failed_unconfirmed_out, 150);
+    unconfirmed.client.allocator = original_allocator;
+    try testing.expectError(error.OutOfMemory, failed_send);
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(@as(usize, 0), failed_unconfirmed_out.items.len);
+    try testing.expect(unconfirmed.client.closing and unconfirmed.client.close_pending);
+    try testing.expectEqual(transport_error_aead_limit_reached, unconfirmed.client.close_error.?);
+    try testing.expectEqual(@as(u64, KeyUpdate.confidentiality_limit - 1), unconfirmed.client.keyUpdatePacketsSent());
+
     var unconfirmed_out = try collectAt(alloc, &unconfirmed.client, 150);
     defer freeOut(alloc, &unconfirmed_out);
     try testing.expectEqual(@as(usize, 1), unconfirmed_out.items.len);
     try testing.expectEqual(@as(u1, 0), unconfirmed.client.keyPhase());
     try testing.expectEqual(transport_error_aead_limit_reached, unconfirmed.client.close_error.?);
+    try testing.expectEqual(@as(u64, KeyUpdate.confidentiality_limit), unconfirmed.client.keyUpdatePacketsSent());
+    try testing.expect(!unconfirmed.client.close_pending);
+    try unconfirmed.server.recvDatagram(unconfirmed_out.items[0].bytes);
+    try testing.expect(unconfirmed.server.isClosing());
+    try testing.expectEqual(@as(?u64, transport_error_aead_limit_reached), unconfirmed.server.close_error);
+
+    const unconfirmed_pn_after_close = unconfirmed.client.engine.space(.application).next_outbound;
+    var unconfirmed_none = try collectAt(alloc, &unconfirmed.client, 151);
+    defer freeOut(alloc, &unconfirmed_none);
+    try testing.expectEqual(@as(usize, 0), unconfirmed_none.items.len);
+    try testing.expectEqual(unconfirmed_pn_after_close, unconfirmed.client.engine.space(.application).next_outbound);
+    try testing.expectEqual(@as(u64, KeyUpdate.confidentiality_limit), unconfirmed.client.keyUpdatePacketsSent());
 
     // At an already exhausted count even an explicit close cannot be sealed.
     var exhausted = try Loopback.init(alloc);

@@ -88,6 +88,9 @@ pub const ServerTrust = struct {
 
         const leaf = x509.parse(chain[0]) catch return error.BadHandshake;
         if (leaf.basic_constraints_ca) return error.BadHandshake;
+        // This verifier has no OCSP validation path, so it cannot satisfy an
+        // end-entity TLS Feature status_request (Must-Staple) requirement.
+        if (leaf.must_staple) return error.BadHandshake;
         const key = parseEd25519Spki(leaf.spki_der) catch return error.BadHandshake;
 
         var allowed_storage: [mldsa_issuer_schemes.len]u16 = undefined;
@@ -308,6 +311,41 @@ test "QUIC server trust rejects malformed Certificate framing and unsolicited en
     );
     const ca_body = try encodeSingleCertificateBody(&body_buf, ca_leaf, &.{});
     try std.testing.expectError(error.BadHandshake, trust.verify(ca_body));
+}
+
+test "QUIC strict server trust rejects a Must-Staple leaf without OCSP validation" {
+    var root_buf: [768]u8 = undefined;
+    var leaf_buf: [768]u8 = undefined;
+    const fixture = try makeTestFixture(&root_buf, &leaf_buf);
+    const trust = ServerTrust{
+        .trust_anchors = &.{fixture.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .ed25519_only,
+    };
+
+    const tls_feature_oid = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18 };
+    const must_staple_value = [_]u8{ 0x30, 0x03, 0x02, 0x01, 0x05 };
+    const must_staple_leaf = try x509_verify.mintEd25519CertExt(
+        &leaf_buf,
+        "QUIC Test Root",
+        "quic.example.test",
+        fixture.leaf_key.public_key.toBytes(),
+        fixture.root_key,
+        1_704_067_200,
+        1_924_991_999,
+        .{
+            .dns_names = &.{"quic.example.test"},
+            .key_usage_digital_signature = true,
+            .extra_oid = &tls_feature_oid,
+            .extra_value = &must_staple_value,
+        },
+    );
+    try std.testing.expect((try x509.parse(must_staple_leaf)).must_staple);
+
+    var body_buf: [2048]u8 = undefined;
+    const body = try encodeSingleCertificateBody(&body_buf, must_staple_leaf, &.{});
+    try std.testing.expectError(error.BadHandshake, trust.verify(body));
 }
 
 test "QUIC server trust validates anchors and emits matching signature_algorithms_cert IDs" {
