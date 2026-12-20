@@ -3622,6 +3622,7 @@ test "physical media five-blocker causal RTC first SSRC refuses conflicting late
     var wire: [1024]u8 = undefined;
     const received = rtc_requester.recvFrom(&wire) orelse return error.TestUnexpectedResult;
     try testing.expectEqualSlices(u8, packet, received.data);
+    try fixture.awaitSettled();
     const Publish = struct {
         fixture: *PhysicalNativeWorkerFixture,
         offers: *routing.PreparedOffers,
@@ -3670,6 +3671,7 @@ test "physical media namespace collision spans distinct calls and real departure
         var received: [1024]u8 = undefined;
         const actual = receiver_socket.recvFrom(&received) orelse return error.TestUnexpectedResult;
         try testing.expectEqualSlices(u8, packet, actual.data);
+        try fixture.awaitSettled();
         try testing.expectError(error.PublisherCollision, fixture.domain.withLocked(PublishNativeTest{ .domain = fixture.domain, .offers = offers, .native = candidate }, PublishNativeTest.run));
     }
     const pause = try fixture.plane.requestPause(1);

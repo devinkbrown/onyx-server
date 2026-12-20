@@ -7377,6 +7377,8 @@ test "physical WebRTC actual group worker relays and refuses foreign or unbound 
     a.sendTo(destination, next);
     const resumed = b.recvFrom(&response_buf) orelse return error.TestUnexpectedResult;
     try testing.expectEqualSlices(u8, next, resumed.data);
+    // b's receipt can precede processing the queued copy for the unbound peer.
+    try waitPumpDrainedTest(fixture.owner);
 }
 
 fn fiveBlockerOfferTest(fixture: *PhysicalIceFixture, id: routing.ClientId, video: bool) !PhysicalOfferedPeerTest {
@@ -7641,6 +7643,7 @@ test "physical media NACK uses actual current recipient spatial policy and fresh
     defer fixture.destroy();
     // This exercises spatial policy; the two negative UDP polls must not age
     // the unchanged cached packet while waiting for their timeouts.
+    try pressureTestWaitCompleted(fixture.physical.owner, @intCast(fixture.peers.len - 1));
     fixture.physical.owner.test_retransmit_now.store(100, .release);
     try fixture.physical.domain.setPhysicalSelection("#five-blocker", .{ .shard = 0, .slot = 1, .gen = 0 }, .{ .max_spatial = 0, .max_temporal = 7 });
     var packet: [64]u8 = undefined;
@@ -7656,7 +7659,9 @@ test "physical media NACK uses actual current recipient spatial policy and fresh
     try testing.expect(fixture.peers[1].recvFrom(&received) == null);
     var request_buffer: [64]u8 = undefined;
     const nack = try rtcp_translate.buildNack(77, 8101, &.{81}, &request_buffer);
+    const denied_before = pressureTestCompleted(fixture.physical.owner);
     fixture.peers[1].sendTo(fixture.destination, nack);
+    try pressureTestWaitCompleted(fixture.physical.owner, denied_before);
     try testing.expect(fixture.peers[1].recvFrom(&received) == null);
     // Receiver has never emitted this index. Only the actual source selection
     // changes; cache, source keys and sequence history stay installed.

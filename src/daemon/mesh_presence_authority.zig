@@ -3201,8 +3201,10 @@ fn killLiveSync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!
         (directory and witness.directory_syncs == 1 and witness.mode == .snapshot_after_sync) or
         (directory and witness.directory_syncs == 2 and witness.mode == .wal_after_sync)) coldKillSelf();
 }
-fn waitLiveCompactionKill(pid: std.posix.pid_t) !void {
+fn waitLiveCompactionKill(pid: std.posix.pid_t, mode: LiveKillMode, prefix: usize) !void {
     const os = @import("builtin").os.tag;
+    const started_ns = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    const deadline_ns = started_ns + 10 * std.time.ns_per_s;
     var reaped = false;
     defer if (!reaped) {
         if (comptime os == .linux) _ = std.os.linux.kill(pid, .KILL) else _ = std.posix.system.kill(pid, std.posix.SIG.KILL);
@@ -3215,7 +3217,7 @@ fn waitLiveCompactionKill(pid: std.posix.pid_t) !void {
         }
     };
     var status: i32 = 0;
-    for (0..200) |_| {
+    while (true) {
         const result = if (comptime os == .linux) @as(isize, @bitCast(std.os.linux.wait4(pid, &status, std.posix.W.NOHANG, null))) else std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
         if (result == pid) {
             reaped = true;
@@ -3223,12 +3225,22 @@ fn waitLiveCompactionKill(pid: std.posix.pid_t) !void {
             return;
         }
         if (result < 0) {
-            if ((if (comptime os == .linux) std.os.linux.errno(@as(usize, @bitCast(result))) else std.posix.errno(result)) == .INTR) continue;
-            return error.TestUnexpectedResult;
+            const wait_errno = if (comptime os == .linux)
+                std.os.linux.errno(@as(usize, @bitCast(result)))
+            else
+                std.posix.errno(result);
+            if (wait_errno != .INTR) return std.posix.unexpectedErrno(wait_errno);
+        } else if (result != 0) return error.TestUnexpectedResult;
+        const now_ns = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+        if (now_ns >= deadline_ns) {
+            std.debug.print(
+                "LiveCompactionChildDeadline mode={s} prefix={d} pid={d} elapsed={d}ns\n",
+                .{ @tagName(mode), prefix, pid, now_ns - started_ns },
+            );
+            return error.LiveCompactionChildDeadline;
         }
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        if (result == 0) try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
     }
-    return error.TestUnexpectedResult;
 }
 test "retained v2 causal actual live Authority threshold compaction every epoch write prefix survives SIGKILL" {
     const os = @import("builtin").os.tag;
@@ -3280,7 +3292,7 @@ test "retained v2 causal actual live Authority threshold compaction every epoch 
             };
             coldRawExit(44); // Must actually enter the epoch-writing seam.
         }
-        try waitLiveCompactionKill(pid);
+        try waitLiveCompactionKill(pid, .epoch, prefix);
         owner.deinit();
         owner_live = false;
         if (Authority.openCold(std.testing.allocator, std.testing.io, tmp.dir, "live-prefix.wal", contextFor(&key), &key, 1000, .{})) |result| {
@@ -3353,7 +3365,7 @@ fn liveCompactionBoundaryScenario(mode: LiveKillMode, prefix: usize) !usize {
         _ = owner.reserveSubject(&child_key) catch coldRawExit(43);
         coldRawExit(44);
     }
-    try waitLiveCompactionKill(pid);
+    try waitLiveCompactionKill(pid, mode, prefix);
     owner.deinit();
     owner_live = false;
     var restored = try Authority.openCold(std.testing.allocator, std.testing.io, tmp.dir, "live-boundary.wal", contextFor(&key), &key, 1000, .{});
