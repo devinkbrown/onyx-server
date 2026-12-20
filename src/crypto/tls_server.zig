@@ -106,6 +106,7 @@ const tls_grease = @import("../proto/tls_grease.zig");
 const tls_session_ticket = @import("../proto/tls_session_ticket.zig");
 const delegated_credential = @import("../proto/delegated_credential.zig");
 const x509 = @import("x509.zig");
+const tls_local_issuer = @import("tls_local_issuer.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const Aes128Gcm = std.crypto.aead.aes_gcm.Aes128Gcm;
@@ -426,6 +427,8 @@ const V2Selection = struct {
     scheme: tls_signature_scheme.SignatureScheme,
     key: tls_mldsa.KeyView,
     cert_sha256: [32]u8,
+    issuer_sha256: [32]u8,
+    issuer_signature_scheme: tls_signature_scheme.SignatureScheme,
 };
 pub const default_groups = tls_policy.default_groups;
 pub const validateGroups = tls_policy.validateGroups;
@@ -904,6 +907,8 @@ pub const Server = struct {
     /// Pinned next-major identity metadata across the optional HRR round trip.
     v2_hash_len: if (armor_tls_v2_enabled) usize else void = if (armor_tls_v2_enabled) 0 else {},
     v2_pinned_leaf_sha256: if (armor_tls_v2_enabled) [32]u8 else void = if (armor_tls_v2_enabled) @splat(0) else {},
+    v2_pinned_issuer_sha256: if (armor_tls_v2_enabled) [32]u8 else void = if (armor_tls_v2_enabled) @splat(0) else {},
+    v2_pinned_issuer_scheme: if (armor_tls_v2_enabled) ?tls_signature_scheme.SignatureScheme else void = if (armor_tls_v2_enabled) null else {},
 
     // --- Encrypted Client Hello (ECH) acceptance state (roadmap 5.1) ---
     /// True once `maybeOpenEch` has successfully opened a ClientHelloInner and the
@@ -3465,21 +3470,18 @@ pub const Server = struct {
             const offered = try checkedClientSignatureAlgorithms(self.client_sig_algs);
             provider.select(name orelse "", hash_len, retry) catch return error.InternalError;
             const selected = try self.inspectV2Identity(retry);
-            const scheme = selected.scheme;
-
-            if (!tls_signature_scheme.offers(offered, scheme)) return error.NoCommonSignatureAlgorithms;
+            try requireV2ProofScheme(offered, selected.scheme);
+            try self.enforceV2IssuerScheme(selected.issuer_signature_scheme);
 
             if (retry) {
                 if (self.v2_hash_len != hash_len) return error.InternalError;
             } else {
                 self.v2_hash_len = hash_len;
                 self.v2_pinned_leaf_sha256 = selected.cert_sha256;
-                self.cert_verify_scheme = scheme.toInt();
+                self.v2_pinned_issuer_sha256 = selected.issuer_sha256;
+                self.v2_pinned_issuer_scheme = selected.issuer_signature_scheme;
+                self.cert_verify_scheme = selected.scheme.toInt();
             }
-
-            // This also checks the selected leaf's issuer-signature scheme
-            // against signature_algorithms_cert (or its RFC fallback).
-            try self.enforceCertChainSigAlgsFor(selected.chain);
         } else return error.BadState;
     }
 
@@ -3491,6 +3493,8 @@ pub const Server = struct {
             const scheme = provider.scheme();
             const chain = provider.chain();
             if (chain.len != 1 or chain[0].len == 0) return error.NoCertificate;
+            const issuer_der = provider.directIssuer();
+            if (issuer_der.len == 0) return error.InternalError;
             const leaf = x509.parse(chain[0]) catch return error.InternalError;
             switch (scheme) {
                 .mldsa44, .mldsa65, .mldsa87 => {},
@@ -3499,14 +3503,41 @@ pub const Server = struct {
             const key = tls_mldsa.parseSpki(leaf.spki_der) catch return error.InternalError;
             if (key.scheme != scheme) return error.InternalError;
             const cert_sha256 = leaf.certSha256();
+            var issuer_sha256: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(issuer_der, &issuer_sha256, .{});
+            const issuer_signature_scheme = if (check_pin) blk: {
+                const selected_suite = self.selected_suite orelse return error.InternalError;
+                if (self.v2_hash_len != selected_suite.hashLen() or
+                    !std.mem.eql(u8, &self.v2_pinned_issuer_sha256, &issuer_sha256))
+                {
+                    return error.InternalError;
+                }
+                break :blk self.v2_pinned_issuer_scheme orelse return error.InternalError;
+            } else tls_local_issuer.classify(chain[0], issuer_der) catch return error.InternalError;
             if (check_pin and
                 (!std.mem.eql(u8, &self.v2_pinned_leaf_sha256, &cert_sha256) or
                     scheme.toInt() != self.cert_verify_scheme))
             {
                 return error.InternalError;
             }
-            return .{ .chain = chain, .scheme = scheme, .key = key, .cert_sha256 = cert_sha256 };
+            return .{
+                .chain = chain,
+                .scheme = scheme,
+                .key = key,
+                .cert_sha256 = cert_sha256,
+                .issuer_sha256 = issuer_sha256,
+                .issuer_signature_scheme = issuer_signature_scheme,
+            };
         } else return error.BadState;
+    }
+
+    /// The v2 issuer is not sent on the wire, so classify its verified direct
+    /// signature once at selection and bind that result to the pinned issuer DER.
+    /// `signature_algorithms_cert` governs this link when present; otherwise the
+    /// client's mandatory proof list is the RFC fallback.
+    fn enforceV2IssuerScheme(self: *const Server, scheme: tls_signature_scheme.SignatureScheme) Error!void {
+        const effective = self.client_sig_algs_cert orelse self.client_sig_algs orelse return error.MissingExtension;
+        if (!tls_signature_scheme.offers(effective, scheme)) return error.NoCompatibleCertificate;
     }
 
     /// RFC 8446 §4.2.3 / §4.4.2.2: when opted in, refuse to present an X.509 chain
@@ -3602,9 +3633,16 @@ pub const Server = struct {
         if (self.server_cert_type_rpk) return self.writeRawPublicKeyCertificate(out);
 
         const chain = if (v2_selection) |selection| selection.chain else self.activeCertChain();
-        // RFC 8446 §4.2.3: opt-in refusal to present a chain the client declared it
-        // cannot validate (no-op / byte-identical unless enforcement is enabled).
-        try self.enforceCertChainSigAlgsFor(chain);
+        if (v2_selection) |selection| {
+            const offered = try checkedClientSignatureAlgorithms(self.client_sig_algs);
+            try requireV2ProofScheme(offered, selection.scheme);
+            try self.enforceV2IssuerScheme(selection.issuer_signature_scheme);
+        } else {
+            // RFC 8446 §4.2.3: opt-in refusal to present a chain the client
+            // declared it cannot validate (no-op / byte-identical unless
+            // enforcement is enabled).
+            try self.enforceCertChainSigAlgsFor(chain);
+        }
 
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(self.allocator);
@@ -3717,6 +3755,9 @@ pub const Server = struct {
             if (self.v2_identity) |provider| {
                 const selected = try self.inspectV2Identity(true);
                 const scheme = selected.scheme;
+                const offered = try checkedClientSignatureAlgorithms(self.client_sig_algs);
+                try requireV2ProofScheme(offered, scheme);
+                try self.enforceV2IssuerScheme(selected.issuer_signature_scheme);
 
                 // The external provider receives only the transcript hash. It
                 // builds the TLS CertificateVerify context internally; verify
@@ -4255,6 +4296,13 @@ fn checkedClientSignatureAlgorithms(block: ?[]const u8) Error![]const u8 {
     const parsed = tls_signature_scheme.parse(offered) catch return error.BadHandshake;
     if (parsed.remaining() == 0) return error.BadHandshake;
     return offered;
+}
+
+/// Armor v2's ML-DSA proof is independent of the signature scheme on its
+/// direct issuer certificate. Check the proof offer separately wherever the
+/// local certificate is selected or emitted.
+fn requireV2ProofScheme(offered: []const u8, scheme: tls_signature_scheme.SignatureScheme) Error!void {
+    if (!tls_signature_scheme.offers(offered, scheme)) return error.NoCommonSignatureAlgorithms;
 }
 
 test "TLS signature_algorithms rejects an empty vector before scheme compatibility" {
@@ -11404,6 +11452,7 @@ test "mTLS: RSA client cert completes and exposes leaf + CertFP" {
 
 test {
     std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(tls_local_issuer);
 }
 
 // Real-client interop: drive a gnutls-cli TLS 1.3 handshake against the

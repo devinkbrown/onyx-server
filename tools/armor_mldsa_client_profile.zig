@@ -41,6 +41,11 @@ const FakeIdentity = struct {
         return &.{};
     }
 
+    pub fn directIssuer(self: *const FakeIdentity) []const u8 {
+        _ = self;
+        return &.{};
+    }
+
     pub fn sign(self: *FakeIdentity, digest: []const u8, out: []u8) error{UnexpectedProviderUse}!usize {
         _ = digest;
         _ = out;

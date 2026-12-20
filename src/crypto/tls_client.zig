@@ -54,6 +54,7 @@ const delegated_credential = @import("../proto/delegated_credential.zig");
 const supported_groups = @import("../proto/supported_groups.zig");
 const tls_policy = @import("tls.zig");
 const tls_mldsa = @import("tls_mldsa.zig");
+const tls_local_issuer = @import("tls_local_issuer.zig");
 const cert_sig_scheme = @import("../proto/cert_sig_scheme.zig");
 const cert_compression = @import("../proto/cert_compression.zig");
 const sni = @import("../proto/sni.zig");
@@ -3541,12 +3542,10 @@ pub const Client = struct {
             const leaf = x509.parse(leaf_der) catch return error.InternalError;
             const key = tls_mldsa.parseSpki(leaf.spki_der) catch return error.InternalError;
             if (key.scheme != scheme_before) return error.InternalError;
-            const leaf_parts = extractCertParts(leaf_der) catch return error.InternalError;
-            const issuer_wire = cert_sig_scheme.schemeForCertAlgorithm(leaf_parts.signature_algorithm_oid, leaf_parts.signature_algorithm_params) orelse
-                return error.InternalError;
-            const issuer_scheme = tls_signature_scheme.SignatureScheme.fromInt(issuer_wire);
-            if (issuer_scheme != .ed25519) return error.InternalError;
-            try validateV2ClientCertificateRequest(request, scheme_before, issuer_scheme, leaf_parts.issuer_der);
+            const direct_issuer_der = try self.allocator.dupe(u8, provider.directIssuer());
+            defer self.allocator.free(direct_issuer_der);
+            const issuer_scheme = tls_local_issuer.classify(leaf_der, direct_issuer_der) catch return error.InternalError;
+            try validateV2ClientCertificateRequestAgainstIssuer(request, scheme_before, issuer_scheme, direct_issuer_der);
 
             if (leaf_der.len > 0x00ff_ffff - 5) return error.InternalError;
 
@@ -3565,6 +3564,10 @@ pub const Client = struct {
             var input_buf: [cert_verify_input_max]u8 = undefined;
             const input = buildCertVerifyInput(&input_buf, client_certificate_verify_context, transcript_hash[0..transcript_hash_len]);
             var signature_buf: [max_v2_mldsa_signature_len]u8 = undefined;
+            const chain_before_sign = provider.chain();
+            if (chain_before_sign.len != 1 or !std.mem.eql(u8, leaf_der, chain_before_sign[0])) return error.InternalError;
+            if (!std.mem.eql(u8, direct_issuer_der, provider.directIssuer())) return error.InternalError;
+            if (provider.scheme() != scheme_before) return error.InternalError;
             const signature_len = provider.sign(transcript_hash[0..transcript_hash_len], &signature_buf) catch return error.InternalError;
             if (signature_len > signature_buf.len) return error.InternalError;
             const signature = signature_buf[0..signature_len];
@@ -4885,8 +4888,8 @@ fn validateEncodedOid(oid: []const u8) Error!void {
     if (!at_component_start) return error.BadHandshake;
 }
 
-/// The provider profile supports one ML-DSA leaf directly issued by an
-/// Ed25519 issuer. The leaf's signature scheme is checked against
+/// The provider profile supports one ML-DSA leaf directly issued by a
+/// supported classical issuer. The leaf's signature scheme is checked against
 /// signature_algorithms_cert, with RFC 8446's signature_algorithms fallback.
 fn validateV2ClientCertificateRequest(
     request: V2ClientCertificateRequest,
@@ -4898,6 +4901,19 @@ fn validateV2ClientCertificateRequest(
     const cert_schemes = request.signature_algorithms_cert orelse request.signature_algorithms;
     if (!tls_signature_scheme.offers(cert_schemes, issuer_signature_scheme)) return error.UnsupportedSignatureScheme;
     if (request.certificate_authorities) |names| try validateV2CertificateAuthorities(names, issuer_der);
+}
+
+/// Validate a CertificateRequest against the verified direct issuer's exact
+/// subject DER. The leaf's issuer name may be normalization-equivalent yet
+/// encoded differently, while certificate_authorities uses a strict DER match.
+fn validateV2ClientCertificateRequestAgainstIssuer(
+    request: V2ClientCertificateRequest,
+    proof_scheme: tls_signature_scheme.SignatureScheme,
+    issuer_signature_scheme: tls_signature_scheme.SignatureScheme,
+    issuer_certificate_der: []const u8,
+) Error!void {
+    const issuer = x509_verify.linkInfo(issuer_certificate_der) catch return error.InternalError;
+    try validateV2ClientCertificateRequest(request, proof_scheme, issuer_signature_scheme, issuer.subject_der);
 }
 
 fn validateV2CertificateAuthorities(data: []const u8, issuer_der: []const u8) Error!void {
@@ -6422,25 +6438,31 @@ fn wrapV2CertificateRequest(allocator: Allocator, extensions: []const u8) Error!
     return try body.toOwnedSlice(allocator);
 }
 
-test "v2 CertificateRequest parser binds ML-DSA proof separately from Ed25519 certificate signatures" {
+test "v2 CertificateRequest binds ML-DSA proof separately from Ed25519 or P-256 certificate signatures" {
     const allocator = std.testing.allocator;
-    var sigs_buf: [6]u8 = undefined;
-    const sigs = try tls_signature_scheme.build(&sigs_buf, &.{ .mldsa65, .ed25519 });
-    var issuer_sigs_buf: [4]u8 = undefined;
-    const issuer_sigs = try tls_signature_scheme.build(&issuer_sigs_buf, &.{.ed25519});
-    const issuer_name = [_]u8{
-        0x30, 0x0c, // Name SEQUENCE
-        0x31, 0x0a, // RelativeDistinguishedName SET
-        0x30, 0x08, // AttributeTypeAndValue SEQUENCE
-        0x06, 0x03, 0x55, 0x04, 0x03, // commonName OID
-        0x13, 0x01, 'A',
-    };
+    var sigs_buf: [8]u8 = undefined;
+    const sigs = try tls_signature_scheme.build(&sigs_buf, &.{ .mldsa65, .ed25519, .ecdsa_secp256r1_sha256 });
+    var issuer_sigs_buf: [6]u8 = undefined;
+    const issuer_sigs = try tls_signature_scheme.build(&issuer_sigs_buf, &.{ .ed25519, .ecdsa_secp256r1_sha256 });
+    const issuer_key_pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x7a));
+    var issuer_der_buf: [2048]u8 = undefined;
+    const issuer_der = try x509_selfsign.buildSelfSigned(&issuer_der_buf, .{
+        .common_name = "A",
+        .not_before = 1_704_067_200,
+        .not_after = 1_924_991_999,
+        .serial = &.{ 0x7a, 0x01 },
+        .key_pair = issuer_key_pair,
+        .is_ca = true,
+    });
+    try x509_verify.verifySelfSigned(issuer_der);
+    const issuer_link = try x509_verify.linkInfo(issuer_der);
+    const issuer_name = issuer_link.subject_der;
 
     var authorities: std.ArrayList(u8) = .empty;
     defer authorities.deinit(allocator);
     try appendU16(allocator, &authorities, @intCast(2 + issuer_name.len));
     try appendU16(allocator, &authorities, @intCast(issuer_name.len));
-    try authorities.appendSlice(allocator, &issuer_name);
+    try authorities.appendSlice(allocator, issuer_name);
 
     var extensions: std.ArrayList(u8) = .empty;
     defer extensions.deinit(allocator);
@@ -6452,9 +6474,60 @@ test "v2 CertificateRequest parser binds ML-DSA proof separately from Ed25519 ce
     const body = try wrapV2CertificateRequest(allocator, extensions.items);
     defer allocator.free(body);
     const parsed = try parseV2ClientCertificateRequest(body);
-    try validateV2ClientCertificateRequest(parsed, .mldsa65, .ed25519, &issuer_name);
+    try validateV2ClientCertificateRequest(parsed, .mldsa65, .ed25519, issuer_name);
+    try validateV2ClientCertificateRequest(parsed, .mldsa65, .ecdsa_secp256r1_sha256, issuer_name);
+    try validateV2ClientCertificateRequestAgainstIssuer(parsed, .mldsa65, .ed25519, issuer_der);
+    try validateV2ClientCertificateRequestAgainstIssuer(parsed, .mldsa65, .ecdsa_secp256r1_sha256, issuer_der);
     try std.testing.expectError(error.BadCertificate, validateV2ClientCertificateRequest(parsed, .mldsa65, .ed25519, "different issuer"));
-    try std.testing.expectError(error.UnsupportedSignatureScheme, validateV2ClientCertificateRequest(parsed, .mldsa44, .ed25519, &issuer_name));
+    try std.testing.expectError(error.UnsupportedSignatureScheme, validateV2ClientCertificateRequest(parsed, .mldsa44, .ed25519, issuer_name));
+    try std.testing.expectError(error.UnsupportedSignatureScheme, validateV2ClientCertificateRequest(parsed, .mldsa65, .ecdsa_secp384r1_sha384, issuer_name));
+
+    // An explicit certificate signature list is authoritative even when the
+    // proof-signature list happens to include the P-256 scheme.
+    var ed_issuer_sigs_buf: [4]u8 = undefined;
+    const ed_issuer_sigs = try tls_signature_scheme.build(&ed_issuer_sigs_buf, &.{.ed25519});
+    var restricted_issuer_extensions: std.ArrayList(u8) = .empty;
+    defer restricted_issuer_extensions.deinit(allocator);
+    try appendV2RequestExtension(allocator, &restricted_issuer_extensions, 13, sigs);
+    try appendV2RequestExtension(allocator, &restricted_issuer_extensions, 50, ed_issuer_sigs);
+    const restricted_issuer_body = try wrapV2CertificateRequest(allocator, restricted_issuer_extensions.items);
+    defer allocator.free(restricted_issuer_body);
+    const restricted_issuer_request = try parseV2ClientCertificateRequest(restricted_issuer_body);
+    try std.testing.expectError(
+        error.UnsupportedSignatureScheme,
+        validateV2ClientCertificateRequest(restricted_issuer_request, .mldsa65, .ecdsa_secp256r1_sha256, issuer_name),
+    );
+
+    // RFC 5280 name comparison treats this PrintableString as equivalent to
+    // the issuer certificate's UTF8String subject, but the CertificateRequest
+    // CA list must contain the direct issuer's exact subject DER.
+    const equivalent_issuer_name = [_]u8{
+        0x30, 0x0c,
+        0x31, 0x0a,
+        0x30, 0x08,
+        0x06, 0x03,
+        0x55, 0x04,
+        0x03, 0x13,
+        0x01, 'A',
+    };
+    try std.testing.expect(x509_verify.namesEqual(issuer_name, &equivalent_issuer_name));
+    var equivalent_authorities: std.ArrayList(u8) = .empty;
+    defer equivalent_authorities.deinit(allocator);
+    try appendU16(allocator, &equivalent_authorities, @intCast(2 + equivalent_issuer_name.len));
+    try appendU16(allocator, &equivalent_authorities, @intCast(equivalent_issuer_name.len));
+    try equivalent_authorities.appendSlice(allocator, &equivalent_issuer_name);
+    var equivalent_extensions: std.ArrayList(u8) = .empty;
+    defer equivalent_extensions.deinit(allocator);
+    try appendV2RequestExtension(allocator, &equivalent_extensions, 13, sigs);
+    try appendV2RequestExtension(allocator, &equivalent_extensions, 50, issuer_sigs);
+    try appendV2RequestExtension(allocator, &equivalent_extensions, 47, equivalent_authorities.items);
+    const equivalent_body = try wrapV2CertificateRequest(allocator, equivalent_extensions.items);
+    defer allocator.free(equivalent_body);
+    const equivalent_request = try parseV2ClientCertificateRequest(equivalent_body);
+    try std.testing.expectError(
+        error.BadCertificate,
+        validateV2ClientCertificateRequestAgainstIssuer(equivalent_request, .mldsa65, .ed25519, issuer_der),
+    );
 
     // When signature_algorithms_cert is absent, the request's signature_algorithms
     // list is the RFC fallback for the direct Ed25519 issuer signature.
@@ -6464,7 +6537,7 @@ test "v2 CertificateRequest parser binds ML-DSA proof separately from Ed25519 ce
     const fallback_body = try wrapV2CertificateRequest(allocator, fallback_extensions.items);
     defer allocator.free(fallback_body);
     const fallback = try parseV2ClientCertificateRequest(fallback_body);
-    try validateV2ClientCertificateRequest(fallback, .mldsa65, .ed25519, &issuer_name);
+    try validateV2ClientCertificateRequest(fallback, .mldsa65, .ed25519, issuer_name);
 
     var only_mldsa_buf: [4]u8 = undefined;
     const only_mldsa = try tls_signature_scheme.build(&only_mldsa_buf, &.{.mldsa65});
@@ -6474,7 +6547,7 @@ test "v2 CertificateRequest parser binds ML-DSA proof separately from Ed25519 ce
     const only_mldsa_body = try wrapV2CertificateRequest(allocator, only_mldsa_extensions.items);
     defer allocator.free(only_mldsa_body);
     const only_mldsa_request = try parseV2ClientCertificateRequest(only_mldsa_body);
-    try std.testing.expectError(error.UnsupportedSignatureScheme, validateV2ClientCertificateRequest(only_mldsa_request, .mldsa65, .ed25519, &issuer_name));
+    try std.testing.expectError(error.UnsupportedSignatureScheme, validateV2ClientCertificateRequest(only_mldsa_request, .mldsa65, .ed25519, issuer_name));
 
     var empty_authorities_extensions: std.ArrayList(u8) = .empty;
     defer empty_authorities_extensions.deinit(allocator);
@@ -6483,7 +6556,7 @@ test "v2 CertificateRequest parser binds ML-DSA proof separately from Ed25519 ce
     const empty_authorities_body = try wrapV2CertificateRequest(allocator, empty_authorities_extensions.items);
     defer allocator.free(empty_authorities_body);
     const empty_authorities = try parseV2ClientCertificateRequest(empty_authorities_body);
-    try std.testing.expectError(error.BadHandshake, validateV2ClientCertificateRequest(empty_authorities, .mldsa65, .ed25519, &issuer_name));
+    try std.testing.expectError(error.BadHandshake, validateV2ClientCertificateRequest(empty_authorities, .mldsa65, .ed25519, issuer_name));
 }
 
 test "v2 CertificateRequest rejects duplicates, disallowed context extensions and nonempty OID filters" {

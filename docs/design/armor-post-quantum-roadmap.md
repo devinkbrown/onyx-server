@@ -229,7 +229,7 @@ The [rotation exercise](../audit/armor-roadmap-validation.md#credential-rotation
 The experimental client has a separate trust decision for each direction. It authenticates the server name and certificate path, checks the server proof and verifies Finished before selecting a local credential. The local service name in the client certificate can differ from the server name. Requiring a client identity is an explicit rule of this test profile. A server that omits CertificateRequest cannot obtain an anonymous connection under this policy.
 
 1. Record the location of the request in the handshake transcript. Read it again after authenticating the server. Validate the framing and reject repeated extension types. Follow [RFC 9846 §4.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3) for extension placement and the [exported authenticator exception](https://www.rfc-editor.org/rfc/rfc9261.html#section-8) for the server name.
-2. Select the client proof using the requested signature algorithms and the exact public key in the leaf. Check the direct issuer signature against the certificate algorithms, using the proof list only when the certificate list is absent. In this profile a supplied CA list must contain the DER name of the direct issuer. Nonempty OID filters are outside the profile.
+2. Select the client proof using the requested signature algorithms and the exact public key in the leaf. Check the direct issuer signature against the certificate algorithms, using the proof list only when the certificate list is absent. This follows [RFC 9846 §4.3.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.3). In this profile a supplied CA list must contain the DER name of the direct issuer. Nonempty OID filters are outside the profile.
 3. Sign the client transcript only after appending Certificate. Verify the signature with the copied leaf before releasing the flight. A rejected request, failed signature or cancelled selection must release its resources without disclosing a partial client flight.
 4. At the peer, check the exact client leaf, trust path and application exchange. Keep resumption, post-handshake authentication and delegated credentials outside this first experiment. A TLS client proof alone does not identify an IRC account.
 
@@ -249,7 +249,11 @@ Use a complete, directly signed [X.509 certificate revocation list (CRL)](https:
 
 For a managed deployment, the issuer must publish an updated list and the service owner must retain the minimum in a trusted store across process and host changes. Advance it before allowing the successor to serve. Test loss of access to that store, restoration of an older filesystem snapshot and an issuer key change. An operator withdrawing a local fingerprint must separately arrange for a CA revocation if the decision needs to survive restart. Revocation of one serial does not retire every certificate ever issued for the same key.
 
-**Next issuer check.** Repeat the one-leaf server handshake with a P-256 CA. Keep the verified issuer available to the signature classifier while transmitting only the leaf. Bind that issuer to the same selection through a retry and certificate emission. Independently test omission of the issuer algorithm and omission of the ML-DSA proof algorithm. The client credential policy currently requires an Ed25519 issuer.
+### 3.7 Direct issuer selection
+
+An ML-DSA leaf can have an Ed25519 or ECDSA P-256 issuer in the experimental profile. For ECDSA, the signature on the certificate identifies the hash algorithm. The issuer's public key supplies the curve. The [local issuer check](../../src/crypto/tls_local_issuer.zig) needs both certificates even when the peer already trusts the CA and the TLS Certificate message carries only the leaf.
+
+Keep the issuer in the same registry as the selected leaf. Check the issuer name, CA permissions and signature before matching the certificate algorithm. The server must keep its selection through HelloRetryRequest, certificate emission and signing. The client selects after server authentication and checks the leaf, issuer and scheme again before signing. The peer must independently allow the issuer signature and the ML-DSA proof. Neither choice changes the negotiated key exchange.
 
 ## 4. Certificate operations, privacy and trust signals
 

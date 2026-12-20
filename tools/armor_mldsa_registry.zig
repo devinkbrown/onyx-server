@@ -467,6 +467,12 @@ pub const Registry = struct {
         return self._expected_server_sni;
     }
 
+    /// The immutable direct issuer trust anchor owned by this registry. The
+    /// slice remains valid until registry teardown.
+    pub fn issuerDer(self: *const Registry) []const u8 {
+        return self._anchor_der;
+    }
+
     fn requireCrlCurrent(self: *const Registry, now: i64) !void {
         if (!self._crl_required) return;
         if (self._crl_blocked) return error.CrlUnavailable;

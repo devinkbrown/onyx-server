@@ -106,6 +106,15 @@ pub const ArmorTlsV2ServerIdentity = struct {
         return self.chain_storage[0..1];
     }
 
+    /// Return the registry-owned direct issuer for this locally selected leaf
+    /// while its copied chain is still in lease time. This does not inspect or
+    /// mutate registry pin state; the slice remains stable until teardown.
+    pub fn directIssuer(self: *const ArmorTlsV2ServerIdentity) []const u8 {
+        if (self.pin == null or self.leaf_len == 0 or
+            monotonicNow(self.io) >= self.lease_deadline_ms) return &.{};
+        return self.registry.issuerDer();
+    }
+
     /// Sign only through the pinned registry entry, and reject a result whose
     /// scheme differs from the provider's configured scheme.
     pub fn sign(self: *ArmorTlsV2ServerIdentity, digest: []const u8, out: []u8) !usize {

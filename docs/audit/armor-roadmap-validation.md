@@ -19,13 +19,14 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 
 | Selection | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
-| Full Debug suite, three test binaries | 12,584 | 313 | 0 |
-| TLS and CLI, Debug | 1,468 | 19 | 0 |
-| TLS and CLI, ReleaseSafe | 1,468 | 19 | 0 |
+| Full Debug suite, three test binaries | 12,587 | 313 | 0 |
+| TLS and CLI, Debug | 1,471 | 19 | 0 |
+| TLS and CLI, ReleaseSafe | 1,471 | 19 | 0 |
+| Separate fail-closed tests, each of Debug and ReleaseSafe | 179 | 0 | 0 |
 | Strict OpenSSL daemon checks | 64 | 0 | 0 |
 | Pinned BoGo selection | 207 | 3 | 0 |
 
-The full Debug runner accounted for all 12,897 discovered tests and reported zero leaks and zero log errors. The client and server engine source hashes matched before and after the run. In both build modes the focused results include 1,357 TLS passes, 19 TLS skips and 111 CLI passes. The ReleaseSafe result covers TLS and CLI. An earlier full ReleaseSafe run preceded the latest group, early-data, retry and CLI changes.
+The full Debug runner accounted for all 12,900 discovered tests and reported zero leaks and zero log errors. The client, server and local issuer source hashes matched before and after the run. In both build modes the focused results include 1,360 TLS passes, 19 TLS skips and 111 CLI passes. The separate fail-closed tests overlap the TLS selection. An earlier full ReleaseSafe run preceded the latest group, early-data, retry and CLI changes.
 
 An earlier full run exposed a test helper that assumed both default clients had allocated the optional group 4587 key pair. The corrected default test asserts its absence. The four-group test requires both allocations and compares the public shares. Both focused tests and the complete rerun passed.
 
@@ -325,7 +326,7 @@ python3 -B tools/armor_mldsa_rotation_interop.py --runner .zig-cache/armor-rotat
 
 The [loopback executable](../../tools/armor_mldsa_server.zig) declares `ArmorTlsV2ServerIdentity` at its Zig root. Only a root with that declaration has the [experimental server initializer](../../src/crypto/tls_server.zig). The regular Armor 1.x configuration, signing keys, CLI and Onyx Server listener retain their existing signing options. The test executable reads disposable seed-only credentials from stdin and binds an ephemeral IPv4 loopback port.
 
-The server selects one ML-DSA leaf for `localhost` during the first ClientHello. Across a HelloRetryRequest it checks the cipher suite, leaf fingerprint, proof scheme and transcript hash length. Before sending CertificateVerify, the engine verifies the provider's signature with the selected leaf. The test profile uses TLS 1.3, X25519MLKEM768, ALPN `irc` and a direct Ed25519 issuer.
+The server selects one ML-DSA leaf for `localhost` during the first ClientHello. Across a HelloRetryRequest it checks the cipher suite, leaf and issuer fingerprints, proof scheme and transcript hash length. Before sending CertificateVerify, the engine verifies the provider's signature with the selected leaf. This matrix uses TLS 1.3, X25519MLKEM768, ALPN `irc` and a direct Ed25519 issuer. A [second matrix](#direct-p-256-issuers) uses ECDSA P-256.
 
 The [peer driver](../../tools/armor_mldsa_server_interop.py) ran each row below with ML-DSA-44, -65 and -87 unless a single scheme is specified. Counts are per run.
 
@@ -416,12 +417,37 @@ The rotation driver separately exercised six registries with CRLs. It checked ev
 
 Both drivers passed four runs each. OpenSSL 3.5.9 ran against Linux x86-64 Debug and ReleaseSafe and an AArch64 ReleaseSafe binary under QEMU 11.0.5. OpenSSL 4.1.1 ran against native ReleaseSafe. OpenJDK 25 verified the rotation proofs on the host. The registry tests passed six cases per build, including the module discovery check. The existing signer and client/server peer matrices passed again with the updated helpers. No production source changed in this step.
 
-Additional local checks covered malformed options, a higher list number with an earlier update time, and the two largest positive CRL numbers that fit in 20 DER octets. With an Ed25519 CA, the ML-DSA-65 server completed a retried handshake and echo. With a P-256 CA, startup accepted the original list and rejected both a superseded list and a revoked leaf. The P-256 handshake then returned `NoCompatibleCertificate` in a separate test. The one-leaf server selection lacked issuer key information for the ECDSA signature classifier.
+Additional local checks covered malformed options, a higher list number with an earlier update time, and the two largest positive CRL numbers that fit in 20 DER octets. The ML-DSA-65 server completed a retried handshake and echo with either an Ed25519 CA or a P-256 CA. The P-256 case initially failed during certificate selection even after the CRL passed. The [issuer check below](#direct-p-256-issuers) explains the correction.
 
 Run the [server](#experimental-ml-dsa-server-handshakes), [client](#experimental-ml-dsa-client-handshakes) and [rotation](#credential-rotation-with-outstanding-handshakes) build commands above, then run the additional peer matrix.
 
 ```sh
 python3 -B tools/armor_mldsa_crl_interop.py \
+  --server .zig-cache/armor-mldsa-server --client .zig-cache/armor-mldsa-client \
+  --openssl /path/to/openssl
+```
+
+### Direct P-256 issuers
+
+The old one-leaf server path returned `NoCompatibleCertificate` because it had no issuer key to identify the ECDSA curve. The [registry](../../tools/armor_mldsa_registry.zig) now gives each experimental TLS role access to the direct issuer for the selected leaf. The [classifier](../../src/crypto/tls_local_issuer.zig) checks the issuing name, CA permissions and leaf signature, then classifies that signature with the issuer public key. The CA stays local.
+
+The [OpenSSL driver](../../tools/armor_mldsa_issuer_interop.py) issues separate client and server credentials under a disposable P-256 CA. The Armor client still requires a separate ML-DSA-65 server proof and trust root. Both sides evaluate CertificateVerify independently from the algorithm used to issue the leaf, including the [fallback rule for an absent certificate algorithm list](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.3).
+
+| Case | Result per run |
+| --- | --- |
+| Armor server to OpenSSL | Six application echoes with the exact leaf and proof, one direct and one retried handshake for each of ML-DSA-44, -65 and -87. |
+| Armor client to OpenSSL | Six application exchanges with exactly one client certificate, its expected DER and the corresponding ML-DSA proof. |
+| Omit either the issuer algorithm or the ML-DSA-65 proof | Four refusals across the two roles. The driver decodes the actual offers in ClientHello or CertificateRequest and checks that the rejected side sent neither a certificate nor a proof. |
+| Signed P-256 CRLs | The server accepted the clean list at 2¹⁵⁹ − 2. It rejected the same list below a minimum of 2¹⁵⁹ − 1 and rejected the revoked leaf under the successor. |
+
+The tests used TLS 1.3 with X25519MLKEM768, AES-128-GCM and ALPN `irc`. OpenSSL 3.5.9 ran against native Linux x86-64 Debug and ReleaseSafe and an AArch64 ReleaseSafe binary under QEMU 11.0.5. OpenSSL 4.1.1 ran against native ReleaseSafe. Both experimental roles also passed semantic compilation for Windows and FreeBSD on x86-64 and macOS on AArch64. Those checks did not execute the binaries.
+
+Separate checks used the regular Armor client with each of the three server builds. Per build it verified all six direct and retried connections, reported issuer signature ID `0x0403` and rejected all three leaves under a policy requiring ML-DSA issuer signatures. A unit test also distinguishes name comparison during path building from the client's stricter CertificateRequest rule. A supplied CA list must include the verified issuer certificate's exact subject DER, even if the leaf encodes an equivalent name differently.
+
+Build the experimental client and server as above and run the driver with the same pair of executables.
+
+```sh
+python3 -B tools/armor_mldsa_issuer_interop.py \
   --server .zig-cache/armor-mldsa-server --client .zig-cache/armor-mldsa-client \
   --openssl /path/to/openssl
 ```
@@ -594,8 +620,8 @@ Run these commands from the repository root with the pinned Zig compiler, OpenSS
 
 ```sh
 zig build check install --summary all
-zig build test-tls test-cli --summary all
-zig build test-tls test-cli -Doptimize=safe --summary all
+zig build test-tls test-cli test-exploit --summary all
+zig build test-tls test-cli test-exploit -Doptimize=safe --summary all
 zig build test-mod -Dtest-filter=daemon.acme_runner -Dtest-filter=daemon.mail_sender \
   -Dtest-filter=daemon.http_fetch -Dtest-filter=daemon.outbound_tls_stats \
   -Dtest-filter=daemon.tls_clock -Dtest-filter=daemon.ocsp_staple \
