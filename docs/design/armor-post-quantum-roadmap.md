@@ -322,7 +322,10 @@ now completes one connection with a dedicated signer. Only the signer
 receives the private input from the launcher. A failed refresh, lost
 signer or expired permission stops that connection. The [paired checks](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing)
 cover an interruption after selection, recovery with a new worker and a
-missing refresh at an unchanged minimum.
+missing refresh at an unchanged minimum. [Recovery tests](../../tools/armor_custody_recovery.py)
+also restore the signer into a new directory and over an older backup.
+Both require a trusted supervisor to retain the latest issuer decision
+outside the restored storage.
 
 Before adopting this design for a service, establish the following.
 

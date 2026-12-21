@@ -690,13 +690,14 @@ only to the signer. The supervisor and both workers run as the same user.
 Four builds used Zig 0.17.0 in Debug and ReleaseSafe on Linux x86-64 and
 emulated Linux ARM64. The two ARM64 workers ran under QEMU. All peer
 clients ran natively on x86-64. Each build ran against OpenSSL 3.5.9 and
-4.1.1. Each of the first two exercises ran eight times. The
-lifecycle script ran once per build with OpenSSL 4.1.1.
+4.1.1. The first three exercises each ran eight times. The lifecycle
+script ran once per build with OpenSSL 4.1.1.
 
 | Exercise | Observed across the builds |
 | --- | --- |
 | [Ed25519 issuer](../../tools/armor_custody_interop.py) | 144 OpenSSL echoes, 48 Armor JSON sessions and 16 other successful connections for revocation controls. Four runs also completed 12 Go 1.27.5 echoes in total. All 32 required refusals and eight cancellations matched the expected outcomes. |
 | [ML-DSA issuers](../../tools/armor_custody_strict.py) | 288 direct and retried connections, 120 successful connections during recovery checks and 120 required refusals. |
+| [Supervisor checkpoint recovery](../../tools/armor_custody_recovery.py) | 216 verified connections, including 96 reference loads, and 336 required refusals across the three ML-DSA issuers. |
 | [Process interruptions](../../tools/armor_custody_lifecycle.py) | All 12 paired checks passed, covering signer loss after selection, delayed end of key input and delayed listener acceptance. |
 
 **Peer observations.** The Ed25519 issuer runs used all three ML-DSA
@@ -726,6 +727,24 @@ Reopening the old signed list then failed because a refresh was still
 pending. Supplying the next valid list recovered the exact expected
 issuer record. An external service would still need to retain this
 decision independently of the local filesystem.
+
+**Restoring the signer.** Each recovery run used three disposable
+authorities. Per authority, four connections established reference
+records and five confirmed the permitted recovery paths. Fourteen
+attempts had to fail. An ordinary start in a fresh directory failed
+even with the correct checkpoint. Explicit bootstrap with the same
+checkpoint preserved it byte for byte before a missing list stopped
+startup. The next worker rejected the older list and the revoked leaf.
+It accepted the eligible replacement with the current list.
+
+A restored old backup retained the newer checkpoint even after the stale
+list failed. A pending refresh survived both a fresh restore and a restart
+with an older checkpoint. Only the newer list cleared the requirement.
+A different issuer with the same name and algorithm and a record with a
+damaged checksum both failed without creating or replacing a record.
+The supervisor supplied the checkpoints locally. These tests assume the
+supervisor has already authenticated the source and retained the newest
+copy.
 
 **Process ownership.** A relay waited for a genuine HelloRetryRequest,
 then released it unchanged with either a live signer or a terminated one.
@@ -758,7 +777,7 @@ zig build-exe -Osafe --dep onyx_server --dep tls_transport \
   -Osafe --dep onyx_server -Mtls_transport=src/cli/tls_transport.zig \
   -femit-bin="$out/server"
 python3 -B tools/test_armor_custody_interop.py
-for driver in interop strict lifecycle
+for driver in interop strict recovery lifecycle
 do
   OPENSSL_CONF=/dev/null python3 -B "tools/armor_custody_$driver.py" \
     --signer "$out/signer" --server "$out/server" \

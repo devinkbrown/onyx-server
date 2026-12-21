@@ -61,8 +61,6 @@ fn run(init: std.process.Init) !void {
     const crl_options = try crl_args.Options.parse(&args);
     if (crl_options.initial == null or crl_options.state == null)
         return error.InvalidCrlOptions;
-    if (crl_options.state.?.bootstrap and crl_options.state.?.checkpoint != null)
-        return error.InvalidCrlOptions;
 
     var channel = wire.Channel.init(fd) catch |err| {
         closeFd(fd);

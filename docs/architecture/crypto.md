@@ -765,6 +765,16 @@ a process.
    signer ends the attempt. The worker cannot request a second signature
    or substitute a different key.
 
+The signer requires an issuer state directory and a signed CRL. On
+restart use `--crl-state DIR`. For a new private store the supervisor can
+explicitly combine `--bootstrap-crl-state DIR` with
+[`--crl-checkpoint HEX`](../audit/armor-roadmap-validation.md#restoring-an-issuer-checkpoint).
+A checkpoint never authorizes an implicit bootstrap. The signer saves
+the reconciled minimum and any pending refresh before opening the CRL.
+An older backup alone cannot establish whether a later decision exists.
+The supervisor must authenticate and retain the latest issuer record
+independently, including when a refresh failed.
+
 The input, listener wait and TLS handshake have separate ten-second
 budgets. The signer also limits its pin to ten seconds within a 30-second
 process budget. These are monotonic checks on the local exchange and

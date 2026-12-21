@@ -90,6 +90,7 @@ def custody_pair(
     *,
     bootstrap: bool,
     refresh: tuple[Path, int] | None = None,
+    checkpoint: bytes | None = None,
 ):
     """Start both processes with only their own seqpacket endpoint inherited."""
     require(len(seed_only_pkcs8) == 54 and
@@ -104,6 +105,8 @@ def custody_pair(
             runner, signer, left.fileno(), scheme, issuer_der, signer_leaf_der,
             "--crl", crl_der, minimum, state_flag, state,
         )
+        if checkpoint is not None:
+            signer_args.extend(("--crl-checkpoint", checkpoint.hex()))
         if refresh is not None:
             signer_args.extend(("--refresh-crl", str(refresh[0]), str(refresh[1])))
         server_args = process_command(

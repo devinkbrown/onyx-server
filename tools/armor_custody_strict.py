@@ -47,11 +47,12 @@ def provision(openssl: str, work: Path, issuer: str):
 
 
 def pair(args, identity: mixed.Identity, state: Path, source: ListSource,
-         bootstrap: bool = False, refresh: ListSource | None = None):
+         bootstrap: bool = False, refresh: ListSource | None = None,
+         *, checkpoint: bytes | None = None):
     return custody.custody_pair(
         args.signer, args.server, args.qemu, identity.scheme, identity.ca["der"],
         identity.leaf, identity.leaf, identity.key, source[0], source[1], state,
-        bootstrap=bootstrap, refresh=refresh,
+        bootstrap=bootstrap, refresh=refresh, checkpoint=checkpoint,
     )
 
 
@@ -68,8 +69,10 @@ def strict_armor(args, addr: str, identity: mixed.Identity, issuer: str, retry: 
 
 
 def accept(args, identity, issuer: str, state: Path, source: ListSource,
-           *, bootstrap=False, refresh=None, peer="armor", retry=True):
-    with pair(args, identity, state, source, bootstrap, refresh) as (signer, tls):
+           *, bootstrap=False, refresh=None, checkpoint: bytes | None = None,
+           peer="armor", retry=True):
+    with pair(args, identity, state, source, bootstrap, refresh,
+              checkpoint=checkpoint) as (signer, tls):
         addr, line = custody.wait_for_listening(tls)
         if peer == "openssl":
             # Check the exact leaf, offered algorithms, signature codepoint,
@@ -88,9 +91,11 @@ def accept(args, identity, issuer: str, state: Path, source: ListSource,
     return custody.record_bytes(state)
 
 
-def refuse_restart(args, identity, state: Path, source: ListSource, expected: bytes):
+def refuse_restart(args, identity, state: Path, source: ListSource, expected: bytes,
+                   *, checkpoint: bytes | None = None, bootstrap: bool = False):
     """A stale list or revoked leaf cannot even publish a listening port."""
-    with pair(args, identity, state, source) as (signer, tls):
+    with pair(args, identity, state, source, bootstrap=bootstrap,
+              checkpoint=checkpoint) as (signer, tls):
         result = custody.finish_pair(signer, tls, b"")
         custody.check_refusal_receipts(result, work=state.parent,
                                        seed_values=(identity.key, identity.key[22:]))
