@@ -19,10 +19,12 @@ clean checkout and verify the source and compiler inputs with the release
 scripts. The [production paths](../docs/ops/onyx-server-paths.md#current-fleet)
 record the deployed artifact, supervisor, and acceptance evidence.
 
-Public download assets have their own version, signatures and evidence. The
-[`v0.5.6` release](https://github.com/devinkbrown/onyx-server/releases/tag/v0.5.6)
-is a historical unsigned publication; it is not the current source or deployed
-artifact. The historical publication procedure is retained below. Check an
+Public download assets have their own version, signatures and evidence.
+Tagged `v*` releases are built, reproduced, verified (`packaging/release.sh`
+and `packaging/verify-release.sh`), and published automatically with source
+archives and attested assets by [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+The [`v0.5.6` release](https://github.com/devinkbrown/onyx-server/releases/tag/v0.5.6)
+is a historical unsigned publication superseded by `v0.13.0`; check an
 asset's own manifest and verify any configured signer before using it. The
 repository's [Dockerfile](Dockerfile) builds from a locally prepared release
 artifact; it does not establish a published registry image.
