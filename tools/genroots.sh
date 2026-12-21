@@ -26,6 +26,10 @@ gen() {
           ;;
       esac
     fi
+    # Private to experimental local TLS identity verification.
+    if [ "$dir" = "$SRC/crypto" ] && [ "$b" = tls_local_issuer.zig ]; then
+      continue
+    fi
     # The setup-wizard tree (src/setup*.zig) and session_retirement_cli.zig
     # are a closed, mutually-importing cluster reachable only from
     # `src/main.zig`'s own root module (directly or transitively through each
