@@ -311,6 +311,64 @@ class ResultTests(unittest.TestCase):
         self.bad(2, b"REFUSED BadCertificate\nmore\n", "13", 2, "unknown")
         self.bad(2, b"OK 13 2\n", "13", 2, "unknown")
 
+    def test_delegated_identity_and_error_matrix(self):
+        expected = {
+            "d-byname": None, "d-bykey": None, "d-revoked": "CertificateRevoked",
+            "d-no-eku": "BadCertificate", "d-omitted": "BadCertificate",
+            "d-dlg-expired": "BadCertificate",
+        }
+        self.assertEqual({name: err for name, _, err, _ in tls.DELEGATED_CASES}, expected)
+        self.assertEqual(set(expected), set(tls._DELEGATE_PLAN))
+        for v in VERSIONS:
+            for label, err in expected.items():
+                with self.subTest(version=v, label=label):
+                    ok = f"OK {v} 2\n".encode()
+                    refused = f"REFUSED {err or 'BadCertificate'}\n".encode()
+                    self.ok(2 if err else 0, refused if err else ok, v, 2, label, tls.DELEGATED_CASES)
+                    self.bad(0 if err else 2, ok if err else refused, v, 2, label, tls.DELEGATED_CASES)
+                    self.bad(0, ok, v, 2, label)
+        self.bad(2, b"REFUSED BadCertificate\n", "13", 2, "d-revoked", tls.DELEGATED_CASES)
+
+    def test_crl_delegated_and_direct_are_distinct(self):
+        self.assertEqual(len(tls.CRL_CASES), 11)
+        self.assertEqual({row[0] for row in tls.CRL_CASES}, set(tls.CRL_INPUTS))
+        self.assertTrue(all(row[1] == "good.der" for row in tls.CRL_CASES))
+        self.assertEqual(tls.CRL_INPUTS["c-absent"], (None, "strict"))
+        self.assertEqual(tls.CRL_INPUTS["c-leaf"], ("leaf.crl.der", "strict"))
+        self.assertEqual(tls.CRL_INPUTS["c-leaf-opt"], ("leaf.crl.der", "optional"))
+        for label, _, _, _ in tls.CRL_CASES:
+            self.bad(0, b"OK 13 2\n", "13", 2, label, tls.DELEGATED_CASES)
+            self.bad(0, b"OK 13 2\n", "13", 2, label)
+        for label in ("c-leaf", "c-leaf-opt"):
+            self.ok(2, b"REFUSED CertificateRevoked\n", "13", 2, label, tls.CRL_CASES)
+            self.bad(2, b"REFUSED BadCertificate\n", "13", 2, label, tls.CRL_CASES)
+
+    def test_delegated_responder_id_form(self):
+        by_name = "   Responder Id: CN = Armor OCSP delegate good\n"
+        by_key = "   Responder Id: " + "ab" * 20 + "\n"
+        tls._check_responder_id(by_key, "good", True)
+        tls._check_responder_id(by_name, "good", False)
+        for text, key in ((by_key, False), (by_name, True), (by_name * 2, False),
+                          (by_key[:-3], True), (by_name.replace("good", "short"), False)):
+            with self.assertRaises(vec.HarnessFailure):
+                tls._check_responder_id(text, "good", key)
+
+    def test_crl_update_boundaries(self):
+        timings = {label: (err, delta) for label, _, err, delta in tls.CRL_CASES}
+        self.assertEqual(timings["c-future"], ("BadCertificate", tls._CRL_T - 1))
+        self.assertEqual(timings["c-this"], (None, tls._CRL_T))
+        self.assertEqual(timings["c-next-1"], (None, tls._CRL_N - 1))
+        self.assertEqual(timings["c-stale"], ("BadCertificate", tls._CRL_N))
+        self.assertEqual(timings["c-opt-future"], (None, tls._CRL_T - 1))
+        self.assertEqual(timings["c-opt-stale"], (None, tls._CRL_N))
+        for prefix in ("This Update", "Last Update"):
+            text = f"   {prefix}: Jan  1 00:10:00 2026 GMT\n    Next Update: Jan  1 00:25:00 2026 GMT\n"
+            first, last = tls._update_times(text, prefix)
+            self.assertEqual(last - first, 900)
+            for broken in (text.splitlines()[0], text + text, text.replace("2026", "invalid")):
+                with self.assertRaises(vec.HarnessFailure):
+                    tls._update_times(broken, prefix)
+
     def test_wrong_version_or_issuer(self):
         self.bad(0, b"OK 12 2\n", "13", 2, "good")
         self.bad(0, b"OK 13 3\n", "13", 2, "good")

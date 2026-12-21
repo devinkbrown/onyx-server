@@ -12,6 +12,7 @@ const Group = onyx.proto.supported_groups.NamedGroup;
 const groups = [_]Group{.x25519mlkem768};
 const deadline_ms: i64 = 10_000;
 const want_prefix = "HTTP/1.0 200";
+const max_input_file_len: usize = 1024 * 1024;
 
 const Done = struct { is13: bool, issuer: u16 };
 
@@ -35,7 +36,7 @@ fn mark(err: anyerror, refused: *?[]const u8) anyerror {
 }
 
 fn readFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024));
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_input_file_len));
 }
 
 fn eqOpt(a: ?[]u8, b: []const u8) bool {
@@ -55,15 +56,23 @@ fn run(init: std.process.Init, refused: *?[]const u8) !Done {
     const status_path = args.next() orelse return error.InvalidArguments;
     const now_s = args.next() orelse return error.InvalidArguments;
     const issuer_s = args.next() orelse return error.InvalidArguments;
+    const crl_path = args.next();
+    const crl_policy = if (crl_path != null) args.next() orelse return error.InvalidArguments else null;
     if (args.next() != null) return error.InvalidArguments;
+    const require_crl = if (crl_policy) |policy| blk: {
+        if (std.mem.eql(u8, policy, "strict")) break :blk true;
+        if (std.mem.eql(u8, policy, "optional")) break :blk false;
+        return error.InvalidArguments;
+    } else false;
 
     const is13 = std.mem.eql(u8, version, "13");
     if (!is13 and !std.mem.eql(u8, version, "12")) return error.InvalidArguments;
     const port = std.fmt.parseInt(u16, port_s, 10) catch return error.InvalidArguments;
     if (port == 0) return error.InvalidArguments;
-    const now = try std.fmt.parseInt(i64, now_s, 10);
+    const now = std.fmt.parseInt(i64, now_s, 10) catch return error.InvalidArguments;
     if (now <= 0) return error.InvalidArguments;
     const issuer = std.fmt.parseInt(u16, issuer_s, 10) catch return error.InvalidArguments;
+    if (issuer == 0) return error.InvalidArguments;
 
     const ca_der = try readFile(gpa, io, ca_path);
     defer gpa.free(ca_der);
@@ -71,6 +80,11 @@ fn run(init: std.process.Init, refused: *?[]const u8) !Done {
     defer gpa.free(leaf_der);
     const status: ?[]u8 = if (std.mem.eql(u8, status_path, "-")) null else try readFile(gpa, io, status_path);
     defer if (status) |s| gpa.free(s);
+    const crl: ?[]u8 = if (crl_path) |path|
+        if (std.mem.eql(u8, path, "-")) null else try readFile(gpa, io, path)
+    else
+        null;
+    defer if (crl) |bytes| gpa.free(bytes);
     const trust = [_][]const u8{ca_der};
 
     var stream = try transport.connect(io, "127.0.0.1", port);
@@ -87,6 +101,8 @@ fn run(init: std.process.Init, refused: *?[]const u8) !Done {
             .trust_anchors = &trust,
             .groups = &groups,
             .now_unix_seconds = now,
+            .crl = crl,
+            .require_crl = require_crl,
         });
         defer client.deinit();
         cli.s_client_cmd.handshake(gpa, io, stream, &client, &rr, .{}) catch |err| {
@@ -113,6 +129,8 @@ fn run(init: std.process.Init, refused: *?[]const u8) !Done {
             .server_name = "localhost",
             .trust_anchors = &trust,
             .now_unix_seconds = now,
+            .crl = crl,
+            .require_crl = require_crl,
         });
         defer client.deinit();
         {

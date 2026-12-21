@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Armor TLS 1.2/1.3 OCSP-staple loopback interop against an external OpenSSL s_server."""
 import argparse
+import calendar
 import os
 import re
 import shutil
@@ -28,6 +29,276 @@ CASES = (
     ("late", "good.der", "BadCertificate", 7200),
     ("absent", None, "BadCertificate", 10),
 )
+# Public-only delegated OCSP responder fixtures (P-256 delegates signed by the existing CA).
+
+DELEGATED_CASES = (
+    ("d-byname", "d-byname.der", None, 10),
+    ("d-bykey", "d-bykey.der", None, 10),
+    ("d-revoked", "d-revoked.der", "CertificateRevoked", 10),
+    ("d-no-eku", "d-no-eku.der", "BadCertificate", 10),
+    ("d-omitted", "d-omitted.der", "BadCertificate", 10),
+    ("d-dlg-expired", "d-dlg-expired.der", "BadCertificate", 90_000),
+)
+
+# signer name -> (serial, certificate days, has OCSPSigning EKU)
+_DELEGATE_SIGNERS = {
+    "good": (0x50, 2, True),
+    "noeku": (0x51, 2, False),
+    "short": (0x52, 1, True),
+}
+
+# label -> (signer, index mode, extra ocsp args, delegate expected in response)
+_DELEGATE_PLAN = {
+    "d-byname": ("good", "good", (), True),
+    "d-bykey": ("good", "good", ("-resp_key_id",), True),
+    "d-revoked": ("good", "revoked", (), True),
+    "d-no-eku": ("noeku", "good", (), True),
+    "d-omitted": ("good", "good", ("-resp_no_certs",), False),
+    "d-dlg-expired": ("short", "good", (), True),
+}
+
+_DELEGATE_CLOCK = 90_000
+
+
+def _gmt_epoch(text):
+    try:
+        return calendar.timegm(time.strptime(text.strip(), "%b %d %H:%M:%S %Y GMT"))
+    except ValueError:
+        raise vec.HarnessFailure("OpenSSL printed an unparseable UTC timestamp") from None
+
+
+def _cert_dates(ctx, private, path):
+    text = vec.openssl_text(ctx.openssl, ctx.env, private, "x509", "-in", path, "-noout", "-dates")
+    before = re.findall(r"^notBefore=(.+)$", text, re.MULTILINE)
+    after = re.findall(r"^notAfter=(.+)$", text, re.MULTILINE)
+    vec.require(len(before) == 1 and len(after) == 1, "certificate dates were not reported exactly once")
+    return _gmt_epoch(before[0]), _gmt_epoch(after[0])
+
+
+def _response_update_times(ctx, private, path, signer=None, by_key=False):
+    text = vec.openssl_text(ctx.openssl, ctx.env, private, "ocsp", "-respin", path, "-noverify", "-text")
+    if signer is not None:
+        _check_responder_id(text, signer, by_key)
+    return _update_times(text, "This Update")
+
+
+def _check_responder_id(text, signer, by_key):
+    matches = re.findall(r"^[ \t]*Responder Id:[ \t]*(.+?)[ \t]*$", text, re.MULTILINE | re.IGNORECASE)
+    vec.require(len(matches) == 1, "expected one OCSP responder identifier")
+    value = matches[0]
+    if by_key:
+        vec.require(re.fullmatch(r"[0-9a-fA-F]{40}", value) is not None, "expected OCSP byKey")
+    else:
+        vec.require(re.fullmatch(r"CN\s*=\s*Armor OCSP delegate " + re.escape(signer), value) is not None,
+                    "unexpected OCSP byName")
+
+
+def _update_times(text, start_field):
+    found = []
+    for field in (start_field, "Next Update"):
+        matches = re.findall(rf"^[ \t]*{field}:[ \t]*(.+?)[ \t]*$", text, re.MULTILINE)
+        vec.require(len(matches) == 1, f"{field} was not reported exactly once")
+        found.append(_gmt_epoch(matches[0]))
+    return found[0], found[1]
+
+
+def _mint_delegate_signer(ctx, private, case, name, serial, days, eku):
+    key, csr, pem = f"dlg-{name}.key", f"dlg-{name}.csr", f"dlg-{name}.pem"
+    req = [
+        "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+        "-subj", f"/CN=Armor OCSP delegate {name}",
+        "-addext", "basicConstraints=critical,CA:FALSE",
+        "-addext", "keyUsage=critical,digitalSignature",
+    ]
+    if eku:
+        req += ["-addext", "extendedKeyUsage=OCSPSigning"]
+    vec.openssl_text(ctx.openssl, ctx.env, private, *req, "-keyout", key, "-out", csr)
+    vec.openssl_text(
+        ctx.openssl, ctx.env, private,
+        "x509", "-req", "-in", csr, "-CA", "ca.pem", "-CAkey", "ca.key",
+        "-set_serial", hex(serial), "-days", str(days), "-copy_extensions", "copy", "-out", pem,
+    )
+    vec.openssl_text(ctx.openssl, ctx.env, private,
+                     "x509", "-in", pem, "-outform", "DER", "-out", case / f"dlg-{name}.der")
+
+    text = vec.openssl_text(ctx.openssl, ctx.env, private, "x509", "-in", pem, "-noout", "-text")
+    vec.require("id-ecPublicKey" in text and "prime256v1" in text, f"delegate {name} is not P-256")
+    vec.require("CA:FALSE" in text and "Digital Signature" in text, f"delegate {name} has wrong basic usage")
+    if eku:
+        vec.require("OCSP Signing" in text, f"delegate {name} lacks the OCSPSigning EKU")
+    else:
+        vec.require("Extended Key Usage" not in text and "OCSP Signing" not in text,
+                    f"delegate {name} unexpectedly carries an EKU")
+    ident = vec.openssl_text(ctx.openssl, ctx.env, private, "x509", "-in", pem, "-noout", "-serial", "-subject")
+    vec.require(f"serial={serial:02X}" in ident, f"delegate {name} has an unexpected serial")
+    subject = re.findall(r"^subject=(.+)$", ident, re.MULTILINE)
+    vec.require(len(subject) == 1, f"delegate {name} has no unique subject")
+    return subject[0].strip(), _cert_dates(ctx, private, pem)
+
+
+def mint_delegates(ctx, private, case, now):
+    """Create test responses before the temporary CA key is removed."""
+    clock = now + _DELEGATE_CLOCK
+    idents, dates = [], {}
+    for name, (serial, days, eku) in _DELEGATE_SIGNERS.items():
+        ident, dates[name] = _mint_delegate_signer(ctx, private, case, name, serial, days, eku)
+        idents.append(ident)
+    vec.require(len(set(idents)) == len(idents), "delegate subjects are not unique")
+    ca_ident = vec.openssl_text(ctx.openssl, ctx.env, private, "x509", "-in", "ca.pem", "-noout", "-subject")
+    vec.require(ca_ident.strip().removeprefix("subject=").strip() not in idents, "a delegate reuses the CA subject")
+
+    # Isolate validity: only the short delegate may be expired at the late client clock.
+    for name, (nb, na) in dates.items():
+        vec.require(nb <= now + 10, f"delegate {name} is not yet valid at the client clock")
+        if name == "short":
+            vec.require(now + 10 < na < clock, "short delegate does not expire inside the test window")
+        else:
+            vec.require(na > clock, f"delegate {name} expires inside the test window")
+    _, leaf_after = _cert_dates(ctx, private, "leaf.pem")
+    vec.require(leaf_after > clock, "leaf expires inside the test window")
+
+    expiry = vec.utc(now + 3 * 24 * 60 * 60)
+    revoked_at = vec.utc(now)
+    for label, resp_name, _err, _delta in DELEGATED_CASES:
+        signer, mode, extra, present = _DELEGATE_PLAN[label]
+        (private / "index").write_text(vec.status_index(mode, expiry, revoked_at), encoding="ascii")
+        out = case / resp_name
+        vec.openssl_text(
+            ctx.openssl, ctx.env, private,
+            "ocsp", "-index", "index", "-CA", "ca.pem",
+            "-rsigner", f"dlg-{signer}.pem", "-rkey", f"dlg-{signer}.key",
+            "-issuer", "ca.pem", "-serial", "0x2A", "-no_nonce", "-ndays", "2",
+            *extra, "-respout", out,
+        )
+
+        response = out.read_bytes()
+        delegate_der = (case / f"dlg-{signer}.der").read_bytes()
+        vec.require((delegate_der in response) == present,
+                    f"{label}: delegate DER presence in the response is not {present}")
+
+        # Isolate response validity: it must outlive the late client clock.
+        this_update, next_update = _response_update_times(ctx, private, out, signer, label == "d-bykey")
+        vec.require(this_update <= now + 10 and next_update > clock,
+                    f"{label}: response validity does not cover the client clock")
+
+        # Positive controls only; failing verification is never asserted.
+        if label == "d-no-eku":
+            continue
+        control = ["ocsp", "-respin", out, "-issuer", "ca.pem", "-cert", "leaf.pem",
+                   "-CAfile", "ca.pem", "-no_nonce"]
+        if label == "d-omitted":
+            control += ["-verify_other", f"dlg-{signer}.pem"]
+        checked = vec.openssl_text(ctx.openssl, ctx.env, private, *control)
+        want = "revoked" if mode == "revoked" else "good"
+        vec.require("Response verify OK" in checked and f": {want}" in checked,
+                    f"{label}: OpenSSL positive control did not verify")
+
+
+_CRL_T = 600
+_CRL_N = 1500
+
+# label, response file, expected refusal error (None = pass), now offset
+CRL_CASES = (
+    ("c-absent", "good.der", None, 10),
+    ("c-clean", "good.der", None, _CRL_T + 10),
+    ("c-unrelated", "good.der", None, _CRL_T),
+    ("c-leaf", "good.der", "CertificateRevoked", _CRL_T),
+    ("c-leaf-opt", "good.der", "CertificateRevoked", _CRL_T),
+    ("c-future", "good.der", "BadCertificate", _CRL_T - 1),
+    ("c-this", "good.der", None, _CRL_T),
+    ("c-next-1", "good.der", None, _CRL_N - 1),
+    ("c-stale", "good.der", "BadCertificate", _CRL_N),
+    ("c-opt-future", "good.der", None, _CRL_T - 1),
+    ("c-opt-stale", "good.der", None, _CRL_N),
+)
+
+# label -> (CRL file name or None, "strict" | "optional")
+CRL_INPUTS = {
+    "c-absent": (None, "strict"),
+    "c-clean": ("clean.crl.der", "strict"),
+    "c-unrelated": ("unrelated.crl.der", "strict"),
+    "c-leaf": ("leaf.crl.der", "strict"),
+    "c-leaf-opt": ("leaf.crl.der", "optional"),
+    "c-future": ("clean.crl.der", "strict"),
+    "c-this": ("clean.crl.der", "strict"),
+    "c-next-1": ("clean.crl.der", "strict"),
+    "c-stale": ("clean.crl.der", "strict"),
+    "c-opt-future": ("clean.crl.der", "optional"),
+    "c-opt-stale": ("clean.crl.der", "optional"),
+}
+
+# CRL kind -> exact revoked serials (uppercase hex)
+_CRL_SERIALS = {"clean": [], "unrelated": ["2B"], "leaf": ["2A"]}
+
+_CRL_CONFIG = (
+    "[ca]\n"
+    "default_ca = CA_default\n"
+    "\n"
+    "[CA_default]\n"
+    "database = index\n"
+    "crlnumber = crlnumber\n"
+    "default_md = default\n"
+)
+
+
+def _crl_index(kind, expiry, revoked_at):
+    if kind == "clean":
+        return vec.status_index("unknown", expiry, revoked_at)
+    if kind == "leaf":
+        return vec.status_index("revoked", expiry, revoked_at)
+    return f"R\t{expiry}\t{revoked_at}\t2B\tunknown\t/CN=localhost\n"
+
+
+def _signature_algorithms(text):
+    return set(re.findall(r"^[ \t]*Signature Algorithm:[ \t]*(\S+)[ \t]*$", text, re.MULTILINE))
+
+
+def mint_crls(ctx, private, case, now):
+    """Create signed CRL fixtures before the temporary CA key is removed."""
+    start, end = now + _CRL_T, now + _CRL_N
+
+    # Isolate the CRL window: the staple and the leaf must stay valid through N.
+    this_update, next_update = _response_update_times(ctx, private, case / "good.der")
+    vec.require(this_update <= now + 10 and next_update > end,
+                "staple validity does not cover the CRL window")
+    _, leaf_after = _cert_dates(ctx, private, "leaf.pem")
+    vec.require(leaf_after > end, "leaf expires inside the CRL window")
+
+    (private / "crl.cnf").write_text(_CRL_CONFIG, encoding="ascii")
+    ca_text = vec.openssl_text(ctx.openssl, ctx.env, private, "x509", "-in", "ca.pem", "-noout", "-text")
+    ca_algs = _signature_algorithms(ca_text)
+    vec.require(len(ca_algs) == 1, "issuer signature algorithm was not reported uniquely")
+
+    expiry = vec.utc(now + 3 * 24 * 60 * 60)
+    revoked_at = vec.utc(now)
+    for number, (kind, serials) in enumerate(_CRL_SERIALS.items(), 1):
+        (private / "index").write_text(_crl_index(kind, expiry, revoked_at), encoding="ascii")
+        (private / "crlnumber").write_text(f"{number:02X}\n", encoding="ascii")
+        pem, der = f"{kind}.crl", case / f"{kind}.crl.der"
+        vec.openssl_text(
+            ctx.openssl, ctx.env, private,
+            "ca", "-gencrl", "-config", "crl.cnf", "-keyfile", "ca.key", "-cert", "ca.pem",
+            "-crl_lastupdate", vec.utc(start), "-crl_nextupdate", vec.utc(end),
+            "-out", pem,
+        )
+        vec.openssl_text(ctx.openssl, ctx.env, private,
+                         "crl", "-in", pem, "-outform", "DER", "-out", der)
+
+        # Check the same DER the client will receive.
+        checked = vec.openssl_text(
+            ctx.openssl, ctx.env, private,
+            "crl", "-inform", "DER", "-in", der, "-verify", "-CAfile", "ca.pem", "-text", "-noout",
+        )
+        vec.require("verify OK" in checked, f"{kind} CRL signature did not verify")
+        vec.require(_signature_algorithms(checked) == ca_algs,
+                    f"{kind} CRL signature algorithm does not match the issuer")
+        last, nxt = _update_times(checked, "Last Update")
+        vec.require((last, nxt) == (start, end), f"{kind} CRL update times are not exact")
+        listed = sorted(s.upper() for s in re.findall(
+            r"^[ \t]*Serial Number:[ \t]*([0-9A-Fa-f]+)[ \t]*$", checked, re.MULTILINE))
+        vec.require(listed == sorted(serials), f"{kind} CRL revoked serials are not exact")
+
+
 LEAF_KINDS = {"12": "P-256", "13": "ML-DSA-65"}
 READY_WAIT = 5
 SERVER_EXIT_WAIT = 3
@@ -198,9 +469,9 @@ def verify_trace(trace, version, leaf, staple, accepted):
         vec.require(ske[4 + ske[3]:6 + ske[3]] == b"\x04\x03", "trace: ServerKeyExchange algorithm")
 
 
-def verify_result(code, output, version, issuer_id, label):
+def verify_result(code, output, version, issuer_id, label, cases=CASES):
     vec.require(version in ("12", "13"), "bad version")
-    errors = {name: err for name, _, err, _ in CASES}
+    errors = {name: err for name, _, err, _ in cases}
     vec.require(label in errors, "unknown case label")
     err = errors[label]
     want = (0, f"OK {version} {issuer_id}\n") if err is None else (2, f"REFUSED {err}\n")
@@ -271,6 +542,9 @@ def run_case(ctx, private, case, now, version, issuer_id, label, resp, err, delt
             time.sleep(0.02)
         client = [*ctx.runner, str(ctx.client), version, str(port), str(case / "ca.der"), str(case / "leaf.der"),
                   str(case / resp) if resp else "-", str(now + delta), str(issuer_id)]
+        if ctx.cases is CRL_CASES:
+            crl, policy = CRL_INPUTS[label]
+            client += [str(case / crl) if crl else "-", policy]
         code, output = run_client(client, private, ctx.env)
         server.stdin.close()
         try:
@@ -280,7 +554,7 @@ def run_case(ctx, private, case, now, version, issuer_id, label, resp, err, delt
             raise vec.HarnessFailure("server did not exit after client") from None
     finally:
         kill(server)
-    verify_result(code, output, version, issuer_id, label)
+    verify_result(code, output, version, issuer_id, label, ctx.cases)
     vec.require(trace.is_file() and trace.stat().st_size <= MAX_TRACE, "server trace missing or oversized")
     # Some s_server versions filter a response for a different CertID before
     # sending it. Select that expectation explicitly, never on a trace failure.
@@ -293,7 +567,11 @@ def run_pair(ctx, folder, algorithm, issuer_id, version):
     counts = [0, 0]
 
     def live(private, case, now):
-        for label, resp, err, delta in CASES:
+        if ctx.cases is DELEGATED_CASES:
+            mint_delegates(ctx, private, case, now)
+        elif ctx.cases is CRL_CASES:
+            mint_crls(ctx, private, case, now)
+        for label, resp, err, delta in ctx.cases:
             try:
                 accepted = run_case(ctx, private, case, now, version, issuer_id, label, resp, err, delta)
             except vec.HarnessFailure as exc:
@@ -302,7 +580,8 @@ def run_pair(ctx, folder, algorithm, issuer_id, version):
 
     vec.mint_issuer(ctx.openssl, ctx.env, ctx.work, f"{folder}-v{version}", algorithm,
                     leaf_kind=LEAF_KINDS[version], live_check=live)
-    vec.require(counts == [2, 6], f"{folder} TLS{version}: unexpected tally {counts}")
+    expected = [7, 4] if ctx.cases is CRL_CASES else [2, 4] if ctx.cases is DELEGATED_CASES else [2, 6]
+    vec.require(counts == expected, f"{folder} TLS{version}: unexpected tally {counts}")
     return counts
 
 
@@ -335,7 +614,8 @@ def execute(args, work):
     vec.require(vec.OPENSSL_VERSION.match(version_line) is not None, "unsupported OpenSSL version")
     client = build_client(zig, args.optimize, qemu, work, env)
     ctx = types.SimpleNamespace(openssl=openssl, env=env, work=work, client=client, runner=[qemu] if qemu else [],
-                                expect_serial_filter=args.expect_serial_filter)
+                                expect_serial_filter=args.expect_serial_filter,
+                                cases=CRL_CASES if args.crl_only else DELEGATED_CASES if args.delegated_only else CASES)
     lines = [version_line.split(" (")[0][:60]]
     accepted = refused = 0
     for folder, algorithm, issuer_id in vec.ISSUERS:
@@ -344,8 +624,13 @@ def execute(args, work):
             accepted += ok
             refused += no
             lines.append(f"ok {folder} TLS{version}: {ok} accepted, {no} refused")
-    vec.require((accepted, refused) == (16, 48), "unexpected overall tally")
-    if args.expect_serial_filter:
+    expected = (56, 32) if args.crl_only else (16, 32) if args.delegated_only else (16, 48)
+    vec.require((accepted, refused) == expected, "unexpected overall tally")
+    if args.crl_only:
+        lines.append("CRL: strict and optional caller lists with an OpenSSL-verified good staple sent in every case")
+    elif args.delegated_only:
+        lines.append("delegated: P-256 responder under each issuer, exact in-band staple for every case")
+    elif args.expect_serial_filter:
         lines.append("8 server-filtered wrong-serial responses: verified Must-Staple absence only")
     else:
         lines.append("8 wrong-serial responses: delivered and refused by Armor")
@@ -359,7 +644,12 @@ def main():
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--optimize", choices=("Debug", "ReleaseSafe", "ReleaseFast"), default="Debug")
     parser.add_argument("--qemu", default=None)
-    parser.add_argument("--expect-serial-filter", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--crl-only", action="store_true",
+                      help="check caller CRL policy alongside a matching Must-Staple response")
+    mode.add_argument("--delegated-only", action="store_true",
+                      help="exercise only delegated P-256 OCSP responders under all four issuers")
+    mode.add_argument("--expect-serial-filter", action="store_true",
                         help="require s_server to omit all 8 wrong-serial staples (OpenSSL 4.1.1)")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
