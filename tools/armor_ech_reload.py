@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import secrets
@@ -422,10 +423,8 @@ class ArmorInteractiveClient:
                 stream.close()
 
 
-def check_json_session(armor: Path, addr: str, issuer, config: Path, shares: str,
-                       *, expected_ech=True, expected_issuer=SIGNATURE_ID) -> dict:
-    args = ech.armor_ech_args(armor, addr, issuer, config, GROUP, shares)
-    report = pq.run_json(*args, "-json")
+def check_session_report(report: dict, *, hello_retry_request: bool, expected_ech=True,
+                         expected_issuer=SIGNATURE_ID) -> dict:
     cipher = report.get("cipher")
     pq.check(type(cipher) is dict and cipher.get("name") in pq.SUITES,
              "unexpected TLS 1.3 cipher in Onyx ECH reload session", repr(cipher))
@@ -437,12 +436,71 @@ def check_json_session(armor: Path, addr: str, issuer, config: Path, shares: str
         GROUP_ID,
         alpn="irc",
         ech_accepted=expected_ech,
-        hello_retry_request=shares == "0",
+        hello_retry_request=hello_retry_request,
     )
     certificate = report.get("certificate")
     pq.check(type(certificate) is dict and certificate.get("issuer_signature_ids") == [expected_issuer],
              "Onyx ECH reload session had the wrong certificate generation", repr(certificate))
     return report
+
+
+def check_json_session(armor: Path, addr: str, issuer, config: Path, shares: str,
+                       *, expected_ech=True, expected_issuer=SIGNATURE_ID) -> dict:
+    args = ech.armor_ech_args(armor, addr, issuer, config, GROUP, shares)
+    report = pq.run_json(*args, "-json")
+    return check_session_report(report, hello_retry_request=shares == "0",
+                                expected_ech=expected_ech, expected_issuer=expected_issuer)
+
+
+def dot_args(armor: Path, resolver_port: int, resolver_ca: Path, origin_ca: Path,
+             *, json_output: bool) -> tuple:
+    import armor_ech_dot_interop as dot
+    args = (
+        armor, "s_client", "-connect", f"{PRIVATE_NAME}:443", "-CAfile", origin_ca,
+        "-groups", GROUP, "-alpn", "irc",
+        "-ech-dot", f"127.0.0.1:{resolver_port}",
+        "-ech-resolver-name", dot.RESOLVER_NAME, "-ech-resolver-ca", resolver_ca,
+        "-ech-service", "irc",
+    )
+    return (args + ("-json",)) if json_output else args
+
+
+def dot_json_session(armor: Path, tls_port: int, resolver_cert, resolver_ca: Path,
+                     raw: bytes, origin_ca: Path, label: str) -> dict:
+    import armor_ech_dot_interop as dot
+    with dot.DoTServer(*resolver_cert, raw, tls_port) as resolver:
+        port = resolver.port
+        report = pq.run_json(*dot_args(armor, port, resolver_ca, origin_ca, json_output=True))
+    dot.check_dot_success(resolver, label=label)
+    return check_session_report(report, hello_retry_request=False)
+
+
+def dot_ech_refusal(armor: Path, tls_port: int, resolver_cert, resolver_ca: Path,
+                    raw: bytes, origin_ca: Path, label: str,
+                    private_values: tuple[str, ...]) -> None:
+    import armor_ech_dot_interop as dot
+    with dot.DoTServer(*resolver_cert, raw, tls_port) as resolver:
+        port = resolver.port
+        try:
+            result = subprocess.run(
+                dot_args(armor, port, resolver_ca, origin_ca, json_output=True),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=30, text=True)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{label}: DoT ECH client timed out") from None
+    dot.check_dot_success(resolver, label=label)
+    fail(result.returncode == 1, f"{label}: DoT ECH refusal exit was {result.returncode}, expected 1")
+    fail(result.stdout == "", f"{label}: DoT ECH refusal wrote to stdout")
+    try:
+        report = json.loads(result.stderr)
+    except json.JSONDecodeError:
+        report = None
+    fail(result.stderr.count("\n") == 1 and result.stderr.endswith("\n") and
+         report == {"schema_version": 1, "status": "error", "stage": "handshake", "class": "ech"},
+         f"{label}: DoT ECH refusal did not match the exact diagnostic contract")
+    lowered = result.stderr.casefold()
+    fail(not any(value.casefold() in lowered for value in private_values),
+         f"{label}: DoT ECH refusal output exposed private material")
 
 
 def capture_no_retry(args: tuple, label: str) -> None:
@@ -529,6 +587,8 @@ def main() -> int:
     parser.add_argument("--armor", type=Path, default=ROOT / "zig-out/bin/armor")
     parser.add_argument("--server", type=Path, default=ROOT / "zig-out/bin/onyx-server")
     parser.add_argument("--openssl", default="openssl")
+    parser.add_argument("--with-dot", action="store_true",
+                        help="also exercise authenticated DoT-sourced ECH lookups")
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
         parser.error("this disposable reload fixture requires Linux /proc")
@@ -574,6 +634,20 @@ def main() -> int:
                                         (unknown_raw, "unknown"))}) == 3,
                  "generated old/new/unknown ECH IDs were not distinct")
             merged_old_new = merge_ech_config_lists(old_raw, new_raw)
+
+            if args.with_dot:
+                import armor_ech_dot_interop as dot
+                resolver_dir = root / "resolver"
+                resolver_dir.mkdir(mode=0o700)
+                resolver_ca, resolver_cert, _wrong_name, _rogue = dot.make_resolver_fixture(
+                    ssl, resolver_dir)
+                trust_roots = (resolver_ca[0], old_generation["issuer"][0],
+                               new_generation["issuer"][0])
+                fail(len({path.read_bytes() for path in trust_roots}) == 3,
+                     "resolver CA file matched an origin issuer")
+                fail(len({pq.run(ssl, "x509", "-in", path, "-pubkey", "-noout")
+                          for path in trust_roots}) == 3,
+                     "resolver CA SPKI matched an origin issuer")
 
             node_secret = secrets.token_hex(32)
             cloak_secret = secrets.token_urlsafe(32)
@@ -650,9 +724,29 @@ def main() -> int:
                 held_clients = [owner, operator]
                 assert_held_clients(held_clients, server, listeners, port_pair, "old-only-ready")
 
+                if args.with_dot:
+                    with dot.DoTServer(*resolver_cert, old_raw, tls_port) as held_resolver:
+                        dot_client = manage_resource(
+                            cleanup, cleanup_errors, "DoT Armor client",
+                            lambda: ArmorInteractiveClient(
+                                dot_args(armor, held_resolver.port, resolver_ca[0], old_generation["issuer"][0],
+                                         json_output=False),
+                                "dot"),
+                            close_client, termination)
+                        dot_client.require_session()
+                        dot_client.register_nick(b"echreloaddot")
+                        dot_client.ping(b"dot-ready")
+                    dot.check_dot_success(held_resolver, label="held DoT client")
+                    held_clients.append(dot_client)
+                    assert_held_clients(held_clients, server, listeners, port_pair, "dot-client-ready")
+
                 # Initial old-only acceptance is proven against the old generation's distinct CA.
                 check_json_session(armor, addr, old_generation["issuer"], old_config, "1")
                 print("PASS old-only ECH accepted with old CA, hybrid group and irc ALPN", flush=True)
+                if args.with_dot:
+                    dot_json_session(armor, tls_port, resolver_cert, resolver_ca[0], old_raw,
+                                     old_generation["issuer"][0], "old-only DoT")
+                    print("PASS old-only DoT-sourced ECH accepted with old CA", flush=True)
 
                 overlap_text = config_text(
                     root,
@@ -674,6 +768,12 @@ def main() -> int:
                 ):
                     check_json_session(armor, addr, old_generation["issuer"], offered, shares)
                     print(f"PASS overlap {label} ECH accepted with old certificate generation", flush=True)
+                if args.with_dot:
+                    for label, raw in (("old", old_raw), ("new", new_raw)):
+                        dot_json_session(armor, tls_port, resolver_cert, resolver_ca[0], raw,
+                                         old_generation["issuer"][0], f"overlap {label} DoT")
+                    print("PASS overlap DoT-sourced old and new ECH lists accepted with old certificate generation", flush=True)
+                    assert_held_clients(held_clients, server, listeners, port_pair, "overlap-dot")
 
                 retry_args = ech.armor_ech_args(armor, addr, old_generation["issuer"],
                                                 unknown_config, GROUP, "1")
@@ -712,6 +812,12 @@ def main() -> int:
                 fail(still_merged == merged_old_new,
                      "failed TLS candidate changed the live ECH retry generation")
                 print("PASS invalid ECH key rolled back the whole TLS generation; old certificate and overlap keys stayed live", flush=True)
+                if args.with_dot:
+                    for label, raw in (("old", old_raw), ("new", new_raw)):
+                        dot_json_session(armor, tls_port, resolver_cert, resolver_ca[0], raw,
+                                         old_generation["issuer"][0], f"retained {label} DoT")
+                    print("PASS invalid ECH candidate left DoT-sourced old and new lists accepted with old CA", flush=True)
+                    assert_held_clients(held_clients, server, listeners, port_pair, "invalid-dot")
 
                 new_only_text = config_text(
                     root,
@@ -737,6 +843,12 @@ def main() -> int:
                 os.chmod(retired_config, 0o600)
                 check_json_session(armor, addr, new_generation["issuer"], retired_config, "1")
                 print("PASS new-only ECH accepts ID 32; retired ID 31 returns exact replacement used by one fresh session", flush=True)
+                if args.with_dot:
+                    for label, raw in (("stale", old_raw), ("new", new_raw)):
+                        dot_json_session(armor, tls_port, resolver_cert, resolver_ca[0], raw,
+                                         new_generation["issuer"][0], f"new-only {label} DoT")
+                    print("PASS new-only stale and new DoT-sourced ECH lists accepted with new CA", flush=True)
+                    assert_held_clients(held_clients, server, listeners, port_pair, "new-only-dot")
 
                 no_key_text = config_text(
                     root,
@@ -780,6 +892,12 @@ def main() -> int:
                                                  new_config, GROUP, "1")
                 capture_no_retry((*no_key_args, "-brief"), "ECH offer after no-key REHASH")
                 print("PASS no-key stage retained new-generation TLS but offered no ECH retry config", flush=True)
+                if args.with_dot:
+                    dot_ech_refusal(armor, tls_port, resolver_cert, resolver_ca[0], new_raw,
+                                    new_generation["issuer"][0], "no-key DoT refusal",
+                                    (PRIVATE_NAME, dot.RESOLVER_NAME, str(root), new_raw.hex()))
+                    print("PASS no-key DoT-sourced ECH refused with one exact privacy-safe JSON diagnostic", flush=True)
+                    assert_held_clients(held_clients, server, listeners, port_pair, "no-key-dot")
 
                 assert_held_clients(held_clients, server, listeners, port_pair, "complete")
                 print("PASS live daemon stayed up and both loopback listener endpoints stayed stable", flush=True)

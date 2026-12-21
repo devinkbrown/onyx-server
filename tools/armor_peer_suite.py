@@ -46,6 +46,8 @@ TOOL_INPUTS = (
     "tools/armor_resume_interop.py",
     "tools/armor_resume_client.zig",
     "tools/armor_ech_interop.py",
+    "tools/armor_ech_dot_interop.py",
+    "tools/armor_ech_provision_interop.py",
     "tools/armor_mldsa_client_interop.py",
     "tools/armor_mldsa_sign_interop.py",
     "tools/armor_mldsa_server_interop.py",
@@ -85,6 +87,14 @@ CT_CASES = (
     "PASS missing-staple-log quorum=3 outcome=InsufficientScts",
 )
 CT_MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
+DOT_CASES = (
+    "PASS authenticated DoT AliasMode, fragmented frames, A/AAAA order and direct ECH",
+    "PASS authenticated stale ECH publication, one retry on the same selected endpoint",
+    "PASS replacement publication and changed ServiceMode endpoint port",
+    "PASS optional authenticated DoT HTTPS/SVCB profile with h2",
+    "PASS authenticated SVCB/address TTL expiry during a delayed origin handshake",
+    "PASS fail-closed DoT authentication, AD, owner, alias, TTL, SVCB and address refusals",
+)
 
 
 class SuiteFailure(Exception):
@@ -246,7 +256,9 @@ def public_input_paths(root: Path) -> list[str]:
         raise SuiteFailure("source_tree_empty")
     required = {"src/crypto/ct_list_jws.zig", "src/crypto/ct_log_list.zig", "src/crypto/ct_log_store.zig",
                 "src/cli/ct_list_cmd.zig", "src/root.zig", "src/crypto/sct_v2.zig", "src/proto/ct_v2.zig",
-                "src/daemon/http_fetch/contracts.zig", "src/daemon/http_fetch/tls_exchange.zig"}
+                "src/daemon/http_fetch/contracts.zig", "src/daemon/http_fetch/tls_exchange.zig",
+                "src/cli/ech_connect.zig", "src/cli/ech_dot.zig", "src/proto/dns/ech_answer.zig",
+                "src/crypto/tls_ech_resolver.zig", "src/crypto/tls_ech_resolver_tests.zig"}
     if not required.issubset(names):
         raise SuiteFailure("source_input_missing")
     names.update(TOOL_INPUTS)
@@ -390,6 +402,8 @@ def expected_rows() -> list[dict[str, Any]]:
             "refused": 6, "mode": "http_fetch"}},
         {"id": "tls.ct_list.openssl4.rotation", "expected": {"decisions": 27, "accepted": 3,
             "refused": 6, "authorities": 3}},
+        {"id": "tls.ech.dot.openssl4", "expected": {"pass_lines": 6,
+            "confirmed_successes": 5, "confirmed_refusal_summaries": 1}},
     ]
 
 
@@ -465,6 +479,12 @@ def driver_specs(
             (py, "-B", str(tools / "armor_ct_list_rotation.py"), "--armor", str(armor),
              "--openssl", str(openssl4), "--zig", str(zig)),
             expected_rows()[10]["expected"], "ct_rotation", 900,
+        ),
+        RowSpec(
+            "tls.ech.dot.openssl4",
+            (py, "-B", str(tools / "armor_ech_dot_interop.py"), "--armor", str(armor),
+             "--openssl", str(openssl4)),
+            expected_rows()[11]["expected"], "ech_dot", 900,
         ),
     ])
     return specs
@@ -545,6 +565,17 @@ def validate_ech(output: bytes, version: str) -> dict[str, Any]:
         raise SuiteFailure("summary_mismatch")
     return {"pass_lines": 19, "rotation_summary": True, "fresh_retry_only": True,
             "marker_counts": marker_counts, "rotation_counts": [int(value) for value in match.groups()]}
+
+
+def validate_ech_dot(output: bytes, version: str) -> dict[str, Any]:
+    """Require the six fixed ECH-over-DoT result lines in driver order.
+
+    The current driver captures its OpenSSL version check and prints no version
+    banner. Its public output is exactly the six PASS summaries below.
+    """
+    if version != "OpenSSL 4.1.1" or output != ("\n".join(DOT_CASES) + "\n").encode("ascii"):
+        raise SuiteFailure("summary_mismatch")
+    return {"pass_lines": 6, "confirmed_successes": 5, "confirmed_refusal_summaries": 1}
 
 
 def validate_quic(output: bytes, version: str) -> dict[str, Any]:
@@ -639,6 +670,7 @@ VALIDATORS = {
     "resume": validate_resume,
     "ticket": validate_ticket,
     "ech": validate_ech,
+    "ech_dot": validate_ech_dot,
     "quic": validate_quic,
     "peers": validate_peers,
     "compression": validate_compression,
@@ -776,6 +808,7 @@ def run_suite(arguments: argparse.Namespace) -> dict[str, Any]:
                 "pq": versions["openssl35"]["version"],
                 "resume": versions["openssl35"]["version"],
                 "ech": versions["openssl4"]["version"],
+                "ech_dot": versions["openssl4"]["version"],
                 "quic": versions["openssl35"]["version"],
                 "peers": versions["openssl35"]["version"],
                 "compression": versions["openssl4"]["version"],

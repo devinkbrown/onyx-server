@@ -57,6 +57,10 @@ def peer_output() -> bytes:
     return ("\n".join(lines) + "\n").encode()
 
 
+def ech_dot_output() -> bytes:
+    return ("\n".join(suite.DOT_CASES) + "\n").encode("ascii")
+
+
 def process_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -97,10 +101,16 @@ class ArmorPeerSuiteTests(unittest.TestCase):
                                    driver_root=Path("copy"))
         self.assertEqual([(s.row_id, s.expected) for s in specs],
                          [(row["id"], row["expected"]) for row in suite.expected_rows()])
-        self.assertEqual(len({s.row_id for s in specs}), 11)
-        self.assertEqual(specs[-1].validator, "ct_rotation")
-        self.assertEqual(specs[-1].command, ("python3", "-B", str(Path("copy/tools/armor_ct_list_rotation.py")),
+        self.assertEqual(len({s.row_id for s in specs}), 12)
+        self.assertEqual(specs[10].validator, "ct_rotation")
+        self.assertEqual(specs[10].command, ("python3", "-B", str(Path("copy/tools/armor_ct_list_rotation.py")),
                                              "--armor", "armor", "--openssl", "openssl4", "--zig", "zig"))
+        self.assertEqual(specs[11].row_id, "tls.ech.dot.openssl4")
+        self.assertEqual(specs[11].validator, "ech_dot")
+        self.assertEqual(specs[11].expected, {"pass_lines": 6, "confirmed_successes": 5,
+                                               "confirmed_refusal_summaries": 1})
+        self.assertEqual(specs[11].command, ("python3", "-B", str(Path("copy/tools/armor_ech_dot_interop.py")),
+                                             "--armor", "armor", "--openssl", "openssl4"))
         for spec, peer, mode in zip(specs[8:10], ("openssl35", "openssl4"), ("direct", "http_fetch")):
             self.assertIn(spec.validator, suite.VALIDATORS)
             self.assertEqual(spec.expected, {"mode": mode, "cases": 11, "accepted": 5, "refused": 6})
@@ -112,6 +122,10 @@ class ArmorPeerSuiteTests(unittest.TestCase):
                          "tools/armor_ct_v2_interop.py", "tools/armor_quic_status_interop.py",
                          "tools/armor_tls_status_interop.py", "tools/armor_tls_status_client.zig"}
                         .issubset(suite.TOOL_INPUTS))
+        self.assertTrue({"tools/armor_ech_dot_interop.py", "tools/armor_ech_interop.py",
+                         "tools/armor_ech_provision_interop.py", "tools/armor_mldsa_client_interop.py",
+                         "tools/armor_mldsa_sign_interop.py", "tools/armor_go_pq_interop.py",
+                         "tools/armor_pq_interop.py"}.issubset(suite.TOOL_INPUTS))
 
     def test_signed_ct_checkpoint_decisions_and_handshakes_are_all_required(self) -> None:
         rows = []
@@ -174,6 +188,20 @@ class ArmorPeerSuiteTests(unittest.TestCase):
         wrong_rotation = ech_output().replace(b"handshakes=2;", b"handshakes=3;")
         with self.assertRaises(suite.SuiteFailure):
             suite.validate_ech(wrong_rotation, "OpenSSL 4.1.1")
+
+    def test_ech_dot_parser_requires_exact_success_and_refusal_summaries(self) -> None:
+        expected = {"pass_lines": 6, "confirmed_successes": 5, "confirmed_refusal_summaries": 1}
+        self.assertEqual(expected, suite.validate_ech_dot(ech_dot_output(), "OpenSSL 4.1.1"))
+        lines = list(suite.DOT_CASES)
+        missing = ("\n".join(lines[:-1]) + "\n").encode("ascii")
+        duplicate = ("\n".join(lines[:2] + [lines[1]] + lines[2:]) + "\n").encode("ascii")
+        changed = ech_dot_output().replace(b"same selected endpoint", b"a different endpoint")
+        unexpected_version = b"OpenSSL 4.1.1 1 Dec 2026\n" + ech_dot_output()
+        for bad in (missing, duplicate, changed, unexpected_version):
+            with self.subTest(bad=bad), self.assertRaises(suite.SuiteFailure):
+                suite.validate_ech_dot(bad, "OpenSSL 4.1.1")
+        with self.assertRaises(suite.SuiteFailure):
+            suite.validate_ech_dot(ech_dot_output(), "OpenSSL 4.1.0")
 
     def test_peer_parser_rejects_missing_or_duplicate_loss_rows(self) -> None:
         observed = suite.validate_peers(peer_output(), "OpenSSL 3.5.9")
