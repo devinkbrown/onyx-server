@@ -110,9 +110,20 @@ def _stop_child(proc: subprocess.Popen[bytes]) -> None:
             stream.close()
 
 
+def _child_descriptors(control: socket.socket, witness: socket.socket | None) -> tuple[int, ...]:
+    if witness is None:
+        return (control.fileno(),)
+    require(witness.fileno() >= 3 and witness.fileno() != control.fileno(),
+            "invalid issuer witness endpoint")
+    return control.fileno(), witness.fileno()
+
+
 def _signer_command(args, identity, control_fd: int, count: int, state: Path,
                     source: tuple[Path, int], *, bootstrap: bool, checkpoint: bytes | None,
-                    schedule: tuple = (), refresh: tuple[Path, int] | None = None) -> list[str]:
+                    schedule: tuple = (), refresh: tuple[Path, int] | None = None,
+                    witness: socket.socket | None = None) -> list[str]:
+    if witness is not None:
+        schedule += ("--witness-fd", witness.fileno())
     command = custody.process_command(
         args.qemu, args.signer, "--admit", control_fd, count, *schedule,
         identity.scheme, identity.ca["der"], identity.leaf,
@@ -130,15 +141,20 @@ def _signer_command(args, identity, control_fd: int, count: int, state: Path,
 
 
 def refuse_activation(args, identity, state: Path, source: tuple[Path, int], *,
-                      checkpoint: bytes | None = None, bootstrap: bool = False) -> None:
+                      checkpoint: bytes | None = None, bootstrap: bool = False,
+                      witness: socket.socket | None = None) -> None:
     """Require a controlled signer refusal without an admission announcement."""
     with ExitStack() as stack:
+        if witness is not None:
+            stack.enter_context(witness)
         supervisor, channel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         stack.enter_context(supervisor)
         stack.enter_context(channel)
         command = _signer_command(args, identity, channel.fileno(), 1, state, source,
-                                  bootstrap=bootstrap, checkpoint=checkpoint)
-        proc = batch.child(stack, command, (channel.fileno(),), private=True)
+                                  bootstrap=bootstrap, checkpoint=checkpoint, witness=witness)
+        proc = batch.child(stack, command, _child_descriptors(channel, witness), private=True)
+        if witness is not None:
+            witness.close()
         channel.close()
         proc.stdin.write(identity.key)
         proc.stdin.close()
@@ -177,28 +193,36 @@ class AdmissionControl:
               *, refresh: tuple[Path, int] | None = None, bootstrap: bool = True,
               interval_ms: int | None = None,
               refresh_timeout_ms: int | None = None,
-              checkpoint: bytes | None = None) -> "AdmissionControl":
-        require(1 <= count <= MAX_SERVICE_WORKERS, "service worker count is out of range")
-        interval = ()
-        if interval_ms is not None:
-            require(refresh is not None and 1 <= interval_ms <= 0xFFFFFFFF,
-                    "invalid periodic update configuration")
-            interval = ("--refresh-interval-ms", interval_ms)
-        if refresh_timeout_ms is not None:
-            validate_budget(refresh_timeout_ms)
-            require(refresh is not None, "missing timed refresh source")
-            interval += ("--refresh-timeout-ms", refresh_timeout_ms)
-        supervisor, signer_control = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        proc: subprocess.Popen[bytes] | None = None
-        try:
+              checkpoint: bytes | None = None,
+              witness: socket.socket | None = None) -> "AdmissionControl":
+        """Take ownership of the optional witness endpoint, even on startup failure."""
+        with ExitStack() as stack:
+            if witness is not None:
+                stack.enter_context(witness)
+            require(1 <= count <= MAX_SERVICE_WORKERS, "service worker count is out of range")
+            interval = ()
+            if interval_ms is not None:
+                require(refresh is not None and 1 <= interval_ms <= 0xFFFFFFFF,
+                        "invalid periodic update configuration")
+                interval = ("--refresh-interval-ms", interval_ms)
+            if refresh_timeout_ms is not None:
+                validate_budget(refresh_timeout_ms)
+                require(refresh is not None, "missing timed refresh source")
+                interval += ("--refresh-timeout-ms", refresh_timeout_ms)
+            supervisor, signer_control = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            stack.enter_context(supervisor)
+            stack.enter_context(signer_control)
             command = _signer_command(
                 args, identity, signer_control.fileno(), count, state, source, bootstrap=bootstrap,
-                checkpoint=checkpoint, schedule=interval, refresh=refresh,
+                checkpoint=checkpoint, schedule=interval, refresh=refresh, witness=witness,
             )
             proc = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                pass_fds=(signer_control.fileno(),), close_fds=True,
+                pass_fds=_child_descriptors(signer_control, witness), close_fds=True,
             )
+            stack.callback(_stop_child, proc)
+            if witness is not None:
+                witness.close()
             signer_control.close()
             require(proc.stdin is not None, "signer key input unavailable")
             try:
@@ -206,13 +230,9 @@ class AdmissionControl:
             finally:
                 proc.stdin.close()
             capacity = recv_activation(supervisor, count)
-            return cls(proc, supervisor, count, capacity)
-        except Exception:
-            supervisor.close()
-            signer_control.close()
-            if proc is not None:
-                _stop_child(proc)
-            raise
+            controller = cls(proc, supervisor, count, capacity)
+            stack.pop_all()  # Control and child now belong to the controller.
+            return controller
 
     def admit(self) -> tuple[int, socket.socket]:
         require(not self._closed and self.next_ordinal <= self.count,

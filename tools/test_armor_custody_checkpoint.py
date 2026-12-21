@@ -43,6 +43,44 @@ class Checkpoint(unittest.TestCase):
                     service.AdmissionControl.start(*self.launch, 1, checkpoint=candidate)
             launch.assert_not_called()
 
+    def test_witness_closed_on_configuration_and_spawn_failure(self):
+        for count, error in ((0, custody.HarnessFailure), (1, OSError)):
+            endpoint, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with self.subTest(count=count), endpoint, peer, patch.object(
+                service.subprocess, "Popen", side_effect=OSError("fixture launch failure"),
+            ) as launch:
+                with self.assertRaises(error):
+                    service.AdmissionControl.start(*self.launch, count, witness=endpoint)
+                self.assertEqual(launch.call_count, count)
+                self.assertEqual(endpoint.fileno(), -1)
+                peer.settimeout(1)
+                self.assertEqual(peer.recv(1), b"")
+
+    def test_only_control_and_witness_passed_and_supervisor_copy_closed(self):
+        endpoint, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+
+        def launch(command, *, pass_fds, close_fds, **kwargs):
+            control_fd, witness_fd = pass_fds
+            self.assertTrue(close_fds)
+            self.assertEqual(witness_fd, endpoint.fileno())
+            self.assertNotEqual(control_fd, witness_fd)
+            self.assertEqual(command[1:9], [
+                "--admit", str(control_fd), "1", "--refresh-timeout-ms", "900",
+                "--witness-fd", str(witness_fd), "mldsa65",
+            ])
+            with socket.fromfd(control_fd, socket.AF_UNIX, socket.SOCK_SEQPACKET) as child:
+                child.send(b"AV01\0\0\0\1\1")
+            return Mock(stdin=BytesIO(), stdout=BytesIO(), stderr=BytesIO())
+
+        with endpoint, peer, patch.object(service.subprocess, "Popen", side_effect=launch):
+            with service.AdmissionControl.start(
+                *self.launch, 1, witness=endpoint, refresh=(Path("update"), 8),
+                refresh_timeout_ms=900,
+            ):
+                self.assertEqual(endpoint.fileno(), -1)
+                peer.settimeout(1)
+                self.assertEqual(peer.recv(1), b"")
+
     def refusal(self, *, packet=None, status=1, out=b"", err=b"armor_custody_signer: failed\n"):
         def child(stack, command, fds, *, private):
             self.assertTrue(private)
