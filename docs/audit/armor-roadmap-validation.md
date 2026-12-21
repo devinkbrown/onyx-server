@@ -845,6 +845,7 @@ zig build-exe -Osafe --dep onyx_server --dep tls_transport \
   -Osafe --dep onyx_server -Mtls_transport=src/cli/tls_transport.zig \
   -femit-bin="$out/server"
 python3 -B tools/test_armor_custody_interop.py
+python3 -B tools/test_armor_custody_listener.py
 run_custody_check() {
   driver=$1
   shift
@@ -854,14 +855,15 @@ run_custody_check() {
 }
 for driver in interop strict recovery lifecycle batch service \
     service_lifecycle service_storage service_periodic service_schedule \
-    service_cadence service_rollover service_trust
+    service_cadence service_rollover service_trust service_handoff \
+    service_continuity service_listener service_waves
 do
   run_custody_check "$driver" || exit 1
 done
 run_custody_check service_restart --at-limit
 ```
 
-Each build also passed 30 cases rooted at `tools/armor_custody_server.zig`
+Each build also passed 37 cases rooted at `tools/armor_custody_server.zig`
 and 17 rooted at `tools/armor_mldsa_crl_args.zig`. Run `zig test` with
 the server module arguments above for the first selection. For the
 second, use the signer module arguments with
@@ -895,13 +897,15 @@ wait for that decision within their own leases.
 
 ### Supervised signer admission
 
-The fourteen drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
-completed 84 runs across four builds. Seven drivers used both OpenSSL
-versions, including the issuer rollover and trust checks. The two
-lifecycle drivers, restart, storage and the three periodic update
-drivers used 4.1.1.
-Checksums matched for the input sources and binaries before and after
-the recorded runs.
+The eighteen drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
+completed 116 runs across four builds. Eleven drivers used both OpenSSL
+versions, including issuer rollover, trust, handoff, continuity,
+listener recovery and grouped retries. The two lifecycle drivers,
+restart, storage and three periodic update drivers used 4.1.1. The
+separate direct issuer, mixed handoff and listener mode checks
+contributed eight runs each,
+for 140 runs in total. Checksums matched for the input sources and
+binaries before and after the recorded runs.
 
 The [supervisor](../../tools/armor_custody_service.py) starts the
 [experimental Linux signer](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
@@ -929,8 +933,8 @@ slot reuse. They cannot predict service latency.
 
 | Linux target | Debug | ReleaseSafe |
 | --- | --- | --- |
-| Native x86-64 | 73–168 ms | 17–29 ms |
-| Emulated ARM64 | 766–1,187 ms | 140–241 ms |
+| Native x86-64 | 82–199 ms | 16–25 ms |
+| Emulated ARM64 | 995–1,329 ms | 147–191 ms |
 
 The [lifecycle](../../tools/armor_custody_service_lifecycle.py) and
 [restart](../../tools/armor_custody_service_restart.py) drivers ran with
@@ -966,7 +970,7 @@ ran on all four builds with OpenSSL 4.1.1. A private Linux FIFO held
 the reader after the pending issuer decision was durable. Eight other
 slots cancelled during that wait, including one admitted after a slot
 became free. The largest observed cancellation time, rounded down to
-whole milliseconds, was 1 ms. The driver enforces a 1,000 ms test limit.
+whole milliseconds, was 2 ms. The driver enforces a 1,000 ms test limit.
 
 The supervisor released a second retry roughly four seconds after the
 first. The first expired while the second remained live. After the
@@ -1067,6 +1071,82 @@ These workers used separate loopback listeners. The exercise does
 not establish continuity on a shared public socket, managed trust
 distribution or checkpoint recovery across hosts.
 
+### One listening socket across signer changes
+
+The [supervisor](../../tools/armor_custody_listener.py) retained one
+nonblocking Linux TCP listener on loopback. It checked the socket's device
+and inode, bound address and port, descriptor flags and file status flags.
+Each TLS worker dropped its copy of the listener before reporting
+`ACCEPTED`. This let the next worker accept a queued ClientHello while
+earlier workers continued to serve their own streams.
+
+The [handoff](../../tools/armor_custody_service_handoff.py) and
+[continuity](../../tools/armor_custody_service_continuity.py) drivers
+each covered 24 issuer pairs across the four Linux builds and both
+OpenSSL versions. The CA algorithms were ML-DSA-44, ML-DSA-65 and
+ML-DSA-87. The clients checked the leaf DER, handshake signature,
+group, suite, ALPN, retry behavior, application data and closing alert.
+
+| Transition | Result |
+| --- | --- |
+| B accepts while A waits at HelloRetryRequest | All 24 held retries completed with A's original leaf. A second trial per pair withdrew that leaf before proof. All 24 retries then failed without an authentication flight. B completed 72 queued connections across the two trials. Both issuer records matched independent references. |
+| Move from A to B and return to an eligible A leaf | The supervisor reaped each signer after its proof. The original TLS workers stayed alive. Across 48 changes, 72 connections exchanged 144 application messages and closed in reverse order within each group of three. |
+| A client waits during the return to A | Each withdrawn ML-DSA-65 leaf and each eligible ML-DSA-44 replacement with a stale list failed activation. After 48 refusals the 24 queued clients succeeded with eligible replacements and the current lists. The original A connection could still exchange data after withdrawal. |
+| Count application records | In eight additional trials a strict Armor handshake followed by a close fell short of two required echoes. A fresh OpenSSL connection completed eight ordered echoes in each trial. |
+
+**Eight retries released together.** In each of eight runs, the
+[grouped retry driver](../../tools/armor_custody_service_waves.py)
+held eight genuine HelloRetryRequests on one listener and released
+them as a group. It repeated the exercise with the same signer and
+eight new admissions. All 128 connections used ML-DSA-65. Each group
+shared a start timestamp immediately before the first release. For each
+admission the end was the later of the signed result and the check of
+the TLS echo, closing alert and worker exit. The signer exited cleanly
+after 16 distinct admissions. The issuer state matched an independently
+initialized reference.
+
+| Linux target | Build | Samples | Minimum | Median | Maximum |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Native x86-64 | Debug | 32 | 56.5 ms | 109.5 ms | 212.8 ms |
+| Native x86-64 | ReleaseSafe | 32 | 18.6 ms | 67.7 ms | 104.4 ms |
+| Emulated ARM64 | Debug | 32 | 456.7 ms | 1,159.1 ms | 1,890.9 ms |
+| Emulated ARM64 | ReleaseSafe | 32 | 59.3 ms | 119.2 ms | 200.9 ms |
+
+These timings include the local relay, concurrent test load, TLS
+processing, serialized signing and the supervisor's observation time.
+They exclude setup and the wait for all eight retries in each group. They
+cannot isolate the cost of a signature or predict service throughput.
+
+**Failure before accept.** The [listener recovery driver](../../tools/armor_custody_service_listener.py)
+ran on all four builds with both OpenSSL versions. Each run checked
+35 argument and socket refusals, including a blocking listener. A public readiness
+fixture verified cancellation on invalid socket adoption and on an
+empty listener's ten-second deadline. With a real signer, a mismatched
+leaf left the queued TLS client available to a matching worker. A
+stopped acceptor prevented a second admission until it was killed and
+reaped. Its queued client then completed. The driver repeated recovery
+after signer loss, both before a client connected and with signer loss
+and a pending connection visible together. The issuer record reopened
+unchanged.
+
+**Application deadline.** The same driver requested three echoes. After
+the first echo, another client completed a retry, echo and authenticated
+shutdown. Both signer receipts arrived and the signer exited. The first
+client received its second echo at least four seconds after the first
+and sent nothing more. In all eight runs the worker reported `Timeout`
+between 9.5 and 12 seconds after the first echo. A fresh ten-second
+budget on the second record would have exceeded that window. The
+client observed EOF without a closing alert. The signer had already
+reported success before the application timeout.
+
+The six [supervisor tests](../../tools/test_armor_custody_listener.py)
+check receipt boundaries and ownership, a short timeout masked by
+slow startup, an unexpected empty packet and a change to a rejected
+socket's flags. This exercise cannot recover a stream that an exited
+worker already accepted. It leaves key provisioning, independent
+checkpoints across hosts, operator policy for established connections
+and Onyx Server handoff to separate acceptance.
+
 ### Mixed server credentials
 
 The [mixed driver](../../tools/armor_mixed_interop.py) gives the same loopback listener an ML-DSA server credential and an Ed25519 server credential for `localhost`. Each registry holds its leaf and direct issuer. The experimental server accepts `--mixed POLICY ED_CA.der ED_LEAF.der COUNT` after its normal positional arguments. Supply the ML-DSA seed-only PrivateKeyInfo on stdin, then the renewal key if requested, then the 48-byte Ed25519 PrivateKeyInfo. The server validates both identities before opening its socket, including the unused identity under a strict policy.
@@ -1135,6 +1215,23 @@ python3 -B tools/armor_mixed_crl_interop.py \
 
 The [experimental server](../../tools/armor_mldsa_server.zig) accepts `--mixed-listener-fd FD PORT` only for a single connection in mixed `stable` or `revoke` mode. Both issuer stores must already exist. The [descriptor check](../../tools/armor_mixed_listener.zig) requires a blocking IPv4 TCP listening socket on exactly `127.0.0.1` and the specified nonzero port. It sets close-on-exec on the worker's descriptor. The worker cannot fall back to opening a new port. Both revocation decisions and both credentials must pass before it reports readiness.
 
+The [two listener modes](../../tools/armor_custody_listener_modes.py)
+require separate sockets. The mixed worker needs a blocking listener.
+The [custody worker](../../tools/armor_custody_server.zig) needs a
+nonblocking one. To test the boundary, queue a real client on each
+listener before handing it to the wrong worker. Require an exact
+refusal, no change in listener identity or flags and a verified echo
+with authenticated shutdown from the matching worker on the same
+descriptor. All 16 combinations passed across the four builds, two
+OpenSSL versions and two socket modes. With the binaries from the
+signing exercises, run the following on Linux. For ARM64 use an
+executable wrapper for the mixed server and pass `--qemu` for the
+custody signer and worker.
+
+```sh
+run_custody_check listener_modes --mixed-server .zig-cache/armor-mldsa-server
+```
+
 The [startup checks](../../tools/armor_mixed_listener_checks.py) queue a connection on a socket owned by the supervisor. Each candidate receives valid replacement credentials and newer lists, so any premature installation would be visible in the two saved records. The driver checks the exact refusal, unchanged records and blocking flags, and the presence of a queued connection. Finally the supervisor accepts the original client, checks its source endpoint and receives a byte from it.
 
 Run the [handoff driver](../../tools/armor_mixed_handoff.py) on Linux with the experimental server built above.
@@ -1153,7 +1250,7 @@ Each run passed 31 startup refusals and six two-process transitions. The [retry 
 
 All four successful predecessor connections and all six successor connections required the exact certificate DER, peer signature, TLS 1.3 suite, hybrid group, ALPN, 32-byte echo and an incoming `close_notify`. A TCP reset occurred during one emulated run. The fixture accepts a reset or broken pipe during relay only when both peers succeed and OpenSSL verifies the server's closing alert. A refusal has no such exception. After each transition, the driver checks both saved issuer decisions and separately refuses each old list and each withdrawn credential with a current sibling.
 
-The matrix used native Linux x86-64 Debug and ReleaseSafe with OpenSSL 3.5.9, native ReleaseSafe with OpenSSL 4.1.1, and emulated Linux AArch64 ReleaseSafe with OpenSSL 3.5.9. Three additional AArch64 runs passed. This covers a trusted local supervisor draining one unfinished handshake and preserving the listening queue. Established sessions and traffic keys stay with their original process. Production Helix continuity requires separate acceptance.
+The latest matrix ran both OpenSSL 3.5.9 and 4.1.1 with Debug and ReleaseSafe on native Linux x86-64 and emulated Linux AArch64. All eight runs also passed checkpoint recovery under both preferences. This covers a trusted local supervisor draining one unfinished handshake and preserving the listening queue. Established sessions and traffic keys stay with their original process. Production Helix continuity requires separate acceptance.
 
 ### Experimental ML-DSA client handshakes
 

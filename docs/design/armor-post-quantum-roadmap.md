@@ -31,7 +31,7 @@ Costs are estimates for planning. **S** is a bounded configuration, fixture, tes
 | 3 | Large-flight and resumption interoperability | First flights measured at a simulated rate, ticket checks in both roles | M | [OpenSSL full and resumed connections](../audit/armor-roadmap-validation.md#full-and-resumed-traffic), [compression under delay](../audit/armor-roadmap-validation.md#measuring-the-first-two-flights) and [624 verified client/server pairs per build mode](../audit/armor-roadmap-validation.md#concurrent-handshake-memory). The [QUIC loss test](../audit/armor-roadmap-validation.md#quic-server-authentication-and-recovery) verifies long chains and application data. [Independent QUIC peers](../audit/armor-roadmap-validation.md#independent-quic-peers-on-loopback) recovered after the first server datagram carrying a Handshake packet was lost. The [IRC loss measurements](../audit/armor-roadmap-validation.md#first-irc-response-under-controlled-loss) use two chain profiles in isolated Linux guests. Routed and mobile network measurements remain open. |
 | 4 | ECH, delegated credentials, CT, revocation and issuance lifecycle | Local peer and renewal tests | M–L | [ECH acceptance and rejection](../audit/armor-roadmap-validation.md#encrypted-client-hello), [live local reload](../audit/armor-roadmap-validation.md#ech-reload-on-a-running-daemon), [signed CT updates](../audit/armor-roadmap-validation.md#signed-ct-log-updates), [offline tree checks](../audit/armor-roadmap-validation.md#offline-ct-tree-checks) and [local CA recovery](../audit/armor-roadmap-validation.md#local-ca-rehearsal). Staging issuer, revocation and publication checks remain. |
 | 5 | Conditional adoption of additional hybrid groups | Group 4587 landed for TCP, 4589 on watch | M | [Both TCP roles with OpenSSL and SunJSSE](../audit/armor-roadmap-validation.md#p-256-hybrid-interoperability) and [first-flight costs](../audit/armor-roadmap-validation.md#first-flight-over-loopback). Keep the default offer unchanged. |
-| 6 | PQ signing for TLS endpoints | Experimental signing in both roles, mixed credential selection and a [separate server signer](#311-server-keys-in-a-separate-process) | L | [Nine NIST examples](../audit/armor-roadmap-validation.md#isolated-ml-dsa-provider), [direct ML-DSA issuers](../audit/armor-roadmap-validation.md#direct-ml-dsa-issuers), [rotation](../audit/armor-roadmap-validation.md#credential-rotation-with-outstanding-handshakes), [server selection](../audit/armor-roadmap-validation.md#mixed-server-credentials), [client proofs](../audit/armor-roadmap-validation.md#experimental-ml-dsa-client-handshakes), [Linux recovery](../audit/armor-roadmap-validation.md#local-crl-state-across-restarts) and [listener handoff](../audit/armor-roadmap-validation.md#linux-listener-handoff). [Restoration](../audit/armor-roadmap-validation.md#restoring-an-issuer-checkpoint) requires an independently retained checkpoint. Managed custody, coordination across hosts and production handoff remain open. |
+| 6 | PQ signing for TLS endpoints | Experimental signing in both roles, mixed credential selection and a [separate server signer](#311-server-keys-in-a-separate-process) | L | [Nine NIST examples](../audit/armor-roadmap-validation.md#isolated-ml-dsa-provider), [direct ML-DSA issuers](../audit/armor-roadmap-validation.md#direct-ml-dsa-issuers), [rotation](../audit/armor-roadmap-validation.md#credential-rotation-with-outstanding-handshakes), [server selection](../audit/armor-roadmap-validation.md#mixed-server-credentials), [client proofs](../audit/armor-roadmap-validation.md#experimental-ml-dsa-client-handshakes), [Linux recovery](../audit/armor-roadmap-validation.md#local-crl-state-across-restarts), [mixed listener handoff](../audit/armor-roadmap-validation.md#linux-listener-handoff) and [signer changes on one socket](../audit/armor-roadmap-validation.md#one-listening-socket-across-signer-changes). [Restoration](../audit/armor-roadmap-validation.md#restoring-an-issuer-checkpoint) requires an independently retained checkpoint. Managed custody, coordination across hosts and production handoff remain open. |
 | 7 | Managed Onyx rollout and verification of all dependent services | Local integration tested, fleet work open | M–L | [Local handoff](../audit/armor-roadmap-validation.md#applications-and-handoff) and [mesh delivery](../audit/armor-roadmap-validation.md#local-mesh-delivery). Canary measurements, rollback and live two-node acceptance remain. |
 
 ### What still needs evidence
@@ -333,14 +333,23 @@ Keep the pending handshake in the original process. For the Linux experiment a t
 
 The [six handoff cases](../audit/armor-roadmap-validation.md#linux-listener-handoff) serialize access to the signing registries. The supervisor must supply the intended descriptor, port, issuer configuration and trusted state locations. Socket shape and port checks alone cannot authenticate the supervisor. Acceptance for a running Onyx service still requires the daemon's own handoff rules, connection continuity checks and an operator recovery procedure.
 
+The [TLS workers with a separate signer](../audit/armor-roadmap-validation.md#one-listening-socket-across-signer-changes)
+share a dedicated nonblocking listener. One worker at a time can accept.
+A worker that has closed its listener can continue its handshake while
+another worker accepts. The tests cover a held retry, established TLS
+traffic during two changes, and recovery of a queued client when a
+candidate fails. The mixed worker above requires a blocking listener.
+
 ### 3.11 Server keys in a separate process
 
 The [next-major loopback peer](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
 now handles a finite stream of up to 65,535 admissions to one Linux
-signer, with up to eight simultaneous TLS workers. A trusted supervisor
+signer, with up to eight simultaneous signing permissions. A trusted supervisor
 provides a new local socketpair for each admission.
 Only the signer receives the private input from the launcher. A failed
-refresh, lost signer or expired permission stops that connection. The [paired checks](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing)
+refresh, lost signer or expired permission prevents a pending proof.
+An established connection can continue after the signer exits.
+The [paired checks](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing)
 cover an interruption after selection, recovery with a new worker and a
 missing refresh at an unchanged minimum. [Recovery tests](../../tools/armor_custody_recovery.py)
 also restore the signer into a new directory and over an older backup.
@@ -367,7 +376,9 @@ Before adopting this design for a service, establish the following.
    The local supervisor has replaced a signer after 65,535 admissions.
    Verify replacement under live traffic and recovery from unavailable
    storage. Keep live authorizations out of checkpoints. Measure
-   serialized signing under concurrent load.
+   signing and queue time separately under concurrent load. The
+   [grouped retry exercise](../audit/armor-roadmap-validation.md#one-listening-socket-across-signer-changes)
+   times the whole exchange after release of a held retry.
 4. Exercise issuer rollover, revocation and recovery across hosts with
    independently retained minima. Repeat on the service's target
    platforms before considering an Onyx listener integration.
@@ -379,12 +390,12 @@ use disposable keys, loopback workers and local issuer records.
 
 | Event | Local behavior exercised | Further evidence needed |
 | --- | --- | --- |
-| One slow connection | Hold one retry while nine other handshakes finish. Measure two fresh clients after eight simultaneous selections. | Measure queueing and latency under sustained traffic on target machines. |
+| One slow connection | Hold one retry while nine other handshakes finish. Measure two fresh clients after eight simultaneous selections. Release eight retries together twice on one listener. | Measure queueing and latency under sustained traffic on target machines. |
 | Cancellation or timeout | Close each endpoint, reuse all eight pin slots repeatedly and complete fresh handshakes after expiry. | Verify scheduling and overload decisions in the production supervisor. |
 | Issuer update during traffic | Refresh on the timer and before using expired status. Refuse waiting and new clients after revocation or failed acquisition. Recover the latest issuer history on restart. | Exercise issuer rollover and independent checkpoint recovery across hosts. Verify the managed publication schedule. |
-| Issuer key change | Start two signers. Admit new workers to B while A finishes a selected retry or refuses a withdrawn leaf. Verify overlapping trust and isolation of issuer records. | Verify distribution and retirement of anchors on managed clients. Run a shared-listener changeover and independent recovery across hosts. |
+| Issuer key change | [Keep one listener](../audit/armor-roadmap-validation.md#one-listening-socket-across-signer-changes) while B serves a queued client and A completes or refuses a pinned retry. Keep established connections active through the return to an eligible A credential. | Verify distribution and retirement of managed anchors. Repeat changeover with the service supervisor and independent checkpoint recovery across hosts. |
 | Storage delay | Keep the refresh off the registry lock. A pending decision prevents proof delivery while other slots can cancel or expire. | Bound recovery and shutdown when the storage worker cannot finish. |
-| Supervisor or signer loss | Drain accepted retries after closing admission. On signer loss, fail unfinished handshakes and recover with fresh connections. | Verify continuity and crash recovery with the actual supervisor and live listener. |
+| Supervisor or signer loss | Drain retries after closing admission. Preserve a queued connection when a signer exits before accept. A lost worker cannot return its accepted stream to the queue. | Verify continuity and crash recovery with the actual supervisor and live listener. Define how to retire established connections after a credential withdrawal. |
 
 ## 4. Certificate operations, privacy and trust signals
 

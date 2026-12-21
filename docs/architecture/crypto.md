@@ -889,6 +889,48 @@ signing. Trust distribution is independent. A client with only the
 old anchor can reject a new certificate even if the signer reports
 success. The two signers do not share pins, keys or checkpoints.
 
+**Keeping one listening socket.** The [custody worker](../../tools/armor_custody_server.zig)
+normally opens its own ephemeral loopback port with the default socket
+options. On Linux append `--listener FD PORT [--echo-count N]` after
+the leaf path to use an existing listener. Use unsigned decimal numbers
+without leading zeroes. The descriptor must be above 2, distinct from
+the signer channel and already listening on TCP at exactly
+`127.0.0.1:PORT`. A failed adoption stops the worker.
+
+Use dedicated listeners for the two experimental tools. The custody
+worker needs a **nonblocking** listener so it can poll the signer
+and recheck its deadline even after [stale readiness](https://man7.org/linux/man-pages/man2/accept.2.html).
+The mixed credential worker's `--mixed-listener-fd` requires a
+**blocking** listener. Never alternate these tools on a single
+unchanged socket. Duplicates [share file status flags](https://man7.org/linux/man-pages/man2/dup.2.html).
+Neither worker changes those flags. Each sets close-on-exec on its
+own descriptor. The custody worker accepts a blocking stream with
+close-on-exec set.
+
+The [test supervisor](../../tools/armor_custody_listener.py) keeps the
+listener open and permits one worker at a time to accept. The worker
+first matches the signer's public identity to the configured scheme,
+leaf and issuer. It announces `LISTENING 127.0.0.1:PORT` after adoption.
+When it accepts one stream, it closes its copy of the listener and
+writes `ACCEPTED 127.0.0.1:PORT` before handling TLS. Only the second
+receipt or a reaped worker allows another acceptor. If the signer
+channel and listener both signal readiness, the worker stops without
+accepting. A client still in the queue can reach the next worker.
+A stream already accepted by a lost worker cannot be recovered this way.
+
+A worker keeps its accepted connection throughout a
+[signer change](../audit/armor-roadmap-validation.md#one-listening-socket-across-signer-changes).
+An unfinished handshake needs its original signing permission. Once
+authenticated, a connection can exchange application records after
+the signer exits. A later revocation blocks new proofs. It does not
+disconnect existing clients. No live TLS state moves between workers.
+
+The optional count selects one to eight nonempty application records.
+The default of one also permits an authenticated close without data.
+For larger counts, an early close or EOF fails with `IncompleteEcho`.
+All echoes and the final close share one ten-second application deadline.
+The success receipt counts application bytes.
+
 The input, listener wait and TLS handshake have separate ten-second
 budgets. The signer limits a pin to ten seconds. Fixed batches have a
 30-second process budget. In supervised mode startup and each admitted
