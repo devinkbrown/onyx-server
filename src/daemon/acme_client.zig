@@ -28,6 +28,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const base64url = @import("../proto/base64url.zig");
 const directory = @import("../proto/acme_directory.zig");
 const order_mod = @import("../proto/acme_order.zig");
 const account_mod = @import("../proto/acme_account.zig");
@@ -122,6 +123,18 @@ pub const Signer = struct {
     }
 };
 
+/// Revalidate the currently configured predecessor immediately before an
+/// order request is sent. The callback is checked again for each badNonce
+/// retry, so a stale predecessor cannot slip through a retry path.
+pub const PredecessorGuard = struct {
+    ctx: *const anyopaque,
+    checkFn: *const fn (*const anyopaque) anyerror!void,
+
+    pub fn check(self: @This()) !void {
+        try self.checkFn(self.ctx);
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Configuration & effects
 // ---------------------------------------------------------------------------
@@ -146,6 +159,10 @@ pub const Config = struct {
     cert_signer: Signer,
     /// Which challenge type to answer for every authorization.
     challenge: ChallengeType = .http_01,
+    /// Optional RFC 9773 CertID for the predecessor certificate. It is sent
+    /// only when this directory advertises `renewalInfo`.
+    replaces: ?[]const u8 = null,
+    predecessor_guard: ?PredecessorGuard = null,
 };
 
 /// Effects the caller MUST act on when returned from `step`.
@@ -196,6 +213,9 @@ pub const Error = error{
     UnexpectedStatus, // unexpected HTTP status / problem document
     MissingAccountUrl, // newAccount lacked a Location header
     MissingOrderUrl, // newOrder lacked a Location header
+    ReplacementConflict, // newOrder returned HTTP 409 for a replacement request
+    ReplacementMismatch, // accepted or polled order did not echo the requested CertID
+    PredecessorChanged, // predecessor guard failed immediately before newOrder
     NoChallenge, // authz offered no challenge of the configured type
     UnexpectedIdentifier, // authz identifier is not one we ordered
     InvalidToken, // challenge token is not RFC 8555 §8.1 base64url
@@ -308,6 +328,7 @@ pub const Acme = struct {
         url: []const u8,
         payload: []const u8,
         jwk_header: bool,
+        check_predecessor: bool,
     ) Error!HttpResponse {
         while (true) {
             const nonce = try self.takeNonce();
@@ -337,10 +358,18 @@ pub const Acme = struct {
             const body = jws.flattened(protected, payload, signature, &body_buf) catch
                 return self.fail(error.OutOfMemory);
 
+            if (check_predecessor) {
+                if (self.config.predecessor_guard) |guard| {
+                    guard.check() catch return self.fail(error.PredecessorChanged);
+                }
+            }
             const resp = transport.postJws(url, body) catch return self.fail(error.UnexpectedStatus);
             try self.setNonce(resp.nonce);
 
             if (isProblemStatus(resp.status)) {
+                // Surface conflicts to stepOrder. It can identify a replacement
+                // rejection without retrying the order after stripping `replaces`.
+                if (resp.status == 409) return resp;
                 const prob = problem.parse(self.allocator, resp.body) catch
                     return self.fail(error.UnexpectedStatus);
                 if (prob.kind == .bad_nonce and self.nonce_retries < max_nonce_retries) {
@@ -390,7 +419,7 @@ pub const Acme = struct {
         const payload = account_mod.buildNewAccount(&payload_buf, self.config.contacts, self.config.tos_agreed) catch
             return self.fail(error.OutOfMemory);
 
-        const resp = try self.postSigned(transport, dir.new_account, payload, true);
+        const resp = try self.postSigned(transport, dir.new_account, payload, true, false);
         if (!isOk(resp.status)) return self.fail(error.UnexpectedStatus);
 
         const loc = resp.location orelse return self.fail(error.MissingAccountUrl);
@@ -403,11 +432,13 @@ pub const Acme = struct {
     fn stepOrder(self: *Acme, transport: Transport) Error!Progress {
         const dir = self.dir.?;
 
-        var payload_buf: [2048]u8 = undefined;
-        const payload = order_mod.buildNewOrder(&payload_buf, self.config.domains) catch
+        const replaces = self.requestedReplaces();
+        var payload_buf: [4096]u8 = undefined;
+        const payload = order_mod.buildNewOrderWithReplaces(&payload_buf, self.config.domains, replaces) catch
             return self.fail(error.OutOfMemory);
 
-        const resp = try self.postSigned(transport, dir.new_order, payload, false);
+        const resp = try self.postSigned(transport, dir.new_order, payload, false, true);
+        if (resp.status == 409 and replaces != null) return self.fail(error.ReplacementConflict);
         if (!isOk(resp.status)) return self.fail(error.UnexpectedStatus);
 
         const loc = resp.location orelse return self.fail(error.MissingOrderUrl);
@@ -416,6 +447,7 @@ pub const Acme = struct {
         var parsed = order_mod.parseOrder(self.allocator, resp.body) catch
             return self.fail(error.UnexpectedStatus);
         defer parsed.deinit();
+        try self.validateReplacement(parsed.replaces);
 
         self.finalize_url = try self.allocator.dupe(u8, parsed.finalize);
 
@@ -441,7 +473,7 @@ pub const Acme = struct {
         }
 
         const authz_url = self.authz_urls[self.authz_index];
-        const resp = try self.postSigned(transport, authz_url, "", false);
+        const resp = try self.postSigned(transport, authz_url, "", false, false);
         if (!isOk(resp.status)) return self.fail(error.UnexpectedStatus);
 
         var authz = order_mod.parseAuthorization(self.allocator, resp.body) catch
@@ -517,7 +549,7 @@ pub const Acme = struct {
 
     fn stepResponding(self: *Acme, transport: Transport) Error!Progress {
         const chal_url = self.current_challenge_url orelse return self.fail(error.AuthzFailed);
-        const trig = try self.postSigned(transport, chal_url, "{}", false);
+        const trig = try self.postSigned(transport, chal_url, "{}", false, false);
         if (!isOk(trig.status)) return self.fail(error.UnexpectedStatus);
         self.state = .polling_authz;
         return self.noEffects();
@@ -535,7 +567,7 @@ pub const Acme = struct {
 
     fn stepPollAuthz(self: *Acme, transport: Transport) Error!Progress {
         const authz_url = self.current_authz_url orelse return self.fail(error.AuthzFailed);
-        const resp = try self.postSigned(transport, authz_url, "", false);
+        const resp = try self.postSigned(transport, authz_url, "", false, false);
         if (!isOk(resp.status)) return self.fail(error.UnexpectedStatus);
 
         var authz = order_mod.parseAuthorization(self.allocator, resp.body) catch
@@ -586,8 +618,15 @@ pub const Acme = struct {
         const payload = order_mod.buildFinalize(&payload_buf, csr_der) catch
             return self.fail(error.OutOfMemory);
 
-        const resp = try self.postSigned(transport, finalize_url, payload, false);
+        const resp = try self.postSigned(transport, finalize_url, payload, false, false);
         if (!isOk(resp.status)) return self.fail(error.UnexpectedStatus);
+
+        if (self.requestedReplaces() != null) {
+            var parsed = order_mod.parseOrder(self.allocator, resp.body) catch
+                return self.fail(error.UnexpectedStatus);
+            defer parsed.deinit();
+            try self.validateReplacement(parsed.replaces);
+        }
 
         self.state = .polling_order;
         return self.noEffects();
@@ -595,12 +634,13 @@ pub const Acme = struct {
 
     fn stepPollOrder(self: *Acme, transport: Transport) Error!Progress {
         const order_url = self.order_url orelse return self.fail(error.OrderFailed);
-        const resp = try self.postSigned(transport, order_url, "", false);
+        const resp = try self.postSigned(transport, order_url, "", false, false);
         if (!isOk(resp.status)) return self.fail(error.UnexpectedStatus);
 
         var parsed = order_mod.parseOrder(self.allocator, resp.body) catch
             return self.fail(error.UnexpectedStatus);
         defer parsed.deinit();
+        try self.validateReplacement(parsed.replaces);
 
         switch (parsed.status) {
             .valid => {
@@ -614,9 +654,22 @@ pub const Acme = struct {
         }
     }
 
+    fn requestedReplaces(self: *const Acme) ?[]const u8 {
+        const dir = self.dir orelse return null;
+        if (dir.renewal_info == null) return null;
+        return self.config.replaces;
+    }
+
+    fn validateReplacement(self: *Acme, reflected: ?[]const u8) Error!void {
+        const expected = self.requestedReplaces() orelse return;
+        if (reflected == null or !std.mem.eql(u8, expected, reflected.?)) {
+            return self.fail(error.ReplacementMismatch);
+        }
+    }
+
     fn stepDownload(self: *Acme, transport: Transport) Error!Progress {
         const cert_url = self.cert_url orelse return self.fail(error.OrderFailed);
-        const resp = try self.postSigned(transport, cert_url, "", false);
+        const resp = try self.postSigned(transport, cert_url, "", false, false);
         if (!isOk(resp.status)) return self.fail(error.UnexpectedStatus);
 
         const pem = try self.allocator.dupe(u8, resp.body);
@@ -677,6 +730,9 @@ const Canned = struct {
 const MockTransport = struct {
     entries: []Canned,
     sign_calls: *usize,
+    last_jws: [4096]u8 = undefined,
+    last_jws_len: usize = 0,
+    post_calls: usize = 0,
 
     fn next(self: *MockTransport, url: []const u8) HttpResponse {
         for (self.entries) |*e| {
@@ -699,8 +755,15 @@ const MockTransport = struct {
         return self.next(url);
     }
 
-    fn postThunk(ctx: *anyopaque, url: []const u8, _: []const u8) anyerror!HttpResponse {
+    fn postThunk(ctx: *anyopaque, url: []const u8, jws_body: []const u8) anyerror!HttpResponse {
         const self: *MockTransport = @ptrCast(@alignCast(ctx));
+        self.post_calls += 1;
+        if (jws_body.len <= self.last_jws.len) {
+            @memcpy(self.last_jws[0..jws_body.len], jws_body);
+            self.last_jws_len = jws_body.len;
+        } else {
+            self.last_jws_len = 0;
+        }
         return self.next(url);
     }
 
@@ -734,6 +797,32 @@ fn makeCertSigner(calls: *usize) Signer {
     s.public_key_y = @as([32]u8, @splat(5));
     return s;
 }
+
+fn lastPostedPayload(allocator: Allocator, mock: *const MockTransport) ![]u8 {
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        mock.last_jws[0..mock.last_jws_len],
+        .{},
+    );
+    defer parsed.deinit();
+    const encoded = parsed.value.object.get("payload").?.string;
+    const payload = try allocator.alloc(u8, try base64url.decodedLen(encoded));
+    errdefer allocator.free(payload);
+    const decoded = try base64url.decode(payload, encoded);
+    return payload[0..decoded.len];
+}
+
+const GuardProbe = struct {
+    calls: *usize,
+    fail_at: usize,
+
+    fn check(ctx: *const anyopaque) anyerror!void {
+        const probe: *const GuardProbe = @ptrCast(@alignCast(ctx));
+        probe.calls.* += 1;
+        if (probe.calls.* == probe.fail_at) return error.StalePredecessor;
+    }
+};
 
 /// Run the machine to a terminal state, collecting emitted effect tags.
 fn driveToEnd(acme: *Acme, t: Transport, saw_serve: *bool, saw_cert: *bool) !State {
@@ -892,6 +981,239 @@ const test_order_json =
     \\{"status":"pending","identifiers":[{"type":"dns","value":"example.com"}],
     \\"authorizations":["https://ca/authz/1"],"finalize":"https://ca/finalize/1"}
 ;
+const test_dir_json_ari =
+    \\{"newNonce":"https://ca/nonce","newAccount":"https://ca/acct",
+    \\"newOrder":"https://ca/order","revokeCert":"https://ca/revoke",
+    \\"keyChange":"https://ca/keychange","renewalInfo":"https://ca/renewal-info"}
+;
+const test_replaces = "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE";
+const test_order_json_replaces =
+    \\{"status":"pending","identifiers":[{"type":"dns","value":"example.com"}],
+    \\"authorizations":["https://ca/authz/1"],"finalize":"https://ca/finalize/1",
+    \\"replaces":"aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE"}
+;
+const test_order_json_replaces_processing =
+    \\{"status":"processing","identifiers":[{"type":"dns","value":"example.com"}],
+    \\"authorizations":["https://ca/authz/1"],"finalize":"https://ca/finalize/1",
+    \\"replaces":"aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE"}
+;
+const test_order_json_replaces_mismatch =
+    \\{"status":"processing","identifiers":[{"type":"dns","value":"example.com"}],
+    \\"authorizations":["https://ca/authz/1"],"finalize":"https://ca/finalize/1",
+    \\"replaces":"different-cert-id"}
+;
+
+test "ARI newOrder sends replaces only when advertised and checks accepted and polled reflection" {
+    var entries = [_]Canned{
+        .{ .url = "https://ca/directory", .body = test_dir_json_ari, .nonce = "n0" },
+        .{ .url = "https://ca/acct", .status = 201, .body = "{}", .location = "https://ca/acct/1" },
+        .{ .url = "https://ca/order", .status = 201, .body = test_order_json_replaces, .location = "https://ca/order/1" },
+        .{ .url = "https://ca/finalize/1", .body = test_order_json_replaces_processing },
+        .{ .url = "https://ca/order/1", .body = test_order_json_replaces_processing },
+        .{ .url = "https://ca/order/1", .body = test_order_json_replaces_mismatch },
+    };
+    var sign_calls: usize = 0;
+    var mock = MockTransport{ .entries = &entries, .sign_calls = &sign_calls };
+    var acme = Acme.init(testing.allocator, .{
+        .directory_url = "https://ca/directory",
+        .domains = &.{"example.com"},
+        .signer = makeSigner(&sign_calls),
+        .cert_signer = makeCertSigner(&sign_calls),
+        .replaces = test_replaces,
+    });
+    defer acme.deinit();
+
+    _ = try acme.step(mock.transport());
+    _ = try acme.step(mock.transport());
+    const accepted = try acme.step(mock.transport());
+    try testing.expectEqual(State.authorizing, accepted.state);
+
+    const payload = try lastPostedPayload(testing.allocator, &mock);
+    defer testing.allocator.free(payload);
+    var parsed_payload = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    defer parsed_payload.deinit();
+    try testing.expectEqualStrings(test_replaces, parsed_payload.value.object.get("replaces").?.string);
+
+    // Finalization and polls must echo the same id as the accepted order.
+    acme.state = .finalizing;
+    const finalized = try acme.step(mock.transport());
+    try testing.expectEqual(State.polling_order, finalized.state);
+    const polled = try acme.step(mock.transport());
+    try testing.expectEqual(State.polling_order, polled.state);
+    try testing.expectError(error.ReplacementMismatch, acme.step(mock.transport()));
+}
+
+test "ARI newOrder omits replaces when renewalInfo is absent" {
+    var entries = [_]Canned{
+        .{ .url = "https://ca/directory", .body = test_dir_json, .nonce = "n0" },
+        .{ .url = "https://ca/acct", .status = 201, .body = "{}", .location = "https://ca/acct/1" },
+        .{ .url = "https://ca/order", .status = 201, .body = test_order_json, .location = "https://ca/order/1" },
+    };
+    var sign_calls: usize = 0;
+    var mock = MockTransport{ .entries = &entries, .sign_calls = &sign_calls };
+    var acme = Acme.init(testing.allocator, .{
+        .directory_url = "https://ca/directory",
+        .domains = &.{"example.com"},
+        .signer = makeSigner(&sign_calls),
+        .cert_signer = makeCertSigner(&sign_calls),
+        .replaces = test_replaces,
+    });
+    defer acme.deinit();
+
+    _ = try acme.step(mock.transport());
+    _ = try acme.step(mock.transport());
+    const accepted = try acme.step(mock.transport());
+    try testing.expectEqual(State.authorizing, accepted.state);
+
+    const payload = try lastPostedPayload(testing.allocator, &mock);
+    defer testing.allocator.free(payload);
+    var parsed_payload = try std.json.parseFromSlice(std.json.Value, testing.allocator, payload, .{});
+    defer parsed_payload.deinit();
+    try testing.expect(parsed_payload.value.object.get("replaces") == null);
+}
+
+test "ARI newOrder fails on mismatched echo and a 409 never retries without replaces" {
+    const mismatched_order =
+        \\{"status":"pending","identifiers":[{"type":"dns","value":"example.com"}],
+        \\"authorizations":["https://ca/authz/1"],"finalize":"https://ca/finalize/1",
+        \\"replaces":"different-cert-id"}
+    ;
+    {
+        var entries = [_]Canned{
+            .{ .url = "https://ca/directory", .body = test_dir_json_ari, .nonce = "n0" },
+            .{ .url = "https://ca/acct", .status = 201, .body = "{}", .location = "https://ca/acct/1" },
+            .{ .url = "https://ca/order", .status = 201, .body = mismatched_order, .location = "https://ca/order/1" },
+        };
+        var sign_calls: usize = 0;
+        var mock = MockTransport{ .entries = &entries, .sign_calls = &sign_calls };
+        var acme = Acme.init(testing.allocator, .{
+            .directory_url = "https://ca/directory",
+            .domains = &.{"example.com"},
+            .signer = makeSigner(&sign_calls),
+            .cert_signer = makeCertSigner(&sign_calls),
+            .replaces = test_replaces,
+        });
+        defer acme.deinit();
+
+        _ = try acme.step(mock.transport());
+        _ = try acme.step(mock.transport());
+        try testing.expectError(error.ReplacementMismatch, acme.step(mock.transport()));
+        try testing.expectEqual(State.failed, acme.state);
+    }
+
+    {
+        var entries = [_]Canned{
+            .{ .url = "https://ca/directory", .body = test_dir_json_ari, .nonce = "n0" },
+            .{ .url = "https://ca/acct", .status = 201, .body = "{}", .location = "https://ca/acct/1" },
+            .{ .url = "https://ca/order", .status = 201, .body = test_order_json_replaces, .location = "https://ca/order/1" },
+            .{ .url = "https://ca/finalize/1", .body = test_order_json },
+        };
+        var sign_calls: usize = 0;
+        var mock = MockTransport{ .entries = &entries, .sign_calls = &sign_calls };
+        var acme = Acme.init(testing.allocator, .{
+            .directory_url = "https://ca/directory",
+            .domains = &.{"example.com"},
+            .signer = makeSigner(&sign_calls),
+            .cert_signer = makeCertSigner(&sign_calls),
+            .replaces = test_replaces,
+        });
+        defer acme.deinit();
+
+        _ = try acme.step(mock.transport());
+        _ = try acme.step(mock.transport());
+        _ = try acme.step(mock.transport());
+        acme.state = .finalizing;
+        try testing.expectError(error.ReplacementMismatch, acme.step(mock.transport()));
+        try testing.expectEqual(State.failed, acme.state);
+    }
+
+    {
+        const already_replaced =
+            \\{"type":"urn:ietf:params:acme:error:alreadyReplaced","detail":"already replaced"}
+        ;
+        var entries = [_]Canned{
+            .{ .url = "https://ca/directory", .body = test_dir_json_ari, .nonce = "n0" },
+            .{ .url = "https://ca/acct", .status = 201, .body = "{}", .location = "https://ca/acct/1" },
+            .{ .url = "https://ca/order", .status = 409, .body = already_replaced },
+        };
+        var sign_calls: usize = 0;
+        var mock = MockTransport{ .entries = &entries, .sign_calls = &sign_calls };
+        var acme = Acme.init(testing.allocator, .{
+            .directory_url = "https://ca/directory",
+            .domains = &.{"example.com"},
+            .signer = makeSigner(&sign_calls),
+            .cert_signer = makeCertSigner(&sign_calls),
+            .replaces = test_replaces,
+        });
+        defer acme.deinit();
+
+        _ = try acme.step(mock.transport());
+        _ = try acme.step(mock.transport());
+        try testing.expectError(error.ReplacementConflict, acme.step(mock.transport()));
+        try testing.expectEqual(@as(usize, 2), mock.post_calls);
+        try testing.expectEqual(State.failed, acme.state);
+    }
+}
+
+test "predecessor guard blocks a stale newOrder before transport without replaces" {
+    var entries = [_]Canned{
+        .{ .url = "https://ca/directory", .body = test_dir_json, .nonce = "n0" },
+        .{ .url = "https://ca/acct", .status = 201, .body = "{}", .location = "https://ca/acct/1" },
+        .{ .url = "https://ca/order", .status = 201, .body = test_order_json, .location = "https://ca/order/1" },
+    };
+    var sign_calls: usize = 0;
+    var guard_calls: usize = 0;
+    const guard_probe = GuardProbe{ .calls = &guard_calls, .fail_at = 1 };
+    var mock = MockTransport{ .entries = &entries, .sign_calls = &sign_calls };
+    var acme = Acme.init(testing.allocator, .{
+        .directory_url = "https://ca/directory",
+        .domains = &.{"example.com"},
+        .signer = makeSigner(&sign_calls),
+        .cert_signer = makeCertSigner(&sign_calls),
+        .predecessor_guard = .{ .ctx = &guard_probe, .checkFn = GuardProbe.check },
+    });
+    defer acme.deinit();
+
+    _ = try acme.step(mock.transport());
+    _ = try acme.step(mock.transport());
+    try testing.expectError(error.PredecessorChanged, acme.step(mock.transport()));
+    try testing.expectEqual(@as(usize, 1), guard_calls);
+    try testing.expectEqual(@as(usize, 1), mock.post_calls); // account only
+    try testing.expect(!entries[2].used);
+    try testing.expectEqual(State.failed, acme.state);
+}
+
+test "predecessor guard is rechecked before every newOrder badNonce retry" {
+    const bad_nonce =
+        \\{"type":"urn:ietf:params:acme:error:badNonce","detail":"retry nonce"}
+    ;
+    var entries = [_]Canned{
+        .{ .url = "https://ca/directory", .body = test_dir_json, .nonce = "n0" },
+        .{ .url = "https://ca/acct", .status = 201, .body = "{}", .location = "https://ca/acct/1" },
+        .{ .url = "https://ca/order", .status = 400, .body = bad_nonce, .nonce = "fresh-nonce" },
+    };
+    var sign_calls: usize = 0;
+    var guard_calls: usize = 0;
+    const guard_probe = GuardProbe{ .calls = &guard_calls, .fail_at = 2 };
+    var mock = MockTransport{ .entries = &entries, .sign_calls = &sign_calls };
+    var acme = Acme.init(testing.allocator, .{
+        .directory_url = "https://ca/directory",
+        .domains = &.{"example.com"},
+        .signer = makeSigner(&sign_calls),
+        .cert_signer = makeCertSigner(&sign_calls),
+        .predecessor_guard = .{ .ctx = &guard_probe, .checkFn = GuardProbe.check },
+    });
+    defer acme.deinit();
+
+    _ = try acme.step(mock.transport());
+    _ = try acme.step(mock.transport());
+    try testing.expectError(error.PredecessorChanged, acme.step(mock.transport()));
+    try testing.expectEqual(@as(usize, 2), guard_calls);
+    try testing.expectEqual(@as(usize, 2), mock.post_calls); // account + first order only
+    try testing.expect(entries[2].used);
+    try testing.expectEqual(State.failed, acme.state);
+}
+
 const test_authz_pending_all =
     \\{"status":"pending","identifier":{"type":"dns","value":"example.com"},
     \\"challenges":[{"type":"http-01","url":"https://ca/chal/h","token":"tokH","status":"pending"},

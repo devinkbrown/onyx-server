@@ -11,6 +11,7 @@ const std = @import("std");
 const base64url = @import("base64url.zig");
 
 const Allocator = std.mem.Allocator;
+const max_replaces_cert_id_bytes: usize = 128;
 
 comptime {
     if (@sizeOf(usize) != 8) @compileError("acme_order.zig supports 64-bit targets only");
@@ -100,6 +101,8 @@ pub const Order = struct {
     authorizations: [][]u8,
     finalize: []u8,
     certificate: ?[]u8,
+    /// RFC 9773 predecessor CertID, echoed by servers that accept a replacement.
+    replaces: ?[]u8,
 
     pub fn deinit(self: *Order) void {
         if (self.expires) |expires| self.allocator.free(expires);
@@ -109,6 +112,7 @@ pub const Order = struct {
         self.allocator.free(self.authorizations);
         self.allocator.free(self.finalize);
         if (self.certificate) |certificate| self.allocator.free(certificate);
+        if (self.replaces) |replaces| self.allocator.free(replaces);
         self.* = undefined;
     }
 };
@@ -130,6 +134,8 @@ pub fn parseOrder(allocator: Allocator, json_text: []const u8) ParseError!Order 
     errdefer allocator.free(finalize);
     const certificate = try optionalDupStringField(allocator, obj, "certificate");
     errdefer if (certificate) |value| allocator.free(value);
+    const replaces = try optionalReplacesField(allocator, obj);
+    errdefer if (replaces) |value| allocator.free(value);
 
     return .{
         .allocator = allocator,
@@ -139,6 +145,7 @@ pub fn parseOrder(allocator: Allocator, json_text: []const u8) ParseError!Order 
         .authorizations = authorizations,
         .finalize = finalize,
         .certificate = certificate,
+        .replaces = replaces,
     };
 }
 
@@ -164,6 +171,16 @@ pub fn findChallenge(authz: Authorization, challenge_type: []const u8) ?*const C
 }
 
 pub fn buildNewOrder(out: []u8, domains: []const []const u8) BuildError![]const u8 {
+    return buildNewOrderWithReplaces(out, domains, null);
+}
+
+/// Build a newOrder payload with the optional RFC 9773 replacement CertID.
+/// Passing null preserves the original payload bytes exactly.
+pub fn buildNewOrderWithReplaces(
+    out: []u8,
+    domains: []const []const u8,
+    replaces: ?[]const u8,
+) BuildError![]const u8 {
     var writer = std.Io.Writer.fixed(out);
     try writeAll(&writer, "{\"identifiers\":[");
     for (domains, 0..) |domain, i| {
@@ -171,6 +188,12 @@ pub fn buildNewOrder(out: []u8, domains: []const []const u8) BuildError![]const 
         try writeAll(&writer, "{\"type\":\"dns\",\"value\":");
         try writeJsonString(&writer, domain);
         try writeAll(&writer, "}");
+    }
+    if (replaces) |cert_id| {
+        try writeAll(&writer, "],\"replaces\":");
+        try writeJsonString(&writer, cert_id);
+        try writeAll(&writer, "}");
+        return writer.buffered();
     }
     try writeAll(&writer, "]}");
     return writer.buffered();
@@ -311,13 +334,37 @@ fn parseStatus(text: []const u8) ParseError!Status {
 fn dupStringField(allocator: Allocator, obj: std.json.ObjectMap, name: []const u8) ParseError![]u8 {
     const value = obj.get(name) orelse return error.MissingField;
     if (value != .string) return error.InvalidField;
-    return allocator.dupe(u8, value.string);
+    return try allocator.dupe(u8, value.string);
 }
 
 fn optionalDupStringField(allocator: Allocator, obj: std.json.ObjectMap, name: []const u8) ParseError!?[]u8 {
     const value = obj.get(name) orelse return null;
     if (value != .string) return error.InvalidField;
     return @as(?[]u8, try allocator.dupe(u8, value.string));
+}
+
+/// Ignore a malformed optional RFC 9773 field for ordinary issuance. When a
+/// replacement was actually requested, the client treats this null result as
+/// a failed reflection check. The accepted CertID spelling is the unpadded
+/// base64url AKI and serial joined by one period.
+fn optionalReplacesField(allocator: Allocator, obj: std.json.ObjectMap) ParseError!?[]u8 {
+    const value = obj.get("replaces") orelse return null;
+    if (value != .string or !validReplacesCertId(value.string)) return null;
+    return @as(?[]u8, try allocator.dupe(u8, value.string));
+}
+
+fn validReplacesCertId(value: []const u8) bool {
+    if (value.len < 3 or value.len > max_replaces_cert_id_bytes) return false;
+    var separator: ?usize = null;
+    for (value, 0..) |byte, i| {
+        if (byte == '.') {
+            if (separator != null or i == 0 or i + 1 == value.len) return false;
+            separator = i;
+        } else if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') {
+            return false;
+        }
+    }
+    return separator != null;
 }
 
 fn writeAll(writer: *std.Io.Writer, bytes: []const u8) BuildError!void {
@@ -344,7 +391,8 @@ test "parse order copies ACME fields and deinit releases owned memory" {
         \\    "https://ca.example/acme/authz/2"
         \\  ],
         \\  "finalize":"https://ca.example/acme/order/1/finalize",
-        \\  "certificate":"https://ca.example/acme/cert/1"
+        \\  "certificate":"https://ca.example/acme/cert/1",
+        \\  "replaces":"aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE"
         \\}
     ;
 
@@ -361,6 +409,31 @@ test "parse order copies ACME fields and deinit releases owned memory" {
     try std.testing.expectEqualStrings("https://ca.example/acme/authz/2", order.authorizations[1]);
     try std.testing.expectEqualStrings("https://ca.example/acme/order/1/finalize", order.finalize);
     try std.testing.expectEqualStrings("https://ca.example/acme/cert/1", order.certificate.?);
+    try std.testing.expectEqualStrings("aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE", order.replaces.?);
+}
+
+test "parse order ignores malformed optional replaces fields" {
+    const allocator = std.testing.allocator;
+    const prefix = "{\"status\":\"pending\",\"identifiers\":[],\"authorizations\":[],\"finalize\":\"https://ca/finalize\",\"replaces\":";
+    const malformed_values = [_][]const u8{ "null", "[]", "\"bad\"", "\"a.b.c\"" };
+    for (malformed_values) |value| {
+        const json = try std.mem.concat(allocator, u8, &.{ prefix, value, "}" });
+        defer allocator.free(json);
+        var order = try parseOrder(allocator, json);
+        defer order.deinit();
+        try std.testing.expectEqual(@as(?[]u8, null), order.replaces);
+    }
+
+    const too_long = try allocator.alloc(u8, max_replaces_cert_id_bytes + 1);
+    defer allocator.free(too_long);
+    @memset(too_long, 'A');
+    const quoted = try std.fmt.allocPrint(allocator, "\"{s}\"", .{too_long});
+    defer allocator.free(quoted);
+    const json = try std.mem.concat(allocator, u8, &.{ prefix, quoted, "}" });
+    defer allocator.free(json);
+    var order = try parseOrder(allocator, json);
+    defer order.deinit();
+    try std.testing.expectEqual(@as(?[]u8, null), order.replaces);
 }
 
 test "parse authorization copies identifier challenges and findChallenge selects by type" {
@@ -415,6 +488,10 @@ test "build newOrder emits parseable identifiers payload" {
 
     // Act
     const json_text = try buildNewOrder(&out, &domains);
+    try std.testing.expectEqualStrings(
+        "{\"identifiers\":[{\"type\":\"dns\",\"value\":\"example.com\"},{\"type\":\"dns\",\"value\":\"www.example.com\"}]}",
+        json_text,
+    );
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_text, .{});
     defer parsed.deinit();
 
@@ -423,6 +500,18 @@ test "build newOrder emits parseable identifiers payload" {
     try std.testing.expectEqual(@as(usize, 2), identifiers.len);
     try std.testing.expectEqualStrings("dns", identifiers[0].object.get("type").?.string);
     try std.testing.expectEqualStrings("www.example.com", identifiers[1].object.get("value").?.string);
+}
+
+test "build newOrder adds optional RFC 9773 replaces CertID" {
+    var out: [512]u8 = undefined;
+    const domains = [_][]const u8{"example.com"};
+    const cert_id = "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE";
+
+    const json_text = try buildNewOrderWithReplaces(&out, &domains, cert_id);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_text, .{});
+    defer parsed.deinit();
+
+    try std.testing.expectEqualStrings(cert_id, parsed.value.object.get("replaces").?.string);
 }
 
 test "build finalize base64url encodes CSR DER and round-trips" {

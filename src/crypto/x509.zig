@@ -77,6 +77,7 @@ pub const MaxNameConstraints = 24;
 const Oid = struct {
     const subject_alt_name = [_]u8{ 0x55, 0x1D, 0x11 };
     const basic_constraints = [_]u8{ 0x55, 0x1D, 0x13 };
+    const authority_key_identifier = [_]u8{ 0x55, 0x1D, 0x23 };
     const name_constraints = [_]u8{ 0x55, 0x1D, 0x1E };
     const key_usage = [_]u8{ 0x55, 0x1D, 0x0F };
     const extended_key_usage = [_]u8{ 0x55, 0x1D, 0x25 };
@@ -1807,6 +1808,100 @@ fn buildExtensionTlv(a: std.mem.Allocator, oid: []const u8, critical: bool, extn
     return derTlv(a, Tag.sequence, body.items);
 }
 
+fn buildAkiCert(a: std.mem.Allocator, extn_value: []const u8) []u8 {
+    const extension = buildExtensionTlv(a, &Oid.authority_key_identifier, false, extn_value);
+    const extensions = derTlv(a, Tag.sequence, extension);
+    return buildCertWithExtensions(a, extensions);
+}
+
+test "authorityKeyIdentifier returns borrowed keyIdentifier and accepts issuer serial form" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const expected_key_id = [_]u8{ 0x10, 0x20, 0x30, 0x40 };
+    const key_id = derTlv(a, 0x80, &expected_key_id);
+    const uri_name = derTlv(a, 0x86, "ca.example.test");
+    const issuer = derTlv(a, 0xA1, uri_name);
+    const serial = derTlv(a, 0x82, &[_]u8{ 0x01, 0x23 });
+
+    var fields: std.ArrayList(u8) = .empty;
+    fields.appendSlice(a, key_id) catch unreachable;
+    fields.appendSlice(a, issuer) catch unreachable;
+    fields.appendSlice(a, serial) catch unreachable;
+    const aki = derTlv(a, Tag.sequence, fields.items);
+    const cert = buildAkiCert(a, aki);
+
+    const found = try authorityKeyIdentifier(cert);
+    try std.testing.expect(found != null);
+    try std.testing.expectEqualSlices(u8, &expected_key_id, found.?);
+
+    // RFC 5280 also permits issuer+serial without keyIdentifier.
+    var issuer_serial: std.ArrayList(u8) = .empty;
+    issuer_serial.appendSlice(a, issuer) catch unreachable;
+    issuer_serial.appendSlice(a, serial) catch unreachable;
+    const no_key_id_cert = buildAkiCert(a, derTlv(a, Tag.sequence, issuer_serial.items));
+    try std.testing.expectEqual(@as(?[]const u8, null), try authorityKeyIdentifier(no_key_id_cert));
+
+    const absent_cert = buildCertWithExtensions(a, derTlv(a, Tag.sequence, ""));
+    try std.testing.expectEqual(@as(?[]const u8, null), try authorityKeyIdentifier(absent_cert));
+}
+
+test "authorityKeyIdentifier rejects malformed bodies, duplicates and field order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uri_name = derTlv(a, 0x86, "ca.example.test");
+    const issuer = derTlv(a, 0xA1, uri_name);
+
+    const empty_sequence_cert = buildAkiCert(a, derTlv(a, Tag.sequence, ""));
+    try std.testing.expectError(error.InvalidCertificate, authorityKeyIdentifier(empty_sequence_cert));
+
+    const empty_key_id_cert = buildAkiCert(a, derTlv(a, Tag.sequence, derTlv(a, 0x80, "")));
+    try std.testing.expectError(error.InvalidCertificate, authorityKeyIdentifier(empty_key_id_cert));
+
+    const wrong_key_id_tag_cert = buildAkiCert(a, derTlv(a, Tag.sequence, derTlv(a, Tag.octet_string, "id")));
+    try std.testing.expectError(error.InvalidTag, authorityKeyIdentifier(wrong_key_id_tag_cert));
+
+    var duplicate_fields: std.ArrayList(u8) = .empty;
+    duplicate_fields.appendSlice(a, derTlv(a, 0x80, "one")) catch unreachable;
+    duplicate_fields.appendSlice(a, derTlv(a, 0x80, "two")) catch unreachable;
+    const duplicate_cert = buildAkiCert(a, derTlv(a, Tag.sequence, duplicate_fields.items));
+    try std.testing.expectError(error.InvalidCertificate, authorityKeyIdentifier(duplicate_cert));
+
+    var reversed_fields: std.ArrayList(u8) = .empty;
+    reversed_fields.appendSlice(a, issuer) catch unreachable;
+    reversed_fields.appendSlice(a, derTlv(a, 0x80, "id")) catch unreachable;
+    const reversed_cert = buildAkiCert(a, derTlv(a, Tag.sequence, reversed_fields.items));
+    try std.testing.expectError(error.InvalidCertificate, authorityKeyIdentifier(reversed_cert));
+
+    const empty_issuer = buildAkiCert(a, derTlv(a, Tag.sequence, derTlv(a, 0xA1, "")));
+    try std.testing.expectError(error.InvalidCertificate, authorityKeyIdentifier(empty_issuer));
+
+    const wrong_general_name = buildAkiCert(a, derTlv(a, Tag.sequence, derTlv(a, 0xA1, derTlv(a, Tag.octet_string, "name"))));
+    try std.testing.expectError(error.InvalidTag, authorityKeyIdentifier(wrong_general_name));
+
+    var unpaired_fields: std.ArrayList(u8) = .empty;
+    unpaired_fields.appendSlice(a, issuer) catch unreachable;
+    const unpaired_cert = buildAkiCert(a, derTlv(a, Tag.sequence, unpaired_fields.items));
+    try std.testing.expectError(error.InvalidCertificate, authorityKeyIdentifier(unpaired_cert));
+
+    var bad_serial_fields: std.ArrayList(u8) = .empty;
+    bad_serial_fields.appendSlice(a, issuer) catch unreachable;
+    bad_serial_fields.appendSlice(a, derTlv(a, 0x82, "")) catch unreachable;
+    const bad_serial_cert = buildAkiCert(a, derTlv(a, Tag.sequence, bad_serial_fields.items));
+    try std.testing.expectError(error.InvalidInteger, authorityKeyIdentifier(bad_serial_cert));
+
+    const wrong_outer_cert = buildAkiCert(a, derTlv(a, Tag.octet_string, "id"));
+    try std.testing.expectError(error.InvalidTag, authorityKeyIdentifier(wrong_outer_cert));
+
+    var trailing_body: std.ArrayList(u8) = .empty;
+    trailing_body.appendSlice(a, derTlv(a, Tag.sequence, derTlv(a, 0x80, "id"))) catch unreachable;
+    trailing_body.append(a, 0x00) catch unreachable;
+    const trailing_cert = buildAkiCert(a, trailing_body.items);
+    try std.testing.expectError(error.TrailingData, authorityKeyIdentifier(trailing_cert));
+}
+
 test "unknown critical extension fails closed during extension scan" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2049,6 +2144,66 @@ pub fn parseCrlDistributionPoint(cert_der: []const u8) Error!CrlDistributionPoin
     const ext_value = (try findExtensionValue(cert_der, &Oid.crl_distribution_points)) orelse return result;
     try collectCrlUrls(ext_value, &result);
     return result;
+}
+
+/// Return the borrowed keyIdentifier from the leaf's authorityKeyIdentifier
+/// extension (RFC 5280 §4.2.1.1), or null when the extension or keyIdentifier
+/// field is absent. This is advisory metadata; it does not validate a chain.
+pub fn authorityKeyIdentifier(cert_der: []const u8) Error!?[]const u8 {
+    const ext_value = (try findExtensionValue(cert_der, &Oid.authority_key_identifier)) orelse return null;
+    var reader = DerReader.init(ext_value);
+    const sequence = try reader.readExpected(Tag.sequence);
+    try reader.expectEmpty();
+
+    var fields = try reader.child(sequence);
+    var previous_rank: ?u8 = null;
+    var key_identifier: ?[]const u8 = null;
+    var has_issuer = false;
+    var has_serial = false;
+    while (fields.hasRemaining()) {
+        const field = try fields.readTlv();
+        const rank: u8 = switch (field.tag) {
+            0x80 => 0,
+            0xA1 => 1,
+            0x82 => 2,
+            else => return error.InvalidTag,
+        };
+        if (previous_rank) |previous| {
+            if (rank <= previous) return error.InvalidCertificate;
+        }
+        previous_rank = rank;
+
+        switch (field.tag) {
+            0x80 => {
+                if (field.value.len == 0) return error.InvalidCertificate;
+                key_identifier = field.value;
+            },
+            0xA1 => {
+                if (field.value.len == 0) return error.InvalidCertificate;
+                var names = try fields.child(field);
+                var name_count: usize = 0;
+                while (names.hasRemaining()) {
+                    const name = try names.readTlv();
+                    switch (name.tag) {
+                        // GeneralName alternatives, with their IMPLICIT tags.
+                        0xA0, 0x81, 0x82, 0xA3, 0xA4, 0xA5, 0x86, 0x87, 0x88 => {},
+                        else => return error.InvalidTag,
+                    }
+                    name_count += 1;
+                }
+                if (name_count == 0) return error.InvalidCertificate;
+                has_issuer = true;
+            },
+            0x82 => {
+                try validatePositiveInteger(field.value);
+                has_serial = true;
+            },
+            else => unreachable,
+        }
+    }
+
+    if (previous_rank == null or has_issuer != has_serial) return error.InvalidCertificate;
+    return key_identifier;
 }
 
 /// Walk `cert_der` → tbsCertificate → extensions and return the raw extnValue

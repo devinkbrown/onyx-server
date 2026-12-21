@@ -17,6 +17,8 @@
 
 const std = @import("std");
 
+const max_renewal_info_url_bytes: usize = 2048;
+
 /// Parsed ACME directory. URL slices are owned by the allocator passed to
 /// `parse`; release them with `deinit`.
 pub const Directory = struct {
@@ -30,6 +32,8 @@ pub const Directory = struct {
     revoke_cert: []const u8,
     /// `keyChange` — endpoint rotating an account key.
     key_change: []const u8,
+    /// RFC 9773 `renewalInfo` endpoint, null when the server does not advertise ARI.
+    renewal_info: ?[]const u8,
     /// `meta.termsOfService` — optional ToS URL the client may surface to users.
     terms_of_service: ?[]const u8,
 
@@ -41,6 +45,7 @@ pub const Directory = struct {
         allocator.free(self.new_order);
         allocator.free(self.revoke_cert);
         allocator.free(self.key_change);
+        if (self.renewal_info) |url| allocator.free(url);
         if (self.terms_of_service) |tos| allocator.free(tos);
         self.* = undefined;
     }
@@ -83,6 +88,26 @@ fn requireString(obj: std.json.ObjectMap, key: RequiredKey) ParseError![]const u
         .string => |s| s,
         else => error.MissingField,
     };
+}
+
+/// Read an optional directory URL. Absence means the feature is unsupported;
+/// a present value must have the advertised string type.
+fn optionalString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const value = obj.get(key) orelse return null;
+    return switch (value) {
+        .string => |s| if (validOptionalEndpoint(s)) s else null,
+        else => null,
+    };
+}
+
+fn validOptionalEndpoint(value: []const u8) bool {
+    if (value.len == 0 or value.len > max_renewal_info_url_bytes) return false;
+    if (!std.mem.startsWith(u8, value, "https://")) return false;
+    const rest = value["https://".len..];
+    const authority_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    if (authority_end == 0) return false;
+    for (value) |byte| if (byte <= 0x20 or byte == 0x7f) return false;
+    return true;
 }
 
 /// Read the optional `meta.termsOfService` string. Returns null when `meta` is
@@ -129,6 +154,7 @@ pub fn parse(allocator: std.mem.Allocator, json_bytes: []const u8) ParseError!Di
     const new_order_v = try requireString(obj, .new_order);
     const revoke_cert_v = try requireString(obj, .revoke_cert);
     const key_change_v = try requireString(obj, .key_change);
+    const renewal_info_v = optionalString(obj, "renewalInfo");
     const tos_v = optionalTermsOfService(obj);
 
     // Track owned copies so we can unwind cleanly on a mid-way OOM.
@@ -160,6 +186,13 @@ pub fn parse(allocator: std.mem.Allocator, json_bytes: []const u8) ParseError!Di
         try allocator.dupe(u8, tos)
     else
         null;
+    errdefer if (terms_of_service) |tos| allocator.free(tos);
+
+    const renewal_info: ?[]const u8 = if (renewal_info_v) |url|
+        try allocator.dupe(u8, url)
+    else
+        null;
+    errdefer if (renewal_info) |url| allocator.free(url);
 
     return .{
         .new_nonce = new_nonce,
@@ -167,6 +200,7 @@ pub fn parse(allocator: std.mem.Allocator, json_bytes: []const u8) ParseError!Di
         .new_order = new_order,
         .revoke_cert = revoke_cert,
         .key_change = key_change,
+        .renewal_info = renewal_info,
         .terms_of_service = terms_of_service,
     };
 }
@@ -221,6 +255,10 @@ test "parses a full directory into owned endpoint URLs" {
         "https://acme-v02.api.example.org/acme/key-change",
         dir.key_change,
     );
+    try std.testing.expectEqualStrings(
+        "https://acme-v02.api.example.org/acme/renewal-info",
+        dir.renewal_info.?,
+    );
     try std.testing.expect(dir.terms_of_service != null);
     try std.testing.expectEqualStrings(
         "https://example.org/acme/terms/v1",
@@ -247,6 +285,7 @@ test "tolerates a missing meta object" {
 
     // Assert
     try std.testing.expectEqual(@as(?[]const u8, null), dir.terms_of_service);
+    try std.testing.expectEqual(@as(?[]const u8, null), dir.renewal_info);
     try std.testing.expectEqualStrings("https://ca.example/order", dir.new_order);
 }
 
@@ -303,6 +342,42 @@ test "errors when a required field has the wrong type" {
 
     // Act / Assert
     try std.testing.expectError(error.MissingField, parse(allocator, json));
+}
+
+test "ignores malformed optional renewalInfo values" {
+    const allocator = std.testing.allocator;
+    const malformed = [_][]const u8{
+        \\{"newNonce":"https://ca.example/nonce","newAccount":"https://ca.example/acct",
+        \\"newOrder":"https://ca.example/order","revokeCert":"https://ca.example/revoke",
+        \\"keyChange":"https://ca.example/keychange","renewalInfo":null}
+        ,
+        \\{"newNonce":"https://ca.example/nonce","newAccount":"https://ca.example/acct",
+        \\"newOrder":"https://ca.example/order","revokeCert":"https://ca.example/revoke",
+        \\"keyChange":"https://ca.example/keychange","renewalInfo":[]}
+        ,
+        \\{"newNonce":"https://ca.example/nonce","newAccount":"https://ca.example/acct",
+        \\"newOrder":"https://ca.example/order","revokeCert":"https://ca.example/revoke",
+        \\"keyChange":"https://ca.example/keychange","renewalInfo":"https:///broken"}
+        ,
+    };
+    for (malformed) |json| {
+        var dir = try parse(allocator, json);
+        defer dir.deinit(allocator);
+        try std.testing.expectEqual(@as(?[]const u8, null), dir.renewal_info);
+    }
+
+    const too_long = try allocator.alloc(u8, max_renewal_info_url_bytes);
+    defer allocator.free(too_long);
+    @memset(too_long, 'x');
+    const json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"newNonce\":\"https://ca.example/nonce\",\"newAccount\":\"https://ca.example/acct\",\"newOrder\":\"https://ca.example/order\",\"revokeCert\":\"https://ca.example/revoke\",\"keyChange\":\"https://ca.example/keychange\",\"renewalInfo\":\"https://ca.example/{s}\"}}",
+        .{too_long},
+    );
+    defer allocator.free(json);
+    var dir = try parse(allocator, json);
+    defer dir.deinit(allocator);
+    try std.testing.expectEqual(@as(?[]const u8, null), dir.renewal_info);
 }
 
 test "errors on malformed JSON" {

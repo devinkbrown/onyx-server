@@ -13,6 +13,7 @@ pub const account_notify_emit = @import("account_notify_emit.zig");
 pub const account_notify = @import("account_notify.zig");
 pub const account_register = @import("account_register.zig");
 pub const acme_account = @import("acme_account.zig");
+pub const acme_ari = @import("acme_ari.zig");
 pub const acme_challenge = @import("acme_challenge.zig");
 pub const acme_directory = @import("acme_directory.zig");
 pub const acme_jwk = @import("acme_jwk.zig");
@@ -387,6 +388,7 @@ test {
     _ = account_notify;
     _ = account_register;
     _ = acme_account;
+    _ = acme_ari;
     _ = acme_challenge;
     _ = acme_directory;
     _ = acme_jwk;
