@@ -6,6 +6,7 @@
 const std = @import("std");
 const posix = std.posix;
 const tls_client = @import("../../crypto/tls_client.zig");
+const sct_v2 = @import("../../crypto/sct_v2.zig");
 const net = std.Io.net;
 const Options = @import("contracts.zig").Options;
 const parseUrl = @import("url.zig").parseUrl;
@@ -114,4 +115,61 @@ test "http_fetch TLS minimums exclude plaintext, insecure verification and compa
     }
     try std.testing.expectError(error.InsufficientScts, (Options{ .require_sct = 1 }).validateTransport(true));
     try std.testing.expectError(error.InsufficientScts, (Options{ .enforce_sct = true }).validateTransport(true));
+}
+
+// SubjectPublicKeyInfo for the RFC 8032 section 7.1 test 1 Ed25519 public key.
+const test_ct_v2_spki = [_]u8{
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3,
+    0xc9, 0x64, 0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25,
+    0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+};
+const test_ct_v2_logs = [_]sct_v2.Log{.{
+    .log_id = &.{ 0x2b, 6, 1, 4, 1, 97 },
+    .key_spki_der = &test_ct_v2_spki,
+    .scheme = .ed25519,
+}};
+const test_ct_v2_policy = sct_v2.Policy{ .logs = &test_ct_v2_logs };
+
+test "http_fetch CT v2 policy is off by default and malformed pins fail before connection" {
+    const addr = try net.IpAddress.parse("127.0.0.1", 443);
+    const a = std.testing.allocator;
+    try std.testing.expect((Options{}).ct_v2_policy == null);
+    try std.testing.expect(!(Options{}).requiresTls13());
+    try (Options{}).validateTransport(false);
+
+    var connected = true;
+    const bad: Options = .{ .ct_v2_policy = .{ .logs = &.{} }, .connect_established = &connected };
+    try std.testing.expectError(error.BadSct, bad.validateTransport(true));
+    try std.testing.expectError(error.BadSct, getTls12(a, undefined, "localhost", "", bad));
+    try std.testing.expectError(error.BadSct, getAtAddress(a, "localhost", 443, true, "", addr, bad));
+    try std.testing.expect(!connected);
+}
+
+test "http_fetch valid CT v2 policy excludes plaintext, insecure verification and TLS 1.2" {
+    const addr = try net.IpAddress.parse("127.0.0.1", 443);
+    const a = std.testing.allocator;
+    var connected = true;
+    var opts: Options = .{ .ct_v2_policy = test_ct_v2_policy, .connect_established = &connected };
+    try std.testing.expect(opts.requiresTls13());
+    try opts.validateTransport(true);
+    try std.testing.expectError(error.ProtocolVersion, getTls12(a, undefined, "localhost", "", opts));
+    try std.testing.expectError(error.BadCertificate, opts.validateTransport(false));
+    try std.testing.expectError(error.BadCertificate, getAtAddress(a, "localhost", 443, false, "", addr, opts));
+    try std.testing.expect(!connected);
+    opts.insecure_skip_verify = true;
+    try std.testing.expectError(error.BadCertificate, opts.validateTransport(true));
+    try std.testing.expectError(error.BadCertificate, getAtAddress(a, "localhost", 443, true, "", addr, opts));
+    try std.testing.expect(!connected);
+}
+
+test "http_fetch CT v1 and v2 policies are checked independently" {
+    const v2 = test_ct_v2_policy;
+    try (Options{ .ct_v2_policy = v2 }).validateTransport(true);
+    try std.testing.expectError(error.InsufficientScts, (Options{ .ct_v2_policy = v2, .require_sct = 1 }).validateTransport(true));
+    try std.testing.expectError(error.InsufficientScts, (Options{ .ct_v2_policy = v2, .enforce_sct = true }).validateTransport(true));
+    try std.testing.expectError(error.BadSct, (Options{ .ct_v2_policy = .{ .logs = &.{} } }).validateTransport(true));
+    // v1 is evaluated first; v1 settings do not satisfy or disable v2.
+    try std.testing.expectError(error.InsufficientScts, (Options{ .ct_v2_policy = .{ .logs = &.{} }, .require_sct = 1 }).validateTransport(true));
+    try std.testing.expect((Options{ .require_sct = 1 }).ct_v2_policy == null);
 }

@@ -8,6 +8,7 @@ const posix = std.posix;
 const tls_client = @import("../../crypto/tls_client.zig");
 const tls12_client = @import("../../crypto/tls12_client.zig");
 const sct = @import("../../crypto/sct.zig");
+const sct_v2 = @import("../../crypto/sct_v2.zig");
 const outbound_tls_stats = @import("../outbound_tls_stats.zig");
 
 pub const Error = error{
@@ -57,16 +58,20 @@ pub const Options = struct {
     crl: ?[]const u8 = null,
     /// When true AND `crl` is set, an unusable CRL fails the handshake closed.
     require_crl: bool = false,
-    /// Optional pinned CT logs for the TLS 1.3 client. Empty (default) skips
+    /// Optional pinned CT v1 logs for the TLS 1.3 client. Empty (default) skips
     /// the SCT path so ACME/HTTPS stay byte-identical. TLS 1.2 has no SCT
     /// wire. Required CT verification also rules out a TLS 1.2 retry.
     ct_logs: []const sct.CtLog = &.{},
     enforce_sct: bool = false,
     require_sct: u8 = 0,
+    /// Optional RFC 9162 CT v2 log pins for the TLS 1.3 client. Independent of
+    /// the v1 fields above. When both are set, both checks run. Null skips v2.
+    ct_v2_policy: ?sct_v2.Policy = null,
 
     pub fn requiresTls13(self: Options) bool {
         return self.require_tls13 or self.require_hybrid_kex or self.require_mldsa or
-            self.require_mldsa_issuers or self.require_sct != 0 or self.enforce_sct;
+            self.require_mldsa_issuers or self.require_sct != 0 or self.enforce_sct or
+            self.ct_v2_policy != null;
     }
 
     pub fn validateTransport(self: Options, tls: bool) Error!void {
@@ -74,6 +79,7 @@ pub const Options = struct {
             return error.BadCertificate;
         if (self.require_sct > self.ct_logs.len or (self.enforce_sct and self.ct_logs.len == 0))
             return error.InsufficientScts;
+        if (self.ct_v2_policy) |policy| sct_v2.validatePolicy(policy) catch return error.BadSct;
     }
 };
 

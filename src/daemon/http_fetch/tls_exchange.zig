@@ -167,6 +167,7 @@ pub fn getTls(
         .ct_logs = opts.ct_logs,
         .enforce_sct = opts.enforce_sct,
         .require_sct = opts.require_sct,
+        .ct_v2_policy = opts.ct_v2_policy,
         .grease = outbound_grease,
         .ech_grease = outbound_ech_grease,
     });
