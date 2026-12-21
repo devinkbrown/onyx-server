@@ -67,6 +67,9 @@ TOOL_INPUTS = (
     "tools/armor_ct_v2_interop.py",
     "tools/armor_ct_v2_carriers.py",
     "tools/armor_ct_v2_tls.py",
+    "tools/armor_ct_list_fetch.zig",
+    "tools/armor_ct_log_list.py",
+    "tools/armor_ct_list_rotation.py",
 )
 CT_CASES = (
     "PASS certificate-entry quorum=1 outcome=accepted",
@@ -241,7 +244,8 @@ def public_input_paths(root: Path) -> list[str]:
     names = {name for name in names if name.startswith("src/")}
     if not names:
         raise SuiteFailure("source_tree_empty")
-    required = {"src/root.zig", "src/crypto/sct_v2.zig", "src/proto/ct_v2.zig",
+    required = {"src/crypto/ct_list_jws.zig", "src/crypto/ct_log_list.zig", "src/crypto/ct_log_store.zig",
+                "src/cli/ct_list_cmd.zig", "src/root.zig", "src/crypto/sct_v2.zig", "src/proto/ct_v2.zig",
                 "src/daemon/http_fetch/contracts.zig", "src/daemon/http_fetch/tls_exchange.zig"}
     if not required.issubset(names):
         raise SuiteFailure("source_input_missing")
@@ -384,6 +388,8 @@ def expected_rows() -> list[dict[str, Any]]:
             "refused": 6, "mode": "direct"}},
         {"id": "tls.ct_v2.openssl4.http_fetch", "expected": {"cases": 11, "accepted": 5,
             "refused": 6, "mode": "http_fetch"}},
+        {"id": "tls.ct_list.openssl4.rotation", "expected": {"decisions": 27, "accepted": 3,
+            "refused": 6, "authorities": 3}},
     ]
 
 
@@ -453,6 +459,12 @@ def driver_specs(
             (py, "-B", str(tools / "armor_ct_v2_tls.py"), "--optimize", "ReleaseSafe",
              "--openssl", str(openssl4), "--zig", str(zig), "--http-fetch"),
             expected_rows()[9]["expected"], "ct_http_fetch", 900,
+        ),
+        RowSpec(
+            "tls.ct_list.openssl4.rotation",
+            (py, "-B", str(tools / "armor_ct_list_rotation.py"), "--armor", str(armor),
+             "--openssl", str(openssl4), "--zig", str(zig)),
+            expected_rows()[10]["expected"], "ct_rotation", 900,
         ),
     ])
     return specs
@@ -607,6 +619,21 @@ def validate_ct_http_fetch(output: bytes, version: str) -> dict[str, Any]:
     return validate_ct(output, version, "http_fetch")
 
 
+def validate_ct_rotation(output: bytes, version: str) -> dict[str, Any]:
+    lines = nonempty_lines(output)
+    expected = []
+    for bits in (44, 65, 87):
+        prefix = f"PASS ML-DSA-{bits}"
+        expected.append(f"{prefix} 9 offline checkpoint decisions")
+        for label, outcome in (("new", "accepted"), ("old", "InsufficientScts"), ("absent", "InsufficientScts")):
+            expected.append(f"{prefix} restart and HTTPS log={label}, outcome={outcome}")
+    summary = (rf"PASS {re.escape(version)} (?:0?[1-9]|[12][0-9]|3[01]) (?:{CT_MONTHS}) [0-9]{{4}} "
+               r"managed CT, 27 offline decisions and 9 HTTPS handshakes")
+    if lines[:-1] != expected or not re.fullmatch(summary, lines[-1]):
+        raise SuiteFailure("summary_mismatch")
+    return {"decisions": 27, "accepted": 3, "refused": 6, "authorities": 3}
+
+
 VALIDATORS = {
     "pq": validate_pq,
     "resume": validate_resume,
@@ -617,6 +644,7 @@ VALIDATORS = {
     "compression": validate_compression,
     "ct_direct": validate_ct_direct,
     "ct_http_fetch": validate_ct_http_fetch,
+    "ct_rotation": validate_ct_rotation,
 }
 
 
@@ -753,6 +781,7 @@ def run_suite(arguments: argparse.Namespace) -> dict[str, Any]:
                 "compression": versions["openssl4"]["version"],
                 "ct_direct": versions["openssl35"]["version"],
                 "ct_http_fetch": versions["openssl4"]["version"],
+                "ct_rotation": versions["openssl4"]["version"],
             }
             for index, spec in enumerate(specs):
                 remaining = overall_deadline - time.monotonic()

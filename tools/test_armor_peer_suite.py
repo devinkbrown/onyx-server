@@ -97,17 +97,36 @@ class ArmorPeerSuiteTests(unittest.TestCase):
                                    driver_root=Path("copy"))
         self.assertEqual([(s.row_id, s.expected) for s in specs],
                          [(row["id"], row["expected"]) for row in suite.expected_rows()])
-        self.assertEqual(len({s.row_id for s in specs}), 10)
-        for spec, peer, mode in zip(specs[-2:], ("openssl35", "openssl4"), ("direct", "http_fetch")):
+        self.assertEqual(len({s.row_id for s in specs}), 11)
+        self.assertEqual(specs[-1].validator, "ct_rotation")
+        self.assertEqual(specs[-1].command, ("python3", "-B", str(Path("copy/tools/armor_ct_list_rotation.py")),
+                                             "--armor", "armor", "--openssl", "openssl4", "--zig", "zig"))
+        for spec, peer, mode in zip(specs[8:10], ("openssl35", "openssl4"), ("direct", "http_fetch")):
             self.assertIn(spec.validator, suite.VALIDATORS)
             self.assertEqual(spec.expected, {"mode": mode, "cases": 11, "accepted": 5, "refused": 6})
             self.assertEqual(spec.command, ("python3", "-B", str(Path("copy/tools/armor_ct_v2_tls.py")),
                                            "--optimize", "ReleaseSafe", "--openssl", peer, "--zig", "zig")
                              + (("--http-fetch",) if mode == "http_fetch" else ()))
-        self.assertTrue({"tools/armor_ct_v2_tls.py", "tools/armor_ct_v2_carriers.py",
+        self.assertTrue({"tools/armor_ct_list_rotation.py", "tools/armor_ct_list_fetch.zig",
+                         "tools/armor_ct_log_list.py", "tools/armor_ct_v2_tls.py", "tools/armor_ct_v2_carriers.py",
                          "tools/armor_ct_v2_interop.py", "tools/armor_quic_status_interop.py",
                          "tools/armor_tls_status_interop.py", "tools/armor_tls_status_client.zig"}
                         .issubset(suite.TOOL_INPUTS))
+
+    def test_signed_ct_checkpoint_decisions_and_handshakes_are_all_required(self) -> None:
+        rows = []
+        for alg in ("ML-DSA-44", "ML-DSA-65", "ML-DSA-87"):
+            rows.extend([f"PASS {alg} 9 offline checkpoint decisions",
+                         f"PASS {alg} restart and HTTPS log=new, outcome=accepted",
+                         f"PASS {alg} restart and HTTPS log=old, outcome=InsufficientScts",
+                         f"PASS {alg} restart and HTTPS log=absent, outcome=InsufficientScts"])
+        rows.append("PASS OpenSSL 4.1.1 4 Nov 2026 managed CT, 27 offline decisions and 9 HTTPS handshakes")
+        output = "\n".join(rows).encode()
+        self.assertEqual(suite.validate_ct_rotation(output, "OpenSSL 4.1.1"), suite.expected_rows()[10]["expected"])
+        for bad in (b"", output.replace(b"4.1.1", b"3.5.9"), output.replace(b"-44", b"-65"), output + b"\nextra",
+                    output.replace(b"InsufficientScts", b"accepted"), output.replace(rows[1].encode(), b"")):
+            with self.assertRaises(suite.SuiteFailure):
+                suite.validate_ct_rotation(bad, "OpenSSL 4.1.1")
 
     def test_ct_parser_requires_exact_results_version_and_client_mode(self) -> None:
         cases = "\n".join(suite.CT_CASES) + "\n"
