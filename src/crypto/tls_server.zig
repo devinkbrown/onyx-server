@@ -23,6 +23,7 @@ const tls_handshake_reassembly = @import("tls_handshake_reassembly.zig");
 
 const kx = @import("kx.zig");
 const ecdh_p256 = @import("ecdh_p256.zig");
+const ecdh_p384 = @import("ecdh_p384.zig");
 const hkdf = @import("hkdf_tls13.zig");
 // Encrypted Client Hello (ECH, roadmap 5.1) — server acceptance. `hpke` opens the
 // sealed ClientHelloInner; `ech` (ech_seal) rebuilds the HPKE `info` and computes
@@ -112,17 +113,25 @@ const Ed25519 = std.crypto.sign.Ed25519;
 const Aes128Gcm = std.crypto.aead.aes_gcm.Aes128Gcm;
 const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const MlKem512 = std.crypto.kem.ml_kem.MLKem512;
 const MlKem768 = std.crypto.kem.ml_kem.MLKem768;
+const MlKem1024 = std.crypto.kem.ml_kem.MLKem1024;
 
-// ── RFC 10024 ML-KEM-768 hybrid wire sizes ──────────────────────────────────
+// ── RFC 10024 ML-KEM hybrid & draft-ietf-tls-mlkem wire sizes ──────────────
+const mlkem512_ek_len = MlKem512.PublicKey.encoded_length; // 800
+const mlkem512_ct_len = MlKem512.ciphertext_length; // 768
 const mlkem_ek_len = MlKem768.PublicKey.encoded_length; // 1184 — client encapsulation key
 const mlkem_ct_len = MlKem768.ciphertext_length; // 1088 — server ciphertext
+const mlkem1024_ek_len = MlKem1024.PublicKey.encoded_length; // 1568
+const mlkem1024_ct_len = MlKem1024.ciphertext_length; // 1568
 const x25519_pub_len = kx.X25519Kx.public_len; // 32
 const hybrid_client_share_len = mlkem_ek_len + x25519_pub_len; // 1216
 const hybrid_server_share_len = mlkem_ct_len + x25519_pub_len; // 1120
 const p256_hybrid_client_share_len = ecdh_p256.public_length + mlkem_ek_len; // 1249
 const p256_hybrid_server_share_len = ecdh_p256.public_length + mlkem_ct_len; // 1153
-const max_hybrid_server_share_len = @max(hybrid_server_share_len, p256_hybrid_server_share_len);
+const p384_hybrid_client_share_len = ecdh_p384.public_length + mlkem1024_ek_len; // 1665
+const p384_hybrid_server_share_len = ecdh_p384.public_length + mlkem1024_ct_len; // 1665
+const max_hybrid_server_share_len = p384_hybrid_server_share_len;
 
 /// The RFC 8879 CompressedCertificate body adds eight bytes to the compressed
 /// payload: algorithm (u16), uncompressed length (u24), and vector length (u24).
@@ -155,9 +164,10 @@ const EchReceiverContext = union(enum) {
     }
 };
 
-/// Result of the TLS 1.3 (EC)DHE / hybrid key exchange: 32 bytes for a classical
-/// group or 64 bytes for either RFC 10024 ML-KEM-768 hybrid.
-const KexShared = struct { buf: [64]u8 = undefined, len: usize = 0 };
+/// Result of the TLS 1.3 (EC)DHE / hybrid / ML-KEM key exchange: 32 bytes
+/// for classical or standalone ML-KEM, 64 bytes for ML-KEM-768 hybrids, or
+/// 80 bytes for SecP384r1MLKEM1024.
+const KexShared = struct { buf: [80]u8 = undefined, len: usize = 0 };
 
 /// Outcome of parsing a ClientHello: either we hold a usable (EC)DHE secret and
 /// build the server flight, or the client offered no key_share we can use and we
@@ -731,6 +741,7 @@ pub const Server = struct {
 
     x25519_pair: kx.X25519Kx.KeyPair,
     p256_pair: ecdh_p256.KeyPair,
+    p384_pair: ?ecdh_p384.KeyPair = null,
     /// Group selected from the client's key_share, by `Config.groups` order
     /// (default: X25519MLKEM768, then X25519, then secp256r1).
     selected_group: tls_keyshare.NamedGroup = .x25519,
@@ -1061,6 +1072,10 @@ pub const Server = struct {
             .v2_identity = if (armor_tls_v2_enabled) v2_identity else {},
             .x25519_pair = kx.X25519Kx.generateDeterministic(seed) catch return error.InternalError,
             .p256_pair = ecdh_p256.generate() catch return error.InternalError,
+            .p384_pair = if (std.mem.indexOfScalar(supported_groups.NamedGroup, config.groups, .secp384r1mlkem1024) != null)
+                ecdh_p384.generate() catch return error.InternalError
+            else
+                null,
         };
     }
 
@@ -1071,6 +1086,7 @@ pub const Server = struct {
         if (self.failed_flight) |flight| self.allocator.free(flight);
         self.x25519_pair.wipe();
         secureZero(&self.p256_pair.secret);
+        if (self.p384_pair) |*pair| secureZero(&pair.secret);
         secureZero(&self.hybrid_keyshare);
         secureZero(&self.ticket_key);
         secureZero(&self.early_secret);
@@ -2597,6 +2613,10 @@ pub const Server = struct {
         var p256_share: ?[]const u8 = null;
         var hybrid_share: ?[]const u8 = null; // X25519MLKEM768 (post-quantum)
         var p256_hybrid_share: ?[]const u8 = null; // SecP256r1MLKEM768 (post-quantum)
+        var p384_hybrid_share: ?[]const u8 = null; // SecP384r1MLKEM1024 (post-quantum)
+        var mlkem512_share: ?[]const u8 = null; // MLKEM512
+        var mlkem768_share: ?[]const u8 = null; // MLKEM768
+        var mlkem1024_share: ?[]const u8 = null; // MLKEM1024
         var key_share_data: ?[]const u8 = null;
         var offered_groups: ?[]const u8 = null; // supported_groups body (for HRR)
         var offered_cert_compression: ?cert_compression.Algorithm = null; // RFC 8879
@@ -2787,6 +2807,18 @@ pub const Server = struct {
                 } else if (entry.group == .secp256r1mlkem768) {
                     if (entry.key_exchange.len != p256_hybrid_client_share_len) return error.IllegalParameter;
                     p256_hybrid_share = entry.key_exchange;
+                } else if (entry.group == .secp384r1mlkem1024) {
+                    if (entry.key_exchange.len != p384_hybrid_client_share_len) return error.IllegalParameter;
+                    p384_hybrid_share = entry.key_exchange;
+                } else if (entry.group == .mlkem512) {
+                    if (entry.key_exchange.len != mlkem512_ek_len) return error.IllegalParameter;
+                    mlkem512_share = entry.key_exchange;
+                } else if (entry.group == .mlkem768) {
+                    if (entry.key_exchange.len != mlkem_ek_len) return error.IllegalParameter;
+                    mlkem768_share = entry.key_exchange;
+                } else if (entry.group == .mlkem1024) {
+                    if (entry.key_exchange.len != mlkem1024_ek_len) return error.IllegalParameter;
+                    mlkem1024_share = entry.key_exchange;
                 }
             }
             // RFC 9846: after a HelloRetryRequest, ClientHello2 contains one
@@ -2868,6 +2900,10 @@ pub const Server = struct {
                 .secp256r1 => p256_share != null,
                 .x25519mlkem768 => hybrid_share != null,
                 .secp256r1mlkem768 => p256_hybrid_share != null,
+                .secp384r1mlkem1024 => p384_hybrid_share != null,
+                .mlkem512 => mlkem512_share != null,
+                .mlkem768 => mlkem768_share != null,
+                .mlkem1024 => mlkem1024_share != null,
                 else => false,
             };
             if (present) {
@@ -2897,6 +2933,10 @@ pub const Server = struct {
                 .secp256r1 => p256_share != null,
                 .x25519mlkem768 => hybrid_share != null,
                 .secp256r1mlkem768 => p256_hybrid_share != null,
+                .secp384r1mlkem1024 => p384_hybrid_share != null,
+                .mlkem512 => mlkem512_share != null,
+                .mlkem768 => mlkem768_share != null,
+                .mlkem1024 => mlkem1024_share != null,
                 else => return error.BadHandshake,
             };
             if (!retry_present) return error.BadHandshake;
@@ -3026,6 +3066,55 @@ pub const Server = struct {
                 @memcpy(out.buf[0..32], &ecdh_ss);
                 @memcpy(out.buf[32..64], &enc.shared_secret);
                 return ClientHelloOutcome{ .proceed = out };
+            },
+            .secp384r1mlkem1024 => {
+                const peer = p384_hybrid_share.?;
+                self.selected_group = .secp384r1mlkem1024;
+                if (self.p384_pair == null) {
+                    self.p384_pair = ecdh_p384.generate() catch return error.InternalError;
+                }
+                const p384_pair = &self.p384_pair.?;
+
+                var ecdh_ss = ecdh_p384.sharedSecret(
+                    p384_pair.secret,
+                    peer[0..ecdh_p384.public_length].*,
+                ) catch |err| switch (err) {
+                    error.InvalidPublicKey, error.IdentityElement => return error.IllegalParameter,
+                    else => return error.InternalError,
+                };
+                defer secureZero(&ecdh_ss);
+
+                var ek: [mlkem1024_ek_len]u8 = undefined;
+                @memcpy(&ek, peer[ecdh_p384.public_length..]);
+                const mlkem_pk = MlKem1024.PublicKey.fromBytes(&ek) catch return error.IllegalParameter;
+                var seed: [MlKem1024.encaps_seed_length]u8 = undefined;
+                defer secureZero(&seed);
+                try osEntropy(&seed);
+                var enc = mlkem_pk.encapsDeterministic(&seed);
+                defer secureZero(&enc.shared_secret);
+
+                @memcpy(self.hybrid_keyshare[0..ecdh_p384.public_length], &p384_pair.public_sec1);
+                @memcpy(self.hybrid_keyshare[ecdh_p384.public_length..p384_hybrid_server_share_len], &enc.ciphertext);
+
+                var out = KexShared{ .len = 80 };
+                @memcpy(out.buf[0..ecdh_p384.scalar_length], &ecdh_ss);
+                @memcpy(out.buf[ecdh_p384.scalar_length..80], &enc.shared_secret);
+                return ClientHelloOutcome{ .proceed = out };
+            },
+            .mlkem512 => {
+                const peer = mlkem512_share.?;
+                self.selected_group = .mlkem512;
+                return ClientHelloOutcome{ .proceed = try self.encapsMlKem(MlKem512, peer) };
+            },
+            .mlkem768 => {
+                const peer = mlkem768_share.?;
+                self.selected_group = .mlkem768;
+                return ClientHelloOutcome{ .proceed = try self.encapsMlKem(MlKem768, peer) };
+            },
+            .mlkem1024 => {
+                const peer = mlkem1024_share.?;
+                self.selected_group = .mlkem1024;
+                return ClientHelloOutcome{ .proceed = try self.encapsMlKem(MlKem1024, peer) };
             },
             .x25519 => {
                 const peer = x25519_share.?;
@@ -3259,6 +3348,21 @@ pub const Server = struct {
         }
     }
 
+    fn encapsMlKem(self: *Server, comptime Kem: type, peer: []const u8) Error!KexShared {
+        var ek: [Kem.PublicKey.encoded_length]u8 = undefined;
+        @memcpy(&ek, peer);
+        const pk = Kem.PublicKey.fromBytes(&ek) catch return error.IllegalParameter;
+        var seed: [Kem.encaps_seed_length]u8 = undefined;
+        defer secureZero(&seed);
+        try osEntropy(&seed);
+        var enc = pk.encapsDeterministic(&seed);
+        defer secureZero(&enc.shared_secret);
+        @memcpy(self.hybrid_keyshare[0..Kem.ciphertext_length], &enc.ciphertext);
+        var out = KexShared{ .len = 32 };
+        @memcpy(out.buf[0..32], &enc.shared_secret);
+        return out;
+    }
+
     fn writeServerHello(self: *Server, out: *std.ArrayList(u8)) Error!void {
         if (self.hrr_sent) {
             const committed = self.hrr_suite orelse return error.BadHandshake;
@@ -3304,6 +3408,22 @@ pub const Server = struct {
             .secp256r1mlkem768 => try tls_keyshare.buildServerShare(&ks_buf, .{
                 .group = .secp256r1mlkem768,
                 .key_exchange = self.hybrid_keyshare[0..p256_hybrid_server_share_len],
+            }),
+            .secp384r1mlkem1024 => try tls_keyshare.buildServerShare(&ks_buf, .{
+                .group = .secp384r1mlkem1024,
+                .key_exchange = self.hybrid_keyshare[0..p384_hybrid_server_share_len],
+            }),
+            .mlkem512 => try tls_keyshare.buildServerShare(&ks_buf, .{
+                .group = .mlkem512,
+                .key_exchange = self.hybrid_keyshare[0..mlkem512_ct_len],
+            }),
+            .mlkem768 => try tls_keyshare.buildServerShare(&ks_buf, .{
+                .group = .mlkem768,
+                .key_exchange = self.hybrid_keyshare[0..mlkem_ct_len],
+            }),
+            .mlkem1024 => try tls_keyshare.buildServerShare(&ks_buf, .{
+                .group = .mlkem1024,
+                .key_exchange = self.hybrid_keyshare[0..mlkem1024_ct_len],
             }),
             .x25519mlkem768 => try tls_keyshare.buildServerShare(&ks_buf, .{
                 .group = .x25519mlkem768,
@@ -13621,6 +13741,98 @@ test "G5 server rejects duplicate, unadvertised and out-of-order groups and extr
     const wrong_alert = wrong_server.takeAlert(error.IllegalParameter) orelse return error.TestUnexpectedResult;
     defer alloc.free(wrong_alert);
     try std.testing.expectEqualSlices(u8, &.{ 21, 3, 3, 0, 2, 2, 47 }, wrong_alert);
+}
+
+test "PQ groups SecP384r1MLKEM1024 and MLKEM512/768/1024 complete direct, HRR, and reject wrong sizes" {
+    const tls_client = @import("tls_client.zig");
+    const alloc = std.testing.allocator;
+    var cert_buf: [1024]u8 = undefined;
+    const fx = try groupTestCert(&cert_buf, 0xa3);
+    const cases = [_]struct {
+        group: supported_groups.NamedGroup,
+        ks_group: tls_keyshare.NamedGroup,
+        bad_len: usize,
+    }{
+        .{ .group = .secp384r1mlkem1024, .ks_group = .secp384r1mlkem1024, .bad_len = p384_hybrid_client_share_len - 1 },
+        .{ .group = .mlkem512, .ks_group = .mlkem512, .bad_len = mlkem512_ek_len - 1 },
+        .{ .group = .mlkem768, .ks_group = .mlkem768, .bad_len = mlkem_ek_len - 1 },
+        .{ .group = .mlkem1024, .ks_group = .mlkem1024, .bad_len = mlkem1024_ek_len - 1 },
+    };
+    for (cases) |tc| {
+        const groups = [_]supported_groups.NamedGroup{tc.group};
+        // Direct handshake + application data.
+        {
+            var server = try Server.init(alloc, .{ .cert_chain = &.{fx.der}, .signing_key = fx.kp, .groups = &groups });
+            defer server.deinit();
+            var client = try tls_client.Client.init(alloc, .{
+                .server_name = "irc.test",
+                .trust_anchors = &.{fx.der},
+                .groups = &groups,
+                .grease = false,
+            });
+            defer client.deinit();
+            try std.testing.expectEqual(@as(usize, 1), try groupTestDrive(&server, &client));
+            try std.testing.expect(!server.hrr_sent);
+            try std.testing.expectEqual(tc.ks_group, server.selected_group);
+            try std.testing.expectEqual(tc.group, client.negotiatedGroup().?);
+            const ct = try server.encrypt("pq-direct");
+            defer alloc.free(ct);
+            const pt = try client.decrypt(ct);
+            defer alloc.free(pt);
+            try std.testing.expectEqualStrings("pq-direct", pt);
+        }
+        // HRR handshake.
+        {
+            var server = try Server.init(alloc, .{ .cert_chain = &.{fx.der}, .signing_key = fx.kp, .groups = &groups });
+            defer server.deinit();
+            var client = try tls_client.Client.init(alloc, .{
+                .server_name = "irc.test",
+                .trust_anchors = &.{fx.der},
+                .groups = &groups,
+                .grease = false,
+            });
+            defer client.deinit();
+            client.offerNoSharesForTest();
+            try std.testing.expectEqual(@as(usize, 2), try groupTestDrive(&server, &client));
+            try std.testing.expect(server.hrr_sent);
+            try std.testing.expectEqual(tc.ks_group, server.selected_group);
+            try std.testing.expectEqual(tc.group, client.negotiatedGroup().?);
+        }
+        // Truncated client share rejected with IllegalParameter.
+        {
+            var server = try Server.init(alloc, .{ .cert_chain = &.{fx.der}, .signing_key = fx.kp, .groups = &groups });
+            defer server.deinit();
+            const bad_share = try alloc.alloc(u8, tc.bad_len);
+            defer alloc.free(bad_share);
+            @memset(bad_share, 0x11);
+            var ext_buf: [2048]u8 = undefined;
+            var eb = try tls_extension.Builder.begin(&ext_buf);
+            var ver_buf: [4]u8 = undefined;
+            try eb.addTyped(.supported_versions, try tls_supported_versions.buildClient(&ver_buf, &.{tls_supported_versions.tls13}));
+            var sg_buf: [4]u8 = undefined;
+            try eb.addTyped(.supported_groups, try supported_groups.build(&sg_buf, &groups));
+            var sig_buf: [4]u8 = undefined;
+            try eb.addTyped(.signature_algorithms, try tls_signature_scheme.build(&sig_buf, &.{.ed25519}));
+            var ks_buf: [1800]u8 = undefined;
+            try eb.addTyped(.key_share, try tls_keyshare.buildClientShares(&ks_buf, &.{.{ .group = tc.ks_group, .key_exchange = bad_share }}));
+            var ch_body: std.ArrayList(u8) = .empty;
+            defer ch_body.deinit(alloc);
+            try appendU16(alloc, &ch_body, 0x0303);
+            try ch_body.appendNTimes(alloc, 0x22, 32);
+            try ch_body.append(alloc, 0);
+            try appendU16(alloc, &ch_body, 2);
+            try appendU16(alloc, &ch_body, 0x1301);
+            try ch_body.append(alloc, 1);
+            try ch_body.append(alloc, 0);
+            try ch_body.appendSlice(alloc, try eb.finish());
+            var ch_msg: std.ArrayList(u8) = .empty;
+            defer ch_msg.deinit(alloc);
+            try writeHandshake(alloc, &ch_msg, .client_hello, ch_body.items);
+            const rec = try writePlainRecord(alloc, .handshake, ch_msg.items);
+            defer alloc.free(rec);
+            try std.testing.expectError(error.IllegalParameter, server.feed(rec));
+        }
+    }
 }
 
 test "G5 SecP256r1MLKEM768 completes ECH plus HRR and carries application data" {

@@ -240,7 +240,6 @@ pub const Groups = struct {
 /// parser continues to use `tls_server.groupFromName` and keeps its historical
 /// accepted names unchanged.
 pub fn groupFromName(name: []const u8) ?NamedGroup {
-    if (std.ascii.eqlIgnoreCase(name, "SecP256r1MLKEM768")) return .secp256r1mlkem768;
     return policy.groupFromName(name);
 }
 
@@ -253,13 +252,21 @@ test "armorcli TLS groups preserve order and reject empty or duplicate options" 
         try std.testing.expectError(error.Usage, Groups.parse(bad));
 }
 
-test "armorcli group name accepts G5 case-insensitively and prints canonical IANA name" {
-    const list = try Groups.parse("x25519mlkem768:x25519:secp256r1:secp256r1mlkem768");
-    try std.testing.expectEqual(@as(usize, 4), list.count);
+test "armorcli group name accepts PQ and hybrid groups case-insensitively" {
+    const list = try Groups.parse("x25519mlkem768:x25519:secp256r1:secp256r1mlkem768:secp384r1mlkem1024:mlkem512:mlkem768:mlkem1024");
+    try std.testing.expectEqual(@as(usize, 8), list.count);
     try std.testing.expectEqual(NamedGroup.secp256r1mlkem768, list.slice()[3]);
+    try std.testing.expectEqual(NamedGroup.secp384r1mlkem1024, list.slice()[4]);
+    try std.testing.expectEqual(NamedGroup.mlkem512, list.slice()[5]);
+    try std.testing.expectEqual(NamedGroup.mlkem768, list.slice()[6]);
+    try std.testing.expectEqual(NamedGroup.mlkem1024, list.slice()[7]);
     try std.testing.expectEqualStrings("SecP256r1MLKEM768", groupName(list.slice()[3].toInt()));
+    try std.testing.expectEqualStrings("SecP384r1MLKEM1024", groupName(list.slice()[4].toInt()));
+    try std.testing.expectEqualStrings("MLKEM512", groupName(list.slice()[5].toInt()));
+    try std.testing.expectEqualStrings("MLKEM768", groupName(list.slice()[6].toInt()));
+    try std.testing.expectEqualStrings("MLKEM1024", groupName(list.slice()[7].toInt()));
     try std.testing.expectEqual(NamedGroup.secp256r1mlkem768, groupFromName("SECP256R1MLKEM768").?);
-    try std.testing.expectError(error.Usage, Groups.parse("X25519:X25519MLKEM768:P256:SecP256r1MLKEM768:X25519"));
+    try std.testing.expectError(error.Usage, Groups.parse("X25519:X25519MLKEM768:P256:SecP256r1MLKEM768:SecP384r1MLKEM1024:MLKEM512:MLKEM768:MLKEM1024:X25519"));
 }
 
 pub const max_alpn = 8;
@@ -285,8 +292,12 @@ pub fn groupName(code: u16) []const u8 {
         0x0017 => "secp256r1",
         0x0018 => "secp384r1",
         0x0019 => "secp521r1",
+        0x0200 => "MLKEM512",
+        0x0201 => "MLKEM768",
+        0x0202 => "MLKEM1024",
         0x11eb => "SecP256r1MLKEM768",
         0x11ec => "X25519MLKEM768",
+        0x11ed => "SecP384r1MLKEM1024",
         else => "unknown",
     };
 }

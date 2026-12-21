@@ -15,6 +15,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const toml = @import("../proto/toml.zig");
 const supported_groups = @import("../proto/supported_groups.zig");
+const tls_policy = @import("../crypto/tls.zig");
 const tls_server = @import("../crypto/tls_server.zig");
 const acme_cli = @import("acme_cli.zig");
 const acme_http01_listener = @import("acme_http01_listener.zig");
@@ -1369,8 +1370,8 @@ pub const TomlError = toml.ParseError || error{
 /// they want to explain how to fix the rejected setting.
 pub fn tlsPolicyHint(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.@"tls.require_hybrid_kex" => "Set require_hybrid_kex to true or false. When true, use enable_tls12 = false, early_data_max_size = 0 and webtransport.early_data = false. Omit groups or list only X25519MLKEM768.",
-        error.@"tls.groups" => "Choose 1 to 3 distinct groups from X25519MLKEM768, x25519 and secp256r1 (P-256 or P256). WebTransport requires X25519MLKEM768 or x25519.",
+        error.@"tls.require_hybrid_kex" => "Set require_hybrid_kex to true or false. When true, use enable_tls12 = false, early_data_max_size = 0 and webtransport.early_data = false. Omit groups or list only hybrid groups (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024).",
+        error.@"tls.groups" => "Choose 1 to 8 distinct groups from X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM512, MLKEM768, MLKEM1024, x25519 and secp256r1 (P-256 or P256). WebTransport requires at least one QUIC-supported group.",
         error.@"tls.allow_mldsa_client_cert" => "Set allow_mldsa_client_cert to true or false. When true, also set request_client_cert to true. Clients may still decline the certificate request.",
         error.@"tls.strict_alpn" => "Set strict_alpn to true or false. The default rejects unmatched ALPN offers. Clients that omit ALPN can still connect.",
         error.@"tls.alpn" => std.fmt.comptimePrint("List up to {d} distinct protocol names of 1 to 255 bytes each. Use alpn = [] to disable ALPN.", .{Config.max_tls_alpn_protocols}),
@@ -1968,7 +1969,9 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
         if (cfg.tls.enable_tls12 or cfg.tls.early_data_max_size != 0 or cfg.webtransport.early_data)
             return error.@"tls.require_hybrid_kex";
         if (cfg.tls.groups) |groups| {
-            if (groups.len != 1 or groups[0] != .x25519mlkem768) return error.@"tls.require_hybrid_kex";
+            for (groups) |group| {
+                if (!tls_policy.isHybridGroup(group)) return error.@"tls.require_hybrid_kex";
+            }
         }
     }
 
@@ -2570,7 +2573,7 @@ fn parseTlsPolicy(allocator: std.mem.Allocator, resolver: Resolver, doc: toml.Do
             .array => |arr| arr,
             else => return error.@"tls.groups",
         };
-        if (items.len == 0 or items.len > tls_server.default_groups.len) return error.@"tls.groups";
+        if (items.len == 0 or items.len > tls_policy.max_groups) return error.@"tls.groups";
         const list = try allocator.alloc(supported_groups.NamedGroup, items.len);
         errdefer allocator.free(list);
         for (items, list) |*item, *slot| {
@@ -2581,11 +2584,10 @@ fn parseTlsPolicy(allocator: std.mem.Allocator, resolver: Resolver, doc: toml.Do
             slot.* = tls_server.groupFromName(name) orelse return error.@"tls.groups";
         }
         tls_server.validateGroups(list) catch return error.@"tls.groups";
-        // The QUIC listener implements only X25519MLKEM768 and x25519; a list
-        // without either would leave WebTransport with no group to agree on.
+        // WebTransport requires at least one QUIC-implemented group.
         if (cfg.listen.webtransport != 0) {
             const quic_capable = for (list) |group| {
-                if (group == .x25519 or group == .x25519mlkem768) break true;
+                if (group != .secp256r1) break true;
             } else false;
             if (!quic_capable) return error.@"tls.groups";
         }
@@ -5617,6 +5619,7 @@ test "parseToml: hybrid-only TLS excludes TLS 1.2, alternative groups and early 
     for ([_][]const u8{
         strict ++ "enable_tls12=true\n",
         strict ++ "groups=['x25519']\n",
+        strict ++ "groups=['MLKEM768']\n",
         strict ++ "groups=['X25519MLKEM768', 'P-256']\n",
         strict ++ "early_data_max_size=1\n",
         strict ++ "[webtransport]\nresumption=true\nearly_data=true\n",
@@ -5626,7 +5629,7 @@ test "parseToml: hybrid-only TLS excludes TLS 1.2, alternative groups and early 
         base ++ "allow_mldsa_client_cert=true\n",
         base ++ "request_client_cert=true\nallow_mldsa_client_cert=1\n",
     }) |bad| try testing.expectError(error.@"tls.allow_mldsa_client_cert", parseToml(testing.allocator, bad, .{}));
-    var good = try parseToml(testing.allocator, strict ++ "groups=['X25519MLKEM768']\nenable_resumption=true\nrequest_client_cert=true\nallow_mldsa_client_cert=true\n", .{});
+    var good = try parseToml(testing.allocator, strict ++ "groups=['X25519MLKEM768', 'SecP384r1MLKEM1024']\nenable_resumption=true\nrequest_client_cert=true\nallow_mldsa_client_cert=true\n", .{});
     defer good.deinit(testing.allocator);
     try testing.expect(good.tls.require_hybrid_kex and good.tls.allow_mldsa_client_cert);
 }
@@ -5642,7 +5645,7 @@ test "tlsPolicyHint: rejected policy keys keep actionable repair guidance" {
         try testing.expect(std.mem.indexOf(u8, hybrid_hint, part) != null);
 
     const groups_hint = tlsPolicyHint(groups) orelse "";
-    for ([_][]const u8{ "1 to 3", "X25519MLKEM768", "x25519", "WebTransport", "P-256" }) |part|
+    for ([_][]const u8{ "1 to 8", "X25519MLKEM768", "SecP384r1MLKEM1024", "MLKEM768", "x25519", "WebTransport", "P-256" }) |part|
         try testing.expect(std.mem.indexOf(u8, groups_hint, part) != null);
 
     const mldsa_hint = tlsPolicyHint(mldsa) orelse "";

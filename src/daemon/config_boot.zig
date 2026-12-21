@@ -237,19 +237,22 @@ pub fn mapToServerConfig(cfg: config_format.Config, base: server.Config) server.
     // [tls] groups / delegated_credentials and the [webtransport] QUIC policy.
     // The groups slice borrows `cfg`, which main keeps for the process
     // lifetime (TLS settings are boot-only).
-    if (cfg.tls.require_hybrid_kex) {
+    if (cfg.tls.groups) |groups| {
+        out.tls_groups = groups;
+    } else if (cfg.tls.require_hybrid_kex) {
         out.tls_groups = &@import("../crypto/tls.zig").hybrid_only_groups;
-    } else if (cfg.tls.groups) |groups| out.tls_groups = groups;
+    }
     out.tls_delegated_credentials = cfg.tls.delegated_credentials;
     out.webtransport_quic = .{
         .resumption = cfg.webtransport.resumption,
         .early_data = cfg.webtransport.resumption and cfg.webtransport.early_data,
         .ticket_lifetime_seconds = cfg.webtransport.ticket_lifetime_seconds,
         .stateless_reset_key = cfg.webtransport.stateless_reset_key,
-        // Parse-time validation guarantees a QUIC-capable group whenever the
-        // WebTransport listener is configured; otherwise keep the default.
-        .group_order = webtransport_listener.quicGroupOrderFor(out.tls_groups) orelse out.webtransport_quic.group_order,
     };
+    if (webtransport_listener.quicGroupOrderFor(out.tls_groups)) |order| {
+        @memcpy(out.webtransport_quic.group_order_inline[0..order.len], order.slice());
+        out.webtransport_quic.group_order_inline_len = @intCast(order.len);
+    }
     out.geo_news_ca_bundle_max_bytes = std.math.cast(usize, cfg.geo.news_ca_bundle_max_bytes) orelse std.math.maxInt(usize);
     out.geo_cmd_cooldown_ms = cfg.geo.cmd_cooldown_ms;
     if (cfg.geo.default_location) |v| out.geo_default_location = v;
@@ -538,7 +541,7 @@ test "hybrid TLS policy reaches the TCP and WebTransport group lists" {
     const mapped = mapToServerConfig(parsed, .{ .port = 6680 });
     try std.testing.expectEqualSlices(@TypeOf(mapped.tls_groups[0]), &.{.x25519mlkem768}, mapped.tls_groups);
     const quic = mapped.webtransport_quic;
-    try std.testing.expectEqualSlices(@TypeOf(quic.group_order[0]), &.{.x25519mlkem768}, quic.group_order);
+    try std.testing.expectEqualSlices(@TypeOf(quic.groupOrderSlice()[0]), &.{.x25519mlkem768}, quic.groupOrderSlice());
     try std.testing.expect(quic.resumption and !quic.early_data);
     const boot = mapTlsBootConfig(parsed);
     try std.testing.expect(boot.request_client_cert and boot.allow_mldsa_client_cert and boot.strict_alpn);
@@ -552,7 +555,7 @@ test "tls groups, delegated credentials and the webtransport QUIC policy reach t
     try std.testing.expect(!defaults.tls_allow_mldsa_client_cert);
     try std.testing.expect(!defaults.webtransport_quic.resumption);
     try std.testing.expect(!defaults.webtransport_quic.early_data);
-    try std.testing.expectEqual(@as(usize, 2), defaults.webtransport_quic.group_order.len);
+    try std.testing.expectEqual(@as(usize, 2), defaults.webtransport_quic.groupOrderSlice().len);
 
     const groups = [_]@TypeOf(defaults.tls_groups[0]){ .secp256r1, .x25519 };
     parsed.tls.groups = &groups;
@@ -565,8 +568,8 @@ test "tls groups, delegated credentials and the webtransport QUIC policy reach t
     try std.testing.expect(mapped.webtransport_quic.early_data);
     try std.testing.expectEqual(@as(u32, 600), mapped.webtransport_quic.ticket_lifetime_seconds);
     try std.testing.expectEqual(@as([32]u8, @splat(7)), mapped.webtransport_quic.stateless_reset_key.?);
-    try std.testing.expectEqual(@as(usize, 1), mapped.webtransport_quic.group_order.len);
-    try std.testing.expectEqual(@TypeOf(mapped.webtransport_quic.group_order[0]).x25519, mapped.webtransport_quic.group_order[0]);
+    try std.testing.expectEqual(@as(usize, 1), mapped.webtransport_quic.groupOrderSlice().len);
+    try std.testing.expectEqual(@TypeOf(mapped.webtransport_quic.groupOrderSlice()[0]).x25519, mapped.webtransport_quic.groupOrderSlice()[0]);
 }
 
 test "sqpoll idle boot projection reaches the real reactor and neutral preflight" {

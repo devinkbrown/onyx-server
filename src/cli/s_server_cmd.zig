@@ -63,7 +63,7 @@ pub fn usage(w: *Writer) Writer.Error!void {
         \\  -accept [host:]port       listen address (default host 0.0.0.0)
         \\  -cert <chain.pem>         leaf-first certificate chain (PEM or DER)
         \\  -key <key.pem>            leaf private key (Ed25519, P-256 or RSA)
-        \\  -groups g1:g2             ordered groups from X25519MLKEM768, SecP256r1MLKEM768, X25519, P-256
+        \\  -groups g1:g2             ordered groups from X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM512, MLKEM768, MLKEM1024, X25519, P-256
         \\  -alpn p1,p2               preferred protocols, reject disjoint offers
         \\  -request-client-cert      request an optional X.509 client proof
         \\  -allow-mldsa-client-cert  allow ML-DSA with -request-client-cert

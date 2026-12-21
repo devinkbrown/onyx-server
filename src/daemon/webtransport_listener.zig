@@ -158,10 +158,11 @@ const quic_early_data_skew_ms: u32 = 10_000;
 /// Process-wide QUIC handshake counters for `/metrics`. Globals (like the
 /// replay guard) so listener copies across Helix never split or double count.
 pub const QuicStats = struct {
+    const group_count = @typeInfo(quic_handshake.KeyExchangeGroup).@"enum".field_names.len;
     /// Completed full handshakes by the fresh QUIC key-exchange group.
-    groups: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
+    groups: [group_count]std.atomic.Value(u64) = @splat(.init(0)),
     /// Completed PSK-resumed handshakes by their fresh key-exchange group.
-    resumed_groups: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) },
+    resumed_groups: [group_count]std.atomic.Value(u64) = @splat(.init(0)),
     /// Handshakes that completed with a PSK (RFC 8446 §2.2).
     resumptions: std.atomic.Value(u64) = .init(0),
     /// Completed handshakes whose 0-RTT offer was accepted / refused.
@@ -177,10 +178,7 @@ pub const QuicStats = struct {
         early_offered: bool,
         early_accepted: bool,
     ) void {
-        const group_index: usize = switch (group) {
-            .x25519mlkem768 => 0,
-            .x25519 => 1,
-        };
+        const group_index: usize = @backingInt(group);
         const groups = if (resumed) &self.resumed_groups else &self.groups;
         _ = groups[group_index].fetchAdd(1, .monotonic);
         if (resumed) _ = self.resumptions.fetchAdd(1, .monotonic);
@@ -195,11 +193,11 @@ pub const QuicStats = struct {
     /// allocating internally. Keep the established names and labels stable.
     pub fn writePrometheus(self: *const QuicStats, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
         try writeQuicCounterHeader(allocator, out, "onyx_quic_handshake_group_total", "Completed full QUIC handshakes by key exchange group");
-        inline for (.{ "x25519mlkem768", "x25519" }, 0..) |name, index| {
+        inline for (@typeInfo(quic_handshake.KeyExchangeGroup).@"enum".field_names, 0..) |name, index| {
             try out.print(allocator, "onyx_quic_handshake_group_total{{group=\"{s}\"}} {d}\n", .{ name, self.groups[index].load(.acquire) });
         }
         try writeQuicCounterHeader(allocator, out, "onyx_quic_resumed_handshake_group_total", "Completed resumed QUIC handshakes by fresh key exchange group");
-        inline for (.{ "x25519mlkem768", "x25519" }, 0..) |name, index| {
+        inline for (@typeInfo(quic_handshake.KeyExchangeGroup).@"enum".field_names, 0..) |name, index| {
             try out.print(allocator, "onyx_quic_resumed_handshake_group_total{{group=\"{s}\"}} {d}\n", .{ name, self.resumed_groups[index].load(.acquire) });
         }
         try writeQuicCounter(allocator, out, "onyx_quic_resumptions_total", "QUIC handshakes completed with PSK resumption", self.resumptions.load(.acquire));
@@ -222,42 +220,62 @@ pub var quic_stats: QuicStats = .{};
 /// Operator QUIC policy from `[webtransport]` and `[tls] groups`. Applied to a
 /// listener on cold start and to every Helix candidate, so a successor never
 /// silently runs with a different policy than its configuration.
+pub const QuicGroupOrder = struct {
+    items: [quic_handshake.max_groups]quic_handshake.KeyExchangeGroup = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const QuicGroupOrder) []const quic_handshake.KeyExchangeGroup {
+        return self.items[0..self.len];
+    }
+};
+
 pub const QuicPolicy = struct {
     resumption: bool = false,
     early_data: bool = false,
     ticket_lifetime_seconds: u32 = 86_400,
     stateless_reset_key: ?[32]u8 = null,
     group_order: []const quic_handshake.KeyExchangeGroup = &quic_handshake.default_group_order,
+    group_order_inline: [quic_handshake.max_groups]quic_handshake.KeyExchangeGroup = undefined,
+    group_order_inline_len: u8 = 0,
+
+    pub fn groupOrderSlice(self: *const QuicPolicy) []const quic_handshake.KeyExchangeGroup {
+        if (self.group_order_inline_len != 0) return self.group_order_inline[0..self.group_order_inline_len];
+        return self.group_order;
+    }
 };
 
-const quic_order_hybrid_first = [_]quic_handshake.KeyExchangeGroup{ .x25519mlkem768, .x25519 };
-const quic_order_classic_first = [_]quic_handshake.KeyExchangeGroup{ .x25519, .x25519mlkem768 };
-const quic_order_hybrid_only = [_]quic_handshake.KeyExchangeGroup{.x25519mlkem768};
-const quic_order_classic_only = [_]quic_handshake.KeyExchangeGroup{.x25519};
+/// Map a TLS named group to the QUIC handshake enum when supported by QUIC.
+pub fn quicGroupFor(group: supported_groups.NamedGroup) ?quic_handshake.KeyExchangeGroup {
+    return switch (group) {
+        .x25519mlkem768 => .x25519mlkem768,
+        .secp256r1mlkem768 => .secp256r1mlkem768,
+        .secp384r1mlkem1024 => .secp384r1mlkem1024,
+        .mlkem512 => .mlkem512,
+        .mlkem768 => .mlkem768,
+        .mlkem1024 => .mlkem1024,
+        .x25519 => .x25519,
+        else => null,
+    };
+}
 
 /// The QUIC listener's group order for a `[tls] groups` list: the subset the
-/// QUIC handshake implements (X25519MLKEM768, x25519), in the operator's
-/// order. Returns a static slice, so the result has no lifetime tie to the
-/// config. Null when the list names neither group (QUIC could never agree on
-/// a key share with this server).
-pub fn quicGroupOrderFor(groups: []const supported_groups.NamedGroup) ?[]const quic_handshake.KeyExchangeGroup {
-    var first: ?quic_handshake.KeyExchangeGroup = null;
-    var second: ?quic_handshake.KeyExchangeGroup = null;
+/// QUIC handshake implements, in the operator's order. Returned by value so it
+/// has no lifetime tie to the config. Null when the list names no QUIC group.
+pub fn quicGroupOrderFor(groups: []const supported_groups.NamedGroup) ?QuicGroupOrder {
+    var out: QuicGroupOrder = .{};
     for (groups) |group| {
-        const mapped: quic_handshake.KeyExchangeGroup = switch (group) {
-            .x25519mlkem768 => .x25519mlkem768,
-            .x25519 => .x25519,
-            else => continue,
+        const mapped = quicGroupFor(group) orelse continue;
+        var seen = false;
+        for (out.items[0..out.len]) |prior| if (prior == mapped) {
+            seen = true;
+            break;
         };
-        if (first == null) {
-            first = mapped;
-        } else if (second == null and first.? != mapped) {
-            second = mapped;
+        if (!seen and out.len < out.items.len) {
+            out.items[out.len] = mapped;
+            out.len += 1;
         }
     }
-    const head = first orelse return null;
-    if (second == null) return if (head == .x25519mlkem768) &quic_order_hybrid_only else &quic_order_classic_only;
-    return if (head == .x25519mlkem768) &quic_order_hybrid_first else &quic_order_classic_first;
+    return if (out.len == 0) null else out;
 }
 const proxy_protocol = @import("../proto/proxy_protocol.zig");
 const media_socket = @import("../substrate/media_socket.zig");
@@ -479,7 +497,8 @@ pub const WebTransportListener = struct {
     /// fields yet and they are not carried in `Snapshot` (integrator work).
     quic_enable_early_data: bool = false,
     /// Server key-exchange group order (HRR + key_share choice).
-    quic_group_order: []const quic_handshake.KeyExchangeGroup = &quic_handshake.default_group_order,
+    quic_group_order_buf: [quic_handshake.max_groups]quic_handshake.KeyExchangeGroup = .{ .x25519mlkem768, .x25519, .x25519, .x25519, .x25519, .x25519, .x25519 },
+    quic_group_order_len: usize = quic_handshake.default_group_order.len,
 
     /// Install the operator QUIC policy. Resumption draws a fresh random
     /// ticket key for this process (distinct from the TCP TLS ticket key and
@@ -489,7 +508,8 @@ pub const WebTransportListener = struct {
     pub fn applyQuicPolicy(self: *WebTransportListener, policy: QuicPolicy) !void {
         if (policy.early_data and !policy.resumption) return error.InvalidQuicPolicy;
         if (policy.ticket_lifetime_seconds == 0 or policy.ticket_lifetime_seconds > 604_800) return error.InvalidQuicPolicy;
-        if (policy.group_order.len == 0) return error.InvalidQuicPolicy;
+        const order = policy.groupOrderSlice();
+        if (order.len == 0 or order.len > quic_handshake.max_groups) return error.InvalidQuicPolicy;
         var ticket_key: ?[32]u8 = self.quic_ticket_key;
         if (policy.resumption and ticket_key == null) {
             var fresh: [32]u8 = undefined;
@@ -506,7 +526,8 @@ pub const WebTransportListener = struct {
         self.quic_ticket_key = ticket_key;
         self.quic_ticket_lifetime_seconds = policy.ticket_lifetime_seconds;
         self.quic_enable_early_data = policy.resumption and policy.early_data;
-        self.quic_group_order = policy.group_order;
+        @memcpy(self.quic_group_order_buf[0..order.len], order);
+        self.quic_group_order_len = order.len;
         self.stateless_reset_key = policy.stateless_reset_key;
         if (reset_changed) self.derived_reset_key = null;
     }
@@ -1764,7 +1785,7 @@ pub const WebTransportListener = struct {
             // RFC 9000 §10.3 / §18.2: advertise the token a later Stateless
             // Reset for this SCID will carry, derived from the static key.
             .stateless_reset_token = quic_retry.statelessResetTokenWithKey(&reset_key, conn.scidSlice()),
-            .group_order = self.quic_group_order,
+            .group_order = self.quic_group_order_buf[0..self.quic_group_order_len],
             .ticket_key = self.quic_ticket_key,
             .previous_ticket_key = self.quic_previous_ticket_key,
             .ticket_lifetime_seconds = self.quic_ticket_lifetime_seconds,
@@ -3022,15 +3043,15 @@ test "pre-establishment unsupported proof sends one Initial CONNECTION_CLOSE bef
     });
     defer client.deinit();
 
+    var groups_before: [QuicStats.group_count]u64 = undefined;
+    var resumed_groups_before: [QuicStats.group_count]u64 = undefined;
+    for (0..QuicStats.group_count) |i| {
+        groups_before[i] = quic_stats.groups[i].load(.acquire);
+        resumed_groups_before[i] = quic_stats.resumed_groups[i].load(.acquire);
+    }
     const stats_before = .{
-        .groups = [_]u64{
-            quic_stats.groups[0].load(.acquire),
-            quic_stats.groups[1].load(.acquire),
-        },
-        .resumed_groups = [_]u64{
-            quic_stats.resumed_groups[0].load(.acquire),
-            quic_stats.resumed_groups[1].load(.acquire),
-        },
+        .groups = groups_before,
+        .resumed_groups = resumed_groups_before,
         .resumptions = quic_stats.resumptions.load(.acquire),
         .early_data_accepted = quic_stats.early_data_accepted.load(.acquire),
         .early_data_rejected = quic_stats.early_data_rejected.load(.acquire),
@@ -3077,10 +3098,10 @@ test "pre-establishment unsupported proof sends one Initial CONNECTION_CLOSE bef
 
     try testing.expectEqual(@as(usize, 0), fx.lst.liveCount());
     try testing.expectEqual(@as(usize, 0), fx.lst.by_cid.count());
-    try testing.expectEqual(stats_before.groups[0], quic_stats.groups[0].load(.acquire));
-    try testing.expectEqual(stats_before.groups[1], quic_stats.groups[1].load(.acquire));
-    try testing.expectEqual(stats_before.resumed_groups[0], quic_stats.resumed_groups[0].load(.acquire));
-    try testing.expectEqual(stats_before.resumed_groups[1], quic_stats.resumed_groups[1].load(.acquire));
+    for (0..QuicStats.group_count) |i| {
+        try testing.expectEqual(stats_before.groups[i], quic_stats.groups[i].load(.acquire));
+        try testing.expectEqual(stats_before.resumed_groups[i], quic_stats.resumed_groups[i].load(.acquire));
+    }
     try testing.expectEqual(stats_before.resumptions, quic_stats.resumptions.load(.acquire));
     try testing.expectEqual(stats_before.early_data_accepted, quic_stats.early_data_accepted.load(.acquire));
     try testing.expectEqual(stats_before.early_data_rejected, quic_stats.early_data_rejected.load(.acquire));
@@ -3342,10 +3363,16 @@ test "stateless reset — never answers a datagram that could be one of our own 
 }
 
 test "QUIC policy — [tls] groups map to the QUIC subset in operator order" {
-    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .x25519mlkem768, .x25519 }, quicGroupOrderFor(&.{ .x25519mlkem768, .x25519, .secp256r1 }).?);
-    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .x25519, .x25519mlkem768 }, quicGroupOrderFor(&.{ .secp256r1, .x25519, .x25519mlkem768 }).?);
-    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{.x25519}, quicGroupOrderFor(&.{ .x25519, .secp256r1 }).?);
-    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{.x25519mlkem768}, quicGroupOrderFor(&.{.x25519mlkem768}).?);
+    const o1 = quicGroupOrderFor(&.{ .x25519mlkem768, .x25519, .secp256r1 }).?;
+    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .x25519mlkem768, .x25519 }, o1.slice());
+    const o2 = quicGroupOrderFor(&.{ .secp256r1, .x25519, .x25519mlkem768 }).?;
+    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .x25519, .x25519mlkem768 }, o2.slice());
+    const o3 = quicGroupOrderFor(&.{ .x25519, .secp256r1 }).?;
+    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{.x25519}, o3.slice());
+    const o4 = quicGroupOrderFor(&.{.x25519mlkem768}).?;
+    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{.x25519mlkem768}, o4.slice());
+    const o5 = quicGroupOrderFor(&.{ .secp384r1mlkem1024, .secp256r1mlkem768, .mlkem768 }).?;
+    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .secp384r1mlkem1024, .secp256r1mlkem768, .mlkem768 }, o5.slice());
     try testing.expect(quicGroupOrderFor(&.{.secp256r1}) == null);
 }
 
@@ -3355,12 +3382,13 @@ test "QUIC policy — applyQuicPolicy wires resumption, 0-RTT, lifetime, reset k
     defer fx.deinit();
     try testing.expectError(error.InvalidQuicPolicy, fx.lst.applyQuicPolicy(.{ .early_data = true }));
     const operator_key: [32]u8 = @splat(0x5c);
+    const mapped = quicGroupOrderFor(&.{ .x25519, .x25519mlkem768 }).?;
     try fx.lst.applyQuicPolicy(.{
         .resumption = true,
         .early_data = true,
         .ticket_lifetime_seconds = 3600,
         .stateless_reset_key = operator_key,
-        .group_order = quicGroupOrderFor(&.{ .x25519, .x25519mlkem768 }).?,
+        .group_order = mapped.slice(),
     });
     const first_ticket_key = fx.lst.quic_ticket_key.?;
     try testing.expect(!std.mem.allEqual(u8, &first_ticket_key, 0));
@@ -3400,16 +3428,18 @@ test "WebTransport QUIC stats — handshake verdicts and sent stateless resets a
     const before = quic_stats.resumptions.load(.monotonic);
     const accepted_before = quic_stats.early_data_accepted.load(.monotonic);
     const rejected_before = quic_stats.early_data_rejected.load(.monotonic);
-    const full_hybrid_before = quic_stats.groups[0].load(.monotonic);
-    const resumed_classic_before = quic_stats.resumed_groups[1].load(.monotonic);
+    const hybrid_idx = @backingInt(quic_handshake.KeyExchangeGroup.x25519mlkem768);
+    const classic_idx = @backingInt(quic_handshake.KeyExchangeGroup.x25519);
+    const full_hybrid_before = quic_stats.groups[hybrid_idx].load(.monotonic);
+    const resumed_classic_before = quic_stats.resumed_groups[classic_idx].load(.monotonic);
     quic_stats.onEstablished(.x25519mlkem768, true, true, true);
     quic_stats.onEstablished(.x25519, true, true, false);
     quic_stats.onEstablished(.x25519mlkem768, false, false, false);
     try testing.expectEqual(before + 2, quic_stats.resumptions.load(.monotonic));
     try testing.expectEqual(accepted_before + 1, quic_stats.early_data_accepted.load(.monotonic));
     try testing.expectEqual(rejected_before + 1, quic_stats.early_data_rejected.load(.monotonic));
-    try testing.expectEqual(full_hybrid_before + 1, quic_stats.groups[0].load(.monotonic));
-    try testing.expectEqual(resumed_classic_before + 1, quic_stats.resumed_groups[1].load(.monotonic));
+    try testing.expectEqual(full_hybrid_before + 1, quic_stats.groups[hybrid_idx].load(.monotonic));
+    try testing.expectEqual(resumed_classic_before + 1, quic_stats.resumed_groups[classic_idx].load(.monotonic));
 
     var rendered: std.ArrayList(u8) = .empty;
     defer rendered.deinit(testing.allocator);

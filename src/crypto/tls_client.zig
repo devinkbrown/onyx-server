@@ -44,6 +44,7 @@ const rsa_verify = @import("rsa_verify.zig");
 const rsa_sign = @import("rsa_sign.zig");
 const sign = @import("sign.zig");
 const ecdh_p256 = @import("ecdh_p256.zig");
+const ecdh_p384 = @import("ecdh_p384.zig");
 const kx = @import("kx.zig");
 const random_mod = @import("random.zig");
 
@@ -115,16 +116,28 @@ const Aes128Gcm = std.crypto.aead.aes_gcm.Aes128Gcm;
 const Aes256Gcm = std.crypto.aead.aes_gcm.Aes256Gcm;
 const ChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+const MLKem512 = std.crypto.kem.ml_kem.MLKem512;
 const MLKem768 = std.crypto.kem.ml_kem.MLKem768;
+const MLKem1024 = std.crypto.kem.ml_kem.MLKem1024;
 
 const p256_mlkem_client_share_len = ecdh_p256.public_length + MLKem768.PublicKey.encoded_length;
 const p256_mlkem_server_share_len = ecdh_p256.public_length + MLKem768.ciphertext_length;
 const p256_mlkem_client_entry_len = tls_keyshare.entry_header_len + p256_mlkem_client_share_len;
+const p384_mlkem_client_share_len = ecdh_p384.public_length + MLKem1024.PublicKey.encoded_length;
+const p384_mlkem_server_share_len = ecdh_p384.public_length + MLKem1024.ciphertext_length;
+const p384_mlkem_client_entry_len = tls_keyshare.entry_header_len + p384_mlkem_client_share_len;
+const mlkem512_client_entry_len = tls_keyshare.entry_header_len + MLKem512.PublicKey.encoded_length;
+const mlkem768_client_entry_len = tls_keyshare.entry_header_len + MLKem768.PublicKey.encoded_length;
+const mlkem1024_client_entry_len = tls_keyshare.entry_header_len + MLKem1024.PublicKey.encoded_length;
 const max_key_share_body_len = 2 + 5 +
-    (4 + kx.HybridKx.mlkem_public_len + kx.X25519Kx.public_len) +
+    (tls_keyshare.entry_header_len + kx.HybridKx.mlkem_public_len + kx.X25519Kx.public_len) +
     p256_mlkem_client_entry_len +
-    (4 + kx.X25519Kx.public_len) +
-    (4 + ecdh_p256.public_length);
+    p384_mlkem_client_entry_len +
+    mlkem512_client_entry_len +
+    mlkem768_client_entry_len +
+    mlkem1024_client_entry_len +
+    (tls_keyshare.entry_header_len + kx.X25519Kx.public_len) +
+    (tls_keyshare.entry_header_len + ecdh_p256.public_length);
 
 const HashAlg = enum { sha256, sha384 };
 
@@ -583,6 +596,12 @@ pub const Client = struct {
     /// `key_exchange` is public and retained so ClientHello2 reuses the exact
     /// share created for ClientHello1, including an HRR-only offer.
     p256_mlkem_pair: ?*P256MlKemClientPair = null,
+    /// Separate P-384 and ML-KEM-1024 ephemerals for RFC 10024 SecP384r1MLKEM1024.
+    p384_mlkem_pair: ?*P384MlKemClientPair = null,
+    /// Optional standalone ML-KEM ephemerals (draft-ietf-tls-mlkem).
+    mlkem512_pair: ?*MlKemClientPair(MLKem512) = null,
+    mlkem768_pair: ?*MlKemClientPair(MLKem768) = null,
+    mlkem1024_pair: ?*MlKemClientPair(MLKem1024) = null,
     legacy_session_id: [32]u8,
     /// ClientHello random, generated once. RFC 8446 §4.1.2 requires the second
     /// ClientHello (after a HelloRetryRequest) to carry the same random. This is
@@ -928,6 +947,61 @@ pub const Client = struct {
             p256_mlkem_pair = pair;
         }
 
+        var p384_mlkem_pair: ?*P384MlKemClientPair = null;
+        errdefer if (p384_mlkem_pair) |pair| {
+            pair.wipe();
+            allocator.destroy(pair);
+        };
+        if (std.mem.indexOfScalar(supported_groups.NamedGroup, options.groups, .secp384r1mlkem1024) != null) {
+            var p384_pair = ecdh_p384.generate() catch return error.InternalError;
+            defer secureZero(&p384_pair.secret);
+
+            var mlkem_seed: [MLKem1024.seed_length]u8 = undefined;
+            defer secureZero(&mlkem_seed);
+            random_mod.fillOsEntropy(&mlkem_seed) catch return error.InternalError;
+            var mlkem_pair = MLKem1024.KeyPair.generateDeterministic(mlkem_seed) catch return error.InternalError;
+            defer secureZero(std.mem.asBytes(&mlkem_pair.secret_key));
+
+            var key_exchange: [p384_mlkem_client_share_len]u8 = undefined;
+            @memcpy(key_exchange[0..ecdh_p384.public_length], &p384_pair.public_sec1);
+            const mlkem_public = mlkem_pair.public_key.toBytes();
+            @memcpy(key_exchange[ecdh_p384.public_length..], &mlkem_public);
+            const pair = try allocator.create(P384MlKemClientPair);
+            pair.* = .{
+                .p384 = p384_pair,
+                .mlkem = mlkem_pair,
+                .key_exchange = key_exchange,
+            };
+            p384_mlkem_pair = pair;
+        }
+
+        var mlkem512_pair: ?*MlKemClientPair(MLKem512) = null;
+        errdefer if (mlkem512_pair) |pair| {
+            pair.wipe();
+            allocator.destroy(pair);
+        };
+        if (std.mem.indexOfScalar(supported_groups.NamedGroup, options.groups, .mlkem512) != null) {
+            mlkem512_pair = try createMlKemClientPair(MLKem512, allocator);
+        }
+
+        var mlkem768_pair: ?*MlKemClientPair(MLKem768) = null;
+        errdefer if (mlkem768_pair) |pair| {
+            pair.wipe();
+            allocator.destroy(pair);
+        };
+        if (std.mem.indexOfScalar(supported_groups.NamedGroup, options.groups, .mlkem768) != null) {
+            mlkem768_pair = try createMlKemClientPair(MLKem768, allocator);
+        }
+
+        var mlkem1024_pair: ?*MlKemClientPair(MLKem1024) = null;
+        errdefer if (mlkem1024_pair) |pair| {
+            pair.wipe();
+            allocator.destroy(pair);
+        };
+        if (std.mem.indexOfScalar(supported_groups.NamedGroup, options.groups, .mlkem1024) != null) {
+            mlkem1024_pair = try createMlKemClientPair(MLKem1024, allocator);
+        }
+
         const client = Client{
             .allocator = allocator,
             .server_name = name,
@@ -959,10 +1033,18 @@ pub const Client = struct {
             .p256_pair = try ecdh_p256.generate(),
             .hybrid_pair = try kx.HybridKx.generateDeterministic(hy_seed),
             .p256_mlkem_pair = p256_mlkem_pair,
+            .p384_mlkem_pair = p384_mlkem_pair,
+            .mlkem512_pair = mlkem512_pair,
+            .mlkem768_pair = mlkem768_pair,
+            .mlkem1024_pair = mlkem1024_pair,
             .legacy_session_id = session_id,
             .client_random = random,
         };
         p256_mlkem_pair = null;
+        p384_mlkem_pair = null;
+        mlkem512_pair = null;
+        mlkem768_pair = null;
+        mlkem1024_pair = null;
         return client;
     }
 
@@ -1017,10 +1099,41 @@ pub const Client = struct {
     }
 
     fn releaseP256MlKemPair(self: *Client) void {
-        const pair = self.p256_mlkem_pair orelse return;
-        self.p256_mlkem_pair = null;
-        pair.wipe();
-        self.allocator.destroy(pair);
+        if (self.p256_mlkem_pair) |pair| {
+            self.p256_mlkem_pair = null;
+            pair.wipe();
+            self.allocator.destroy(pair);
+        }
+        if (self.p384_mlkem_pair) |pair| {
+            self.p384_mlkem_pair = null;
+            pair.wipe();
+            self.allocator.destroy(pair);
+        }
+        if (self.mlkem512_pair) |pair| {
+            self.mlkem512_pair = null;
+            pair.wipe();
+            self.allocator.destroy(pair);
+        }
+        if (self.mlkem768_pair) |pair| {
+            self.mlkem768_pair = null;
+            pair.wipe();
+            self.allocator.destroy(pair);
+        }
+        if (self.mlkem1024_pair) |pair| {
+            self.mlkem1024_pair = null;
+            pair.wipe();
+            self.allocator.destroy(pair);
+        }
+    }
+
+    fn optionalKeyShareExtReserve(self: *const Client) usize {
+        var total: usize = 0;
+        if (self.p256_mlkem_pair != null) total += p256_mlkem_client_entry_len;
+        if (self.p384_mlkem_pair != null) total += p384_mlkem_client_entry_len;
+        if (self.mlkem512_pair != null) total += mlkem512_client_entry_len;
+        if (self.mlkem768_pair != null) total += mlkem768_client_entry_len;
+        if (self.mlkem1024_pair != null) total += mlkem1024_client_entry_len;
+        return total;
     }
 
     fn cancelV2Identity(self: *Client) void {
@@ -1987,7 +2100,7 @@ pub const Client = struct {
 
     /// supported_groups body (RFC 8446 §4.2.7), preserving the configured order
     /// and preceding it with a GREASE group when enabled (RFC 8701 §3.1).
-    fn supportedGroupsBody(self: *const Client, buf: *[16]u8) Error![]const u8 {
+    fn supportedGroupsBody(self: *const Client, buf: *[2 + (tls_policy.max_groups + 1) * 2]u8) Error![]const u8 {
         var list: [tls_policy.max_groups + 1]supported_groups.NamedGroup = undefined;
         var n: usize = 0;
         if (self.greaseValue(.group)) |g| {
@@ -2047,6 +2160,22 @@ pub const Client = struct {
             .secp256r1 => .{ .group = .secp256r1, .key_exchange = &self.p256_pair.public_sec1 },
             .secp256r1mlkem768 => if (self.p256_mlkem_pair) |pair|
                 .{ .group = .secp256r1mlkem768, .key_exchange = &pair.key_exchange }
+            else
+                error.UnsupportedGroup,
+            .secp384r1mlkem1024 => if (self.p384_mlkem_pair) |pair|
+                .{ .group = .secp384r1mlkem1024, .key_exchange = &pair.key_exchange }
+            else
+                error.UnsupportedGroup,
+            .mlkem512 => if (self.mlkem512_pair) |pair|
+                .{ .group = .mlkem512, .key_exchange = &pair.key_exchange }
+            else
+                error.UnsupportedGroup,
+            .mlkem768 => if (self.mlkem768_pair) |pair|
+                .{ .group = .mlkem768, .key_exchange = &pair.key_exchange }
+            else
+                error.UnsupportedGroup,
+            .mlkem1024 => if (self.mlkem1024_pair) |pair|
+                .{ .group = .mlkem1024, .key_exchange = &pair.key_exchange }
             else
                 error.UnsupportedGroup,
             .x25519mlkem768 => .{ .group = .x25519mlkem768, .key_exchange = hybrid_share },
@@ -2124,7 +2253,7 @@ pub const Client = struct {
         // Extensions built into a heap buffer sized for the (large, hybrid) key
         // share plus the ECH extension. The ECH path is handshake setup, not the
         // hot path, so allocation here is fine.
-        const g5_ext_reserve = if (self.p256_mlkem_pair != null) p256_mlkem_client_entry_len else 0;
+        const g5_ext_reserve = self.optionalKeyShareExtReserve();
         const ext_cap = ech_ext_data.len + 8192 + g5_ext_reserve;
         const ext_buf = try a.alloc(u8, ext_cap);
         defer a.free(ext_buf);
@@ -2139,7 +2268,7 @@ pub const Client = struct {
         var versions_buf: [8]u8 = undefined;
         try eb.addTyped(.supported_versions, try self.supportedVersionsBody(&versions_buf));
 
-        var groups_buf: [16]u8 = undefined;
+        var groups_buf: [2 + (tls_policy.max_groups + 1) * 2]u8 = undefined;
         try eb.addTyped(.supported_groups, try self.supportedGroupsBody(&groups_buf));
 
         var sigs_buf: [16]u8 = undefined;
@@ -2480,7 +2609,7 @@ pub const Client = struct {
 
         // draft-ietf-tls-esni §6.2 GREASE ECH (opt-in, only without real ECH).
         const grease_ech: ?[]const u8 = if (self.ech_grease and !self.ech_active) try self.echGreaseBody() else null;
-        const g5_ext_reserve = if (self.p256_mlkem_pair != null) p256_mlkem_client_entry_len else 0;
+        const g5_ext_reserve = self.optionalKeyShareExtReserve();
         const ext_cap = 4096 + g5_ext_reserve + if (grease_ech) |g| g.len + tls_extension.header_len else 0;
         const ext_storage = try self.allocator.alloc(u8, ext_cap);
         defer self.allocator.free(ext_storage);
@@ -2497,7 +2626,7 @@ pub const Client = struct {
         try ext_builder.addTyped(.supported_versions, try self.supportedVersionsBody(&versions_buf));
 
         // Prefer the post-quantum hybrid, then classical x25519 / P-256.
-        var groups_buf: [16]u8 = undefined;
+        var groups_buf: [2 + (tls_policy.max_groups + 1) * 2]u8 = undefined;
         try ext_builder.addTyped(.supported_groups, try self.supportedGroupsBody(&groups_buf));
 
         var sigs_buf: [16]u8 = undefined;
@@ -2961,7 +3090,7 @@ pub const Client = struct {
 
     /// The negotiated (EC)DHE secret: 32 bytes for a classical group, 64 for the
     /// X25519MLKEM768 hybrid (ml-kem_ss || x25519_ss). Fed to the key schedule.
-    const ServerKexSecret = struct { buf: [64]u8 = undefined, len: usize = 0 };
+    const ServerKexSecret = struct { buf: [80]u8 = undefined, len: usize = 0 };
 
     fn parseServerHello(self: *Client, body: []const u8) Error!ServerKexSecret {
         var c = Cursor.init(body);
@@ -3069,6 +3198,56 @@ pub const Client = struct {
                 @memcpy(out.buf[0..32], &ecdh_ss);
                 @memcpy(out.buf[32..64], &mlkem_ss);
                 out.len = 64;
+            },
+            .secp384r1mlkem1024 => {
+                if (share.key_exchange.len != p384_mlkem_server_share_len) return error.IllegalParameter;
+                const pair = self.p384_mlkem_pair orelse return error.BadState;
+                var peer_sec1: [ecdh_p384.public_length]u8 = undefined;
+                @memcpy(&peer_sec1, share.key_exchange[0..ecdh_p384.public_length]);
+                var ecdh_ss = ecdh_p384.sharedSecret(pair.p384.secret, peer_sec1) catch |err| switch (err) {
+                    error.InvalidPublicKey, error.IdentityElement => return error.IllegalParameter,
+                    else => return error.InternalError,
+                };
+                defer secureZero(&ecdh_ss);
+
+                var ciphertext: [MLKem1024.ciphertext_length]u8 = undefined;
+                @memcpy(&ciphertext, share.key_exchange[ecdh_p384.public_length..]);
+                var mlkem_ss = pair.mlkem.secret_key.decaps(&ciphertext) catch return error.InternalError;
+                defer secureZero(&mlkem_ss);
+
+                @memcpy(out.buf[0..ecdh_p384.scalar_length], &ecdh_ss);
+                @memcpy(out.buf[ecdh_p384.scalar_length..80], &mlkem_ss);
+                out.len = 80;
+            },
+            .mlkem512 => {
+                if (share.key_exchange.len != MLKem512.ciphertext_length) return error.IllegalParameter;
+                const pair = self.mlkem512_pair orelse return error.BadState;
+                var ciphertext: [MLKem512.ciphertext_length]u8 = undefined;
+                @memcpy(&ciphertext, share.key_exchange);
+                var mlkem_ss = pair.mlkem.secret_key.decaps(&ciphertext) catch return error.InternalError;
+                defer secureZero(&mlkem_ss);
+                @memcpy(out.buf[0..32], &mlkem_ss);
+                out.len = 32;
+            },
+            .mlkem768 => {
+                if (share.key_exchange.len != MLKem768.ciphertext_length) return error.IllegalParameter;
+                const pair = self.mlkem768_pair orelse return error.BadState;
+                var ciphertext: [MLKem768.ciphertext_length]u8 = undefined;
+                @memcpy(&ciphertext, share.key_exchange);
+                var mlkem_ss = pair.mlkem.secret_key.decaps(&ciphertext) catch return error.InternalError;
+                defer secureZero(&mlkem_ss);
+                @memcpy(out.buf[0..32], &mlkem_ss);
+                out.len = 32;
+            },
+            .mlkem1024 => {
+                if (share.key_exchange.len != MLKem1024.ciphertext_length) return error.IllegalParameter;
+                const pair = self.mlkem1024_pair orelse return error.BadState;
+                var ciphertext: [MLKem1024.ciphertext_length]u8 = undefined;
+                @memcpy(&ciphertext, share.key_exchange);
+                var mlkem_ss = pair.mlkem.secret_key.decaps(&ciphertext) catch return error.InternalError;
+                defer secureZero(&mlkem_ss);
+                @memcpy(out.buf[0..32], &mlkem_ss);
+                out.len = 32;
             },
             .x25519mlkem768 => {
                 // Server share = ml-kem_ct(1088) || x25519_pub(32). The combined
@@ -4031,6 +4210,44 @@ const P256MlKemClientPair = struct {
         self.* = undefined;
     }
 };
+
+const P384MlKemClientPair = struct {
+    p384: ecdh_p384.KeyPair,
+    mlkem: MLKem1024.KeyPair,
+    key_exchange: [p384_mlkem_client_share_len]u8,
+
+    fn wipe(self: *P384MlKemClientPair) void {
+        secureZero(&self.p384.secret);
+        secureZero(std.mem.asBytes(&self.mlkem.secret_key));
+        self.* = undefined;
+    }
+};
+
+fn MlKemClientPair(comptime Kem: type) type {
+    return struct {
+        mlkem: Kem.KeyPair,
+        key_exchange: [Kem.PublicKey.encoded_length]u8,
+
+        fn wipe(self: *@This()) void {
+            secureZero(std.mem.asBytes(&self.mlkem.secret_key));
+            self.* = undefined;
+        }
+    };
+}
+
+fn createMlKemClientPair(comptime Kem: type, allocator: Allocator) Error!*MlKemClientPair(Kem) {
+    var seed: [Kem.seed_length]u8 = undefined;
+    defer secureZero(&seed);
+    random_mod.fillOsEntropy(&seed) catch return error.InternalError;
+    var kp = Kem.KeyPair.generateDeterministic(seed) catch return error.InternalError;
+    defer secureZero(std.mem.asBytes(&kp.secret_key));
+    const pair = try allocator.create(MlKemClientPair(Kem));
+    pair.* = .{
+        .mlkem = kp,
+        .key_exchange = kp.public_key.toBytes(),
+    };
+    return pair;
+}
 
 const PlainRecord = struct {
     content_type: tls_record.ContentType,
@@ -11098,7 +11315,7 @@ test "RFC 10024 G5 client: four shares plus GREASE fit and allocator ownership i
         .grease = true,
     });
     defer client.deinit();
-    try std.testing.expectEqual(@as(usize, 2585), max_key_share_body_len);
+    try std.testing.expectEqual(@as(usize, 7818), max_key_share_body_len);
     try std.testing.expect(client.p256_mlkem_pair != null);
 
     const hello = try client.start();

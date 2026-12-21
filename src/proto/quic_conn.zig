@@ -749,7 +749,7 @@ const ServerHandshakeSnapshot = struct {
     }
 
     fn validate(self: *const ServerHandshakeSnapshot) SnapshotError!void {
-        if (self.selected_group > 1 or self.peer_params_wire.len > snapshot_max_handshake_bytes or
+        if (self.selected_group > 6 or self.peer_params_wire.len > snapshot_max_handshake_bytes or
             self.transcript.len > snapshot_max_handshake_bytes or self.recv.len > snapshot_max_handshake_bytes or
             self.out_initial.len > snapshot_max_handshake_bytes or self.out_handshake.len > snapshot_max_handshake_bytes)
             return error.SnapshotTooLarge;
@@ -1151,8 +1151,16 @@ fn captureServerHandshake(allocator: Allocator, source: *const quic_handshake.Se
     errdefer allocator.free(out_handshake);
     var pair = source.x25519_pair;
     defer pair.wipe();
-    const group: u8 = @backingInt(source.selected_group);
-    const hybrid = if (group == 1) source.hybrid_keyshare else @as(@FieldType(quic_handshake.Server, "hybrid_keyshare"), @splat(0));
+    const group: u8 = switch (source.selected_group) {
+        .x25519 => 0,
+        .x25519mlkem768 => 1,
+        .secp256r1mlkem768 => 2,
+        .secp384r1mlkem1024 => 3,
+        .mlkem512 => 4,
+        .mlkem768 => 5,
+        .mlkem1024 => 6,
+    };
+    const hybrid = if (group != 0) source.hybrid_keyshare else @as(@FieldType(quic_handshake.Server, "hybrid_keyshare"), @splat(0));
     const part: ServerHandshakeSnapshot = .{
         .config_digest = try snapshotConfigDigest(allocator, source.config),
         .selected_alpn_index = selected_index,
@@ -1746,7 +1754,16 @@ pub const Conn = struct {
             quic_transport_params.decode(hs.peer_params_storage.items) catch return error.InvalidSnapshot
         else
             null;
-        hs.selected_group = @fromBackingInt(@intCast(snapshot.handshake.selected_group));
+        hs.selected_group = switch (snapshot.handshake.selected_group) {
+            0 => .x25519,
+            1 => .x25519mlkem768,
+            2 => .secp256r1mlkem768,
+            3 => .secp384r1mlkem1024,
+            4 => .mlkem512,
+            5 => .mlkem768,
+            6 => .mlkem1024,
+            else => return error.InvalidSnapshot,
+        };
         hs.hybrid_keyshare = snapshot.handshake.hybrid_keyshare;
         try hs.transcript.appendSlice(allocator, snapshot.handshake.transcript);
         try hs.recv.appendSlice(allocator, snapshot.handshake.recv);

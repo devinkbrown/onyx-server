@@ -81,7 +81,7 @@ pub fn usage(w: *Writer) Writer.Error!void {
         \\  -CAfile <bundle>     PEM trust anchors (required)
         \\  -servername <dns>    SNI and verified name (default is the connect host)
         \\  -name <dns>          override both names, including -servername
-        \\  -groups g1:g2        ordered groups from X25519MLKEM768, SecP256r1MLKEM768, X25519, P-256
+        \\  -groups g1:g2        ordered groups from X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM512, MLKEM768, MLKEM1024, X25519, P-256
         \\  -initial-shares <0..4> number of first groups to send as key shares (0=none, default=all)
         \\  -require-mldsa       require an ML-DSA handshake signature (excludes -dc)
         \\  -require-mldsa-issuers require ML-DSA signatures on certificates in the validated path

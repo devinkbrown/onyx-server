@@ -409,7 +409,17 @@ pub const TlsStats = struct {
 
     pub const Version = enum { tls13, tls12 };
 
-    pub const Group = enum { x25519mlkem768, x25519, secp256r1, other };
+    pub const Group = enum {
+        x25519mlkem768,
+        secp256r1mlkem768,
+        secp384r1mlkem1024,
+        mlkem512,
+        mlkem768,
+        mlkem1024,
+        x25519,
+        secp256r1,
+        other,
+    };
 
     /// IANA names the engines report through `cipherName()`.
     pub const suite_names = [_][]const u8{
@@ -492,6 +502,11 @@ pub const TlsStats = struct {
     fn groupOf(wire: u16) Group {
         return switch (wire) {
             0x11ec => .x25519mlkem768,
+            0x11eb => .secp256r1mlkem768,
+            0x11ed => .secp384r1mlkem1024,
+            0x0200 => .mlkem512,
+            0x0201 => .mlkem768,
+            0x0202 => .mlkem1024,
             0x001d => .x25519,
             0x0017 => .secp256r1,
             else => .other,

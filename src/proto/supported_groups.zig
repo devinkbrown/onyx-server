@@ -43,10 +43,18 @@ pub const NamedGroup = enum(u16) {
     x448 = 0x001e,
     /// FFDHE group with 2048-bit safe prime (RFC 7919).
     ffdhe2048 = 0x0100,
+    /// Standalone ML-KEM-512 (draft-ietf-tls-mlkem).
+    mlkem512 = 0x0200,
+    /// Standalone ML-KEM-768 (draft-ietf-tls-mlkem).
+    mlkem768 = 0x0201,
+    /// Standalone ML-KEM-1024 (draft-ietf-tls-mlkem).
+    mlkem1024 = 0x0202,
     /// SecP256r1MLKEM768 post-quantum hybrid (RFC 10024).
     secp256r1mlkem768 = 0x11eb,
     /// X25519MLKEM768 post-quantum hybrid (RFC 10024).
     x25519mlkem768 = 0x11ec,
+    /// SecP384r1MLKEM1024 post-quantum hybrid (RFC 10024).
+    secp384r1mlkem1024 = 0x11ed,
     _,
 
     /// Wrap a raw wire `u16` as a `NamedGroup` (total over the enum).

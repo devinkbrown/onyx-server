@@ -45,8 +45,12 @@ pub const Error = error{
 pub const NamedGroup = enum(u16) {
     x25519 = 0x001d,
     secp256r1 = 0x0017,
+    mlkem512 = 0x0200,
+    mlkem768 = 0x0201,
+    mlkem1024 = 0x0202,
     secp256r1mlkem768 = 0x11eb,
     x25519mlkem768 = 0x11ec,
+    secp384r1mlkem1024 = 0x11ed,
     _,
 
     /// Map a raw wire value onto the enum; unknown values land in the `_` tag

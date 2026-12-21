@@ -76,6 +76,7 @@ const onyx_server = @import("onyx_server");
 
 const ecdsa = onyx_server.crypto.ecdsa_p256;
 const ecdh_p256 = onyx_server.crypto.ecdh_p256;
+const ecdh_p384 = onyx_server.crypto.ecdh_p384;
 const kx = onyx_server.crypto.kx;
 const rsa_sign = onyx_server.crypto.rsa_sign;
 const rsa_verify = onyx_server.crypto.rsa_verify;
@@ -118,6 +119,7 @@ pub fn main() !void {
     all_pass = (try runEcdsa(alloc, &drbg, ec_iters)) and all_pass;
     all_pass = (try runEcdsaKeygen(alloc, &drbg, ec_iters)) and all_pass;
     all_pass = (try runEcdhP256(alloc, &drbg, ec_iters)) and all_pass;
+    all_pass = (try runEcdhP384(alloc, &drbg, @max(@as(usize, 500), ec_iters / 10))) and all_pass;
     all_pass = (try runX25519(alloc, &drbg, ec_iters)) and all_pass;
     all_pass = (try runEd25519Sign(alloc, &drbg, ec_iters)) and all_pass;
     all_pass = (try runXWingDecap(alloc, &drbg, @max(@as(usize, 500), ec_iters / 10))) and all_pass;
@@ -311,6 +313,57 @@ fn runEcdhP256(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool
     }
 
     return report(alloc, "ECDH-P256 shared     (secret = private scalar, d*Q)", fixed_t, random_t);
+}
+
+// -- ECDH-P384 shared secret -------------------------------------------------
+
+fn runEcdhP384(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
+    const peer = try ecdh_p384.generateDeterministic(@splat(0x5a));
+    const peer_public = peer.public_sec1;
+    const fixed_kp = try ecdh_p384.generateDeterministic(@splat(0x3b));
+    const fixed_secret = fixed_kp.secret;
+
+    const random_secrets = try alloc.alloc([48]u8, count);
+    defer alloc.free(random_secrets);
+    for (random_secrets) |*s| {
+        var seed: [48]u8 = undefined;
+        try drbg.fillPublic(&seed);
+        s.* = (try ecdh_p384.generateDeterministic(seed)).secret;
+    }
+
+    const fixed_t = try alloc.alloc(u64, count);
+    defer alloc.free(fixed_t);
+    const random_t = try alloc.alloc(u64, count);
+    defer alloc.free(random_t);
+
+    const schedule = try buildSchedule(alloc, drbg, count);
+    defer alloc.free(schedule);
+
+    var w: usize = 0;
+    while (w < 64) : (w += 1) {
+        std.mem.doNotOptimizeAway(ecdh_p384.sharedSecret(fixed_secret, peer_public) catch unreachable);
+    }
+
+    var work: [48]u8 = undefined;
+    var fi: usize = 0;
+    var ri: usize = 0;
+    for (schedule) |is_fixed| {
+        work = if (is_fixed) fixed_secret else random_secrets[ri];
+        std.mem.doNotOptimizeAway(&work);
+        const t0 = monotonicNanos();
+        const ss = ecdh_p384.sharedSecret(work, peer_public) catch |e| std.debug.panic("ecdh p384: {s}", .{@errorName(e)});
+        const t1 = monotonicNanos();
+        std.mem.doNotOptimizeAway(ss);
+        if (is_fixed) {
+            fixed_t[fi] = t1 -% t0;
+            fi += 1;
+        } else {
+            random_t[ri] = t1 -% t0;
+            ri += 1;
+        }
+    }
+
+    return report(alloc, "ECDH-P384 shared     (secret = private scalar, d*Q)", fixed_t, random_t);
 }
 
 // -- X25519 scalar multiplication --------------------------------------------

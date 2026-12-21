@@ -19,13 +19,17 @@ pub const default_signature_schemes = [_]SignatureScheme{
 /// ClientHello and from the server's signing capabilities.
 pub const mldsa_schemes = [_]SignatureScheme{ .mldsa65, .mldsa44, .mldsa87 };
 
-/// Implemented TLS 1.3 groups. The CLI may opt into the second RFC 10024
-/// hybrid; daemon defaults deliberately retain their existing three entries.
+/// Implemented TLS 1.3 groups. Daemon defaults deliberately retain the three
+/// established entries (`default_groups`).
 pub const implemented_groups = [_]supported_groups.NamedGroup{
     .x25519mlkem768,
     .x25519,
     .secp256r1,
     .secp256r1mlkem768,
+    .secp384r1mlkem1024,
+    .mlkem512,
+    .mlkem768,
+    .mlkem1024,
 };
 
 /// Maximum configured/advertised implemented TLS 1.3 groups. Keep storage
@@ -37,9 +41,17 @@ pub const max_groups = implemented_groups.len;
 pub const default_groups = [_]supported_groups.NamedGroup{ .x25519mlkem768, .x25519, .secp256r1 };
 pub const hybrid_only_groups = [_]supported_groups.NamedGroup{.x25519mlkem768};
 
-/// Validate a bounded list of implemented groups. Name parsing is deliberately
-/// separate: the daemon-facing `groupFromName` below remains limited to its
-/// established configuration vocabulary while the TCP CLI has its own parser.
+/// True only for PQ/traditional hybrid key-exchange groups (RFC 10024).
+/// Standalone ML-KEM groups intentionally return false so they cannot satisfy
+/// `require_hybrid_kex = true`.
+pub fn isHybridGroup(group: supported_groups.NamedGroup) bool {
+    return switch (group) {
+        .x25519mlkem768, .secp256r1mlkem768, .secp384r1mlkem1024 => true,
+        else => false,
+    };
+}
+
+/// Validate a bounded list of implemented groups.
 pub fn validateGroups(groups: []const supported_groups.NamedGroup) error{BadGroupConfig}!void {
     if (groups.len == 0 or groups.len > max_groups) return error.BadGroupConfig;
     for (groups, 0..) |group, i| {
@@ -50,12 +62,16 @@ pub fn validateGroups(groups: []const supported_groups.NamedGroup) error{BadGrou
 }
 
 /// Map a group name as an operator writes it (IANA "TLS Supported Groups"
-/// description, case-insensitive: `X25519MLKEM768`, `x25519`, `secp256r1`,
-/// plus the common aliases `P-256` / `P256`) to a group. Null
-/// for any name this engine does not implement. For the daemon's `[tls].groups`.
+/// description, case-insensitive, plus the common aliases `P-256` / `P256`).
+/// Null for any name this engine does not implement.
 pub fn groupFromName(name: []const u8) ?supported_groups.NamedGroup {
     const table = [_]struct { []const u8, supported_groups.NamedGroup }{
         .{ "x25519mlkem768", .x25519mlkem768 },
+        .{ "secp256r1mlkem768", .secp256r1mlkem768 },
+        .{ "secp384r1mlkem1024", .secp384r1mlkem1024 },
+        .{ "mlkem512", .mlkem512 },
+        .{ "mlkem768", .mlkem768 },
+        .{ "mlkem1024", .mlkem1024 },
         .{ "x25519", .x25519 },
         .{ "secp256r1", .secp256r1 },
         .{ "p-256", .secp256r1 },
@@ -467,28 +483,39 @@ test "policy allows only hardened TLS 1.2 ECDHE AEAD suites" {
     try std.testing.expect(isAllowed(.tls12, .tls_ecdhe_rsa_with_chacha20_poly1305_sha256));
 }
 
-test "TLS 1.3 group policy admits four implemented groups without widening daemon names" {
-    try std.testing.expectEqual(@as(usize, 4), max_groups);
+test "TLS 1.3 group policy admits eight implemented groups and distinguishes hybrids" {
+    try std.testing.expectEqual(@as(usize, 8), max_groups);
     try std.testing.expectEqualSlices(supported_groups.NamedGroup, &.{ .x25519mlkem768, .x25519, .secp256r1 }, &default_groups);
     try std.testing.expectEqualSlices(supported_groups.NamedGroup, &.{.x25519mlkem768}, &hybrid_only_groups);
+
+    try std.testing.expect(isHybridGroup(.x25519mlkem768));
+    try std.testing.expect(isHybridGroup(.secp256r1mlkem768));
+    try std.testing.expect(isHybridGroup(.secp384r1mlkem1024));
+    try std.testing.expect(!isHybridGroup(.mlkem512));
+    try std.testing.expect(!isHybridGroup(.mlkem768));
+    try std.testing.expect(!isHybridGroup(.mlkem1024));
+    try std.testing.expect(!isHybridGroup(.x25519));
+    try std.testing.expect(!isHybridGroup(.secp256r1));
 
     const all = [_]supported_groups.NamedGroup{
         .x25519mlkem768,
         .x25519,
         .secp256r1,
         .secp256r1mlkem768,
+        .secp384r1mlkem1024,
+        .mlkem512,
+        .mlkem768,
+        .mlkem1024,
     };
     try validateGroups(&all);
     try std.testing.expectError(error.BadGroupConfig, validateGroups(&.{}));
     try std.testing.expectError(error.BadGroupConfig, validateGroups(&.{ .x25519, .x25519 }));
-    try std.testing.expectError(error.BadGroupConfig, validateGroups(&.{
-        .x25519mlkem768,
-        .x25519,
-        .secp256r1,
-        .secp256r1mlkem768,
-        .secp256r1mlkem768,
-    }));
-    try std.testing.expect(groupFromName("SecP256r1MLKEM768") == null);
+    try std.testing.expectError(error.BadGroupConfig, validateGroups(&(all ++ [_]supported_groups.NamedGroup{.x25519})));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .secp256r1mlkem768), groupFromName("SecP256r1MLKEM768"));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .secp384r1mlkem1024), groupFromName("SecP384r1MLKEM1024"));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .mlkem512), groupFromName("MLKEM512"));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .mlkem768), groupFromName("MLKEM768"));
+    try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .mlkem1024), groupFromName("MLKEM1024"));
     try std.testing.expectEqual(@as(?supported_groups.NamedGroup, .x25519mlkem768), groupFromName("x25519mlkem768"));
 }
 
