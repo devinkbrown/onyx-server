@@ -9,10 +9,10 @@ It does not inspect session tokens, issue SESSION commands, or touch a live node
 
     ulimit -s unlimited
     OPENSSL_CONF=/dev/null python3 -B tools/armor_cert_replace_attach.py \
-      --server ../v11-pre3/bin/onyx-server --openssl "$(command -v openssl)"
+      --server zig-out/bin/onyx-server --openssl "$(command -v openssl)"
 
 Generated keys, certificates, config, daemon log, and account WAL stay inside a
-mode-0700 temporary directory below the staged mirror's .zig-cache and are
+mode-0700 temporary directory below the repository's .zig-cache and are
 removed on exit. The fixture prints only a pass/fail summary.
 """
 

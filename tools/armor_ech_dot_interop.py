@@ -517,21 +517,6 @@ def client_command(armor: Path, qemu: str | None, dot_port: int, resolver_ca: Pa
     )
 
 
-def safe_excerpt(output: str, private_values: tuple[str, ...]) -> str:
-    redacted = output
-    for value in sorted(
-        {PRIVATE_NAME, RESOLVER_NAME, ALIAS_NAME, SERVICE_NAME, "127.0.0.1",
-         "/home/kain/onyx-server", *private_values},
-        key=len,
-        reverse=True,
-    ):
-        if value:
-            redacted = redacted.replace(value, "<private>")
-    if len(redacted) <= 2200:
-        return redacted
-    return redacted[:700] + "\n...\n" + redacted[-1400:]
-
-
 def run_client(armor: Path, qemu: str | None, dot: DoTServer, resolver_ca: Path,
                origin_ca: Path, *, expect_success: bool, private_values: tuple[str, ...] = (),
                profile: str = "irc",
@@ -554,8 +539,7 @@ def run_client(armor: Path, qemu: str | None, dot: DoTServer, resolver_ca: Path,
         ech.check(result.returncode == 0 and result.stderr == "" and
                   result.stdout.endswith("\n") and result.stdout.count("\n") == 1,
                   "Armor DoT client did not emit one successful JSON session",
-                  f"exit={result.returncode}; stdout_bytes={len(result.stdout)}; stderr_bytes={len(result.stderr)}\n"
-                  f"{safe_excerpt(result.stderr, private_values)}")
+                  f"exit={result.returncode}; stdout_bytes={len(result.stdout)}; stderr_bytes={len(result.stderr)}")
         try:
             value = json.loads(result.stdout)
         except json.JSONDecodeError as exc:
