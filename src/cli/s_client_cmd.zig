@@ -25,6 +25,8 @@ const x509_cmd = @import("x509_cmd.zig");
 const tls_client = onyx_server.crypto.tls_client;
 const tls_server = onyx_server.crypto.tls_server;
 const tls_policy = onyx_server.crypto.tls;
+const ct_list = @import("ct_list_cmd.zig");
+const ct_log_list = onyx_server.crypto.ct_log_list;
 const x509 = onyx_server.crypto.x509;
 const report = @import("tls_report.zig");
 const acme_cli = onyx_server.daemon.acme_cli;
@@ -60,6 +62,10 @@ pub const Options = struct {
     middlebox_compat: bool = false,
     require_mldsa: bool = false,
     require_mldsa_issuers: bool = false,
+    ct_list_file: ?[]const u8 = null,
+    ct_authority_file: ?[]const u8 = null,
+    ct_checkpoint: ?ct_log_list.Checkpoint = null,
+    ct_min_logs: u8 = 1,
     /// On stdin EOF keep the connection open (no TCP half-close) and wait for
     /// the server to close, like `openssl s_client -ign_eof`.
     ign_eof: bool = false,
@@ -82,6 +88,10 @@ pub fn usage(w: *Writer) Writer.Error!void {
         \\  -dc                  offer delegated credentials
         \\  -cert-compression    offer TLS certificate compression
         \\  -middlebox-compat   send the TLS 1.3 compatibility CCS
+        \\  -ct-list <file>      signed CT v2 compact list (requires authority and checkpoint)
+        \\  -ct-authority <file> DER SPKI of the CT list signing authority
+        \\  -ct-checkpoint <v:d> trusted prior version and payload SHA-256 hex
+        \\  -ct-min-logs <1..24> require at least this many distinct CT logs (default 1)
         \\  -ign_eof             keep reading after stdin closes
         \\  -brief               print the session and exit without relaying stdin
         \\  -json                print one verified session as JSON and exit
@@ -89,12 +99,14 @@ pub fn usage(w: *Writer) Writer.Error!void {
         \\By default, print the verified session and relay application data.
         \\Use -groups X25519MLKEM768 to require hybrid key exchange independently
         \\of the certificate signature. See "armor ciphers" for supported values.
+        \\CT checkpoint state is not stored by the client; retain trusted version/hash values externally.
         \\
     );
 }
 
 pub fn parseArgs(args: []const []const u8) common.Error!Options {
     var opts = Options{};
+    var ct_min_logs_seen = false;
     var cur = common.ArgCursor{ .args = args };
     while (cur.next()) |a| {
         if (std.mem.eql(u8, a, "-connect")) {
@@ -105,6 +117,19 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
             opts.name = try cur.value();
         } else if (std.mem.eql(u8, a, "-CAfile")) {
             opts.ca_file = try cur.value();
+        } else if (std.mem.eql(u8, a, "-ct-list")) {
+            if (opts.ct_list_file != null) return error.Usage;
+            opts.ct_list_file = try cur.value();
+        } else if (std.mem.eql(u8, a, "-ct-authority")) {
+            if (opts.ct_authority_file != null) return error.Usage;
+            opts.ct_authority_file = try cur.value();
+        } else if (std.mem.eql(u8, a, "-ct-checkpoint")) {
+            if (opts.ct_checkpoint != null) return error.Usage;
+            opts.ct_checkpoint = try ct_list.parseCtCheckpoint(try cur.value());
+        } else if (std.mem.eql(u8, a, "-ct-min-logs")) {
+            if (ct_min_logs_seen) return error.Usage;
+            opts.ct_min_logs = try ct_list.parseCtMinLogs(try cur.value());
+            ct_min_logs_seen = true;
         } else if (std.mem.eql(u8, a, "-groups")) {
             if (opts.groups != null) return error.Usage;
             opts.groups = try transport.Groups.parse(try cur.value());
@@ -137,9 +162,22 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
     }
     if (opts.require_mldsa and opts.offer_dc) return error.Usage;
     if (opts.input == .json and opts.ign_eof) return error.Usage;
+    if (ct_min_logs_seen and opts.ct_list_file == null) return error.Usage;
+    try validateCtInputs(opts);
     const configured_group_count = if (opts.groups) |groups| groups.count else tls_server.default_groups.len;
     if (opts.initial_share_count) |count| if (count > configured_group_count) return error.Usage;
     return opts;
+}
+
+fn validateCtInputs(opts: Options) common.Error!void {
+    if (opts.ct_list_file) |file| {
+        const authority = opts.ct_authority_file orelse return error.Usage;
+        const checkpoint = opts.ct_checkpoint orelse return error.Usage;
+        if (file.len == 0 or authority.len == 0 or checkpoint.version == 0 or
+            opts.ct_min_logs == 0 or opts.ct_min_logs > onyx_server.crypto.sct_v2.max_logs) return error.Usage;
+    } else if (opts.ct_authority_file != null or opts.ct_checkpoint != null or opts.ct_min_logs != 1) {
+        return error.Usage;
+    }
 }
 
 fn parseInitialShareCount(text: []const u8) common.Error!usize {
@@ -170,6 +208,7 @@ pub fn runWithDiagnostics(gpa: Allocator, io: std.Io, opts: Options, out: *Write
 }
 
 fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *report.DiagnosticStage) !void {
+    try validateCtInputs(opts);
     const spec = opts.connect orelse return error.Usage;
     if (opts.ca_file.len == 0) return error.Usage;
     const hp = transport.splitHostPort(spec) catch return error.Usage;
@@ -178,6 +217,9 @@ fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *rep
     // matching), so `-name` overrides `-servername`, which defaults to the
     // connect host.
     const verify_name = opts.name orelse opts.server_name orelse hp.host;
+
+    var verified_ct: ?ct_log_list.Verified = null;
+    defer if (verified_ct) |*verified| verified.deinit();
 
     stage.* = .input;
     const bundle_text = try common.readInput(gpa, io, opts.ca_file);
@@ -200,9 +242,29 @@ fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *rep
     const ech_list: ?[]u8 = if (opts.ech_file) |p| try readEchConfigList(gpa, io, p) else null;
     defer if (ech_list) |l| gpa.free(l);
 
+    // Read every potentially blocking input first (notably -CAfile -). The
+    // signed-list verification and current-time checks below then sit directly
+    // on the path to dialing the endpoint.
+    const now = if (opts.ct_list_file) |list_path| blk: {
+        const compact = try ct_list.readCtCompactList(gpa, io, list_path);
+        defer gpa.free(compact);
+        const authority = try ct_list.readCtAuthority(gpa, io, opts.ct_authority_file.?);
+        defer gpa.free(authority);
+        const checked_at = common.wallClockSeconds();
+        verified_ct = try ct_log_list.verify(gpa, compact, .{
+            .authority_spki_der = authority,
+            .audience = verify_name,
+            .min_distinct_logs = opts.ct_min_logs,
+        }, checked_at, opts.ct_checkpoint.?);
+        break :blk checked_at;
+    } else common.wallClockSeconds();
+    const ct_v2_policy = if (verified_ct) |*verified| try verified.policy(verify_name, now) else null;
+
     stage.* = .configuration;
     var client = try tls_client.Client.init(gpa, .{
         .server_name = verify_name,
+        .now_unix_seconds = now,
+        .ct_v2_policy = ct_v2_policy,
         .require_mldsa = opts.require_mldsa,
         .cert_signature_schemes = if (opts.require_mldsa_issuers) &tls_policy.mldsa_schemes else null,
         .enforce_cert_signature_schemes = opts.require_mldsa_issuers,
@@ -210,7 +272,6 @@ fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *rep
         .alpn_protocols = alpn,
         .groups = if (opts.groups) |*groups| groups.slice() else &tls_server.default_groups,
         .initial_share_count = opts.initial_share_count,
-        .now_unix_seconds = common.wallClockSeconds(),
         .ech_config_list = ech_list,
         .require_ech = ech_list != null,
     });
@@ -219,6 +280,7 @@ fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *rep
     if (opts.offer_dc) client.offerDelegatedCredentials();
 
     stage.* = .connect;
+    if (verified_ct) |*verified| _ = try verified.policy(verify_name, common.wallClockSeconds());
     const stream = try transport.connect(io, hp.host, hp.port);
     defer stream.close(io);
     if (opts.input != .json) {
@@ -247,6 +309,7 @@ fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *rep
         return err;
     };
     stage.* = .verification;
+    if (verified_ct) |*verified| _ = try verified.policy(verify_name, common.wallClockSeconds());
     if (opts.input == .json) {
         _ = try report.checkedSession(&client);
         stage.* = .report;
@@ -293,6 +356,10 @@ pub fn requestsJsonOutput(args: []const []const u8) bool {
             std.mem.eql(u8, arg, "-servername") or
             std.mem.eql(u8, arg, "-name") or
             std.mem.eql(u8, arg, "-CAfile") or
+            std.mem.eql(u8, arg, "-ct-list") or
+            std.mem.eql(u8, arg, "-ct-authority") or
+            std.mem.eql(u8, arg, "-ct-checkpoint") or
+            std.mem.eql(u8, arg, "-ct-min-logs") or
             std.mem.eql(u8, arg, "-groups") or
             std.mem.eql(u8, arg, "-initial-shares") or
             std.mem.eql(u8, arg, "-alpn") or
@@ -679,6 +746,69 @@ test "armorcli s_client parseArgs accepts connect, SNI, ALPN, ECH and DC flags" 
     try testing.expect(opts.input == .none);
 }
 
+test "armorcli s_client parses the complete signed CT v2 list configuration" {
+    const digest = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const opts = try parseArgs(&.{
+        "-ct-list",       "logs.jws",
+        "-ct-authority",  "authority.der",
+        "-ct-checkpoint", "9:" ++ digest,
+        "-ct-min-logs",   "3",
+    });
+    try testing.expectEqualStrings("logs.jws", opts.ct_list_file.?);
+    try testing.expectEqualStrings("authority.der", opts.ct_authority_file.?);
+    try testing.expectEqual(@as(u64, 9), opts.ct_checkpoint.?.version);
+    try testing.expectEqual(@as(u8, 3), opts.ct_min_logs);
+    try testing.expectEqualSlices(u8, &.{
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    }, &opts.ct_checkpoint.?.payload_sha256);
+    try testing.expectError(error.Usage, parseArgs(&.{ "-ct-list", "logs.jws" }));
+    try testing.expectError(error.Usage, parseArgs(&.{ "-ct-list", "logs.jws", "-ct-authority", "authority.der" }));
+    try testing.expectError(error.Usage, parseArgs(&.{ "-ct-min-logs", "2" }));
+    try testing.expectError(error.Usage, parseArgs(&.{
+        "-ct-list",       "a",
+        "-ct-authority",  "b",
+        "-ct-checkpoint", "1:" ++ digest,
+        "-ct-list",       "c",
+    }));
+    try testing.expectError(error.Usage, parseArgs(&.{
+        "-ct-list",       "a",
+        "-ct-authority",  "b",
+        "-ct-authority",  "c",
+        "-ct-checkpoint", "1:" ++ digest,
+    }));
+    try testing.expectError(error.Usage, parseArgs(&.{
+        "-ct-list",       "a",
+        "-ct-authority",  "b",
+        "-ct-checkpoint", "1:" ++ digest,
+        "-ct-checkpoint", "2:" ++ digest,
+    }));
+    try testing.expectError(error.Usage, parseArgs(&.{
+        "-ct-list",       "a",
+        "-ct-authority",  "b",
+        "-ct-checkpoint", "1:" ++ digest,
+        "-ct-min-logs",   "1",
+        "-ct-min-logs",   "2",
+    }));
+    for ([_][]const u8{ "0", "25", "2x", "+2", "" }) |value| {
+        try testing.expectError(error.Usage, parseArgs(&.{
+            "-ct-list",       "a",
+            "-ct-authority",  "b",
+            "-ct-checkpoint", "1:" ++ digest,
+            "-ct-min-logs",   value,
+        }));
+    }
+    for ([_][]const u8{ "0:" ++ digest, "1:00", "1:" ++ digest ++ "00", "1:" ++ digest ++ ":extra", "+1:" ++ digest }) |value| {
+        try testing.expectError(error.Usage, parseArgs(&.{
+            "-ct-list",       "a",
+            "-ct-authority",  "b",
+            "-ct-checkpoint", value,
+        }));
+    }
+}
+
 test "armorcli s_client certificate compression is opt-in and accepts strict verification policy" {
     const defaults = try parseArgs(&.{});
     try testing.expect(!defaults.offer_certificate_compression);
@@ -767,6 +897,53 @@ test "armorcli s_client JSON mode detection skips option values" {
     try testing.expect(requestsJsonOutput(&.{ "-CAfile", "ca.pem", "-json", "-broken" }));
     try testing.expect(!requestsJsonOutput(&.{ "-CAfile", "-json" }));
     try testing.expect(!requestsJsonOutput(&.{ "-initial-shares", "-json" }));
+    try testing.expect(!requestsJsonOutput(&.{ "-ct-list", "-json" }));
+}
+
+test "armorcli s_client direct callers must supply complete CT inputs before I/O" {
+    var out = Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+    for ([_]Options{
+        .{ .ct_list_file = "list" },
+        .{ .ct_authority_file = "pin" },
+        .{ .ct_checkpoint = .{ .version = 1, .payload_sha256 = @splat(1) } },
+        .{ .ct_min_logs = 2 },
+    }) |partial| {
+        var opts = partial;
+        opts.connect = "localhost:443";
+        opts.ca_file = "absent-ca.pem";
+        try testing.expectError(error.Usage, run(testing.allocator, testing.io, opts, &out.writer));
+    }
+    try testing.expectEqual(0, out.written().len);
+}
+
+test "armorcli s_client CT list input is rejected before opening the network connection" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cert_buf: [1024]u8 = undefined;
+    var fx = try writeFixture(gpa, &tmp, &cert_buf, 0x7a);
+    defer fx.deinit(gpa);
+    try tmp.dir.writeFile(io, .{ .sub_path = "list.jws", .data = "eyJhbGciOiJ...\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "authority.der", .data = "placeholder" });
+    const list_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/list.jws", .{tmp.sub_path});
+    defer gpa.free(list_path);
+    const authority_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/authority.der", .{tmp.sub_path});
+    defer gpa.free(authority_path);
+    const checkpoint = "1:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const opts = try parseArgs(&.{
+        "-connect",       "127.0.0.1:1",
+        "-CAfile",        fx.cert_path,
+        "-ct-list",       list_path,
+        "-ct-authority",  authority_path,
+        "-ct-checkpoint", checkpoint,
+        "-brief",
+    });
+    var out = Writer.Allocating.init(gpa);
+    defer out.deinit();
+    try testing.expectError(error.BadCtListInput, run(gpa, io, opts, &out.writer));
+    try testing.expectEqual(@as(usize, 0), out.written().len);
 }
 
 test "armorcli s_client loopback handshake prints suite, group, chain, and verify ok" {

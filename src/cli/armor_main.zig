@@ -30,6 +30,7 @@ fn topUsage(w: *Writer) Writer.Error!void {
         \\  asn1parse   dump a DER structure
         \\  ocsp        display/verify an OCSP response, or -fetch one online
         \\  crl         display/verify an X.509 CRL (no HTTP fetch)
+        \\  ct-list     verify a signed CT v2 log list and report its checkpoint as JSON
         \\  s_client    verify a TLS 1.3 peer, then relay stdin or report with -json
         \\  s_server    TLS 1.3 echo server: -accept port -cert -key
         \\  enc         AEAD file encryption (Argon2id passphrase file; never argv)
@@ -92,6 +93,10 @@ fn dispatch(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const [
     if (std.mem.eql(u8, cmd, "crl")) {
         if (wantsHelp(args)) return cli.crl_cmd.usage(out);
         return cli.crl_cmd.run(gpa, io, try cli.crl_cmd.parseArgs(args), out);
+    }
+    if (std.mem.eql(u8, cmd, "ct-list")) {
+        if (wantsHelp(args)) return cli.ct_list_cmd.usage(out);
+        return cli.ct_list_cmd.run(gpa, io, try cli.ct_list_cmd.parseArgs(args), out);
     }
     if (std.mem.eql(u8, cmd, "s_client")) {
         if (wantsHelp(args)) return cli.s_client_cmd.usage(out);
@@ -212,6 +217,7 @@ fn usageFor(cmd: []const u8, w: *Writer) Writer.Error!void {
     if (std.mem.eql(u8, cmd, "asn1parse")) return cli.asn1parse_cmd.usage(w);
     if (std.mem.eql(u8, cmd, "ocsp")) return cli.ocsp_cmd.usage(w);
     if (std.mem.eql(u8, cmd, "crl")) return cli.crl_cmd.usage(w);
+    if (std.mem.eql(u8, cmd, "ct-list")) return cli.ct_list_cmd.usage(w);
     if (std.mem.eql(u8, cmd, "s_client")) return cli.s_client_cmd.usage(w);
     if (std.mem.eql(u8, cmd, "s_server")) return cli.s_server_cmd.usage(w);
     if (std.mem.eql(u8, cmd, "enc")) return cli.enc_cmd.usage(w);
@@ -240,6 +246,15 @@ test "armor enc, s_server, ech-gen and dc are implemented and validate their arg
     // A passphrase on argv is refused outright.
     try testing.expectError(error.Usage, dispatch(testing.allocator, std.testing.io, "enc", &.{ "-pass", "pass:hunter2" }, &aw.writer));
     try testing.expect(isStreaming("s_client") and isStreaming("s_server") and !isStreaming("enc"));
+}
+
+test "armor ct-list needs an explicit bootstrap or checkpoint" {
+    var aw = Writer.Allocating.init(testing.allocator);
+    defer aw.deinit();
+    try testing.expectError(error.Usage, dispatch(testing.allocator, std.testing.io, "ct-list", &.{}, &aw.writer));
+    try testing.expectEqual(0, aw.written().len);
+    try dispatch(testing.allocator, std.testing.io, "ct-list", &.{"--help"}, &aw.writer);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "armor ct-list") != null);
 }
 
 test "armor dispatch routes ciphers and rejects unknown commands" {

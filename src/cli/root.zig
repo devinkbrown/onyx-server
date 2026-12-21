@@ -19,6 +19,7 @@ pub const ciphers_cmd = @import("ciphers_cmd.zig");
 pub const asn1parse_cmd = @import("asn1parse_cmd.zig");
 pub const ocsp_cmd = @import("ocsp_cmd.zig");
 pub const crl_cmd = @import("crl_cmd.zig");
+pub const ct_list_cmd = @import("ct_list_cmd.zig");
 pub const tls_transport = @import("tls_transport.zig");
 pub const s_client_cmd = @import("s_client_cmd.zig");
 pub const s_server_cmd = @import("s_server_cmd.zig");
@@ -40,6 +41,7 @@ test {
     _ = asn1parse_cmd;
     _ = ocsp_cmd;
     _ = crl_cmd;
+    _ = ct_list_cmd;
     _ = tls_transport;
     _ = s_client_cmd;
     _ = s_server_cmd;
