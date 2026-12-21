@@ -66,7 +66,7 @@ The [TCP policy](../../src/crypto/tls.zig) separates `implemented_groups` from `
 
 `cert_signature_schemes` advertises acceptable issuer signatures. Setting `enforce_cert_signature_schemes` also requires the native path builder to find an allowed nonempty path. It can continue to another trusted issuer when the first path fails policy. The [path result](../../src/crypto/x509_verify.zig) includes the leaf certificate's signature algorithm and parameters. The TLS proof uses the leaf public key separately. An issuer using RSA-PSS needs supported parameters and issuer key type. ECDSA needs a matching issuer curve and hash. ML-DSA identifiers require absent parameters.
 
-For outbound HTTP, [request options](../../src/daemon/http_fetch/contracts.zig) expose `require_tls13`, `require_hybrid_kex`, `require_mldsa` and `require_mldsa_issuers`. Each is independent. Any of them or a required SCT policy excludes plaintext, skipped certificate verification and TLS 1.2 fallback. Address pinning preserves the original reference name. These are caller options, independent of the inbound listener settings.
+For outbound HTTP, [request options](../../src/daemon/http_fetch/contracts.zig) expose `require_tls13`, `require_hybrid_kex`, `require_mldsa` and `require_mldsa_issuers`. Each is independent. Any of them or a required SCT policy, including [CT v2](#pinned-ct-v2-timestamps), excludes plaintext, skipped certificate verification and TLS 1.2 fallback. Address pinning preserves the original reference name. These are caller options, independent of the inbound listener settings.
 
 Live [HTTP](../../src/daemon/http_fetch/tls_exchange.zig), [ACME](../../src/daemon/acme_runner.zig) and [SMTP](../../src/daemon/mail_sender/core.zig) clients require a positive Unix time for peer verification. The ACME client also checks the clock before minting a temporary TLS-ALPN-01 certificate. A successful clock read alone cannot establish that the host is synchronized. [Outbound counters](../../src/daemon/outbound_tls_stats.zig) record the service and proof source after a verified TLS 1.3 handshake. See [TLS metrics](../reference/config.md#tls-metrics) for the labels and their scope.
 
@@ -541,6 +541,39 @@ soft-fail for unreachable or unauthenticated CRL fetches. A definitive revoked
 serial from an authenticated, current CRL is fail-closed, and a CRL signature
 that does not verify under the issuing CA is discarded and never trusted
 (`src/crypto/crl.zig`).
+
+#### Pinned CT v2 timestamps
+
+A TLS 1.3 client or outbound HTTP request can set `ct_v2_policy` to an
+[Armor policy](../../src/crypto/sct_v2.zig). The default is `null`. Each
+log entry binds the content octets of its OID to one DER SubjectPublicKeyInfo,
+one scheme and a signing interval in Unix milliseconds. The caller sets
+`min_distinct_logs` between one and the number of pins. The client copies
+the pins at initialization. HTTP callers retain the inputs through the request.
+
+| Input | Required behavior |
+| --- | --- |
+| Log identity | Supply up to 24 distinct OIDs and distinct public keys. Use canonical [Ed25519](https://www.rfc-editor.org/rfc/rfc8410.html#section-3) or [uncompressed P-256](https://www.rfc-editor.org/rfc/rfc5480.html#section-2.2) SPKIs. |
+| Certificate | Supply trust anchors, the reference name and a positive verification time. Require a fresh certificate and a verified link to its issuer. Raw public keys, skipped verification and PSK resumption cannot establish that link. |
+| Evidence | The client requests [extension 52](https://www.rfc-editor.org/rfc/rfc9162.html#section-6.5) and OCSP. It also reads a precertificate timestamp list embedded in the leaf. An empty TLS response can accompany evidence from the other carriers. |
+| Quorum | An unpinned log contributes nothing. Each pinned log contributes at most one vote across all carriers. A bad pinned signature or timestamp fails the connection even after quorum. A configured v1 policy has its own checks and votes. |
+| Clock | The signing interval includes `valid_from_ms` and excludes `valid_until_ms`. A timestamp more than five minutes ahead of verification time fails. The interval constrains the SCT timestamp. Operators must separately retire stale trust lists. |
+
+The [wire parser](../../src/proto/ct_v2.zig) accepts at most 32 items and
+eight recognized timestamps per nonempty list. It skips other framed item
+types without crediting them. The verifier uses the validated issuer's
+SPKI and the corresponding final or reconstructed precertificate
+TBSCertificate. For OCSP it reads the selected, verified SingleResponse.
+`InsufficientScts` indicates a missing quorum. `BadSct` covers invalid
+pins, framing or signed evidence.
+
+The HTTP adapter prohibits plaintext, disabled verification and a TLS 1.2
+retry under this policy. Invalid log pins fail before dialing. A missing
+trust anchor set fails at TLS client initialization, which can follow TCP
+connect. Keep ownership of log selection, authenticated updates and
+withdrawal with the application. These checks establish signed promises.
+Merkle inclusion, consistency, log monitoring and list distribution remain
+outside this API. See the [peer tests](../audit/armor-roadmap-validation.md#ct-v2-timestamp-verification).
 
 ### TLS client and protocol codecs
 
