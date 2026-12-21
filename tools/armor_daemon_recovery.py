@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 import armor_ech_reload as lifecycle
+from armor_mldsa_client_interop import parse_openssl_version_token
 import armor_pq_interop as pq
 
 
@@ -69,6 +70,12 @@ class RecoveryFailure(RuntimeError):
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RecoveryFailure(message)
+
+
+def check_certificate_tool(version: str) -> None:
+    require(len(version.splitlines()) == 1, "expected one OpenSSL version line")
+    require(parse_openssl_version_token(version) in ("3.5.9", "4.1.1"),
+            "recovery fixture requires OpenSSL 3.5.9 or 4.1.1")
 
 
 def resolve_executable(value: str) -> str:
@@ -134,6 +141,14 @@ def make_leaf(openssl: str, work: Path, label: str, issuer: tuple[Path, Path],
     )
     pq.run(openssl, "genpkey", "-algorithm", "ED25519", "-out", key)
     pq.run(openssl, "req", "-new", "-key", key, "-out", csr, "-subj", f"/CN={TLS_NAME}")
+    if validity_days == 0:
+        # Give the negative fixture a real interval after CA creation.
+        # OpenSSL 4.1.1 requires a positive value for -days.
+        start = int(time.time())
+        validity = ("-not_before", time.strftime("%Y%m%d%H%M%SZ", time.gmtime(start)),
+                    "-not_after", time.strftime("%Y%m%d%H%M%SZ", time.gmtime(start + 2)))
+    else:
+        validity = ("-days", str(validity_days))
     pq.run(
         openssl,
         "x509",
@@ -145,8 +160,7 @@ def make_leaf(openssl: str, work: Path, label: str, issuer: tuple[Path, Path],
         "-CAkey",
         issuer[1],
         "-CAcreateserial",
-        "-days",
-        str(validity_days),
+        *validity,
         "-extfile",
         extensions,
         "-out",
@@ -898,6 +912,13 @@ def do_rehash_event(node: RecoveryNode, operator: ArmorControlClient,
     return evidence
 
 
+def wait_for_expiry(not_after: int) -> None:
+    deadline = time.monotonic() + 5
+    while int(time.time()) <= not_after:
+        require(time.monotonic() < deadline, "short-lived replacement did not expire on time")
+        time.sleep(0.05)
+
+
 def run_fixture(binary: Path, armor: Path, openssl: str, scratch: Path) -> None:
     require(sys.platform.startswith("linux") and Path("/proc/self/status").is_file(),
             "Linux /proc is required for local listener evidence")
@@ -930,9 +951,7 @@ def run_fixture(binary: Path, armor: Path, openssl: str, scratch: Path) -> None:
             f"alert_threshold_days={ALERT_THRESHOLD_DAYS}",
             flush=True,
         )
-        expired_after = cert_expired.not_after_unix
-        while int(time.time()) <= expired_after:
-            time.sleep(0.05)
+        wait_for_expiry(cert_expired.not_after_unix)
         trust_bundle = root / "staged-ca-trust.pem"
         write_trust_bundle(trust_bundle, (cert_a, cert_b))
 
@@ -1020,8 +1039,7 @@ def main() -> int:
     scratch = args.scratch_dir.resolve(strict=True)
     require(scratch.is_dir(), "--scratch-dir must be an existing directory")
     openssl_version = pq.run(openssl, "version").strip()
-    require(openssl_version.startswith("OpenSSL "), "could not identify OpenSSL")
-    require("3.5.9" in openssl_version, "recovery fixture requires the local OpenSSL 3.5.9 build")
+    check_certificate_tool(openssl_version)
     print(openssl_version, flush=True)
     server_hash = sha256(binary)
     armor_hash = sha256(armor)

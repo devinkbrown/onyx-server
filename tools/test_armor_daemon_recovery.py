@@ -42,6 +42,35 @@ def hello_retry_request() -> bytes:
 
 
 class RecoveryHarnessTests(unittest.TestCase):
+    def test_expiry_requires_passing_the_entire_last_second(self) -> None:
+        with mock.patch.object(recovery, "time") as clock:
+            clock.time.side_effect = [101.0, 101.999, 102.0]
+            clock.monotonic.return_value = 0.0
+            recovery.wait_for_expiry(101)
+            self.assertEqual(clock.sleep.call_count, 2)
+
+    def test_expiry_wait_stops_on_a_frozen_wall_clock(self) -> None:
+        with mock.patch.object(recovery, "time") as clock:
+            clock.time.return_value = 100.0
+            clock.monotonic.side_effect = [0, 1, 5]
+            with self.assertRaisesRegex(recovery.RecoveryFailure, "did not expire"):
+                recovery.wait_for_expiry(101)
+            clock.sleep.assert_called_once()
+
+    def test_certificate_tool_matches_the_pinned_executable_and_library(self) -> None:
+        for version in ("3.5.9", "4.1.1"):
+            with self.subTest(version=version):
+                recovery.check_certificate_tool(f"OpenSSL {version}")
+                dated = f"OpenSSL {version} 1 Dec 2026"
+                recovery.check_certificate_tool(f"{dated} (Library: {dated})")
+
+    def test_certificate_tool_rejects_partial_or_inconsistent_versions(self) -> None:
+        for line in ("", "LibreSSL 3.5.9", "OpenSSL 3.5.90", "OpenSSL 4.1.1-dev",
+                     "OpenSSL 4.1.1 (Library: OpenSSL 3.5.9)",
+                     "OpenSSL 3.5.9\nOpenSSL 4.1.1", "OpenSSL 3.5.8"):
+            with self.subTest(line=line), self.assertRaises(RuntimeError):
+                recovery.check_certificate_tool(line)
+
     def test_two_node_configs_keep_strict_tls_loopback_metrics_and_distinct_stores(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
