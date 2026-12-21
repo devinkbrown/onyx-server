@@ -74,6 +74,17 @@ When the service name must stay private, set `Options.require_ech` and provide a
 
 An ECH-aware driver must write every `bytes_to_send` flight returned by `feed`, including the final client Finished. Use `transportHandshakeDone()` to end that loop. If `echRejectionReady()` is true, send the one-shot batch from `takeAlert(error.EchRejected)`, release its storage and close the transport. A caller that needs an authenticated replacement list can copy `echRetryConfigs()` before destroying the client. Never use a cover handshake to send the private request. Only `handshakeDone()` permits application traffic.
 
+### Required ECH with an authenticated service binding
+
+The [ECH provisioner](../../src/crypto/tls_ech_provision.zig) manages one connection attempt and at most one replacement connection. The caller authenticates the binding, selects the service and resolves its destination before constructing `AuthenticatedServiceBinding`. Its type conveys that contract. It does not verify DNSSEC, select SVCB records, validate the source of the configuration or open sockets. Do not populate it from an unauthenticated DNS response.
+
+1. Set the original hostname and service port, the selected IP address and destination port, the binary ECHConfigList and its absolute expiry. Pass the original service port again and the original name in `tls_client.Options`. Use one exact spelling. Supply X.509 trust anchors and leave `Options.ech_config_list` unset. Keep all borrowed storage unchanged until `deinit()`.
+2. Connect to `destination()`. Call `start(now)` with trustworthy Unix seconds. Write every byte of each returned output and free its buffer with the same allocator. Call `flushed(now)` only after completing the write. A `.send` result requires another write. For `.no_output`, read the peer's records and call `receive` until the next output is ready.
+3. A rejected offer requires the client Finished and then the `ech_required` alert. On `.reconnect_needed`, close that transport and open a fresh one to the same IP address and port. Call `startRetry(now)` with a fresh clock reading. The replacement comes from this connection's authenticated cover handshake. Never move it to a newly resolved endpoint or an unrelated request. See [RFC 9849 §6.1.6](https://www.rfc-editor.org/rfc/rfc9849.html#section-6.1.6).
+4. Use `establishedClient()` only after `.connected`. Any failed write, authentication failure, missing replacement, expiry or second rejection ends the operation. Close the transport and release the provisioner. This profile has no cleartext-name fallback or persistent retry cache.
+
+These restrictions reflect the application's privacy requirement. [RFC 9849 §6.1.6](https://www.rfc-editor.org/rfc/rfc9849.html#section-6.1.6) allows a replacement connection to use another address from the original service binding and normally recommends reconnecting without ECH when the authenticated server signals that ECH is disabled. This helper pins one address and stops in the disabled case because disclosing the original name would violate the caller's policy.
+
 See [the account of sending keys and record limits](../audit/armor-roadmap-validation.md#sender-record-accounting) for the application batch, control and Linux kernel rules. QUIC applies its own packet protection policy.
 
 ## Primitive inventory

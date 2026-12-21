@@ -1,6 +1,6 @@
 # Armor TLS implementation and validation record
 
-20 December 2026 · Local engineering evidence for the [Armor roadmap](../design/armor-post-quantum-roadmap.md)
+21 December 2026 · Local engineering evidence for the [Armor roadmap](../design/armor-post-quantum-roadmap.md)
 
 The immediate deployment question is whether a particular connection can meet the operator's requirements. Four observations answer it separately.
 
@@ -19,19 +19,22 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 
 | Selection | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
-| Full Debug suite, three test binaries | 12,608 | 313 | 0 |
-| Full ReleaseSafe suite, three test binaries | 12,608 | 313 | 0 |
-| TLS and CLI, Debug | 1,477 | 19 | 0 |
-| TLS and CLI, ReleaseSafe | 1,477 | 19 | 0 |
+| Full Debug suite, three test binaries | 12,614 | 313 | 0 |
+| Full ReleaseSafe suite, three test binaries | 12,614 | 313 | 0 |
+| TLS and CLI, Debug | 1,483 | 19 | 0 |
+| TLS and CLI, ReleaseSafe | 1,483 | 19 | 0 |
 | Separate fail-closed tests, each of Debug and ReleaseSafe | 179 | 0 | 0 |
 | Strict OpenSSL daemon checks | 64 | 0 | 0 |
+| GnuTLS selection, each of Debug, ReleaseSafe and ReleaseFast | 3 | 0 | 0 |
 | Onyx ECH reload, four runs with ten checks each | 40 | 0 | 0 |
 | Pinned BoGo selection | 207 | 3 | 0 |
 | Media and WebTransport selection, Debug | 844 | 35 | 0 |
 | QUIC connection, handshake, trust and listener tests, each of Debug and ReleaseSafe | 156 | 5 | 0 |
 | Independent QUIC peers, both builds and both OpenSSL versions | 32 | 0 | 0 |
 
-The full Debug and ReleaseSafe runs each accounted for all 12,921 discovered tests and reported zero leaks and zero log errors. The module binary passed 12,423 cases, the executable passed 74 and the CLI passed 111. The recorded TLS, QUIC and fixture source hashes matched before and after the run. In both build modes the focused results include 1,366 TLS passes, 19 TLS skips and 111 CLI passes. The separate fail-closed tests overlap the TLS selection.
+The final Debug and ReleaseSafe runs each accounted for all 12,927 discovered tests, with zero leaks and zero log errors. In each run the module binary passed 12,429 cases, the executable passed 74 and the CLI passed 111. The hashes of all 1,309 recorded source and build inputs matched before and after both runs. A separate check verified the hashes of the six test binaries and their worker logs, matched each worker to its list of test names and compared the outcomes by name. Both modes passed and skipped the same cases. The 313 skips comprised 306 daemon tests, five substrate tests, one protocol test and the [GnuTLS case](#gnutls-proof-interoperability).
+
+The focused results include 1,372 TLS passes, 19 TLS skips and 111 CLI passes in each build mode. The separate fail-closed tests overlap the TLS selection. Configuration setup, browser WSS, ECH reload and two Linux Helix upgrades also passed on the working tree. The only source change between those checks and the final full runs was the clock correction in the anonymous-host test.
 
 An earlier full run exposed a test helper that assumed both default clients had allocated the optional group 4587 key pair. The corrected default test asserts its absence. The four-group test requires both allocations and compares the public shares. Both focused tests and the complete rerun passed.
 
@@ -41,7 +44,21 @@ The three-node session and MARKREAD test failed once with `TestUnexpectedResult`
 
 In another run the [compaction fixture](../../src/daemon/mesh_presence_authority.zig) exhausted its 200 polls while waiting for a child. It now checks a ten-second monotonic deadline for each child and identifies the mode and byte prefix on timeout. Every successful case still requires the child to die by SIGKILL at the chosen boundary. Cleanup after a timeout cannot satisfy that condition. All 556 successor positions, from zero to the full 555-byte batch, passed in the subsequent full run and in focused Debug and ReleaseSafe runs.
 
-These results cover local development builds. Windows and FreeBSD received compile checks. Native platform runs, a staging issuer, live fleet acceptance, an independent external security assessment and module validation remain outside this evidence.
+A ReleaseSafe run after midnight UTC on 21 December failed one [anonymous host test](../../src/daemon/server/tests_managed_core.zig). The run reported 12,613 passes, 313 skips, one failure, zero leaks and zero log errors. The test treated the three digits `203` anywhere in a hexadecimal token as disclosure of an IPv4 address. Two earlier full-suite binaries and both combined-suite binaries each reproduced the failure twice on that day. The Debug traces identified the substring assertion. An independent HMAC-SHA256 calculation using the fixed fixture inputs confirmed that epoch 20,808 produces those digits inside its 32-character token. The previous epoch does not. The fixture now pins the clock to the failing day. It compares the full derived hostname with the independent expected value and with the hostname the client actually received. It still checks the address and token format, distinguishes neighboring clients and verifies WARD and both WHOIS views. The production cloak algorithm is unchanged. All 11 cloak continuity tests passed in focused Debug and ReleaseSafe runs.
+
+These results cover local development builds. Windows, FreeBSD and macOS received compile checks on the ECH binding helper. Native platform runs, a staging issuer, live fleet acceptance, an independent external security assessment and module validation remain outside this evidence.
+
+### GnuTLS proof interoperability
+
+The only skip in the `crypto` namespace in each full run required `gnutls-cli`. The [RSA server test](../../src/crypto/tls_server.zig) completed two loopback TLS 1.3 handshakes with GnuTLS 3.8.14, first with its normal priority and then with the proof restricted to RSA-PSS-RSAE-SHA256. The test uses a disposable self-signed RSA-2048 leaf with GnuTLS trust checking disabled. It exercises the live CertificateVerify signature. Separate trust and service-name checks use other peers.
+
+The real handshake and both executable-selection controls passed in all three build modes. To reproduce, put `gnutls-cli` on the test process's `PATH` and run `zig build test-mod -Dtest-filter='gnutls-cli interop:'` in Debug, then with `-Doptimize=safe` and `-Doptimize=fast`. Require three passes with zero skips in each run. The separate runs leave the original full-suite counts unchanged.
+
+### Local Linux package comparison
+
+Two `zig build package -Doptimize=fast` runs used separate empty local caches and install prefixes, the same machine and a private `0077` umask. Both compiled the daemon and completed all eight build steps. The five installed files matched byte for byte, including the daemon, reference TOML, systemd unit, OpenRC script and OpenRC settings. The daemon and OpenRC script had mode `0700` and the three data files had mode `0600`. The first attempt to capture modes used a `find` option unavailable on this host. A separate check read the mode of each installed file directly.
+
+The working-tree binary identified itself as `0.13.0+c4f2a548dee1-dirty` and had SHA-256 `d29d7da299f21eb3a46606e23506e8549e491ebbc860f3e80e608258ff5f1152`. It passed the 64 strict OpenSSL checks, all ten ECH reload checks and the six setup checks. The setup run verified the same binary digest, IRC registration and PONG, hostname rejection and continued service for the original client. These results cover local builds of a development tree. A release still needs provenance tied to its clean revision and verification on the target hosts.
 
 ## Standards and test map
 
@@ -251,6 +268,49 @@ The table shows ReleaseSafe requested heap bytes. The DER column excludes the ro
 | Same algorithms, OpenSSL 4.1.1 | 24,138 | Yes | 106,293 | 105,694 | 156,233 | 45,209 | 1,207,224 |
 
 Each build mode completed 624 pairs, including the 390 short-chain pairs and one long-chain run for each OpenSSL version plus the long Ed25519 chain. All tracked allocations returned to zero. The 24,337-byte credential increased retained memory for eight direct pairs from 150,120 to 1,216,680 bytes. This measures the two TLS engines together. A daemon capacity estimate would also need process memory, socket buffers and arrival rates.
+
+### Daemon memory and first IRC response
+
+The [Linux measurement tool](../../tools/armor_daemon_measure.py) starts a one-shard Onyx Server on IPv4 loopback with a disposable Ed25519 certificate. One profile permits only X25519. The other requires X25519MLKEM768. Both disable TLS 1.2 and resumption. The same client profile sends direct shares of 32 and 1,216 bytes respectively in a single ClientHello. Each client checks the ServerHello group, TLS 1.3, the private test CA, the name `localhost`, the exact leaf certificate, ALPN `irc` and the absence of resumption. The server must return a welcome for that client's nick and then a PONG with the client's exact marker.
+
+One run starts 40 fresh daemons. Four warm-ups are excluded. The 36 measured batches cover two profiles, three concurrency levels, three rounds and two separate measurements. The 78 timing clients use a common start barrier within each batch. Their clocks start just before connecting. Each records the return of the TLS handshake, IRC 001 and the first matching PONG. Process launch, readiness checks, certificate generation and context construction precede the timer. The client still performs local TLS and application checks during the interval.
+
+The other 78 clients pause for memory measurements. In each batch the coordinator samples the daemon at idle, after all TCP connects, inside all client callbacks for the server Finished, after all clients complete TLS and after all receive PONG. The last four readings use the same idle reference. The client Finished has yet to be sent at the callback barrier. The TLS milestone is a client observation. The PONG milestone also demonstrates that the server processed the application exchange.
+
+The early driver failed to pick up the daemon version printed on standard error and then failed to supply the nickname in the memory run. The corrected tool verifies the ready banner and both listener endpoints before taking its baseline. A cancellation check confirmed that the child was reaped and both listeners closed. The complete Debug run passed 156 client checks and recorded 90 process samples. A separate check recomputed the timing intervals, checked each signed memory change and verified both executable hashes.
+
+The following results use the [ReleaseFast package](#local-linux-package-comparison) on x86-64 Linux 6.18.57 with CPython 3.14.10 and OpenSSL 3.5.9. The compiler and both test suites had finished before the run. The 156 measured connections completed. At eight concurrent clients, the median time from connect to TLS completion was 13.257 ms with hybrid exchange and 10.990 ms with X25519. The first matching PONG took 74.246 ms and 67.068 ms respectively. The gap includes client scheduling and IRC processing. A longer run with representative traffic and network conditions is needed to choose operational thresholds.
+
+The timing columns use milliseconds since the client started connecting. Each cell gives the median, nearest-rank p95 and nearest-rank p99. Each row pools three batches, so observations from the same batch share scheduling and server load. With three or twelve observations, both upper percentiles equal the largest observation. These are local samples, too few to establish a service objective.
+
+| Group | Concurrent clients | Clients timed | TLS | IRC 001 | First PONG |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| X25519 | 1 | 3 | 3.158 / 3.351 / 3.351 | 45.730 / 45.886 / 45.886 | 46.637 / 46.803 / 46.803 |
+| X25519 | 4 | 12 | 5.368 / 6.245 / 6.245 | 51.115 / 52.495 / 52.495 | 54.700 / 59.019 / 59.019 |
+| X25519 | 8 | 24 | 10.990 / 11.625 / 11.634 | 58.678 / 60.925 / 61.122 | 67.068 / 68.826 / 68.976 |
+| X25519MLKEM768 | 1 | 3 | 3.642 / 3.681 / 3.681 | 46.419 / 47.374 / 47.374 | 47.332 / 48.241 / 48.241 |
+| X25519MLKEM768 | 4 | 12 | 5.697 / 6.567 / 6.567 | 51.047 / 51.985 / 51.985 | 55.560 / 57.625 / 57.625 |
+| X25519MLKEM768 | 8 | 24 | 13.257 / 13.881 / 14.347 | 62.942 / 66.214 / 66.348 | 74.246 / 77.621 / 77.885 |
+
+The memory columns give the median across three runs in KiB. Idle is the daemon's absolute resident set size. Each subsequent column is the median of three changes from the corresponding idle sample. Linux `VmRSS` is an approximate whole-process count. The raw report also retains `VmHWM`, the lifetime high-water mark. Neither identifies individual handshake allocations or includes kernel socket buffers.
+
+| Group | Concurrent clients | Idle | TCP | Server Finished | TLS complete | PONG |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| X25519 | 1 | 18,684 | 428 | 1,328 | 1,460 | 2,568 |
+| X25519 | 4 | 18,684 | 732 | 1,596 | 1,748 | 2,968 |
+| X25519 | 8 | 18,684 | 780 | 1,888 | 2,052 | 3,364 |
+| X25519MLKEM768 | 1 | 18,680 | 428 | 1,372 | 1,504 | 2,628 |
+| X25519MLKEM768 | 4 | 18,676 | 732 | 1,664 | 1,812 | 3,044 |
+| X25519MLKEM768 | 8 | 18,676 | 780 | 2,024 | 2,188 | 3,512 |
+
+Reproduce on Linux with a CPython build exposing the TLS message callback and an OpenSSL client that supplies both direct shares. The report includes individual client records, all five memory readings per batch, tool versions and artifact hashes. The scratch directory must exist. No test credentials are needed in advance.
+
+```sh
+zig build package -Doptimize=fast --prefix "$PWD/.zig-cache/armor-measure"
+python3 -B tools/armor_daemon_measure.py \
+  --binary "$PWD/.zig-cache/armor-measure/bin/onyx-server" \
+  --openssl "$(command -v openssl)" > .zig-cache/armor-daemon-results.json
+```
 
 ## Independent implementation checks
 
@@ -710,6 +770,30 @@ Both hybrid groups passed the original 11 outcomes and the rotation checks in De
 
 The two accepted HelloRetryRequests per group occur within handshakes. The replacement attempt opens a separate connection under caller control. Restarting a disposable server with a key removed exercises withdrawal. It does not model a DNS TTL or a hot reload.
 
+#### Connecting with an authenticated ECH binding
+
+The [provisioner](../../src/crypto/tls_ech_provision.zig) takes an [authenticated service binding](../architecture/crypto.md#required-ech-with-an-authenticated-service-binding) from the caller. The binding includes the binary ECHConfigList, original hostname and service port, resolved endpoint and absolute expiry. The application is responsible for authenticating this input. The helper requires a usable list, a distinct public name, ordinary X.509 trust and a positive clock. A second list supplied in the TLS options is an error.
+
+A retry has two decisions. After the client has sent Finished and the rejection alert, the provisioner checks the authenticated replacement and the remaining lifetime. When the caller opens the fresh transport it checks time again. A clock rollback or crossing the expiry boundary prevents a second ClientHello. The six focused tests include direct acceptance, recovery, bad binding inputs, failed public-name authentication, clock changes and missing or repeated replacement. They passed in Debug and ReleaseSafe on Linux x86-64 and in ReleaseSafe under AArch64 emulation. Windows, FreeBSD and macOS received compile checks only.
+
+The [independent test](../../tools/armor_ech_provision_interop.py) starts one OpenSSL 4.1.1 listener with separate public and private identities. The [Armor driver](../../tools/armor_ech_provision_client.zig) receives only a port, the trust anchor and one initial list. Both the client and the OpenSSL trace must agree on the result.
+
+| Starting list | Required evidence |
+| --- | --- |
+| Current | One connection with ECH accepted, X25519MLKEM768, ALPN `irc`, an ML-DSA-65 proof and one ML-DSA-65 issuer signature. |
+| Stale | One authenticated rejection followed by a fresh connection to the same endpoint. Only the successful second handshake permits application traffic. It must meet the same identity and algorithm requirements as the direct case. |
+
+In each build mode OpenSSL accepted three connections, received three client Finished messages and reported one alert 121. The outer hellos carried the current, stale and current IDs in that order. Each exposed only the public SNI. The second handshake's EncryptedExtensions contained the expected replacement bytes. The client received no replacement file. This covers a caller-supplied configuration on loopback. It neither queries DNS nor demonstrates live publication or resolver authentication.
+
+```sh
+zig build-exe -OReleaseSafe --dep onyx_server --dep tls_transport \
+  -Mroot=tools/armor_ech_provision_client.zig -OReleaseSafe -Monyx_server=src/root.zig \
+  --dep onyx_server -OReleaseSafe -Mtls_transport=src/cli/tls_transport.zig \
+  -femit-bin=.zig-cache/ech-provision-client
+python3 -B tools/armor_ech_provision_interop.py --client .zig-cache/ech-provision-client \
+  --openssl /path/to/openssl-4
+```
+
 #### ECH reload on a running daemon
 
 The [Linux reload test](../../tools/armor_ech_reload.py) starts one disposable Onyx Server on loopback. An authenticated test operator issues four IRC `REHASH` commands. Two Armor clients establish ECH with X25519MLKEM768 and ALPN `irc` before the first change. Both return the expected PONG after each change. The original child remains alive and the socket inodes at the IRC and TLS addresses stay the same.
@@ -939,6 +1023,30 @@ A separate curl 8.24.0 build with GnuTLS 3.8.14 verified the pinned `localhost` 
 
 To repeat, build `zig build quic-interop-server` and run `zig-out/bin/quic_interop_server` on a private test host. Read its ephemeral `PORT`. Pin the disposable fixture certificate for that process and use `https://localhost:PORT` as the origin. Fetch each path above with the example client, then pass `/`, `/big?n=65536`, `/nonexistent` and `/big?n=131072` together to exercise concurrent requests. Expect three 200 responses and one 404. Restart the fixture with `--retry`, repin its new certificate and repeat. Use only the body bytes for hashing. Keep the last newline in the deterministic body.
 
+### Local peer suite
+
+The [peer runner](../../tools/armor_peer_suite.py) checks eight fixed scenarios in order and records whether its source and executable inputs changed. Run from a Git checkout on Linux with `/dev/full` available. The local run used Zig 0.17.0, OpenSSL 3.5.9 and 4.1.1 and an HTTP/3 build of curl 8.24.0. Supply the tools explicitly. The runner does not download dependencies.
+
+```sh
+zig build install
+python3 -B tools/test_armor_peer_suite.py -v
+python3 -B tools/armor_peer_suite.py \
+  --armor "$PWD/zig-out/bin/armor" --zig "$(command -v zig)" \
+  --openssl /path/to/openssl-3.5 --openssl4 /path/to/openssl-4.1.1 \
+  --curl /path/to/http3-curl > .zig-cache/armor-peer-results.json
+```
+
+| Checks | Evidence required |
+| --- | --- |
+| TLS peers and tickets | Armor as both TLS client and server, full and resumed HTTP with a real ticket, and the eight-connection in-memory rotation test |
+| ECH with two groups | Separate X25519MLKEM768 and SecP256r1MLKEM768 runs with direct and retried handshakes, key overlap, withdrawal and authenticated replacement |
+| QUIC | Two native certificate-path tests, then OpenSSL and curl on loopback with and without Retry and a controlled datagram loss |
+| Certificate compression | ML-DSA and Ed25519 proof matrices, disabled compression and the expected identity refusals |
+
+Check the exit status and the JSON `status`. A complete success has eight passing scenario rows and a passing `inputs.stability` row. A failing scenario stops the sequence. Later scenarios are marked as unexecuted. The runner hashes tracked files under `src/`, the selected drivers and supplied executables. Its private copy and fixtures are temporary. It reports aggregate results without copying raw peer output, transcripts, file paths or credentials into the JSON. The binary hashes let a reader compare inputs across runs. They cannot establish how a prebuilt executable was produced.
+
+The first combined run stopped at native QUIC because its isolated copy was missing a Python import. The [runner tests](../../tools/test_armor_peer_suite.py) also caught a mismatch with the dated OpenSSL version line. Three corrected runs started from the beginning and passed all eight scenarios plus the input checks. The corrected anonymous-host fixture was part of the source inventory for the last run. A separate check matched all six executable hashes and the combined digest of the 1,327 source and driver inputs against the final receipt. Both ECH groups recorded all 19 expected outcomes. The 11 runner tests also passed. The daemon, browser, ECH binding helper, ACME, additional peer implementations and full Zig suites have separate checks.
+
 ### Reproduction
 
 Run these commands from the repository root with the pinned Zig compiler, OpenSSL 3.5, a Java 25 JDK, Python, Node and Chromium available. The [Go peer driver](../../tools/armor_go_pq_interop.py) needs Go 1.27 or later. The ECH and certificate compression checks used OpenSSL 4.1.1. These peer tools add no runtime dependency to Armor or the daemon.
@@ -983,6 +1091,7 @@ ONYX_SMOKE_HYBRID_ONLY=1 bash tools/quic_interop_irc_browser.sh
 python3 -B tools/linux_helix_webtransport_smoke.py zig-out/bin/onyx-server --rotate-certificate
 bash tools/bogo.sh
 zig build test --summary all
+zig build test -Doptimize=safe --summary all
 ```
 
 Keep fixture credentials, ticket files, transcripts and browser network logs private and ephemeral. The flight JSON contains the manifest and binary hashes, environment, peer versions, sample counts and aggregate measurements. Confirm actual test counts and skip reasons. A harness can exit successfully after skipping a missing peer.
