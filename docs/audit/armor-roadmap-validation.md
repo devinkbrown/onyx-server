@@ -19,6 +19,9 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 
 | Selection | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
+| Full suite with verified path reporting, each of Debug and ReleaseSafe | 12,780 | 317 | 0 |
+| TLS, CLI and fail-closed tests with verified path reporting, each of Debug and ReleaseSafe | 1,716 | 19 | 0 |
+| Mesh and Helix tests with verified path reporting, each of Debug and ReleaseSafe | 2,610 | 102 | 0 |
 | ACME, Windows policy, QUIC and HTTP/3 selection on Linux, each of Debug and ReleaseSafe | 596 | 13 | 0 |
 | ACME, Windows policy and QUIC selection in Windows PE, each of Debug and ReleaseSafe | 148 | 0 | 0 |
 | Resolver, ECH, HTTP, deadline and CLI diagnostics on Linux, each of Debug and ReleaseSafe | 69 | 7 | 0 |
@@ -50,6 +53,21 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 | QUIC client with quic-go, each of Debug, ReleaseSafe and ReleaseFast | 32 | 0 | 0 |
 | [TLS certificate status](#tls-certificate-status-on-loopback), two OpenSSL versions and four client builds | 1,600 | 0 | 0 |
 | [CLI status verification](#ocsp-request-encoding-and-cli-verification), each of Debug and ReleaseFast | 128 | 0 | 0 |
+
+With verified path reporting, both full runs accounted for **13,097
+tests**. Each passed 12,576 module tests, 74 server tests and 130 CLI
+tests. We checked the six binary hashes, worker assignments, log hashes,
+test names and outcomes. Both modes agreed. Neither reported leaks or
+log errors. The two new TLS cases passed. All 315 previous skips remained,
+and the system curl lacked HTTP/3 for two additional listener tests.
+[Separate HTTP/3 checks](#http3-transfer-progress) exercised those cases
+with two curl builds and retained the GnuTLS reporting failure.
+
+The focused project gates passed 1,406 TLS, 130 CLI and 180 fail-closed
+tests per mode, with 19 TLS skips. The separate mesh and Helix gates
+passed 1,126 and 1,484 tests, skipping 19 and 83 respectively. Those
+gates do not exercise the [immediate JOIN ordering](#first-message-after-two-local-joins)
+from the two-process test.
 
 With ECH discovery, both full runs accounted for **13,095 tests**.
 In each mode the module passed 12,576 and skipped 315. The server
@@ -308,6 +326,56 @@ The [OpenSSL 4.1.1 test](../../tools/armor_pq_compression_interop.py) uses a lea
 OpenSSL reported that it could not precompress the ML-DSA leaf chains. The 36 sessions exercised ordinary Certificate handling in that peer profile. The other six compressed sessions demonstrate that the client handles a compressed chain with ML-DSA issuer signatures. The driver also tested wrong roots and incorrect names on the ML-DSA-65 and Ed25519 paths. All four cases failed with their respective trust and identity errors. Each row was checked with native Debug, native ReleaseSafe and emulated AArch64 ReleaseSafe clients. These runs count the same cases in different environments.
 
 A separate check of the compressed Ed25519 chain with ECH accepted both HPKE AEADs directly and after HelloRetryRequest.
+
+### Which certificates the client verified
+
+The [path verifier](../../src/crypto/x509_verify.zig) records the first
+position of each distinct peer certificate before searching for a path.
+Only the accepted path contributes positions to the [session
+summary](../architecture/crypto.md#tls-client-session-information).
+The anchor position counts entries in the configured trust store.
+These two lists can differ because TLS permits extra certificates after
+the leaf and a verifier can choose among cross-signs. See
+[RFC 9846 §4.5.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.5.1)
+and [RFC 5280 §6.1.1](https://www.rfc-editor.org/rfc/rfc5280.html#section-6.1.1).
+
+In the [OpenSSL fixture](../../tools/armor_pq_compression_interop.py),
+the peer sends six entries in this order.
+
+| Position | Input | Result |
+| ---: | --- | --- |
+| 0 | Ed25519 leaf signed by an ML-DSA-44 intermediate | First path entry |
+| 1, 2 | Two copies of an unrelated certificate | Unused |
+| 3, 4 | Two copies of the intermediate signed by an ML-DSA-65 root | Position 3 selected |
+| 5 | Copy of the issuing root | Only local configuration can establish trust |
+
+Across both trust bundle orders, the client reported `[0, 3]` for the
+peer entries and `[2308, 2309]` for the issuer schemes. The root moved
+from slot 0 to slot 1 when the local bundle order changed. A bundle
+containing only the unrelated root failed with the trust diagnostic
+and no success output. The eight successful combinations cover plain
+and compressed Certificates, direct and retried handshakes and both
+bundle orders. The same checks on ordinary two-entry chains require
+`[0, 1]` and local anchor 0.
+
+The four clients were built with Zig 0.17.0 in Debug and ReleaseSafe
+for Linux x86-64 and Linux AArch64 under QEMU. OpenSSL 4.1.1 completed
+57 successful connections and five required refusals per build,
+including the eight additional paths and the untrusted-root control.
+The [Go test runner](../../tools/armor_bogo_pq_compression.go) completed
+37 per build, checking both the path positions and the anchor, including
+when the reported position is zero. The peer processes ran on x86-64.
+This gives 228 OpenSSL successes, 20 expected refusals and 148 Go
+runner successes. Run the [compression driver](../../tools/armor_pq_compression_interop.py)
+with the native Armor executable or a wrapper that starts it under QEMU.
+Use the [runner instructions](#compressed-ml-dsa-server-proofs) for the
+second implementation.
+
+The focused Zig checks passed 11 cases per native mode. They include a
+policy-selected alternate cross-sign, a compressed flight split across
+records at a 64-byte receive limit and direct leaf trust. The client had
+verified a path before receiving Finished but still returned no public
+session report at that point.
 
 ### Measuring the first two flights
 
@@ -777,7 +845,7 @@ zig build-exe -Osafe --dep onyx_server --dep tls_transport \
   -Osafe --dep onyx_server -Mtls_transport=src/cli/tls_transport.zig \
   -femit-bin="$out/server"
 python3 -B tools/test_armor_custody_interop.py
-for driver in interop strict recovery lifecycle
+for driver in interop strict recovery lifecycle batch
 do
   OPENSSL_CONF=/dev/null python3 -B "tools/armor_custody_$driver.py" \
     --signer "$out/signer" --server "$out/server" \
@@ -794,9 +862,28 @@ A cross build needs `--test-no-exec`, an output path and an explicit run
 of the resulting binary under the emulator.
 
 These tools do not change the deployed daemon or the ordinary Armor 1.x
-signing API. The tests exercise synchronous signing with one local owner.
-They do not establish independent operating-system identities, managed key
-storage, concurrent signing throughput or production handoff.
+signing API. They do not establish independent operating-system identities,
+managed key storage, concurrent signing throughput or production handoff.
+
+### Concurrent TLS workers
+
+The [batch driver](../../tools/armor_custody_batch.py) uses the same
+binaries and arguments as the single-connection checks. Each run covers
+three ML-DSA issuers. The four Linux builds each ran against OpenSSL
+3.5.9 and 4.1.1. Each build also passed the 30 cases rooted at
+`tools/armor_custody_signer.zig` with the signer module arguments above.
+
+| Check | Evidence across eight runs |
+| --- | --- |
+| Bounded admission | 24 refusals before seed input for repeated descriptors, duplicate handles and nine endpoints. None created an issuer record. |
+| Overlapping pins | 24 groups of eight simultaneous selections. Each held a real HelloRetryRequest. Seven retries were released together, with the first connection still waiting. All 192 finished with verified OpenSSL echoes and authenticated shutdown. |
+| Shared issuer refresh | 96 attempts stopped when a list revoked the pinned leaf. Another 48 stopped on a missing list. Supplying a valid file after the first failure could not rescue the other waiting slot. No peer received a Certificate, CertificateVerify or Finished in these cases. |
+| Cancellation and expiry | 24 cancellations before ClientHello, 24 cancellations after a verified retry and 24 idle selection deadlines. In every group a fourth slot completed a direct connection before the idle slot expired. |
+| Durable state | 120 successful single-worker controls or recoveries and 48 required restart refusals. The updated record matched the independent reference for the same issuer. |
+
+The socket waits can overlap. The signer performs cryptographic operations
+and refreshes serially. These checks establish protocol outcomes for a
+bounded batch. They give no throughput or latency guarantee.
 
 ### Mixed server credentials
 
@@ -1764,6 +1851,63 @@ passed. With these changes both build modes completed the handoff with
 OpenSSL 3.5.9 and 4.1.1. Each run included 31 expected startup refusals,
 six handoffs and two checkpoint restores.
 
+#### Replacing a CT list authority
+
+Use a new signing key only after the supervisor has authenticated its
+public pin independently. Serialize the operation with other policy
+updates. Retain the current 145-byte record separately from the old
+directory and obtain a new signature over the **same decoded payload**.
+Prepare an unused private state directory with mode 0700 and trusted
+parents. The [Linux tool](../../tools/armor_ct_checkpoint_linux.zig)
+does not need either signing key.
+
+```sh
+.zig-cache/ct-checkpoint --bootstrap --state "$fresh" \
+  --authority new.der --replace-authority old.der \
+  --name irc.example.net --min-logs 2 \
+  --restore-record "$retained_record" --list signed-again.jws
+```
+
+Require a successful exit, the expected decision and the retained
+`VERSION:SHA256`. A `withdraw` decision keeps service suspended. Retain
+the new bound record independently. Switch the pin, list and checkpoint
+together, then retire the old configuration. A later ordinary update may
+change the list or restore a withdrawn policy. If the old payload has
+expired, this procedure cannot reauthorize it. A failed or interrupted
+commit requires reconciliation before use.
+
+The change requires an exact match on the old authority binding, name
+and quorum. It rejects the same signing key, an existing destination
+record and any version or payload change at replacement. It does not
+automatically recover a lost trusted record, distribute a new pin or
+establish when the old supervisor stopped authorizing updates.
+
+```sh
+python3 -B tools/armor_ct_authority_rotation.py \
+  --client .zig-cache/ct-checkpoint --openssl "$OPENSSL"
+python3 -B tools/armor_ct_authority_tls.py \
+  --client .zig-cache/ct-checkpoint --armor zig-out/bin/armor --openssl "$OPENSSL"
+```
+
+**Local results.** The [offline driver](../../tools/armor_ct_authority_rotation.py)
+and [TLS driver](../../tools/armor_ct_authority_tls.py) each ran against
+OpenSSL 3.5.9 and 4.1.1 in both Debug and ReleaseSafe, on Linux x86-64 and
+emulated Linux AArch64. The changed checkpoint tool also passed all ten
+unit tests on each build and the existing process tests with both peers.
+
+| Exercise | Result over eight runs of each driver |
+| --- | --- |
+| Offline signing key change | 64 changes, split equally between active and withdrawn lists. The authority moved from ML-DSA-44 to 65, 65 to 87, 87 to 44 or 65 to a different 65 key. All 64 restarts kept the decision. All 64 ordinary updates advanced it. |
+| Restore after withdrawal | 64 restarts preserved withdrawal after a missing list, half in new directories and half over older active records. Both rejected the earlier active policy. |
+| Offline refusals | 392 matched the required exit status, empty stdout and expected error. These include 136 additional cases on the 44 to 65 change, covering policy changes, invalid times, wrong keys, bad records, missing files and occupied destinations. |
+| Hybrid TLS after a signing key change | 48 changes across the three ML-DSA sizes, using a different key of the same size each time. Each connection used the checkpoint read back from disk and required two independent logs. 72 handshakes succeeded and 24 refused a single timestamp. |
+| Refusals before TCP | 96 attempts stopped before connecting. They covered a signature from the retired key, withdrawal before and after a second key change, and an earlier active policy signed by the current key. |
+
+The TLS peer presented an ML-DSA-65 leaf issued by an Ed25519 CA.
+The list authority is independent of both the TLS signer and the log
+operators. These checks use private fixtures on one machine. Distribution,
+recovery across hosts and monitoring by independent observers remain open.
+
 #### Offline CT tree checks
 
 A timestamp identifies a log's promise to include an entry. To check that
@@ -1926,6 +2070,67 @@ The ReleaseSafe mesh suite first failed a separate WARD test while counting a pi
 
 The compatibility profile needs separate attention. With no staged roster the probe sometimes missed the first A-to-B message immediately after both local JOINs. This also occurred on `26138f14` and with plaintext clients. In three additional TLS trials both clients first confirmed the other's membership through JOIN or NAMES. Each trial then delivered exactly one copy to each receiver within the observation window. These later runs leave the original immediate-send result unresolved. No deployment or change to mesh authorization follows from this test.
 
+### First message after two local JOINs
+
+The [two-node probe](../../tools/armor_mesh_join.py) creates a private CA,
+two fresh serving certificates, two Linux daemons on loopback and two
+guests per trial. The client checks the certificate and IP address. The
+listener permits only TLS 1.3 with X25519MLKEM768. Each run checks the
+full-handshake counters, distinct welcomes, the secured Mooring link,
+peer counts and zero partitions. Each trial uses a fresh channel and
+alternates the first sender. The first message follows both self JOIN
+confirmations. In the separate visibility control each client also has
+to see the other nick in a JOIN or a channel-specific NAMES reply.
+
+| Profile | When the first message was sent | Debug | ReleaseSafe |
+| --- | --- | ---: | ---: |
+| Active MESSAGE_V2 | Immediately | 12/12 | 12/12 |
+| Active MESSAGE_V2 | After mutual visibility | 12/12 | 12/12 |
+| Compatibility, no staged roster | Immediately | 11/12 | 8/12 |
+| Compatibility, no staged roster | After mutual visibility | 12/12 | 12/12 |
+
+Each cell counts six bidirectional trials. The probe waits up to six
+seconds for a matching sender, channel and unique body. It then watches
+for another 400 ms to count duplicates. No duplicate was observed.
+Both immediate compatibility runs exited unsuccessfully. Four messages
+from A and one from B were missing. All five were first sends before
+either client had observed the other in that channel. All reverse sends
+arrived. A previous four-trial sample missed four of 16 immediate
+compatibility messages. Its visibility controls also had a parser issue
+with the Onyx founder and owner prefixes. The six-trial results above
+use the [corrected parser and tests](../../tools/test_armor_mesh_join.py).
+
+We repeated all eight cells after changing the probe to timestamp
+observations and retain earlier receipts on a read error. All seven
+offline tests passed. The immediate compatibility case delivered 12/12
+in Debug and 7/12 in ReleaseSafe. Three first messages from A and two
+from B timed out. All five preceded any observation of the other member.
+The other six cells again delivered 12/12 each. Across this second set
+of 96 sends, all 96 TLS connections completed with the required hybrid
+group. We observed no duplicates. These two bounded samples show intermittent
+delivery. They cannot establish a fleet failure rate.
+
+The [compatibility route](../architecture/mesh-s2s.md#legacy-message-compatibility-path)
+uses the channel membership known to each link. A local JOIN does not
+establish that another node has received that update. Client-visible
+ordering alone cannot identify the exact internal decision for a
+missing message. The failure remains open. Keep the [activation
+requirements](../design/message-v2-exact-once.md#mesh-wide-authoring-barrier)
+in place. This test does not authorize changing a fleet's roster or mode.
+
+Run each combination separately, preserving the exit status even if the
+next control passes. The receipt lists the sender's observation of the
+other user first, followed by the receiver's observation of the sender.
+
+```sh
+python3 -B tools/test_armor_mesh_join.py
+python3 -B tools/armor_mesh_join.py --server zig-out/bin/onyx-server \
+  --profile compat --order immediate --trials 6
+```
+
+Repeat with `--order visible` and both orders under `--profile active`.
+Use isolated test processes only.
+
 ### HTTP/3 transfer progress
 
 The [quic-go example client](https://github.com/quic-go/quic-go/blob/v0.67.0/example/client/main.go) at v0.67.0, built with Go 1.27.5, reproduced a stalled 1 MiB transfer after the server sent a 200 status. The client received the same stream offsets repeatedly. The sender was charging retransmissions against the connection limit. [RFC 9000 §4.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.1) accounts for the data on each stream by its highest offset. [RFC 9002 §6](https://www.rfc-editor.org/rfc/rfc9002.html#section-6) distinguishes a loss timer from a probe timeout.
@@ -1945,7 +2150,36 @@ The system curl lacked HTTP/3. An isolated [HTTP/3 build of curl](https://curl.s
 
 A separate curl 8.24.0 build with GnuTLS 3.8.14 verified the pinned `localhost` certificate, HTTP/3 status and both body digests directly and through Retry. The GnuTLS builds of curl 8.23.0 and 8.24.0 returned curl error 27 with the scripts' `--write-out` option. The independent check read the HTTP headers and body from files instead. The cause of the reporting failure remains unconfirmed.
 
-To repeat, build `zig build quic-interop-server` and run `zig-out/bin/quic_interop_server` on a private test host. Read its ephemeral `PORT`. Pin the disposable fixture certificate for that process and use `https://localhost:PORT` as the origin. Fetch each path above with the example client, then pass `/`, `/big?n=65536`, `/nonexistent` and `/big?n=131072` together to exercise concurrent requests. Expect three 200 responses and one 404. Restart the fixture with `--retry`, repin its new certificate and repeat. Use only the body bytes for hashing. Keep the last newline in the deterministic body.
+The current [loopback response test](../../tools/armor_http3_responses.py)
+reads the new fixture's public certificate directly from the parent pipe,
+requires certificate and hostname verification and checks HTTP/3 status
+lines and exact response files. It uses `--fail-early` to stop at the
+first transfer error and omits the reporting option. For
+each run it requests `/`, 64 KiB, a missing path, 256 KiB and 1 MiB
+in one curl invocation. That checks the responses without assuming
+that curl reused a particular connection. Each of the three curl builds
+above completed all five responses with and without Retry in both Debug
+and ReleaseSafe, for **60 verified responses**.
+
+The default system curl lacked HTTP/3 in the full project run. The two
+focused listener tests passed separately with OpenSSL-backed curl in
+each mode. The GnuTLS 3.8.14 build of curl 8.24.0 passed the basic request
+and failed the multiple-request invocation that used `--write-out` in both
+modes. The response test leaves that failure open.
+
+```sh
+zig build quic-interop-server
+python3 -B tools/armor_http3_responses.py \
+  --server zig-out/bin/quic_interop_server --curl /path/to/http3/curl
+PATH="/path/to/http3:$PATH" zig build test-mod '-Dtest-filter=interop: curl --http3'
+```
+
+The Python driver passes `--local-cert` to the
+[fixture](../../tools/quic_interop_server.zig). This restricts binding
+to loopback and appends a `CERT=` line to the port announcement. A
+regular invocation keeps the old output format.
+
+To repeat the original checks, build `zig build quic-interop-server` and run `zig-out/bin/quic_interop_server` on a private test host. Read its ephemeral `PORT`. Pin the disposable fixture certificate for that process and use `https://localhost:PORT` as the origin. Fetch each path above with the example client, then pass `/`, `/big?n=65536`, `/nonexistent` and `/big?n=131072` together to exercise concurrent requests. Expect three 200 responses and one 404. Restart the fixture with `--retry`, repin its new certificate and repeat. Use only the body bytes for hashing. Keep the last newline in the deterministic body.
 
 ### Local peer suite
 

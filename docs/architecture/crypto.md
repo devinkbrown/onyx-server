@@ -46,8 +46,18 @@ implemented.
 | What authenticated this handshake? | `proof_source`, `peer_signature` | The proof source is `x509`, `delegated_credential`, `raw_public_key` or `resumed_psk`. A resumed PSK has no fresh peer signature. |
 | What did the certificate verifier check? | `certificate`, `certificate_compressed` | Certificate details require a fresh path and name check. The backend is `native` or `native_and_windows`. The count is the number presented on the wire. `ocsp_stapled` records a successful leaf staple check. Time checks depend on the caller's clock. |
 | Which signatures validated the path? | `certificate.issuer_signature_ids[0..certificate.issuer_signature_count]` | Leaf first, excluding the anchor's own signature and unrelated certificates. Unknown TLS mappings appear as `null`. Directly trusting a leaf produces an empty list. |
+| Which entries did the verifier use? | `certificate.path_entry_indices[0..certificate.issuer_signature_count]`, `certificate.trust_anchor_index` | The path indices and signature IDs correspond one to one. Peer entries use their original zero-based positions. The anchor index refers separately to `Options.trust_anchors`. |
 | Which name did ECH authenticate? | `ech_accepted` | `null` means ECH was absent. On acceptance the inner name applies. Rejection yields no session summary. |
 | Did a ticket or early data participate? | `resumed`, `early_data_accepted` | Resumption can negotiate a fresh group. An absent early-data offer produces `null`. A rejected offer produces `false`. |
+
+The [path builder](../../src/crypto/x509_verify.zig) keeps the first peer
+index for identical DER entries. It copies the indices for the accepted
+path only after issuer policy passes. The configured trust anchor remains
+a [separate input](https://www.rfc-editor.org/rfc/rfc5280.html#section-6.1.1)
+even when the peer sends a copy. Direct leaf trust still reports which
+anchor matched. Indices describe a single handshake and the exact inputs
+to that verification. Reordering a bundle can change an index without
+changing the trusted key.
 
 The verified summary retains no certificate or OCSP buffers. The interactive display reads the first certificate flight for subject and issuer names. A later client certificate cannot replace that flight. [`s_client -json`](../reference/armor-cli.md#json-output) requires a fresh X.509 path and live proof and prints no relay data. It reports a bounded failure stage and class on stderr when it can.
 
@@ -680,6 +690,20 @@ connect and before sending application bytes. The store rejects a backwards
 clock. A new policy applies to new connections. The caller decides when
 to close established connections. See [operating instructions](../reference/armor-cli.md#verify-a-signed-ct-log-list).
 
+**Replacing the list authority.** The [Linux checkpoint tool](../../tools/armor_ct_checkpoint_linux.zig)
+can move a current signed policy to a different ML-DSA authority. The
+supervisor supplies both public keys and the last trusted record for the
+old key, name and quorum. The new key must sign the exact decoded payload,
+including its version and validity interval. The store verifies that list
+under the new key and checks the retained version and digest before its
+first write to the new directory. An authenticated withdrawal stays in
+force. Change policy in a later, separately verified update.
+
+Use the [replacement procedure](../audit/armor-roadmap-validation.md#replacing-a-ct-list-authority)
+only while the retained policy is valid. The supervisor controls which
+directory and key clients use and must retire the old configuration.
+The old record does not authorize a new key or establish its own freshness.
+
 #### Offline log monitoring
 
 The [offline monitor](../../tools/armor_ct_monitor.zig) checks one SCT
@@ -736,7 +760,7 @@ a loopback port for this exercise. It accepts one TLS 1.3 connection with
 SNI `localhost`, X25519MLKEM768 and ALPN `irc`. It issues no tickets and
 allows no early data.
 
-A trusted launcher creates an unnamed Linux
+For each connection a trusted launcher creates an unnamed Linux
 [`SOCK_SEQPACKET` socketpair](https://man7.org/linux/man-pages/man7/unix.7.html)
 and gives each worker one end. The [channel](../../tools/armor_custody_channel.zig)
 checks the socket family, type, local and peer addresses, and sets
@@ -764,6 +788,30 @@ a process.
    leaf and its own transcript before sending the flight. Losing the
    signer ends the attempt. The worker cannot request a second signature
    or substitute a different key.
+
+**Several TLS workers.** The supervisor can pass a single descriptor
+or a comma-separated list of up to eight. It must create a separate
+socketpair for each TLS process. The signer rejects repeated numbers
+and duplicate handles to the same endpoint before accepting key input.
+This Linux experiment uses `statx` to check the device and inode of
+each endpoint. The launcher must supply the correct peers.
+
+Each endpoint can authorize at most one handshake. For a batch the
+signer starts one thread per endpoint with a 2 MiB stack reservation.
+Each gets a distinct owner ID. They share one credential, issuer store
+and registry. Waiting for a TLS message and writing a response occur
+outside the registry lock. Closing a connection cancels its unused pin.
+The signer joins the threads before printing a result per slot in input
+order. A failure in one slot makes the process exit unsuccessfully even
+when other connections succeeded.
+
+For a configured refresh the first digest triggers the update under
+the registry lock. A failed update prevents every slot from signing.
+An updated list can withdraw an already pinned leaf. A later file
+appearing on disk cannot make this batch retry the failed operation.
+Signing and storage are synchronous under that same lock. An idle
+peer can wait independently, but slow storage or slow signature
+generation can delay other ready workers.
 
 The signer requires an issuer state directory and a signed CRL. On
 restart use `--crl-state DIR`. For a new private store the supervisor can

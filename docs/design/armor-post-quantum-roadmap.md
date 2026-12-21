@@ -48,10 +48,13 @@ a deployment. Passing one row does not establish the others.
 | Platform and issuer support | The test matrix includes isolated Windows trust checks and a local CA. | Run under the target service account with its installed roots. Rehearse staging issuance, challenge validation, recovery and alerting on the target platforms. |
 | Service continuity | Local packages have exercised WebTransport, TLS, certificate rotation and bidirectional upgrades. | Verify compatibility-mode message delivery immediately after JOIN, then confirm migration and rollback across the intended nodes under the [release gates](#before-release). |
 
-The [local mesh results](../audit/armor-roadmap-validation.md#local-mesh-delivery)
-include an unresolved first-message observation with the compatibility
-profile. Successful trials after both clients saw channel membership cover
-a different ordering. Preserve both observations in the release decision.
+The [local comparison](../audit/armor-roadmap-validation.md#first-message-after-two-local-joins)
+reproduced the compatibility issue. Each of two samples missed five
+of 24 immediate sends. The split between Debug and ReleaseSafe differed
+between samples. All 48 sends after both users saw channel membership
+arrived. Active MESSAGE_V2 delivered all 96 sends across both samples. Keep
+the compatibility case open until immediate delivery succeeds without
+broadening channel access or relying on a visibility wait.
 
 ### Low-cost sequence
 
@@ -189,6 +192,12 @@ The native path logic, the platform backend, certificate selection and the TLS p
 
 **Landed.** [ValidatedPath](../../src/crypto/x509_verify.zig) records the actual non-anchor signatures from the leaf up and retains the leaf certificate's signature AlgorithmIdentifier. The path builder applies the optional issuer policy while choosing a path. An unsuitable candidate does not preclude a valid alternate path. The trust anchor's own signature is outside the list.
 
+**Landed.** [Client session reports](../architecture/crypto.md#tls-client-session-information)
+now identify the peer entries on the accepted path and the selected local
+trust anchor by position. The [peer tests](../audit/armor-roadmap-validation.md#which-certificates-the-client-verified)
+distinguish duplicated certificates, unused entries and a root sent by
+the server from the trust decision made by the client.
+
 **Landed.** [Certificate signature classification](../../src/proto/cert_sig_scheme.zig) checks ML-DSA parameter absence, ECDSA issuer curve and hash, and RSA-PSS parameters and issuer key information. Unclassified signatures fail enforced selection. Retain this behavior for default and SNI chains when extending issuer support.
 
 ### 3.2 Verification-only ML-DSA
@@ -318,8 +327,8 @@ The [six handoff cases](../audit/armor-roadmap-validation.md#linux-listener-hand
 ### 3.11 Server keys in a separate process
 
 The [next-major loopback peer](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
-now completes one connection with a dedicated signer. Only the signer
-receives the private input from the launcher. A failed refresh, lost
+now serves up to eight independent TLS workers from one dedicated signer.
+Only the signer receives the private input from the launcher. A failed refresh, lost
 signer or expired permission stops that connection. The [paired checks](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing)
 cover an interruption after selection, recovery with a new worker and a
 missing refresh at an unchanged minimum. [Recovery tests](../../tools/armor_custody_recovery.py)
@@ -335,9 +344,10 @@ Before adopting this design for a service, establish the following.
 2. Decide whether the signer can trust the TLS process to supply a
    transcript hash. If independent transcript verification is required,
    the current interface is insufficient.
-3. Provide bounded admission and cancellation for concurrent handshakes.
-   Keep live authorizations out of checkpoints. Verify a slow signing or
-   storage operation cannot stall unrelated connections.
+3. Extend the [bounded Linux batch](../audit/armor-roadmap-validation.md#concurrent-tls-workers)
+   to sustained service admission. Keep live authorizations out of
+   checkpoints. Isolate slow signing and storage operations before
+   promising independent progress for unrelated connections.
 4. Exercise issuer rollover, revocation and recovery across hosts with
    independently retained minima. Repeat on the service's target
    platforms before considering an Onyx listener integration.
@@ -367,9 +377,12 @@ store until reconciliation. Test an authorized withdrawal and a successor
 list before requiring CT on outbound traffic. Keep signed heads for each
 log and compare new observations against that history. The local
 [Linux exercise](../audit/armor-roadmap-validation.md#offline-ct-tree-checks)
-covers this sequence for one observer. Operators still need a distribution
-channel, an independent witness and an escalation procedure for a missed
-inclusion deadline or inconsistent history.
+covers this sequence for one observer. The [authority replacement
+procedure](../audit/armor-roadmap-validation.md#replacing-a-ct-list-authority)
+keeps the policy and its expiry fixed through a signing key change.
+Operators still need a distribution channel, an independent witness and
+an escalation procedure for a missed inclusion deadline or inconsistent
+history.
 
 ### 4.2 Encrypted Client Hello
 
@@ -450,7 +463,7 @@ Use the existing [QUIC harness](../../tools/quic_interop.sh) and [browser harnes
 | Test family | Existing entry point | Next increment |
 | --- | --- | --- |
 | Combined local peers | [Fixed peer suite](../audit/armor-roadmap-validation.md#local-peer-suite) | Check the JSON status and all eleven scenarios plus source and binary stability. Keep platform and live-service checks separate. |
-| Signed log policy | [List verification, restart and proof fixtures](../audit/armor-roadmap-validation.md#signed-ct-log-updates) | Rehearse loss of a host, recovery from an independently trusted checkpoint and controlled signing-authority replacement. Keep proof collection outside the handshake. |
+| Signed log policy | [List verification, restart and proof fixtures](../audit/armor-roadmap-validation.md#signed-ct-log-updates) | The [Linux authority change](../audit/armor-roadmap-validation.md#replacing-a-ct-list-authority) requires an independently retained record and preserves the last policy. Repeat recovery and pin distribution across hosts. Keep proof collection outside the handshake. |
 | Independent primitive vectors | `zig build test-tls` | Record exact provenance, parameter coverage and positive/negative counts separately for each primitive. Include verification in both optimization modes. |
 | TLS engine loopback | `zig build test-tls` | Require policy assertions at handshake completion, after HRR, resumed with a fresh group, and under failure or allocation cancellation. |
 | First IRC response under loss | [Isolated Linux timing probe](../../tools/armor_daemon_netem.py) | Preserve fixed trial counts. Require packet movement and actual loss evidence, and compare the two profile reports only when versions and settings match. |
