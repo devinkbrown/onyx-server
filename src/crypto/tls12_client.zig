@@ -332,10 +332,8 @@ pub const Client = struct {
     /// CertificateStatus MUST follow Certificate.
     server_signaled_ocsp: bool = false,
     leaf_must_staple: bool = false,
-    leaf_serial: ?[]u8 = null,
-    issuer_spki: ?[]u8 = null,
-    issuer_subject_der: ?[]u8 = null,
-    issuer_public_key: ?[]u8 = null,
+    ocsp_leaf_der: ?[]u8 = null,
+    ocsp_issuer_der: ?[]u8 = null,
     ocsp_staple: ?[]u8 = null,
     seen_new_session_ticket: bool = false,
     flight_stage: FlightStage = .start,
@@ -374,10 +372,8 @@ pub const Client = struct {
         if (self.selected_alpn) |p| self.allocator.free(p);
         if (self.resume_ticket) |t| self.allocator.free(t);
         if (self.captured_session_ticket) |t| self.allocator.free(t);
-        if (self.leaf_serial) |s| self.allocator.free(s);
-        if (self.issuer_spki) |s| self.allocator.free(s);
-        if (self.issuer_subject_der) |s| self.allocator.free(s);
-        if (self.issuer_public_key) |s| self.allocator.free(s);
+        if (self.ocsp_leaf_der) |der| self.allocator.free(der);
+        if (self.ocsp_issuer_der) |der| self.allocator.free(der);
         if (self.ocsp_staple) |s| self.allocator.free(s);
         if (self.crl) |d| self.allocator.free(d);
         self.recv_buf.deinit(self.allocator);
@@ -1171,19 +1167,19 @@ pub const Client = struct {
 
     fn captureLeafRevocationInputs(self: *Client, leaf_der: []const u8, issuer_der: []const u8) Error!void {
         const leaf = try x509.parse(leaf_der);
-        self.leaf_must_staple = leaf.must_staple;
-        if (self.leaf_serial) |old| self.allocator.free(old);
-        self.leaf_serial = try self.allocator.dupe(u8, leaf.serial_der);
         const issuer = try x509.parse(issuer_der);
-        if (self.issuer_spki) |old| self.allocator.free(old);
-        self.issuer_spki = try self.allocator.dupe(u8, issuer.spki_der);
-        if (self.issuer_subject_der) |old| self.allocator.free(old);
-        self.issuer_subject_der = try self.allocator.dupe(u8, issuer.subject_der);
-        if (self.issuer_public_key) |old| self.allocator.free(old);
-        self.issuer_public_key = try self.allocator.dupe(u8, issuer.subject_public_key);
         if (self.crl) |der| {
             try checkCrlRevocation(der, issuer.spki_der, leaf.serial_der, self.now_unix_seconds, self.require_crl);
         }
+        const owned_leaf = try self.allocator.dupe(u8, leaf_der);
+        errdefer self.allocator.free(owned_leaf);
+        const owned_issuer = try self.allocator.dupe(u8, issuer_der);
+        errdefer self.allocator.free(owned_issuer);
+        if (self.ocsp_leaf_der) |old| self.allocator.free(old);
+        if (self.ocsp_issuer_der) |old| self.allocator.free(old);
+        self.ocsp_leaf_der = owned_leaf;
+        self.ocsp_issuer_der = owned_issuer;
+        self.leaf_must_staple = leaf.must_staple;
     }
 
     fn parseCertificateStatus(self: *Client, body: []const u8) Error!void {
@@ -1194,15 +1190,9 @@ pub const Client = struct {
             self.ocsp_staple = copy;
             return;
         }
-        const issuer_spki = self.issuer_spki orelse return error.BadCertificate;
-        const issuer_subject = self.issuer_subject_der orelse return error.BadCertificate;
-        const issuer_key = self.issuer_public_key orelse return error.BadCertificate;
-        const serial = self.leaf_serial orelse return error.BadCertificate;
-        try verifyOcspStapleForLeaf(staple, issuer_spki, .{
-            .issuer_name_der = issuer_subject,
-            .issuer_key_bytes = issuer_key,
-            .serial_der = serial,
-        }, self.now_unix_seconds);
+        const leaf_der = self.ocsp_leaf_der orelse return error.BadCertificate;
+        const issuer_der = self.ocsp_issuer_der orelse return error.BadCertificate;
+        try verifyOcspStapleForLeaf(staple, leaf_der, issuer_der, self.now_unix_seconds);
         self.ocsp_staple = copy;
     }
 
@@ -1512,13 +1502,17 @@ fn checkCrlRevocation(
     if (crl.isSerialRevoked(parsed, leaf_serial_der)) return error.CertificateRevoked;
 }
 
-fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, cert_id: ocsp.CertIdInput, now_unix: ?i64) Error!void {
+fn verifyOcspStapleForLeaf(staple_der: []const u8, leaf_der: []const u8, issuer_der: []const u8, now_unix: ?i64) Error!void {
+    const leaf = x509.parse(leaf_der) catch return error.BadCertificate;
+    const issuer = x509.parse(issuer_der) catch return error.BadCertificate;
+    const cert_id: ocsp.CertIdInput = .{
+        .issuer_name_der = leaf.issuer_der,
+        .issuer_key_bytes = issuer.subject_public_key,
+        .serial_der = leaf.serial_der,
+    };
     const parsed = ocsp.parse(staple_der) catch return error.BadCertificate;
-    const authenticated = if (now_unix) |now|
-        ocsp.verifyResponseSignatureWithChain(parsed, issuer_spki_der, now)
-    else
-        ocsp.verifyResponseSignature(parsed, issuer_spki_der);
-    if (!authenticated) return error.BadCertificate;
+    if (parsed.response_status != .successful) return error.BadCertificate;
+    if (!ocsp.verifyResponseSignatureWithIssuer(parsed, issuer, now_unix)) return error.BadCertificate;
     const single = ocsp.singleForCertId(parsed, cert_id) orelse return error.BadCertificate;
     switch (single.cert_status) {
         .revoked => return error.CertificateRevoked,
@@ -1526,8 +1520,7 @@ fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, 
         .good => {},
     }
     if (now_unix) |now| {
-        if (!ocsp.isStapleServableForCertId(staple_der, issuer_spki_der, cert_id, now, 60))
-            return error.BadCertificate;
+        if (!ocsp.singleServable(single, now, 60)) return error.BadCertificate;
     }
 }
 
@@ -2764,6 +2757,71 @@ test "exploit: TLS 1.2 CertificateStatus body must be status_type=ocsp" {
     try std.testing.expectError(error.BadCertificate, parseCertificateStatusOcsp(&[_]u8{ 1, 0, 0, 0 }));
     const ok = [_]u8{ 1, 0, 0, 0x03, 0x30, 0x01, 0x00 };
     try std.testing.expectEqualSlices(u8, ok[4..], try parseCertificateStatusOcsp(&ok));
+}
+
+test "TLS 1.2 OCSP CertID hashes the leaf issuer Name encoding" {
+    const allocator = std.testing.allocator;
+    const ed25519 = std.crypto.sign.Ed25519;
+    const issuer_key = try ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x69)));
+    const leaf_key = try ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x6A)));
+    var issuer_buf: [1024]u8 = undefined;
+    var leaf_buf: [1024]u8 = undefined;
+    const issuer_der = try x509_verify.mintEd25519CertExt(
+        &issuer_buf,
+        "TLS12 OCSP Root",
+        "TLS12 OCSP Root",
+        issuer_key.public_key.toBytes(),
+        issuer_key,
+        1_704_067_200,
+        1_924_991_999,
+        .{ .is_ca = true },
+    );
+    const leaf_der = try x509_verify.mintEd25519CertExt(
+        &leaf_buf,
+        "tls12 ocsp root",
+        "ocsp-leaf.test",
+        leaf_key.public_key.toBytes(),
+        issuer_key,
+        1_704_067_200,
+        1_924_991_999,
+        .{ .dns_names = &.{"ocsp-leaf.test"}, .key_usage_digital_signature = true },
+    );
+    const now: i64 = 1_800_000_000;
+    try verifyChainToTrustAnchors(&.{leaf_der}, &.{issuer_der}, "ocsp-leaf.test", now);
+    const leaf = try x509.parse(leaf_der);
+    const issuer = try x509.parse(issuer_der);
+    try std.testing.expect(!std.mem.eql(u8, leaf.issuer_der, issuer.subject_der));
+
+    const identity: ocsp.CertIdInput = .{
+        .issuer_name_der = leaf.issuer_der,
+        .issuer_key_bytes = issuer.subject_public_key,
+        .serial_der = leaf.serial_der,
+    };
+    const valid = try ocsp.testSignedOcspResponseForCertIdAt(
+        allocator,
+        issuer_key,
+        identity,
+        .good,
+        "20270115070000Z",
+        "20270115070000Z",
+        "20270115090000Z",
+    );
+    defer allocator.free(valid);
+    try verifyOcspStapleForLeaf(valid, leaf_der, issuer_der, now);
+
+    var wrong_identity = identity;
+    wrong_identity.issuer_name_der = issuer.subject_der;
+    const issuer_subject_hashed = try ocsp.testSignedOcspResponseForCertIdAt(
+        allocator,
+        issuer_key,
+        wrong_identity,
+        .good,
+        "20270115070000Z",
+        "20270115070000Z",
+        "20270115090000Z",
+    );
+    defer allocator.free(issuer_subject_hashed);
+    try std.testing.expectError(error.BadCertificate, verifyOcspStapleForLeaf(issuer_subject_hashed, leaf_der, issuer_der, now));
 }
 
 fn recordLimitConnectedClient12(a: Allocator) !Client {

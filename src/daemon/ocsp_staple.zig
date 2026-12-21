@@ -7,7 +7,7 @@
 //! TLS listener state. Each cycle it re-reads the leaf + issuer from the
 //! configured cert file, builds an OCSP request for the leaf's AIA responder URL,
 //! POSTs it over the off-reactor blocking `http_fetch` transport, verifies +
-//! freshness-gates the response with `ocsp.isStapleServableForCertId`, and — only on a
+//! freshness-gates the response against the live leaf and issuer certificates, and — only on a
 //! good, in-window, issuer-signed response — hands the raw DER to the server via
 //! `publishOcspStaple`, which reactor 0 swaps into `config.tls_ocsp_staple`.
 //!
@@ -30,6 +30,7 @@ const platform = @import("../substrate/platform.zig");
 const server_mod = @import("server.zig");
 const tls_certs = @import("tls_certs.zig");
 const x509 = @import("../crypto/x509.zig");
+const x509_verify = @import("../crypto/x509_verify.zig");
 
 const wake_poll_ms: u64 = 1000;
 const ocsp_request_content_type = "application/ocsp-request";
@@ -111,17 +112,17 @@ pub fn stapleValidUntilForChain(der: []const u8, live_chain: []const []const u8,
     if (live_chain.len < 2 or der.len == 0 or skew_seconds < 0) return null;
     const leaf = x509.parse(live_chain[0]) catch return null;
     const issuer = x509.parse(live_chain[1]) catch return null;
-    if (!std.mem.eql(u8, leaf.issuer_der, issuer.subject_der)) return null;
+    if (!x509_verify.namesEqual(leaf.issuer_der, issuer.subject_der)) return null;
     const identity: ocsp.CertIdInput = .{
-        .issuer_name_der = issuer.subject_der,
+        .issuer_name_der = leaf.issuer_der,
         .issuer_key_bytes = issuer.subject_public_key,
         .serial_der = leaf.serial_der,
     };
-    // Keep the existing strict gate for signature, delegated signer authority,
-    // complete CertID, good status, and freshness before extracting the bound.
-    if (!ocsp.isStapleServableForCertId(der, issuer.spki_der, identity, now_unix, skew_seconds)) return null;
     const parsed = ocsp.parse(der) catch return null;
+    if (parsed.response_status != .successful) return null;
+    if (!ocsp.verifyResponseSignatureWithIssuer(parsed, issuer, now_unix)) return null;
     const single = ocsp.singleForCertId(parsed, identity) orelse return null;
+    if (!ocsp.singleServable(single, now_unix, skew_seconds)) return null;
     const next_update = single.next_update orelse return null;
     const next_epoch = x509.generalizedTimeToEpoch(next_update) catch return null;
     return next_epoch +| skew_seconds;
@@ -148,7 +149,7 @@ pub fn fetchAndDecide(
     request_der: []const u8,
     trust_anchors: []const []const u8,
     opts: Options,
-    issuer_spki: []const u8,
+    issuer: x509.Certificate,
     identity: ocsp.CertIdInput,
     now: i64,
 ) StapleDecision {
@@ -163,22 +164,24 @@ pub fn fetchAndDecide(
         return .keep;
     };
 
-    // Signature checks are unchanged: a revoked verdict is honored only when
-    // the response is issuer-signed (or signed by an issuer-authorized
-    // delegated responder). An unsigned body cannot forge a revocation.
-    if (ocsp.parse(der)) |parsed| {
-        if (ocsp.verifyResponseSignatureWithChain(parsed, issuer_spki, now)) {
-            if (ocsp.singleForCertId(parsed, identity)) |single| {
-                if (single.cert_status == .revoked) {
-                    dlog.log("onyx-server: CRITICAL ocsp responder reports THIS server's certificate REVOKED — not stapling\n", .{});
-                    return .keep;
-                }
-            }
-        }
-    } else |_| {}
-
-    if (!ocsp.isStapleServableForCertId(der, issuer_spki, identity, now, opts.skew_seconds)) {
+    const parsed = ocsp.parse(der) catch {
+        dlog.log("onyx-server: ocsp response not servable (malformed DER); keeping current staple\n", .{});
+        return .keep;
+    };
+    if (parsed.response_status != .successful or !ocsp.verifyResponseSignatureWithIssuer(parsed, issuer, now)) {
+        dlog.log("onyx-server: ocsp response not servable (bad status or signer); keeping current staple\n", .{});
+        return .keep;
+    }
+    const single = ocsp.singleForCertId(parsed, identity) orelse {
         dlog.log("onyx-server: ocsp response not servable (bad sig/status/freshness); keeping current staple\n", .{});
+        return .keep;
+    };
+    if (single.cert_status == .revoked) {
+        dlog.log("onyx-server: CRITICAL ocsp responder reports THIS server's certificate REVOKED — not stapling\n", .{});
+        return .keep;
+    }
+    if (!ocsp.singleServable(single, now, opts.skew_seconds)) {
+        dlog.log("onyx-server: ocsp response not servable (status/freshness); keeping current staple\n", .{});
         return .keep;
     }
 
@@ -422,7 +425,7 @@ pub const Service = struct {
             dlog.log("onyx-server: ocsp staple skipped: cannot parse issuer cert ({s})\n", .{@errorName(err)});
             return;
         };
-        if (!std.mem.eql(u8, leaf.issuer_der, issuer.subject_der)) {
+        if (!x509_verify.namesEqual(leaf.issuer_der, issuer.subject_der)) {
             dlog.log("onyx-server: ocsp staple skipped: issuer cert does not name the leaf's issuer\n", .{});
             return;
         }
@@ -472,6 +475,7 @@ pub const Service = struct {
     /// Returns true when a fresh, servable staple was published; false on any
     /// failure (so the caller can apply backoff).
     fn fetchAndPublish(self: *Service, leaf: x509.Certificate, issuer: x509.Certificate, now: i64) bool {
+        if (!x509_verify.namesEqual(leaf.issuer_der, issuer.subject_der)) return false;
         const req = ocsp.buildRequestForCerts(self.allocator, leaf, issuer) catch |err| {
             dlog.log("onyx-server: ocsp staple skipped: cannot build request ({s})\n", .{@errorName(err)});
             return false;
@@ -483,17 +487,18 @@ pub const Service = struct {
             return false;
         };
         const identity: ocsp.CertIdInput = .{
-            .issuer_name_der = issuer.subject_der,
+            .issuer_name_der = leaf.issuer_der,
             .issuer_key_bytes = issuer.subject_public_key,
             .serial_der = leaf.serial_der,
         };
-        const decision = fetchAndDecide(self.allocator, url, req, self.trust_anchors, self.opts, issuer.spki_der, identity, now);
+        const decision = fetchAndDecide(self.allocator, url, req, self.trust_anchors, self.opts, issuer, identity, now);
         switch (decision) {
             .keep => return false,
             .publish => |owned| {
                 self.recordPublished(owned, identity, now);
-                // The full server takes ownership of the verified DER and
-                // publishes it on reactor 0, including its Windows backend.
+                // The full server takes ownership of the verified DER. Its
+                // reactor-0 handoff revalidates against the then-live TLS chain
+                // before replacing the served staple.
                 const full_server = @import("builtin").os.tag == .linux or @import("builtin").os.tag == .openbsd or @import("builtin").os.tag == .windows;
                 if (comptime full_server) {
                     self.server.publishOcspStaple(owned);
@@ -783,6 +788,7 @@ test "tls ocsp fetch uses the daemon trust store and a bad certificate keeps the
         .ip_addresses = &.{&.{ 127, 0, 0, 1 }},
         .is_ca = true,
     });
+    const good_issuer = try x509.parse(good_der);
     const bad_der = try x509_selfsign.buildSelfSigned(&bad_buf, .{
         .common_name = "127.0.0.1",
         .not_before = 1_704_067_200,
@@ -821,11 +827,11 @@ test "tls ocsp fetch uses the daemon trust store and a bad certificate keeps the
     try std.testing.expectEqual(good_der.ptr, transport.trust_anchors[0].ptr);
 
     const test_identity: ocsp.CertIdInput = .{ .issuer_name_der = "issuer-name", .issuer_key_bytes = "issuer-key", .serial_der = "serial" };
-    const untrusted = fetchAndDecide(allocator, url, "ocsp-request", &.{bad_der}, opts, "issuer-spki", test_identity, 1_700_000_000);
+    const untrusted = fetchAndDecide(allocator, url, "ocsp-request", &.{bad_der}, opts, good_issuer, test_identity, 1_700_000_000);
     try std.testing.expect(untrusted == .keep);
     try std.testing.expectEqual(@as(u32, 0), posts.load(.monotonic));
 
-    const trusted_garbage = fetchAndDecide(allocator, url, "ocsp-request", &.{good_der}, opts, "issuer-spki", test_identity, 1_700_000_000);
+    const trusted_garbage = fetchAndDecide(allocator, url, "ocsp-request", &.{good_der}, opts, good_issuer, test_identity, 1_700_000_000);
     switch (trusted_garbage) {
         .keep => {},
         .publish => |owned| {
@@ -1130,6 +1136,44 @@ test "OCSP publication binds a signed response to the live leaf and issuer CertI
     try std.testing.expect(ocsp.verifyResponseSignature(try ocsp.parse(wrong_key), cert.spki_der));
     try std.testing.expect(!stapleServableForChain(wrong_key, &.{ leaf, leaf }, now, 0));
     try std.testing.expectEqual(@as(?i64, null), stapleValidUntilForChain(wrong_key, &.{ leaf, leaf }, now, 0));
+}
+
+test "OCSP publication accepts equivalent issuer Names and hashes leaf issuer DER" {
+    const allocator = std.testing.allocator;
+    const issuer_kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x73));
+    const leaf_kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x74));
+    var issuer_buf: [1024]u8 = undefined;
+    const issuer_der = try x509_selfsign.buildSelfSigned(&issuer_buf, .{
+        .common_name = "ocsp.case.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{0x73},
+        .key_pair = issuer_kp,
+        .is_ca = true,
+    });
+    const issuer = try x509.parse(issuer_der);
+    var leaf_buf: [1024]u8 = undefined;
+    const leaf_der = try x509_selfsign.buildSelfSigned(&leaf_buf, .{
+        .common_name = "OCSP.CASE.TEST",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{0x74},
+        .key_pair = leaf_kp,
+    });
+    const leaf = try x509.parse(leaf_der);
+    try std.testing.expect(!std.mem.eql(u8, leaf.issuer_der, issuer.subject_der));
+    try std.testing.expect(x509_verify.namesEqual(leaf.issuer_der, issuer.subject_der));
+
+    const identity: ocsp.CertIdInput = .{
+        .issuer_name_der = leaf.issuer_der,
+        .issuer_key_bytes = issuer.subject_public_key,
+        .serial_der = leaf.serial_der,
+    };
+    const response = try ocsp.testSignedOcspResponseForCertId(allocator, issuer_kp, identity, .good, "20260202030405Z");
+    defer allocator.free(response);
+    const now = try x509.generalizedTimeToEpoch("20260115030405Z");
+    const next_epoch = try x509.generalizedTimeToEpoch("20260202030405Z");
+    try std.testing.expectEqual(@as(?i64, next_epoch), stapleValidUntilForChain(response, &.{ leaf_der, issuer_der }, now, 0));
 }
 
 test {

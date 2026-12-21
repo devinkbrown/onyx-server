@@ -3294,11 +3294,7 @@ pub const Client = struct {
         try enforceOcspMustStaplePolicy(leaf.must_staple, leaf_ocsp_staple);
         if (leaf_ocsp_staple) |staple| {
             const issuer = try x509.parse(leaf_issuer_der);
-            try verifyOcspStapleForLeaf(staple, issuer.spki_der, .{
-                .issuer_name_der = issuer.subject_der,
-                .issuer_key_bytes = issuer.subject_public_key,
-                .serial_der = leaf.serial_der,
-            }, self.verify_time);
+            try verifyOcspStapleForLeaf(staple, leaf, issuer, self.verify_time);
         }
         if (self.crl) |crl_der| {
             const issuer_parts = try extractCertParts(leaf_issuer_der);
@@ -4337,6 +4333,14 @@ fn parseTicketEarlyDataLimit(extensions: []const u8) Error!u32 {
 /// The extension_data is a CertificateStatus:
 /// status_type(1) || ocsp_response_length(uint24) || OCSPResponse DER. Only
 /// status_type=ocsp(1) is accepted here.
+pub fn parseCertificateStatusOcsp(data: []const u8) Error![]const u8 {
+    if (data.len < 4) return error.BadCertificate;
+    if (data[0] != 1) return error.BadCertificate;
+    const len = readU24Bytes(data[1..4]);
+    if (data.len != 4 + len or len == 0) return error.BadCertificate;
+    return data[4..];
+}
+
 /// Config-gated CRL revocation check for the leaf, FAIL-OPEN. Only a CRL that
 /// (a) parses, (b) verifies under the leaf issuer's key, and (c) is current at
 /// `now_unix` may revoke: it returns `error.CertificateRevoked` iff the leaf
@@ -4372,14 +4376,6 @@ fn checkCrlRevocation(
     if (crl.isSerialRevoked(parsed, leaf_serial_der)) return error.CertificateRevoked;
 }
 
-fn parseCertificateStatusOcsp(data: []const u8) Error![]const u8 {
-    if (data.len < 4) return error.BadCertificate;
-    if (data[0] != 1) return error.BadCertificate;
-    const len = readU24Bytes(data[1..4]);
-    if (data.len != 4 + len or len == 0) return error.BadCertificate;
-    return data[4..];
-}
-
 /// Authenticate a stapled OCSP response and enforce the leaf's serial status.
 ///
 /// Absence is handled by the caller. A present staple is an authenticated
@@ -4399,13 +4395,15 @@ fn enforceOcspMustStaplePolicy(must_staple: bool, staple: ?[]const u8) Error!voi
     if (must_staple and staple == null) return error.BadCertificate;
 }
 
-fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, cert_id: ocsp.CertIdInput, now_unix: ?i64) Error!void {
+fn verifyOcspStapleForLeaf(staple_der: []const u8, leaf: x509.Certificate, issuer: x509.Certificate, now_unix: ?i64) Error!void {
     const parsed = try ocsp.parse(staple_der);
-    const authenticated = if (now_unix) |now|
-        ocsp.verifyResponseSignatureWithChain(parsed, issuer_spki_der, now)
-    else
-        ocsp.verifyResponseSignature(parsed, issuer_spki_der);
-    if (!authenticated) return error.BadCertificate;
+    if (parsed.response_status != .successful) return error.BadCertificate;
+    if (!ocsp.verifyResponseSignatureWithIssuer(parsed, issuer, now_unix)) return error.BadCertificate;
+    const cert_id: ocsp.CertIdInput = .{
+        .issuer_name_der = leaf.issuer_der,
+        .issuer_key_bytes = issuer.subject_public_key,
+        .serial_der = leaf.serial_der,
+    };
     const single = ocsp.singleForCertId(parsed, cert_id) orelse return error.BadCertificate;
     switch (single.cert_status) {
         .revoked => return error.CertificateRevoked,
@@ -4413,11 +4411,8 @@ fn verifyOcspStapleForLeaf(staple_der: []const u8, issuer_spki_der: []const u8, 
         .good => {},
     }
     if (now_unix) |now| {
-        // Status is `good` for this CertID; still reject a stale/not-yet-valid
-        // window. `isStapleServableForCertId` re-authenticates — a false here is
-        // the freshness gate, not a second policy.
-        if (!ocsp.isStapleServableForCertId(staple_der, issuer_spki_der, cert_id, now, 60))
-            return error.BadCertificate;
+        // Status is `good` for this CertID; reject stale or not-yet-valid data.
+        if (!ocsp.singleServable(single, now, 60)) return error.BadCertificate;
     }
 }
 
@@ -5041,6 +5036,31 @@ fn verifySignatureScheme(key: LeafPublicKey, scheme: tls_signature_scheme.Signat
         },
         else => return error.UnsupportedSignatureScheme,
     }
+}
+
+/// Verify a TLS 1.3 server CertificateVerify against an already parsed
+/// classical SPKI key. QUIC's strict trust adapter checks the complete
+/// AlgorithmIdentifier, including absent Ed25519 / ML-DSA parameters and the
+/// exact P-256 curve, before passing this borrowed key view. Keeping signature
+/// verification here reuses the HTTPS TLS verifier's decoders and primitives.
+pub fn verifyServerCertificateVerifyWithPublicKey(
+    public_key: x509.SubjectPublicKey,
+    scheme: tls_signature_scheme.SignatureScheme,
+    input: []const u8,
+    signature: []const u8,
+) Error!void {
+    const key: LeafPublicKey = switch (scheme) {
+        .ecdsa_secp256r1_sha256 => switch (public_key) {
+            .ecdsa_p256 => |encoded| .{ .ecdsa_p256 = try ecdsa_p256.parsePublicKeySec1(encoded) },
+            else => return error.UnsupportedPublicKey,
+        },
+        .rsa_pss_rsae_sha256 => switch (public_key) {
+            .rsa => |rsa| .{ .rsa = .{ .n = rsa.modulus, .e = rsa.exponent } },
+            else => return error.UnsupportedPublicKey,
+        },
+        else => return error.UnsupportedSignatureScheme,
+    };
+    return verifySignatureScheme(key, scheme, input, signature);
 }
 
 fn rejectDisallowedCerts(chain: []const []const u8, disallowed_certs: []const []const u8) Error!void {

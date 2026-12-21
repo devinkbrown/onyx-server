@@ -19,6 +19,7 @@ const common = @import("common.zig");
 
 const ocsp = onyx_server.crypto.ocsp;
 const x509 = onyx_server.crypto.x509;
+const x509_verify = onyx_server.crypto.x509_verify;
 const pem = onyx_server.proto.pem;
 const acme_cli = onyx_server.daemon.acme_cli;
 const http_fetch = onyx_server.daemon.http_fetch;
@@ -179,7 +180,7 @@ pub fn runFetch(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
     const issuer = try x509.parse(issuer_der);
     // RFC 6960 §4.1.1: the CertID names the leaf's issuer; refuse to ask about
     // a pairing the responder could only answer `unknown` for.
-    if (!std.mem.eql(u8, leaf.issuer_der, issuer.subject_der)) return error.IssuerMismatch;
+    if (!x509_verify.namesEqual(leaf.issuer_der, issuer.subject_der)) return error.IssuerMismatch;
 
     const url_text = opts.url orelse leaf.aia_ocsp_url;
     if (url_text.len == 0) return error.NoOcspUrl;
@@ -221,9 +222,10 @@ pub fn runFetch(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
 
 /// Fail-closed verdict on a fetched response for exactly (`leaf`, `issuer`).
 pub fn verifyFetched(parsed: ocsp.Parsed, der: []const u8, leaf: x509.Certificate, issuer: x509.Certificate, now: i64, out: *Writer) !void {
-    if (!ocsp.verifyResponseSignatureWithChain(parsed, issuer.spki_der, now)) return error.BadSignature;
+    if (!std.mem.eql(u8, parsed.der, der)) return error.BadOcspResponse;
+    if (!ocsp.verifyResponseSignatureWithIssuer(parsed, issuer, now)) return error.BadSignature;
     const identity: ocsp.CertIdInput = .{
-        .issuer_name_der = issuer.subject_der,
+        .issuer_name_der = leaf.issuer_der,
         .issuer_key_bytes = issuer.subject_public_key,
         .serial_der = leaf.serial_der,
     };
@@ -234,7 +236,7 @@ pub fn verifyFetched(parsed: ocsp.Parsed, der: []const u8, leaf: x509.Certificat
         .revoked => return error.Revoked,
         .unknown => return error.UnknownStatus,
     }
-    if (!ocsp.isStapleServableForCertId(der, issuer.spki_der, identity, now, ocsp.default_staple_skew_seconds)) {
+    if (!ocsp.singleServable(single, now, ocsp.default_staple_skew_seconds)) {
         return error.Stale;
     }
     try out.writeAll("Response verifies: OK\n");
@@ -251,6 +253,7 @@ pub fn authenticate(
     out: *Writer,
 ) !void {
     if (anchors.len == 0) return error.NoMatchingIssuer;
+    if (!std.mem.eql(u8, parsed.der, der)) return error.BadOcspResponse;
     const now = opts.at_epoch orelse common.wallClockSeconds();
     const serial: ?[]u8 = if (opts.serial) |hex| try common.parseHexSerial(gpa, hex) else null;
     defer if (serial) |s| gpa.free(s);
@@ -259,7 +262,7 @@ pub fn authenticate(
     var last_err: anyerror = error.BadSignature;
     for (anchors) |anchor| {
         const cert = x509.parse(anchor) catch continue;
-        if (!ocsp.verifyResponseSignatureWithChain(parsed, cert.spki_der, now)) continue;
+        if (!ocsp.verifyResponseSignatureWithIssuer(parsed, cert, now)) continue;
         verified_any = true;
 
         if (serial) |s| {
@@ -268,13 +271,17 @@ pub fn authenticate(
                 .issuer_key_bytes = cert.subject_public_key,
                 .serial_der = s,
             };
-            if (ocsp.isStapleServableForCertId(der, cert.spki_der, identity, now, 0)) {
+            const single = ocsp.singleForCertId(parsed, identity) orelse {
+                last_err = error.UnknownStatus;
+                continue;
+            };
+            if (ocsp.singleServable(single, now, 0)) {
                 try out.writeAll("serial ");
                 try common.writeHex(out, s);
                 try out.writeAll(": staple servable\n");
                 return;
             }
-            last_err = stapleFailureForCertId(parsed, identity);
+            last_err = stapleFailureForSingle(single);
         } else {
             assertAllGoodAndCurrentForIssuer(&parsed, cert, now) catch |err| {
                 last_err = err;
@@ -287,8 +294,7 @@ pub fn authenticate(
     return if (verified_any) last_err else error.BadSignature;
 }
 
-fn stapleFailureForCertId(parsed: ocsp.Parsed, identity: ocsp.CertIdInput) anyerror {
-    const single = ocsp.singleForCertId(parsed, identity) orelse return error.UnknownStatus;
+fn stapleFailureForSingle(single: ocsp.SingleResponse) anyerror {
     return switch (single.cert_status) {
         .revoked => error.Revoked,
         .unknown => error.UnknownStatus,
@@ -669,6 +675,44 @@ test "armorcli ocsp -fetch posts the CertID request and verifies a good response
     defer aw.deinit();
     try testing.expect(try runFetchAgainst(gpa, .good, &aw.writer));
     try testing.expect(std.mem.indexOf(u8, aw.written(), "Cert Status: good") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "Response verifies: OK") != null);
+}
+
+test "armorcli ocsp -fetch accepts equivalent issuer Names and hashes leaf issuer DER" {
+    const gpa = testing.allocator;
+    const issuer_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x71)));
+    const leaf_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x72)));
+    var issuer_buf: [2048]u8 = undefined;
+    const issuer_der = try x509_selfsign.buildSelfSigned(&issuer_buf, .{
+        .common_name = "ocsp.case.test",
+        .not_before = fixture_now - 1000,
+        .not_after = fixture_now + 100_000,
+        .serial = &.{0x71},
+        .key_pair = issuer_kp,
+        .is_ca = true,
+    });
+    const issuer = try x509.parse(issuer_der);
+    var leaf_buf: [2048]u8 = undefined;
+    const leaf_der = try x509_selfsign.buildSelfSigned(&leaf_buf, .{
+        .common_name = "OCSP.CASE.TEST",
+        .not_before = fixture_now - 1000,
+        .not_after = fixture_now + 100_000,
+        .serial = &.{0x72},
+        .key_pair = leaf_kp,
+    });
+    const leaf = try x509.parse(leaf_der);
+    try testing.expect(!std.mem.eql(u8, leaf.issuer_der, issuer.subject_der));
+    try testing.expect(x509_verify.namesEqual(leaf.issuer_der, issuer.subject_der));
+
+    const response = try ocsp.testSignedOcspResponseForCertId(gpa, issuer_kp, .{
+        .issuer_name_der = leaf.issuer_der,
+        .issuer_key_bytes = issuer.subject_public_key,
+        .serial_der = leaf.serial_der,
+    }, .good, "20260202030405Z");
+    defer gpa.free(response);
+    var aw = Writer.Allocating.init(gpa);
+    defer aw.deinit();
+    try verifyFetched(try ocsp.parse(response), response, leaf, issuer, fixture_now, &aw.writer);
     try testing.expect(std.mem.indexOf(u8, aw.written(), "Response verifies: OK") != null);
 }
 

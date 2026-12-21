@@ -316,7 +316,32 @@ pub fn isStapleServableForCertId(
     return singleServable(single, now_unix, skew_seconds);
 }
 
-fn singleServable(single: SingleResponse, now_unix: i64, skew_seconds: i64) bool {
+/// Strict certificate-aware staple gate. The CertID issuerNameHash is over the
+/// leaf's encoded issuer Name (RFC 6960 §4.1.1), while signer authentication
+/// uses the actual issuer certificate and its SPKI. This also binds a direct
+/// issuer signature to the response's ResponderID.
+pub fn isStapleServableForLeaf(
+    response_der: []const u8,
+    leaf: x509.Certificate,
+    issuer: x509.Certificate,
+    now_unix: i64,
+    skew_seconds: i64,
+) bool {
+    const parsed = parse(response_der) catch return false;
+    if (parsed.response_status != .successful) return false;
+    if (!verifyResponseSignatureWithIssuer(parsed, issuer, now_unix)) return false;
+    const identity: CertIdInput = .{
+        .issuer_name_der = leaf.issuer_der,
+        .issuer_key_bytes = issuer.subject_public_key,
+        .serial_der = leaf.serial_der,
+    };
+    const single = singleForCertId(parsed, identity) orelse return false;
+    return singleServable(single, now_unix, skew_seconds);
+}
+
+/// Check only `certStatus` and update freshness. Call after the response status,
+/// authorized signer, and complete CertID have already been verified.
+pub fn singleServable(single: SingleResponse, now_unix: i64, skew_seconds: i64) bool {
     if (single.cert_status != .good or skew_seconds < 0) return false;
     const next_bytes = single.next_update orelse return false;
     const this_epoch = x509.generalizedTimeToEpoch(single.this_update) catch return false;
@@ -344,12 +369,24 @@ pub fn verifyResponseSignature(parsed: anytype, issuer_spki_der: []const u8) boo
     {
         return false;
     }
-    return verifyDerSignature(
+    return verifyOcspSignature(
         parsed.signature_algorithm_oid,
         issuer_spki_der,
         parsed.tbs_response_data_der,
         parsed.signature_value,
     );
+}
+
+/// Verify the response signer against an issuer certificate. A directly
+/// issuer-signed response is accepted only when its ResponderID also names that
+/// certificate. If the direct signature does not verify, the existing
+/// authorized delegated-responder rules apply.
+pub fn verifyResponseSignatureWithIssuer(parsed: anytype, issuer: x509.Certificate, now_unix: ?i64) bool {
+    if (verifyResponseSignature(parsed, issuer.spki_der)) {
+        return responderIdMatchesCert(parsed, issuer);
+    }
+    const now = now_unix orelse return false;
+    return verifyDelegatedResponseSignature(parsed, issuer.spki_der, now);
 }
 
 /// Verify a BasicOCSPResponse that is EITHER directly issuer-signed OR signed by
@@ -371,6 +408,10 @@ pub fn verifyResponseSignatureWithChain(parsed: anytype, issuer_spki_der: []cons
     // Direct issuer signing — the common stapling case; try it first.
     if (verifyResponseSignature(parsed, issuer_spki_der)) return true;
 
+    return verifyDelegatedResponseSignature(parsed, issuer_spki_der, now_unix);
+}
+
+fn verifyDelegatedResponseSignature(parsed: anytype, issuer_spki_der: []const u8, now_unix: i64) bool {
     // Delegated responder: needs a ResponderID, an embedded cert, and a signature.
     if (parsed.responder_id_kind == .none or parsed.certs_der.len == 0) return false;
     if (parsed.tbs_response_data_der.len == 0 or
@@ -414,7 +455,7 @@ fn delegateAuthorizesResponse(parsed: anytype, cert_der: []const u8, issuer_spki
     const link = x509_verify.linkInfo(cert_der) catch return false;
     x509_verify.verifyCertSignature(link.tbs_der, link.signature_der, link.sig_alg_oid, link.sig_alg_params, issuer_spki_der) catch return false;
     // (e) The response must verify under this authorized responder's key.
-    return verifyDerSignature(
+    return verifyOcspSignature(
         parsed.signature_algorithm_oid,
         cert.spki_der,
         parsed.tbs_response_data_der,
@@ -434,6 +475,35 @@ fn responderIdMatchesCert(parsed: anytype, cert: x509.Certificate) bool {
         },
         .none => false,
     };
+}
+
+/// Verify a BasicOCSPResponse signature. ML-DSA keys have a raw-key SPKI shape
+/// that the classical OCSP verifier does not parse, so route only those exact
+/// OIDs through the certificate signature dispatcher. Other schemes retain the
+/// existing OCSP/CRL verifier path and its shared behavior.
+fn verifyOcspSignature(
+    signature_algorithm_oid: []const u8,
+    signer_spki_der: []const u8,
+    signed_data: []const u8,
+    signature: []const u8,
+) bool {
+    if (isMlDsaSignatureOid(signature_algorithm_oid)) {
+        x509_verify.verifyCertSignature(
+            signed_data,
+            signature,
+            signature_algorithm_oid,
+            null,
+            signer_spki_der,
+        ) catch return false;
+        return true;
+    }
+    return verifyDerSignature(signature_algorithm_oid, signer_spki_der, signed_data, signature);
+}
+
+fn isMlDsaSignatureOid(oid: []const u8) bool {
+    return std.mem.eql(u8, oid, &oid_ml_dsa_44) or
+        std.mem.eql(u8, oid, &oid_ml_dsa_65) or
+        std.mem.eql(u8, oid, &oid_ml_dsa_87);
 }
 
 /// Verify an X.509-style DER signature whose key is carried in SPKI form.
@@ -494,7 +564,10 @@ fn parseBasicOcspResponse(
     const tbs = try body.readExpected(x509.Tag.sequence);
 
     parsed.tbs_response_data_der = tbs.raw;
-    parsed.signature_algorithm_oid = try parseAlgorithmIdentifier(body, try body.readExpected(x509.Tag.sequence));
+    const signature_algorithm = try parseAlgorithmIdentifierWithParams(body, try body.readExpected(x509.Tag.sequence));
+    if (isMlDsaSignatureOid(signature_algorithm.oid) and signature_algorithm.parameters != null)
+        return error.InvalidOcspResponse;
+    parsed.signature_algorithm_oid = signature_algorithm.oid;
     parsed.signature_value = try parseSignatureBitString(try body.readExpected(x509.Tag.bit_string));
     if (body.hasRemaining()) {
         // certs [0] EXPLICIT SEQUENCE OF Certificate — captured for delegated
@@ -663,15 +736,25 @@ fn parseCertId(parent: x509.DerReader, cert_id_tlv: x509.Tlv) Error!CertId {
     };
 }
 
-fn parseAlgorithmIdentifier(parent: x509.DerReader, seq_tlv: x509.Tlv) Error![]const u8 {
+const AlgorithmIdentifier = struct {
+    oid: []const u8,
+    parameters: ?[]const u8,
+};
+
+fn parseAlgorithmIdentifierWithParams(parent: x509.DerReader, seq_tlv: x509.Tlv) Error!AlgorithmIdentifier {
     var alg = try parent.child(seq_tlv);
     const oid_tlv = try alg.readExpected(x509.Tag.oid);
     try validateOid(oid_tlv.value);
-    if (alg.hasRemaining()) {
-        _ = try alg.readTlv(); // optional parameters
-    }
+    const parameters = if (alg.hasRemaining()) (try alg.readTlv()).raw else null;
     try alg.expectEmpty();
-    return oid_tlv.value;
+    return .{ .oid = oid_tlv.value, .parameters = parameters };
+}
+
+fn parseAlgorithmIdentifier(parent: x509.DerReader, seq_tlv: x509.Tlv) Error![]const u8 {
+    // CertID.hashAlgorithm keeps the existing OID-only behavior: SHA-1 NULL
+    // parameters are common and accepted. Only the BasicOCSPResponse signature
+    // AlgorithmIdentifier rejects present parameters for ML-DSA.
+    return (try parseAlgorithmIdentifierWithParams(parent, seq_tlv)).oid;
 }
 
 fn parseCertStatus(parent: x509.DerReader, status_tlv: x509.Tlv) Error!CertStatus {
@@ -911,6 +994,9 @@ const oid_secp384r1 = [_]u8{ 0x2B, 0x81, 0x04, 0x00, 0x22 };
 const oid_ecdsa_sha256 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 };
 const oid_ecdsa_sha384 = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03 };
 const oid_ed25519 = [_]u8{ 0x2B, 0x65, 0x70 };
+const oid_ml_dsa_44 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 };
+const oid_ml_dsa_65 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };
+const oid_ml_dsa_87 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13 };
 
 const ocsp_good_one_response = [_]u8{
     0x30, 0x81, 0xBD,
@@ -1081,6 +1167,123 @@ test "ocsp verifyResponseSignature accepts direct issuer Ed25519 signature" {
     try std.testing.expect(!verifyResponseSignature(bad, spki));
 }
 
+test "ocsp ML-DSA direct signatures verify for all parameter sets and reject mismatches" {
+    const allocator = std.testing.allocator;
+    const pq_sign = @import("pq_sign.zig");
+    const base = try parse(&ocsp_good_one_response);
+
+    const MlDsa44 = std.crypto.sign.mldsa.MLDSA44;
+    var kp44 = try MlDsa44.KeyPair.generateDeterministic(@splat(0x44));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp44));
+    const sig44_obj = try kp44.signWithContext(base.tbs_response_data_der, null, "");
+    const sig44 = sig44_obj.toBytes();
+    const pk44 = kp44.public_key.toBytes();
+    const spki44 = try testMlDsaSpki(allocator, &oid_ml_dsa_44, &pk44);
+    defer allocator.free(spki44);
+    const response44 = try testOcspResponseWithSignature(
+        allocator,
+        base.tbs_response_data_der,
+        &oid_ml_dsa_44,
+        &sig44,
+        false,
+    );
+    defer allocator.free(response44);
+    const parsed44 = try parse(response44);
+    try std.testing.expect(verifyResponseSignature(parsed44, spki44));
+
+    var kp65 = try pq_sign.KeyPair.fromSeed(@splat(0x65));
+    defer kp65.deinit();
+    const sig65 = try kp65.signCtx("", base.tbs_response_data_der, null);
+    const spki65 = try testMlDsaSpki(allocator, &oid_ml_dsa_65, &kp65.public_key);
+    defer allocator.free(spki65);
+    const response65 = try testOcspResponseWithSignature(
+        allocator,
+        base.tbs_response_data_der,
+        &oid_ml_dsa_65,
+        &sig65,
+        false,
+    );
+    defer allocator.free(response65);
+    const parsed65 = try parse(response65);
+    try std.testing.expect(verifyResponseSignature(parsed65, spki65));
+
+    const MlDsa87 = std.crypto.sign.mldsa.MLDSA87;
+    var kp87 = try MlDsa87.KeyPair.generateDeterministic(@splat(0x87));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp87));
+    const sig87_obj = try kp87.signWithContext(base.tbs_response_data_der, null, "");
+    const sig87 = sig87_obj.toBytes();
+    const pk87 = kp87.public_key.toBytes();
+    const spki87 = try testMlDsaSpki(allocator, &oid_ml_dsa_87, &pk87);
+    defer allocator.free(spki87);
+    const response87 = try testOcspResponseWithSignature(
+        allocator,
+        base.tbs_response_data_der,
+        &oid_ml_dsa_87,
+        &sig87,
+        false,
+    );
+    defer allocator.free(response87);
+    const parsed87 = try parse(response87);
+    try std.testing.expect(verifyResponseSignature(parsed87, spki87));
+
+    // A valid ML-DSA-65 signature cannot be re-labelled as ML-DSA-44 and
+    // verified against the ML-DSA-44 key identity.
+    const wrong_oid = try testOcspResponseWithSignature(
+        allocator,
+        base.tbs_response_data_der,
+        &oid_ml_dsa_65,
+        &sig44,
+        false,
+    );
+    defer allocator.free(wrong_oid);
+    try std.testing.expect(!verifyResponseSignature(try parse(wrong_oid), spki44));
+
+    // Same parameter set but a different public key also fails closed.
+    var other65 = try pq_sign.KeyPair.fromSeed(@splat(0x66));
+    defer other65.deinit();
+    const other_spki65 = try testMlDsaSpki(allocator, &oid_ml_dsa_65, &other65.public_key);
+    defer allocator.free(other_spki65);
+    try std.testing.expect(!verifyResponseSignature(parsed65, other_spki65));
+
+    // The response TBS is covered by the signature, and a truncated signature
+    // is rejected even though its AlgorithmIdentifier and DER remain valid.
+    var changed_tbs = try allocator.dupe(u8, base.tbs_response_data_der);
+    defer allocator.free(changed_tbs);
+    const date_at = std.mem.indexOf(u8, changed_tbs, "20260102030405Z") orelse return error.TestUnexpectedResult;
+    changed_tbs[date_at + 13] = '6';
+    const changed_response = try testOcspResponseWithSignature(allocator, changed_tbs, &oid_ml_dsa_65, &sig65, false);
+    defer allocator.free(changed_response);
+    try std.testing.expect(!verifyResponseSignature(try parse(changed_response), spki65));
+    const short_response = try testOcspResponseWithSignature(
+        allocator,
+        base.tbs_response_data_der,
+        &oid_ml_dsa_65,
+        sig65[0 .. sig65.len - 1],
+        false,
+    );
+    defer allocator.free(short_response);
+    try std.testing.expect(!verifyResponseSignature(try parse(short_response), spki65));
+}
+
+test "ocsp parser rejects parameters for ML-DSA response signatures and preserves CertID NULL" {
+    const allocator = std.testing.allocator;
+    const base = try parse(&ocsp_good_one_response);
+    // CertID.hashAlgorithm includes the traditional SHA-1 NULL parameters and
+    // remains accepted while signature AlgorithmIdentifier parameters are not.
+    try std.testing.expectEqualSlices(u8, &oid_sha1, base.responses[0].hash_algorithm_oid);
+    inline for (&.{ &oid_ml_dsa_44, &oid_ml_dsa_65, &oid_ml_dsa_87 }) |oid| {
+        const response = try testOcspResponseWithSignature(
+            allocator,
+            base.tbs_response_data_der,
+            oid,
+            &.{0x01},
+            true,
+        );
+        defer allocator.free(response);
+        try std.testing.expectError(error.InvalidOcspResponse, parse(response));
+    }
+}
+
 test "buildRequest emits a well-formed single-CertID OCSP request" {
     const allocator = std.testing.allocator;
     const Sha1 = std.crypto.hash.Sha1;
@@ -1111,17 +1314,38 @@ test "buildRequest emits a well-formed single-CertID OCSP request" {
     try std.testing.expect(std.mem.indexOf(u8, req, &oid_sha1) != null);
     try std.testing.expect(std.mem.indexOf(u8, req, serial) != null);
 
-    // Structurally re-parse the CertID nesting: SEQ{ SEQ{ SEQ{ SEQ{ CertID... }}}}.
-    var r = x509.DerReader{ .input = req };
-    const ocsp_req = try r.readExpected(x509.Tag.sequence);
-    var tbs_r = try r.child(ocsp_req);
-    const tbs = try tbs_r.readExpected(x509.Tag.sequence);
-    var list_r = try tbs_r.child(tbs);
-    const list = try list_r.readExpected(x509.Tag.sequence);
-    var one_r = try list_r.child(list);
-    const one = try one_r.readExpected(x509.Tag.sequence);
-    var cid_r = try one_r.child(one);
-    _ = try cid_r.readExpected(x509.Tag.sequence); // CertID SEQUENCE parses cleanly
+    // Parse every RFC 6960 wrapper: OCSPRequest, TBSRequest, requestList,
+    // Request, and CertID. The previous four-wrapper encoding omitted the
+    // outer OCSPRequest SEQUENCE and was not a valid request.
+    var outer_reader = x509.DerReader.init(req);
+    const outer = try outer_reader.readExpected(x509.Tag.sequence);
+    try outer_reader.expectEmpty();
+    var tbs_reader = try outer_reader.child(outer);
+    const tbs = try tbs_reader.readExpected(x509.Tag.sequence);
+    try tbs_reader.expectEmpty();
+    var list_reader = try tbs_reader.child(tbs);
+    const request_list = try list_reader.readExpected(x509.Tag.sequence);
+    try list_reader.expectEmpty();
+    var request_reader = try list_reader.child(request_list);
+    const request = try request_reader.readExpected(x509.Tag.sequence);
+    try request_reader.expectEmpty();
+    var cert_id_reader = try request_reader.child(request);
+    const cert_id = try cert_id_reader.readExpected(x509.Tag.sequence);
+    try cert_id_reader.expectEmpty();
+    var fields = try request_reader.child(cert_id);
+    const hash_alg = try fields.readExpected(x509.Tag.sequence);
+    var alg_fields = try fields.child(hash_alg);
+    try std.testing.expectEqualSlices(u8, &oid_sha1, (try alg_fields.readExpected(x509.Tag.oid)).value);
+    const hash_parameters = try alg_fields.readExpected(x509.Tag.null_value);
+    try std.testing.expectEqual(@as(usize, 0), hash_parameters.value.len);
+    try alg_fields.expectEmpty();
+    const actual_name_hash = (try fields.readExpected(x509.Tag.octet_string)).value;
+    try std.testing.expectEqualSlices(u8, &nh, actual_name_hash);
+    const actual_key_hash = (try fields.readExpected(x509.Tag.octet_string)).value;
+    try std.testing.expectEqualSlices(u8, &kh, actual_key_hash);
+    const actual_serial = (try fields.readExpected(x509.Tag.integer)).value;
+    try std.testing.expectEqualSlices(u8, serial, actual_serial);
+    try fields.expectEmpty();
 }
 
 test "buildRequestForCerts derives the CertID from parsed leaf + issuer certs" {
@@ -1139,21 +1363,35 @@ test "buildRequestForCerts derives the CertID from parsed leaf + issuer certs" {
         .is_ca = true,
     });
     const cert = try x509.parse(der);
+    const leaf_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x6d)));
+    var leaf_buf: [1024]u8 = undefined;
+    const leaf_der = try x509_selfsign.buildSelfSigned(&leaf_buf, .{
+        .common_name = "leaf.issuer.name.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{ 0x6d, 0x02 },
+        .key_pair = leaf_kp,
+    });
+    const leaf = try x509.parse(leaf_der);
 
-    // A self-signed cert is its own issuer — good enough to exercise the CertID
-    // wiring (leaf serial + issuer Name + issuer raw key).
-    const req = try buildRequestForCerts(allocator, cert, cert);
+    // RFC 6960 hashes the leaf's encoded issuer Name; the issuer SPKI and
+    // serial still come from the supplied issuer and leaf certificates.
+    const req = try buildRequestForCerts(allocator, leaf, cert);
     defer allocator.free(req);
     try std.testing.expectEqual(@as(u8, x509.Tag.sequence), req[0]);
 
     const Sha1 = std.crypto.hash.Sha1;
     var nh: [Sha1.digest_length]u8 = undefined;
-    Sha1.hash(cert.subject_der, &nh, .{});
+    Sha1.hash(leaf.issuer_der, &nh, .{});
     var kh: [Sha1.digest_length]u8 = undefined;
     Sha1.hash(cert.subject_public_key, &kh, .{});
     try std.testing.expect(std.mem.indexOf(u8, req, &nh) != null);
     try std.testing.expect(std.mem.indexOf(u8, req, &kh) != null);
-    try std.testing.expect(std.mem.indexOf(u8, req, cert.serial_der) != null);
+    try std.testing.expect(std.mem.indexOf(u8, req, leaf.serial_der) != null);
+    var wrong_nh: [Sha1.digest_length]u8 = undefined;
+    Sha1.hash(cert.subject_der, &wrong_nh, .{});
+    try std.testing.expect(!std.mem.eql(u8, &nh, &wrong_nh));
+    try std.testing.expect(std.mem.indexOf(u8, req, &wrong_nh) == null);
 }
 
 test "isStapleServable accepts a good, signed, in-window response" {
@@ -1219,6 +1457,76 @@ test "isStapleServable rejects revoked, wrong-serial, and tampered responses" {
     try std.testing.expect(!isStapleServable(no_next, spki, &[_]u8{0x44}, in_window, 0));
 }
 
+test "issuer-aware OCSP checks bind direct ResponderID and preserve delegated signers" {
+    const x509_selfsign = @import("../proto/x509_selfsign.zig");
+    const allocator = std.testing.allocator;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x8d)));
+    var cert_buf: [1024]u8 = undefined;
+    const cert_der = try x509_selfsign.buildSelfSigned(&cert_buf, .{
+        .common_name = "ocsp.issuer.identity.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{0x8d},
+        .key_pair = kp,
+        .is_ca = true,
+    });
+    const issuer = try x509.Certificate.parse(cert_der);
+    const identity: CertIdInput = .{
+        .issuer_name_der = issuer.subject_der,
+        .issuer_key_bytes = issuer.subject_public_key,
+        .serial_der = issuer.serial_der,
+    };
+    const now = try x509.generalizedTimeToEpoch("20260115030405Z");
+
+    // A correctly keyed byKey response and an explicitly byName response both
+    // bind the authenticated signer to the same issuer certificate.
+    const direct_by_key = try testSignedOcspResponseForCertId(allocator, kp, identity, .good, "20260202030405Z");
+    defer allocator.free(direct_by_key);
+    try std.testing.expect(verifyResponseSignatureWithIssuer(try parse(direct_by_key), issuer, now));
+    try std.testing.expect(verifyResponseSignatureWithIssuer(try parse(direct_by_key), issuer, null));
+    try std.testing.expect(isStapleServableForLeaf(direct_by_key, issuer, issuer, now, 0));
+
+    const direct_name_id = try ridByName(allocator, issuer.subject_der);
+    defer allocator.free(direct_name_id);
+    const direct_by_name = try testSignedOcspResponseForCertIdAndResponder(allocator, kp, identity, direct_name_id);
+    defer allocator.free(direct_by_name);
+    try std.testing.expect(verifyResponseSignatureWithIssuer(try parse(direct_by_name), issuer, now));
+    try std.testing.expect(isStapleServableForLeaf(direct_by_name, issuer, issuer, now, 0));
+
+    const other_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x8e)));
+    var other_buf: [1024]u8 = undefined;
+    const other_der = try x509_selfsign.buildSelfSigned(&other_buf, .{
+        .common_name = "ocsp.other.identity.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{0x8e},
+        .key_pair = other_kp,
+        .is_ca = true,
+    });
+    const other = try x509.Certificate.parse(other_der);
+
+    const wrong_name_id = try ridByName(allocator, other.subject_der);
+    defer allocator.free(wrong_name_id);
+    const signed_wrong_name = try testSignedOcspResponseForCertIdAndResponder(allocator, kp, identity, wrong_name_id);
+    defer allocator.free(signed_wrong_name);
+    const wrong_name_parsed = try parse(signed_wrong_name);
+    try std.testing.expect(verifyResponseSignature(wrong_name_parsed, issuer.spki_der));
+    try std.testing.expect(!verifyResponseSignatureWithIssuer(wrong_name_parsed, issuer, now));
+    try std.testing.expect(!verifyResponseSignatureWithIssuer(wrong_name_parsed, issuer, null));
+    try std.testing.expect(!isStapleServableForLeaf(signed_wrong_name, issuer, issuer, now, 0));
+
+    var other_key_hash: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    std.crypto.hash.Sha1.hash(other.subject_public_key, &other_key_hash, .{});
+    const wrong_key_id = try ridByKeyExplicit(allocator, &other_key_hash);
+    defer allocator.free(wrong_key_id);
+    const signed_wrong_key = try testSignedOcspResponseForCertIdAndResponder(allocator, kp, identity, wrong_key_id);
+    defer allocator.free(signed_wrong_key);
+    const wrong_key_parsed = try parse(signed_wrong_key);
+    try std.testing.expect(verifyResponseSignature(wrong_key_parsed, issuer.spki_der));
+    try std.testing.expect(!verifyResponseSignatureWithIssuer(wrong_key_parsed, issuer, now));
+    try std.testing.expect(!isStapleServableForLeaf(signed_wrong_key, issuer, issuer, now, 0));
+}
+
 /// Test-only mint: a BasicOCSPResponse signed by `kp` (Ed25519). Used by
 /// substrate KATs and by `armor ocsp` CLI tests. Not a production builder.
 pub fn testSignedOcspResponse(
@@ -1263,7 +1571,32 @@ pub fn testSignedOcspResponseForCertIdAt(
     std.crypto.hash.Sha1.hash(identity.issuer_name_der, &name_hash, .{});
     var key_hash: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
     std.crypto.hash.Sha1.hash(identity.issuer_key_bytes, &key_hash, .{});
-    return testSignedOcspResponseWithHashesAt(allocator, kp, identity.serial_der, status, produced_at, this_update, next_update, &oid_sha1, &name_hash, &key_hash);
+    return testSignedOcspResponseWithHashesAt(allocator, kp, identity.serial_der, status, produced_at, this_update, next_update, &oid_sha1, &name_hash, &key_hash, null);
+}
+
+fn testSignedOcspResponseForCertIdAndResponder(
+    allocator: std.mem.Allocator,
+    kp: Ed25519.KeyPair,
+    identity: CertIdInput,
+    responder_id_der: []const u8,
+) ![]u8 {
+    var name_hash: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    std.crypto.hash.Sha1.hash(identity.issuer_name_der, &name_hash, .{});
+    var key_hash: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    std.crypto.hash.Sha1.hash(identity.issuer_key_bytes, &key_hash, .{});
+    return testSignedOcspResponseWithHashesAt(
+        allocator,
+        kp,
+        identity.serial_der,
+        .good,
+        "20260102030405Z",
+        "20260102030405Z",
+        "20260202030405Z",
+        &oid_sha1,
+        &name_hash,
+        &key_hash,
+        responder_id_der,
+    );
 }
 
 fn testSignedOcspResponseWithHashes(
@@ -1276,7 +1609,7 @@ fn testSignedOcspResponseWithHashes(
     name_hash: []const u8,
     key_hash: []const u8,
 ) ![]u8 {
-    return testSignedOcspResponseWithHashesAt(allocator, kp, serial, status, "20260102030405Z", "20260102030405Z", next_update, hash_oid, name_hash, key_hash);
+    return testSignedOcspResponseWithHashesAt(allocator, kp, serial, status, "20260102030405Z", "20260102030405Z", next_update, hash_oid, name_hash, key_hash, null);
 }
 
 fn testSignedOcspResponseWithHashesAt(
@@ -1290,14 +1623,19 @@ fn testSignedOcspResponseWithHashesAt(
     hash_oid: []const u8,
     name_hash: []const u8,
     key_hash: []const u8,
+    responder_id_override: ?[]const u8,
 ) ![]u8 {
     var tbs_body: std.ArrayList(u8) = .empty;
     defer tbs_body.deinit(allocator);
-    const responder_key = kp.public_key.toBytes();
-    var responder_key_hash: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
-    std.crypto.hash.Sha1.hash(&responder_key, &responder_key_hash, .{});
-    const responder_id = try ridByKeyExplicit(allocator, &responder_key_hash);
-    defer allocator.free(responder_id);
+    var generated_responder_id: ?[]u8 = null;
+    defer if (generated_responder_id) |value| allocator.free(value);
+    const responder_id = if (responder_id_override) |value| value else blk: {
+        const responder_key = kp.public_key.toBytes();
+        var responder_key_hash: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+        std.crypto.hash.Sha1.hash(&responder_key, &responder_key_hash, .{});
+        generated_responder_id = try ridByKeyExplicit(allocator, &responder_key_hash);
+        break :blk generated_responder_id.?;
+    };
     try tbs_body.appendSlice(allocator, responder_id);
     try appendDerTlv(allocator, &tbs_body, x509.Tag.generalized_time, produced_at);
 
@@ -1582,6 +1920,8 @@ test "isStapleServable accepts a delegated OCSP responder (issuer-signed + OCSPS
 
     // Accepted: authorized responder, matched ResponderID, good + in window.
     try std.testing.expect(isStapleServable(response, ca.spki_der, &[_]u8{0x44}, in_window, 0));
+    try std.testing.expect(verifyResponseSignatureWithIssuer(try parse(response), ca, in_window));
+    try std.testing.expect(!verifyResponseSignatureWithIssuer(try parse(response), ca, null));
     // Rejected under a DIFFERENT issuer key (the responder was not delegated by it).
     const other_kp = ecdsa_p256.generate(std.testing.io);
     var other_buf: [1024]u8 = undefined;
@@ -1726,6 +2066,56 @@ pub fn testEd25519Spki(allocator: std.mem.Allocator, public_key: [Ed25519.Public
     return out.toOwnedSlice(allocator);
 }
 
+fn testMlDsaSpki(allocator: std.mem.Allocator, algorithm_oid: []const u8, public_key: []const u8) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try appendAlgId(allocator, &body, algorithm_oid, false);
+    try appendDerBitString(allocator, &body, public_key);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendDerSeq(allocator, &out, body.items);
+    return out.toOwnedSlice(allocator);
+}
+
+fn testOcspResponseWithSignature(
+    allocator: std.mem.Allocator,
+    tbs_response_data_der: []const u8,
+    signature_algorithm_oid: []const u8,
+    signature: []const u8,
+    with_null_parameters: bool,
+) ![]u8 {
+    var algorithm_body: std.ArrayList(u8) = .empty;
+    defer algorithm_body.deinit(allocator);
+    try appendDerTlv(allocator, &algorithm_body, x509.Tag.oid, signature_algorithm_oid);
+    if (with_null_parameters) try appendDerTlv(allocator, &algorithm_body, x509.Tag.null_value, "");
+
+    var basic_body: std.ArrayList(u8) = .empty;
+    defer basic_body.deinit(allocator);
+    try basic_body.appendSlice(allocator, tbs_response_data_der);
+    try appendDerSeq(allocator, &basic_body, algorithm_body.items);
+    try appendDerBitString(allocator, &basic_body, signature);
+    var basic: std.ArrayList(u8) = .empty;
+    defer basic.deinit(allocator);
+    try appendDerSeq(allocator, &basic, basic_body.items);
+
+    var response_bytes_body: std.ArrayList(u8) = .empty;
+    defer response_bytes_body.deinit(allocator);
+    try appendDerTlv(allocator, &response_bytes_body, x509.Tag.oid, &Oid.ocsp_basic);
+    try appendDerTlv(allocator, &response_bytes_body, x509.Tag.octet_string, basic.items);
+    var response_bytes: std.ArrayList(u8) = .empty;
+    defer response_bytes.deinit(allocator);
+    try appendDerSeq(allocator, &response_bytes, response_bytes_body.items);
+
+    var outer_body: std.ArrayList(u8) = .empty;
+    defer outer_body.deinit(allocator);
+    try appendDerTlv(allocator, &outer_body, Asn1Tag.enumerated, &.{0});
+    try appendDerTlv(allocator, &outer_body, x509.Tag.context_0_constructed, response_bytes.items);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try appendDerSeq(allocator, &out, outer_body.items);
+    return out.toOwnedSlice(allocator);
+}
+
 /// Inputs identifying the certificate an OCSP request asks about. All three are
 /// DER byte views the caller extracts from the leaf + issuer certificates:
 pub const CertIdInput = struct {
@@ -1760,20 +2150,24 @@ pub fn buildRequest(allocator: std.mem.Allocator, in: CertIdInput) std.mem.Alloc
     try appendDerTlv(allocator, &cert_id, x509.Tag.octet_string, &key_hash);
     try appendDerTlv(allocator, &cert_id, x509.Tag.integer, in.serial_der);
 
-    // Request ::= SEQUENCE { reqCert CertID } → requestList → TBSRequest → OCSPRequest.
-    var request: std.ArrayList(u8) = .empty;
-    defer request.deinit(allocator);
-    try appendDerSeq(allocator, &request, cert_id.items);
-    var request_list: std.ArrayList(u8) = .empty;
-    defer request_list.deinit(allocator);
-    try appendDerSeq(allocator, &request_list, request.items);
-    var tbs: std.ArrayList(u8) = .empty;
-    defer tbs.deinit(allocator);
-    try appendDerSeq(allocator, &tbs, request_list.items);
+    // The five sequence layers are CertID, Request, requestList, TBSRequest,
+    // and the outer OCSPRequest.
+    var cert_id_der: std.ArrayList(u8) = .empty;
+    defer cert_id_der.deinit(allocator);
+    try appendDerSeq(allocator, &cert_id_der, cert_id.items);
+    var request_der: std.ArrayList(u8) = .empty;
+    defer request_der.deinit(allocator);
+    try appendDerSeq(allocator, &request_der, cert_id_der.items);
+    var request_list_der: std.ArrayList(u8) = .empty;
+    defer request_list_der.deinit(allocator);
+    try appendDerSeq(allocator, &request_list_der, request_der.items);
+    var tbs_request_der: std.ArrayList(u8) = .empty;
+    defer tbs_request_der.deinit(allocator);
+    try appendDerSeq(allocator, &tbs_request_der, request_list_der.items);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try appendDerSeq(allocator, &out, tbs.items);
+    try appendDerSeq(allocator, &out, tbs_request_der.items);
     return out.toOwnedSlice(allocator);
 }
 
@@ -1786,7 +2180,7 @@ pub fn buildRequestForCerts(
     issuer: x509.Certificate,
 ) std.mem.Allocator.Error![]u8 {
     return buildRequest(allocator, .{
-        .issuer_name_der = issuer.subject_der,
+        .issuer_name_der = leaf.issuer_der,
         .issuer_key_bytes = issuer.subject_public_key,
         .serial_der = leaf.serial_der,
     });
