@@ -13,6 +13,8 @@ import array
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import select
+import signal
 import socket
 import struct
 import subprocess
@@ -32,6 +34,24 @@ MAX_OUTSTANDING = 8
 MAX_SERVICE_WORKERS = 65_535
 ACTIVATION_TIMEOUT = 15
 RESULT_TIMEOUT = 15
+MAX_REFRESH_MS = 30_000
+REAP_TIMEOUT = 3
+
+
+class DrainTimeout(custody.HarnessFailure):
+    """The supervisor stopped and reaped a signer after its control channel closed."""
+
+
+class LateDrainExit(custody.HarnessFailure):
+    """An exit was first observed after the deadline without a confirmed forced stop."""
+
+
+class ExitUnconfirmed(custody.HarnessFailure):
+    """The old process may still own the issuer store. Do not start a replacement."""
+
+
+def validate_budget(value: int) -> None:
+    require(type(value) is int and 1 <= value <= MAX_REFRESH_MS, "invalid signer time budget")
 
 
 def recv_packet(control: socket.socket, size: int, timeout: float) -> bytes:
@@ -108,17 +128,23 @@ class AdmissionControl:
         self.active: set[int] = set()
         self.results: dict[int, int] = {}
         self._closed = False
+        self._draining = False
 
     @classmethod
     def start(cls, args, identity, state: Path, source: tuple[Path, int], count: int,
               *, refresh: tuple[Path, int] | None = None, bootstrap: bool = True,
-              interval_ms: int | None = None) -> "AdmissionControl":
+              interval_ms: int | None = None,
+              refresh_timeout_ms: int | None = None) -> "AdmissionControl":
         require(1 <= count <= MAX_SERVICE_WORKERS, "service worker count is out of range")
         interval = ()
         if interval_ms is not None:
             require(refresh is not None and 1 <= interval_ms <= 0xFFFFFFFF,
                     "invalid periodic update configuration")
             interval = ("--refresh-interval-ms", interval_ms)
+        if refresh_timeout_ms is not None:
+            validate_budget(refresh_timeout_ms)
+            require(refresh is not None, "missing timed refresh source")
+            interval += ("--refresh-timeout-ms", refresh_timeout_ms)
         supervisor, signer_control = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         proc: subprocess.Popen[bytes] | None = None
         try:
@@ -175,9 +201,53 @@ class AdmissionControl:
         self.results[ordinal] = status
         return ordinal, status
 
+    def _wait_for_retirement(self, deadline: float) -> None:
+        """Require the end of the finite report stream before starting the grace period."""
+        left = deadline - time.monotonic()
+        require(left > 0, "signer retirement deadline expired")
+        poller = select.poll()
+        poller.register(self.control.fileno(), select.POLLIN)
+        events = poller.poll(max(1, int(left * 1000)))
+        require(len(events) == 1 and events[0][1] & select.POLLHUP and
+                not events[0][1] & (select.POLLNVAL | select.POLLERR),
+                "signer control did not close after its final result")
+        self.control.setblocking(False)
+        data, ancillary, flags, _ = self.control.recvmsg(9, 0)
+        require(not data and not ancillary and not (flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)),
+                "unexpected trailing signer packet")
+        require(time.monotonic() < deadline, "signer retirement deadline expired")
+
+    def _wait_for_drain(self, budget_ms: int) -> int:
+        """Own only this supervisor's child. An expired drain never counts as success."""
+        end = time.monotonic() + budget_ms / 1000
+        try:
+            status = self.process.wait(timeout=max(0, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+        else:
+            # A delayed wakeup can observe a normal exit after the budget.
+            if time.monotonic() >= end:
+                raise LateDrainExit("signer exit observed after drain deadline")
+            return status
+        try:
+            status = self.process.wait(timeout=REAP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise ExitUnconfirmed("signer exit unconfirmed after drain timeout") from None
+        if status != -signal.SIGKILL:
+            raise LateDrainExit("signer exited while the supervisor requested a stop")
+        require(self.process.stdout.read() == b"" and self.process.stderr.read() == b"",
+                "unexpected signer output after drain timeout")
+        raise DrainTimeout("signer drain exceeded grace period and was reaped")
+
     def finish(self, *, failed: bool | None = None, refresh_failed: bool = False,
-               timeout: float = RESULT_TIMEOUT) -> dict[int, int]:
+               timeout: float = RESULT_TIMEOUT, drain_timeout_ms: int | None = None) -> dict[int, int]:
+        require(not self._closed and not self._draining, "signer drain is terminal")
+        if drain_timeout_ms is not None:
+            validate_budget(drain_timeout_ms)
         require(self.next_ordinal == self.count + 1, "service count was not fully admitted")
+        # A second wait may observe a late normal exit. It must never turn a
+        # timed failure into a clean shutdown, even through the untimed API.
+        self._draining = drain_timeout_ms is not None
         deadline = time.monotonic() + timeout
         while len(self.results) < self.count:
             left = deadline - time.monotonic()
@@ -190,10 +260,14 @@ class AdmissionControl:
             require(had_failure == failed, "service failure summary did not match worker results")
         # A periodic issuer transaction can fail without a failed worker.
         process_failed = had_failure or refresh_failed
-        try:
-            status = self.process.wait(timeout=max(0.1, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            raise custody.HarnessFailure("signer did not stop after its finite worker count") from None
+        if drain_timeout_ms is None:
+            try:
+                status = self.process.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise custody.HarnessFailure("signer did not stop after its finite worker count") from None
+        else:
+            self._wait_for_retirement(deadline)
+            status = self._wait_for_drain(drain_timeout_ms)
         out = self.process.stdout.read() if self.process.stdout is not None else b""
         err = self.process.stderr.read() if self.process.stderr is not None else b""
         self.control.settimeout(1)
