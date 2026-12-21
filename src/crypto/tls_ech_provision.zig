@@ -174,6 +174,22 @@ pub const Provisioner = struct {
         };
     }
 
+    /// Initialize from a binding selected at a known time. Seed the clock
+    /// before any transport opens so a rollback between selection and the
+    /// first ClientHello cannot extend an expired selection.
+    pub fn initAt(
+        allocator: Allocator,
+        options: tls_client.Options,
+        requested_service_port: u16,
+        binding: AuthenticatedServiceBinding,
+        now_unix_seconds: i64,
+    ) Error!Provisioner {
+        var result = try init(allocator, options, requested_service_port, binding);
+        errdefer result.deinit();
+        try result.checkTime(now_unix_seconds);
+        return result;
+    }
+
     pub fn deinit(self: *Provisioner) void {
         if (self.client) |*client| client.deinit();
         self.allocator.free(self.owned_server_name);
@@ -345,7 +361,9 @@ pub const Provisioner = struct {
     }
 };
 
-fn selectUsableConfig(list: []const u8, origin_name: []const u8) Error!ech_config.AeadSelection {
+/// Check a candidate without opening a connection or mutating a client.
+/// Selection uses the same suites and cover-name rules as actual attempts.
+pub fn selectUsableConfig(list: []const u8, origin_name: []const u8) Error!ech_config.AeadSelection {
     if (list.len < 2 or list.len > @as(usize, std.math.maxInt(u16)) + 2) return error.InvalidEchConfigList;
     ech_config.validateList(list) catch return error.InvalidEchConfigList;
     const selection = (ech_config.selectSupportedAead(
@@ -534,6 +552,31 @@ test "ECH provisioner stale config retries once on a fresh connection with the s
     const session = client.sessionInfo() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(.x25519, session.group);
     try testing.expectEqualStrings("h2", session.alpn orelse return error.TestUnexpectedResult);
+}
+
+test "ECH provisioner binds the first ClientHello to the selection clock" {
+    const key = try @import("hpke.zig").KeyPair.generateDeterministic(@as([32]u8, @splat(0x76)));
+    var storage: [600]u8 = undefined;
+    const origin = "origin.example";
+    const options = tls_client.Options{ .server_name = origin, .trust_anchors = &.{"anchor"} };
+    const binding = AuthenticatedServiceBinding{
+        .original_hostname = origin,
+        .original_port = 443,
+        .destination = .{ .address = .{ .ipv4 = .{ 127, 0, 0, 1 } }, .port = 8443 },
+        .expires_at_unix_seconds = 120,
+        .ech_config_list = buildTestEchList(&storage, 0x76, &key.public_key, "cover.example", ech_seal.aead_id),
+    };
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.NoUsableClock, Provisioner.initAt(allocator, options, 443, binding, 0));
+    try std.testing.expectError(error.BindingExpired, Provisioner.initAt(allocator, options, 443, binding, 120));
+    var earlier = try Provisioner.initAt(allocator, options, 443, binding, 100);
+    defer earlier.deinit();
+    try std.testing.expectError(error.ClockRollback, earlier.start(99));
+    try std.testing.expectEqual(@as(u8, 0), earlier.attemptCount());
+    var later = try Provisioner.initAt(allocator, options, 443, binding, 100);
+    defer later.deinit();
+    try std.testing.expectError(error.BindingExpired, later.start(120));
+    try std.testing.expectEqual(@as(u8, 0), later.attemptCount());
 }
 
 test "ECH provisioner validates origin, clock, authentication mode, and ECHConfigList closed" {

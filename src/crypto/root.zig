@@ -56,6 +56,7 @@ pub const tls12_server = @import("tls12_server.zig");
 pub const tls12 = @import("tls12.zig");
 pub const tls_client = @import("tls_client.zig");
 pub const tls_ech_provision = @import("tls_ech_provision.zig");
+pub const tls_ech_svcb = @import("tls_ech_svcb.zig");
 pub const tls_engine_fuzz = @import("tls_engine_fuzz.zig");
 pub const tls_fuzz = @import("tls_fuzz.zig");
 pub const tls_handshake_reassembly = @import("tls_handshake_reassembly.zig");
@@ -138,6 +139,7 @@ test {
     _ = tls12;
     _ = tls_client;
     _ = tls_ech_provision;
+    _ = tls_ech_svcb;
     _ = tls_engine_fuzz;
     _ = tls_fuzz;
     _ = tls_handshake_reassembly;
