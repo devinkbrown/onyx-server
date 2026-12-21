@@ -76,7 +76,7 @@ An ECH-aware driver must write every `bytes_to_send` flight returned by `feed`, 
 
 ### Required ECH with an authenticated service binding
 
-The [ECH provisioner](../../src/crypto/tls_ech_provision.zig) manages one connection attempt and at most one replacement connection. The caller authenticates the binding, selects the service and resolves its destination before constructing `AuthenticatedServiceBinding`. Its type conveys that contract. It does not verify DNSSEC, select SVCB records, validate the source of the configuration or open sockets. Do not populate it from an unauthenticated DNS response.
+The [ECH provisioner](../../src/crypto/tls_ech_provision.zig) manages one connection attempt and at most one replacement connection. The caller authenticates the binding, selects the service and resolves its destination before constructing `AuthenticatedServiceBinding`. Its type conveys that contract. For an authenticated RRset, the [SVCB selector](#selecting-a-destination-from-dns-service-bindings) handles selection. Neither entry point authenticates DNS, validates the configuration source or opens sockets. Do not populate it from an unauthenticated DNS response.
 
 1. Set the original hostname and service port, the selected IP address and destination port, the binary ECHConfigList and its absolute expiry. Pass the original service port again and the original name in `tls_client.Options`. Use one exact spelling. Supply X.509 trust anchors and leave `Options.ech_config_list` unset. Keep all borrowed storage unchanged until `deinit()`.
 2. Connect to `destination()`. Call `start(now)` with trustworthy Unix seconds. Write every byte of each returned output and free its buffer with the same allocator. Call `flushed(now)` only after completing the write. A `.send` result requires another write. For `.no_output`, read the peer's records and call `receive` until the next output is ready.
@@ -86,6 +86,21 @@ The [ECH provisioner](../../src/crypto/tls_ech_provision.zig) manages one connec
 These restrictions reflect the application's privacy requirement. [RFC 9849 §6.1.6](https://www.rfc-editor.org/rfc/rfc9849.html#section-6.1.6) allows a replacement connection to use another address from the original service binding and normally recommends reconnecting without ECH when the authenticated server signals that ECH is disabled. This helper pins one address and stops in the disabled case because disclosing the original name would violate the caller's policy.
 
 See [the account of sending keys and record limits](../audit/armor-roadmap-validation.md#sender-record-accounting) for the application batch, control and Linux kernel rules. QUIC applies its own packet protection policy.
+
+#### Selecting a destination from DNS service bindings
+
+The [SVCB selector](../../src/crypto/tls_ech_svcb.zig) builds the same provisioner from authenticated input. Call `init` with a single ServiceMode RRset or `initChain` with the RRsets for the original owner, up to seven successive aliases and a final service selection. The limit is eight RRsets including the original and final owners. Each entry contains the profile, owner, complete list of uncompressed RDATA values and an absolute expiry. Supply authenticated address records separately. An address hint in an RR cannot supply this evidence.
+
+The caller is responsible for obtaining and authenticating the records, following CNAMEs, calculating remaining lifetimes and refreshing expired data. A caller-supplied alias path must link each owner to an actual AliasMode target from the preceding RRset. An AliasMode record takes precedence over ServiceMode records in the same set. A missing link, loop, profile change or expired hop stops selection. A ServiceMode target of `.` refers to the final owner. The original service name remains the reference identity for TLS. See [RFC 9460 §§2–3](https://www.rfc-editor.org/rfc/rfc9460.html#section-2.4).
+
+| Application profile | Original owner | Required protocol overlap |
+| --- | --- | --- |
+| HTTPS over TCP | Original hostname at port 443, otherwise `_<port>._https.<hostname>` | Explicitly offer `http/1.1` or `h2`. The record includes HTTP/1.1 by default unless it specifies `no-default-alpn`. HTTP/2 needs an explicit advertisement. |
+| Local IRC mapping | `_<port>._irc.<hostname>` | Explicit `irc` in the record and the client's offer. This mapping is specific to the application. |
+
+Supply the complete TLS-over-TCP protocol list in `Options.alpn_protocols`. Omit QUIC-only protocols. The selector checks for overlap and preserves the full offer for negotiation, as described in [RFC 9460 §7.1.2](https://www.rfc-editor.org/rfc/rfc9460.html#section-7.1.2) and [RFC 9848 §5.2](https://www.rfc-editor.org/rfc/rfc9848.html#section-5.2). The current client exposes the same ALPN list in both ClientHellos.
+
+The [decoder](../../src/proto/svcb_rdata.zig) checks all records before selection. Limits are 32 records and 65,535 RDATA bytes per RRset, 262,140 bytes per path, 64 parameters per record and 32 address records. The lowest usable priority wins. The supplied random source breaks ties and selects a matching live address. A record needs supported mandatory parameters, a usable ECHConfigList and a nonzero effective port. The binding ends at the earliest expiry among all RRsets and the chosen address. The selection clock also sets the lower bound for starting the handshake. Keep options and selected RDATA immutable and alive until teardown.
 
 ### Verified QUIC connections
 

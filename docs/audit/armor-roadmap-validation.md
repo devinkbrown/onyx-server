@@ -21,11 +21,12 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 | --- | ---: | ---: | ---: |
 | ACME, Windows policy, QUIC and HTTP/3 selection on Linux, each of Debug and ReleaseSafe | 596 | 13 | 0 |
 | ACME, Windows policy and QUIC selection in Windows PE, each of Debug and ReleaseSafe | 148 | 0 | 0 |
-| Full Debug suite after ACME and QUIC changes, three test binaries | 12,675 | 315 | 0 |
+| Full suite after ACME and QUIC changes, each of Debug and ReleaseSafe | 12,675 | 315 | 0 |
+| Full Debug suite with ECH service binding selection | 12,698 | 315 | 0 |
 | Earlier full Debug suite, three test binaries | 12,632 | 313 | 0 |
 | Earlier full ReleaseSafe suite, three test binaries | 12,632 | 313 | 0 |
-| TLS and CLI, Debug | 1,485 | 19 | 0 |
-| TLS and CLI, ReleaseSafe | 1,485 | 19 | 0 |
+| TLS and CLI, Debug | 1,499 | 19 | 0 |
+| TLS and CLI, ReleaseSafe | 1,499 | 19 | 0 |
 | Separate fail-closed tests, each of Debug and ReleaseSafe | 179 | 0 | 0 |
 | Strict OpenSSL daemon checks | 64 | 0 | 0 |
 | GnuTLS selection, each of Debug, ReleaseSafe and ReleaseFast | 3 | 0 | 0 |
@@ -39,11 +40,11 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 | [TLS status with OpenSSL 3.5.9](#tls-certificate-status-on-loopback), each of Debug, ReleaseSafe and ReleaseFast | 64 | 0 | 0 |
 | [CLI status verification](#ocsp-request-encoding-and-cli-verification), each of Debug and ReleaseFast | 128 | 0 | 0 |
 
-The new Debug run accounted for all 12,990 cases across the module, server and CLI. It retained all earlier tests and added 45. Four new Windows chain checks ran in Windows PE and skipped on Linux. The HTTP/3 build of curl enabled two previously skipped WebTransport tests on Linux. The module passed 12,489 cases, the server passed 74 and the CLI passed 112. No failures, leaks or log errors were reported.
+The ACME and QUIC runs each accounted for all 12,990 cases across the module, server and CLI. Both retained all earlier tests and added 45. Four new Windows chain checks ran in Windows PE and skipped on Linux. The HTTP/3 build of curl enabled two previously skipped WebTransport tests on Linux. The module passed 12,489 cases, the server passed 74 and the CLI passed 112 in each mode. A subsequent Debug run retained all these cases and passed 23 additional ECH and DNS service binding tests. No failures, leaks or log errors were reported.
 
 The earlier runs in both modes accounted for all 12,945 discovered tests, with zero failures, leaks or log errors. In each run the module binary passed 12,446 cases, the executable passed 74 and the CLI passed 112. The hashes of all 1,309 recorded source and build inputs matched before and after both runs. A separate check verified the hashes of the six test binaries and their worker logs, matched each worker to its list of test names and compared the outcomes by name. Both modes passed and skipped the same cases. The 313 skips comprised 306 daemon tests, five substrate tests, one protocol test and the [GnuTLS case](#gnutls-proof-interoperability).
 
-The focused results include 1,373 TLS passes, 19 TLS skips and 112 CLI passes per build mode. The separate fail-closed tests overlap the TLS selection. Browser WSS, ECH reload and two sequential Linux Helix upgrades passed on the working tree. Peer and CLI rows count outcomes matching the expected result, including required refusals. The [Windows upgrade fixture](#isolated-windows-checks) changed after the first Linux run.
+The focused results include 1,387 TLS passes, 19 TLS skips and 112 CLI passes per build mode. The separate fail-closed tests overlap the TLS selection. Browser WSS, ECH reload and two sequential Linux Helix upgrades passed on the working tree. Peer and CLI rows count outcomes matching the expected result, including required refusals. The [Windows upgrade fixture](#isolated-windows-checks) changed after the first Linux run.
 
 An earlier full run exposed a test helper that assumed both default clients had allocated the optional group 4587 key pair. The corrected default test asserts its absence. The four-group test requires both allocations and compares the public shares. Both focused tests and the complete rerun passed.
 
@@ -301,6 +302,18 @@ The table shows ReleaseSafe requested heap bytes. The DER column excludes the ro
 | Same algorithms, OpenSSL 4.1.1 | 24,138 | Yes | 106,293 | 105,694 | 156,233 | 45,209 | 1,207,224 |
 
 Each build mode completed 624 pairs, including the 390 short-chain pairs and one long-chain run for each OpenSSL version plus the long Ed25519 chain. All tracked allocations returned to zero. The 24,337-byte credential increased retained memory for eight direct pairs from 150,120 to 1,216,680 bytes. This measures the two TLS engines together. A daemon capacity estimate would also need process memory, socket buffers and arrival rates.
+
+#### Asymmetric TLS record limits
+
+Run `python3 -B tools/armor_handshake_memory_pq.py --record-limits --optimize ReleaseSafe`. The [probe](../../tools/armor_handshake_memory.zig) keeps the 78 original pairs and adds 18 with the five-certificate chain. Each side independently offers 64, 1,024 or 16,385 octets. All nine combinations run directly and with a HelloRetryRequest. Each pair verifies the exact chain, X25519MLKEM768 and the Ed25519 handshake proof, then sends 32,777 application bytes each way.
+
+| Receiver limit | Maximum content bytes | Protected application records received |
+| ---: | ---: | ---: |
+| 64 | 63 | 521 |
+| 1,024 | 1,023 | 33 |
+| 16,385 | 16,384 | 3 |
+
+The [RFC 8449 limit](https://www.rfc-editor.org/rfc/rfc8449.html#section-4) includes the inner content type and padding. The probe checks the full inner length using the 16-byte tag size, authenticates every record and compares every fragment to the payload. Counts exclude handshake messages. Debug and ReleaseSafe passed the complete matrix with chains from both OpenSSL versions. Across the additional runs, maximum requested heap was 191,034 bytes at the client and 157,638 at the server. Both returned to zero after teardown. The two TLS engines communicate in memory. These figures include transient record buffers and exclude operating system network buffers.
 
 ### Daemon memory and first IRC response
 
@@ -840,16 +853,17 @@ The two accepted HelloRetryRequests per group occur within handshakes. The repla
 
 The [provisioner](../../src/crypto/tls_ech_provision.zig) takes an [authenticated service binding](../architecture/crypto.md#required-ech-with-an-authenticated-service-binding) from the caller. The binding includes the binary ECHConfigList, original hostname and service port, resolved endpoint and absolute expiry. The application is responsible for authenticating this input. The helper requires a usable list, a distinct public name, ordinary X.509 trust and a positive clock. A second list supplied in the TLS options is an error.
 
-A retry has two decisions. After the client has sent Finished and the rejection alert, the provisioner checks the authenticated replacement and the remaining lifetime. When the caller opens the fresh transport it checks time again. A clock rollback or crossing the expiry boundary prevents a second ClientHello. The six focused tests include direct acceptance, recovery, bad binding inputs, failed public-name authentication, clock changes and missing or repeated replacement. They passed in Debug and ReleaseSafe on Linux x86-64 and in ReleaseSafe under AArch64 emulation. Windows, FreeBSD and macOS received compile checks only.
+A retry has two decisions. After the client has sent Finished and the rejection alert, the provisioner checks the authenticated replacement and the remaining lifetime. When the caller opens the fresh transport it checks time again. A clock rollback or crossing the expiry boundary prevents a second ClientHello. The focused tests cover direct acceptance, recovery, bad binding inputs, failed public-name authentication, clock changes and missing or repeated replacement. The [DNS selector](../architecture/crypto.md#selecting-a-destination-from-dns-service-bindings) adds full-set parsing, service selection, address checks and alias expiry. Debug and ReleaseSafe both passed 121 selected tests on Linux x86-64 and 120 in Windows PE. The latter included nine decoder tests, thirteen selector tests and seven provisioner tests.
 
-The [independent test](../../tools/armor_ech_provision_interop.py) starts one OpenSSL 4.1.1 listener with separate public and private identities. The [Armor driver](../../tools/armor_ech_provision_client.zig) receives only a port, the trust anchor and one initial list. Both the client and the OpenSSL trace must agree on the result.
+The [independent test](../../tools/armor_ech_provision_interop.py) starts an OpenSSL 4.1.1 listener with separate public and private identities, then a second listener without an ECH key. The [Armor driver](../../tools/armor_ech_provision_client.zig) receives a port, trust anchor and an initial list or a framed SVCB RRset. The latter contains an incompatible preferred record and a usable record targeting a different hostname and port. The driver supplies the local mapping for that target. Both the client and the OpenSSL trace must agree on the result.
 
 | Starting list | Required evidence |
 | --- | --- |
 | Current | One connection with ECH accepted, X25519MLKEM768, ALPN `irc`, an ML-DSA-65 proof and one ML-DSA-65 issuer signature. |
 | Stale | One authenticated rejection followed by a fresh connection to the same endpoint. Only the successful second handshake permits application traffic. It must meet the same identity and algorithm requirements as the direct case. |
+| Current list, no ECH key | One authenticated cover handshake, alert 121 and `NoRetryConfigs`. No retry, private SNI or application data. |
 
-In each build mode OpenSSL accepted three connections, received three client Finished messages and reported one alert 121. The outer hellos carried the current, stale and current IDs in that order. Each exposed only the public SNI. The second handshake's EncryptedExtensions contained the expected replacement bytes. The client received no replacement file. This covers a caller-supplied configuration on loopback. It neither queries DNS nor demonstrates live publication or resolver authentication.
+Both input formats passed in native Linux Debug, ReleaseSafe and ReleaseFast, and in AArch64 Linux ReleaseSafe under QEMU. In each run the first listener accepted three connections, received three client Finished messages and reported one alert 121. The trace contained exactly the private, public and private leaf certificates in that order. The outer hellos carried the current, stale and current IDs in that order. Each exposed only the public SNI. The second handshake's EncryptedExtensions contained the expected replacement bytes. The client received no replacement file. This covers a caller-supplied configuration on loopback. It neither queries DNS nor demonstrates live publication or resolver authentication.
 
 ```sh
 zig build-exe -OReleaseSafe --dep onyx_server --dep tls_transport \
@@ -858,6 +872,8 @@ zig build-exe -OReleaseSafe --dep onyx_server --dep tls_transport \
   -femit-bin=.zig-cache/ech-provision-client
 python3 -B tools/armor_ech_provision_interop.py --client .zig-cache/ech-provision-client \
   --openssl /path/to/openssl-4
+python3 -B tools/armor_ech_provision_interop.py --client .zig-cache/ech-provision-client \
+  --openssl /path/to/openssl-4 --svcb
 ```
 
 #### ECH reload on a running daemon
@@ -1153,7 +1169,7 @@ The trace must show the expected ClientHello status request, leaf DER and handsh
 | Revoked | `CertificateRevoked` |
 | Unknown, no nextUpdate, wrong serial, verification clock advanced two hours or absent | `BadCertificate` in each case |
 
-OpenSSL 3.5.9 delivered the exact expected responses in native Linux Debug, ReleaseSafe and ReleaseFast and with the ReleaseSafe Linux AArch64 client under QEMU. Each run completed 64 cases, with 16 successful exchanges and 48 expected refusals. The [trace and result tests](../../tools/test_armor_tls_status_interop.py) also passed 22 synthetic cases.
+OpenSSL 3.5.9 delivered the exact expected responses in native Linux Debug, ReleaseSafe and ReleaseFast and with the ReleaseSafe Linux AArch64 client under QEMU. Each run completed 64 cases, with 16 successful exchanges and 48 expected refusals. The [trace and result tests](../../tools/test_armor_tls_status_interop.py) also passed 26 synthetic cases.
 
 The first OpenSSL 4.1.1 run stopped because the peer omitted the wrong-serial response. The explicit `--expect-serial-filter` profile requires that omission on all eight affected connections. Its ReleaseSafe run also produced 16 successful exchanges and 48 refusals. Eight refusals demonstrate the missing-staple policy a second time. Only the 3.5.9 runs demonstrated rejection of a mismatched serial delivered over TCP.
 
@@ -1163,6 +1179,19 @@ python3 -B tools/armor_tls_status_interop.py --optimize ReleaseSafe
 python3 -B tools/armor_tls_status_interop.py --optimize ReleaseSafe \
   --openssl /path/to/openssl-4.1.1 --expect-serial-filter
 ```
+
+#### Delegated OCSP and caller-supplied revocation lists
+
+The [TCP harness](../../tools/armor_tls_status_interop.py) has two additional modes. Each covers four issuer profiles and both TLS versions. Every success requires an HTTP 200 response. For every refusal the harness checks the precise client error and verifies that no client Finished reached the server.
+
+| Selection | Successful connections | Expected refusals | Verified behavior |
+| --- | ---: | ---: | --- |
+| `--delegated-only` | 16 | 32 | A directly issued P-256 responder signs with the [OCSP signing EKU](https://www.rfc-editor.org/rfc/rfc6960.html#section-4.2.2.2). Both name and key-hash identifiers work. Revoked status, missing EKU, absent in-band signer certificate and expired signer fail. |
+| `--crl-only` | 56 | 32 | The server sends the exact OpenSSL-verified good staple throughout. A current CRL listing this leaf overrides it under both policies. The strict policy rejects supplied lists before `thisUpdate` and at `nextUpdate`. The optional policy ignores those out-of-window lists. |
+
+The CRL test also accepts a clean list at the start of its window, a list covering a different serial, and a clean list one second before expiry. With no DER supplied, the strict flag alone leaves CRL processing inactive. TLS 1.2 can refuse a CRL at Certificate before processing CertificateStatus. The trace establishes delivery of the staple in that case. The test makes no claim that the client processed the staple after refusing the CRL.
+
+OpenSSL 3.5.9 and 4.1.1 each completed all three profiles with a Linux x86-64 client in Debug, ReleaseSafe and ReleaseFast and a Linux AArch64 client in ReleaseSafe under QEMU. Each combination covered 200 connections. Across the 1,600 connections, 704 succeeded and 896 returned the expected refusal. The 26 harness checks also passed in every build configuration.
 
 ### WebTransport client compatibility
 
