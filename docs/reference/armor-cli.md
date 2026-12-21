@@ -23,7 +23,8 @@ The [dispatcher](../../src/cli/armor_main.zig) and [CLI root](../../src/cli/root
 | [`asn1parse`](../../src/cli/asn1parse_cmd.zig) | Inspect ASN.1 structures. | `[-in path] [-inform pem\|der] [-label name]` |
 | [`ocsp`](../../src/cli/ocsp_cmd.zig) | Read and verify a response offline or fetch one from an OCSP responder. | `[-in path] [-inform pem\|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex] [-at epoch]` or `-fetch -cert path [-issuer path] [-url url] [-CAfile bundle] [-out path] [-at epoch] [-text]` |
 | [`crl`](../../src/cli/crl_cmd.zig) | Inspect or authenticate a CRL and check a certificate serial. | `[-in path] [-inform pem\|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex] [-at epoch]` |
-| [`s_client`](../../src/cli/s_client_cmd.zig) | Verify a TLS 1.3 server and report the session or relay data. | `-connect host:port -CAfile bundle [-servername dns] [-name dns] [-alpn proto] [-groups list] [-initial-shares N] [-require-mldsa] [-require-mldsa-issuers] [-ech file] [-dc] [-brief] [-json] [-ign_eof]` |
+| [`ct-list`](../../src/cli/ct_list_cmd.zig) | Check a signed CT v2 list and print its decision and checkpoint. | `-name dns -ct-list file -ct-authority der (-bootstrap\|-ct-checkpoint version:digest) [-ct-min-logs n]` |
+| [`s_client`](../../src/cli/s_client_cmd.zig) | Verify a TLS 1.3 server and report the session or relay data. | `-connect host:port -CAfile bundle [-servername dns] [-name dns] [-alpn proto] [-groups list] [-initial-shares N] [-require-mldsa] [-require-mldsa-issuers] [-ech file] [-dc] [-ct-list file -ct-authority der -ct-checkpoint version:digest [-ct-min-logs n]] [-brief] [-json] [-ign_eof]` |
 | [`s_server`](../../src/cli/s_server_cmd.zig) | Start a TLS 1.3 echo server. | `-accept [host:]port -cert path -key path [-groups list] [-request-client-cert] [-allow-mldsa-client-cert] [-alpn proto] [-status_file path] [-ech-config path -ech-key path] [-dc path -dc-key path] [-naccept n]` |
 | [`enc`](../../src/cli/enc_cmd.zig) | Encrypt or decrypt an ARMORENC v1 file using Argon2id and authenticated encryption. Supply the passphrase in a file. | `[-e\|-d] -passfile path [-in path] [-out path] [-cipher aead]` |
 | [`ech-gen`](../../src/cli/ech_gen_cmd.zig) | Generate an X25519 key and ECHConfigList for the server. | `-public-name dns -config-out path -key-out path` |
@@ -70,6 +71,56 @@ armor s_client -connect 127.0.0.1:6697 -servername irc.example.net \
 Onyx Server can complete this handshake with a classical certificate. Check `alpn` explicitly if the application requires `irc`. The peer may omit ALPN. When both endpoints use ALPN and have no protocol in common, the default Armor server refuses the handshake.
 
 With no output flag, `s_client` displays the verified session and relays stdin. On EOF it sends `close_notify`, half-closes the TCP connection and reads until the peer closes. Use `-ign_eof` to continue waiting without a half-close. The JSON mode skips the relay and rejects `-ign_eof`. Combining `-brief` with `-json` still produces JSON.
+
+### Verify a signed CT log list
+
+Use this opt-in policy when you have a trusted CT list authority and
+a peer that provides [CT v2 timestamps](../architecture/crypto.md#pinned-ct-v2-timestamps).
+Provision the authority's DER SubjectPublicKeyInfo separately from the
+[compact signed file](../architecture/crypto.md#signed-ct-log-lists).
+The file must contain the JWS alone, without a final newline.
+
+At first provisioning, verify the initial version through a trusted
+source. Use `-bootstrap` **only** when there is no prior policy. For
+later updates, supply the last checkpoint retained for the same
+authority, name and minimum quorum.
+
+```sh
+armor ct-list -name irc.example.net -ct-list initial.jws \
+  -ct-authority list-authority.der -ct-min-logs 2 -bootstrap
+
+armor ct-list -name irc.example.net -ct-list next.jws \
+  -ct-authority list-authority.der -ct-min-logs 2 \
+  -ct-checkpoint "$previous_checkpoint"
+```
+
+A successful command prints one JSON object. It includes `decision`,
+`checkpoint`, `logs`, `min_distinct_logs` and `expires` in Unix seconds.
+The checkpoint contains a decimal version, a colon and 64 hexadecimal
+digits for SHA-256 of the decoded payload. Compare and durably save the
+checkpoint before publishing the new policy. **Both decisions exit 0.**
+On `withdraw`, save the new floor and stop using the old pins. Only
+`accept` authorizes use of the list. A verification failure emits no
+decision. Never retry with `-bootstrap` after a failure.
+
+To open a connection after acceptance, use the saved checkpoint and
+the corresponding signed file.
+
+```sh
+armor s_client -connect 127.0.0.1:6697 -servername irc.example.net \
+  -CAfile ca.pem -groups X25519MLKEM768 -alpn irc -json \
+  -ct-list next.jws -ct-authority list-authority.der \
+  -ct-checkpoint "$saved_checkpoint" -ct-min-logs 2
+```
+
+The three CT inputs are required together. The optional floor is 1–24
+and defaults to 1. A signed list with a lower active quorum is refused.
+The audience must match the effective verification name. `s_client`
+rechecks validity after the handshake and never updates persistent state.
+A newer signed version may satisfy an older checkpoint, so keep the file
+and its checkpoint together and protect them from rollback. See the
+[Linux recovery tool](../audit/armor-roadmap-validation.md#signed-ct-log-updates)
+for a working persistence example.
 
 ### Offer certificate compression
 

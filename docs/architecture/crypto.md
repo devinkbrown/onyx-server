@@ -570,10 +570,90 @@ pins, framing or signed evidence.
 The HTTP adapter prohibits plaintext, disabled verification and a TLS 1.2
 retry under this policy. Invalid log pins fail before dialing. A missing
 trust anchor set fails at TLS client initialization, which can follow TCP
-connect. Keep ownership of log selection, authenticated updates and
-withdrawal with the application. These checks establish signed promises.
-Merkle inclusion, consistency, log monitoring and list distribution remain
-outside this API. See the [peer tests](../audit/armor-roadmap-validation.md#ct-v2-timestamp-verification).
+connect. An SCT is a signed promise. The [TLS peer tests](../audit/armor-roadmap-validation.md#ct-v2-timestamp-verification)
+check those promises. An operator can separately check [log inclusion and consistency](#offline-log-monitoring).
+
+#### Signed CT log lists
+
+The [list verifier](../../src/crypto/ct_log_list.zig) accepts a local Armor
+profile. The application provisions the authorized signing key, lower-case
+ASCII reference name, minimum quorum and initial version floor over a
+trusted channel. A list belongs to that exact name, including when ECH
+uses a different public name or the socket connects to a pinned address.
+The operator controls publication, delivery, authority rollover and the
+clock. There are no built-in log pins or automatic network lookups.
+
+The [envelope](../../src/crypto/ct_list_jws.zig) uses
+[RFC 7515 compact serialization](https://www.rfc-editor.org/rfc/rfc7515.html#section-3.1)
+and [RFC 9964 ML-DSA](https://www.rfc-editor.org/rfc/rfc9964.html#section-5).
+Provide up to 65,536 bytes with three nonempty, unpadded base64url segments
+and no trailing newline. The protected header must be exactly
+`{"alg":"ML-DSA-65","typ":"armor-ct-v2+jws"}` or the corresponding
+`ML-DSA-44` or `ML-DSA-87` spelling. Field order and whitespace are fixed
+for this profile. The algorithm must match the separately provisioned
+[RFC 9881 DER public key](https://www.rfc-editor.org/rfc/rfc9881.html#section-4).
+Pure ML-DSA verifies the encoded header, dot and encoded payload as received,
+with an empty context. The log keys used to verify SCTs remain Ed25519 and P-256.
+
+The signed payload is a JSON object of up to 32,768 bytes. Every field in
+the table is mandatory. Duplicate and unknown members fail. Times and
+versions use integer JSON numbers.
+
+| Field | Meaning |
+| --- | --- |
+| `aud` | Exact reference name, with no wildcard or trailing dot |
+| `version` | Positive 64-bit generation that must meet the trusted floor |
+| `not_before`, `expires` | Inclusive start and exclusive end in Unix seconds |
+| `min_distinct_logs` | Required distinct logs, at least the caller's floor for an active list |
+| `logs` | Up to 24 pins subject to the [ordinary policy checks](#pinned-ct-v2-timestamps) |
+| Each pin | `id` and `spki` are unpadded base64url of the OID content octets and complete DER SPKI. Use `scheme` equal to `ed25519` or `ecdsa_secp256r1_sha256`. Set `valid_from_ms` and `valid_until_ms` in Unix milliseconds. |
+
+An empty array and quorum zero together withdraw the policy. Removing a
+single log from a replacement list withdraws that log. To overlap keys,
+publish both distinct log IDs and keys before retiring the old entry.
+A checkpoint pairs the version with SHA-256 of the exact **decoded payload**.
+Signing the same bytes again is idempotent. Changing even the payload's
+whitespace requires a higher version.
+
+**Publication and lifetime.** The [store](../../src/crypto/ct_log_store.zig)
+borrows immutable trust configuration. Give it the last trusted checkpoint
+and a callback that atomically compares and persists checkpoints. Use
+`null` only at first provisioning. Serialize reloads and policy borrowers.
+Each successful reload commits the checkpoint before publishing the new
+generation. An invalid update preserves the current generation until expiry.
+A failed commit suspends service and retains the new floor in memory.
+Reconcile uncertain writes before restarting. Never resume with an older
+list after a known withdrawal.
+
+For socketless TLS, obtain `store.policy(reference_name, now)` just before
+`Client.init`, which copies the pins. For HTTP, set `ct_v2_store` and retain
+exclusive use through the request. Combining it with static `ct_v2_policy`
+fails. The [HTTP adapter](../../src/daemon/http_fetch/client.zig) checks
+the original name before DNS and connect. It checks freshness again after
+connect and before sending application bytes. The store rejects a backwards
+clock. A new policy applies to new connections. The caller decides when
+to close established connections. See [operating instructions](../reference/armor-cli.md#verify-a-signed-ct-log-list).
+
+#### Offline log monitoring
+
+The [offline monitor](../../tools/armor_ct_monitor.zig) checks one SCT
+from an already validated certificate path. It verifies the SCT and
+a signed tree head against the same log pin and checks the entry's
+[RFC 9162 inclusion proof](https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.3).
+With a prior signed head, it also checks
+[consistency](https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.4).
+The profile uses SHA-256, nonempty trees and empty signed tree head extensions.
+The caller supplies the maximum age of the current head. If the entry is in
+the earlier prefix, both heads must be at least as recent as its SCT.
+
+Keep each accepted head with its log identity. Comparing successive heads
+tests one observed history. Detecting different views across observers,
+enforcing a merge deadline and obtaining independent witnesses require
+additional monitoring. These offline checks have no effect on TLS acceptance.
+The [offline command](../audit/armor-roadmap-validation.md#offline-ct-tree-checks)
+requires the exact committed version and payload digest. The TLS CLI treats
+its checkpoint as a minimum and can accept a newer valid list. Publish
+the accepted list and its checkpoint together under one supervisor.
 
 ### TLS client and protocol codecs
 

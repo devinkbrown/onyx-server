@@ -21,7 +21,13 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 | --- | ---: | ---: | ---: |
 | ACME, Windows policy, QUIC and HTTP/3 selection on Linux, each of Debug and ReleaseSafe | 596 | 13 | 0 |
 | ACME, Windows policy and QUIC selection in Windows PE, each of Debug and ReleaseSafe | 148 | 0 | 0 |
+| Signed CT lists, HTTP, certificate status, ECH and three-node selection on Linux, each of Debug and ReleaseSafe | 183 | 7 | 0 |
+| TLS and CLI with signed CT lists, each of Debug and ReleaseSafe | 1,515 | 19 | 0 |
+| [Offline CT tree checks](#offline-ct-tree-checks) with persisted decisions, two OpenSSL versions and four builds | 480 | 0 | 0 |
+| [Offline CT tree checks](#offline-ct-tree-checks), two OpenSSL versions and four builds | 368 | 0 | 0 |
+| [Signed CT list cases](#signed-ct-log-updates), two OpenSSL versions and four builds | 400 | 0 | 0 |
 | CT v2, HTTP, certificate status, ECH and three-node selection on Linux, each of Debug and ReleaseSafe | 162 | 7 | 0 |
+| Full suite with signed CT updates and managed HTTPS, each of Debug and ReleaseSafe | 12,755 | 315 | 0 |
 | Full suite with CT v2 and HTTP policy, each of Debug and ReleaseSafe | 12,723 | 315 | 0 |
 | Full suite after ACME and QUIC changes, each of Debug and ReleaseSafe | 12,675 | 315 | 0 |
 | Full suite with ECH service binding selection, each of Debug and ReleaseSafe | 12,698 | 315 | 0 |
@@ -42,7 +48,19 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 | [TLS certificate status](#tls-certificate-status-on-loopback), two OpenSSL versions and four client builds | 1,600 | 0 | 0 |
 | [CLI status verification](#ocsp-request-encoding-and-cli-verification), each of Debug and ReleaseFast | 128 | 0 | 0 |
 
-The full Debug and ReleaseSafe runs with CT v2 each accounted for 13,038 tests. The module passed 12,537 tests, the server passed 74 and the CLI passed 112. Both runs retained every earlier test and added 25 cases to the ECH build. The 315 skips comprised 304 daemon tests, five substrate tests, five crypto tests and one protocol test. The four Windows chain-policy checks and the GnuTLS handshake also ran separately with their prerequisites present. There were no failures, leaks or log errors.
+With signed CT updates and managed HTTPS, Debug and ReleaseSafe each
+executed **13,070 tests**. In each mode the module passed 12,558 tests
+and skipped 315, the server passed 74 and the CLI passed 123. All 21 new
+module tests and 11 new CLI tests passed in both modes. The two runs had
+the same names and outcomes, with no failures, leaks or log errors.
+
+The comparison checked 1,318 source and build inputs, all six test
+binaries, worker log hashes and every worker assignment. Every test
+from the previous CT v2 inventory was retained. The same 315 tests
+were skipped. The standalone process, monitor and browser exercises
+are separate from these counts.
+
+The earlier full Debug and ReleaseSafe runs with CT v2 each accounted for 13,038 tests. The module passed 12,537 tests, the server passed 74 and the CLI passed 112. Both runs retained every earlier test and added 25 cases to the ECH build. The 315 skips comprised 304 daemon tests, five substrate tests, five crypto tests and one protocol test. The four Windows chain-policy checks and the GnuTLS handshake also ran separately with their prerequisites present. There were no failures, leaks or log errors.
 
 The comparison verified the hashes of 1,314 source and build inputs, the six test binaries and every worker log. It checked the discovered names against each worker assignment and the complete inventory. Debug and ReleaseSafe passed and skipped the same tests by name.
 
@@ -78,6 +96,8 @@ The Windows x86-64 tests ran inside disposable Windows PE guests under QEMU/KVM,
 | Helix key custody | 100 | 0 |
 | Local resolver, private key ACL and terminal TLS alerts | 95 | 0 |
 | CT v2, HTTP, X.509, OCSP and ECH service bindings | 248 | 9 |
+| Signed CT policies plus the CT v2, HTTP, X.509, OCSP and ECH selection | 269 | 9 |
+| Signed CT CLI selection | 13 | 0 |
 | Windows rollover and upgrade | 100 | 1 |
 | OpenSSL-generated OCSP issuer suites | 4 | 0 |
 
@@ -104,6 +124,18 @@ Two `zig build package -Doptimize=fast` runs used separate empty local caches an
 The working-tree binary identified itself as `0.13.0+c4f2a548dee1-dirty` and had SHA-256 `d29d7da299f21eb3a46606e23506e8549e491ebbc860f3e80e608258ff5f1152`. It passed the 64 strict OpenSSL checks, all ten ECH reload checks and the six setup checks. The setup run verified the same binary digest, IRC registration and PONG, hostname rejection and continued service for the original client. These results cover local builds of a development tree. A release still needs provenance tied to its clean revision and verification on the target hosts.
 
 After the QUIC and OCSP changes, a second comparison used two fresh local caches and prefixes. All five installed files still matched. The two packaged daemons and the separate ReleaseFast install had the same SHA-256 `fac955f0171d69ec6aa2579d8f73167b400e59f209f7af29711b24bdc23ab883`. This local build reported `0.13.0+ef8b1241477f-dirty`. The [longer-chain experiment](#daemon-comparison-with-a-five-certificate-chain) used that build.
+
+The two clean package builds at `a1126ffe9a33` used independent caches
+and prefixes. The same five files had identical SHA-256 hashes and modes
+in both packages. The daemon reported `0.13.0+a1126ffe9a33` and SHA-256
+`8a3f71ec6499dc134ea4ab355ef826742c77ac26dd7d1a19708867db1e49beb4`.
+It passed six setup checks, ten ECH reload checks and all 64 strict
+OpenSSL checks. Chromium 156 negotiated TLS 1.3 with X25519MLKEM768,
+registered over WebSocket and completed a PING/PONG exchange. The tested
+revision includes the signed-list library, Armor CLI changes and
+outbound HTTPS integration. The package installs the server and its
+configuration and service files. The standalone Linux checkpoint and
+offline proof tools have separate builds and checks.
 
 A clean checkout at `510dd43a0f42` produced two matching packages after the CT v2 and ECH changes. Separate local caches and prefixes produced the same five file hashes and modes under umask `0077`. The daemon reported `0.13.0+510dd43a0f42` and SHA-256 `70590c740d31abc43857beded8981abd8f3564185051a298b05781753eb923cd`. The packaged daemon passed all six setup checks, ten ECH reload checks, 64 strict OpenSSL checks and Chromium registration with the hybrid-only WebSocket profile. This checks local reproducibility on one host. It does not establish third-party provenance or a signed release.
 
@@ -1015,6 +1047,14 @@ The observer receives the browser's message exactly once at each stage. The brow
 
 The counters start over in each process. The fresh TCP handshake forces a visible change in a new metrics snapshot. All other group counters, resumed handshakes and early-data outcomes must remain zero. A loopback UDP relay also requires traffic in both directions for each probe. It records aggregate packet and byte counts without retaining datagrams. Channel delivery proves the application result. These observations cover one local daemon across successive generations. Fleet handoff and cross-node migration require separate acceptance.
 
+Two more runs used the packaged builds at `510dd43a0f42` and
+`a1126ffe9a33`. Each build started once as the original daemon and
+once as the successor. Both runs changed the certificate and completed
+two Helix execs. The browser session and stream, held TCP clients,
+reusable TLS token and exact message deliveries all survived. Fresh
+connections used the new certificate, and both transport counters
+matched the table. The six harness tests passed.
+
 A further pair of ReleaseSafe runs used the build with renewal advice and the subsequent build with the CT v2 HTTP option. Each started one build and passed the other as the successor, then repeated the exec with the successor. Both directions preserved the browser session, stream, authenticated TCP token and exact channel deliveries through the certificate change and both execs. Each held probe used two datagrams in each direction. Chromium initially failed to start from a deeply nested build directory because its Unix socket path was too long. The identical binaries passed when invoked through the driver in the repository root.
 
 ### QUIC server authentication and recovery
@@ -1294,6 +1334,163 @@ The full matrix ran against OpenSSL 3.5.9 and 4.1.1 in Debug, ReleaseSafe and Re
 
 These results establish local SCT signature and policy behavior. They do not establish inclusion in a public log, consistency of its tree, live pin distribution, or CT verification by OpenSSL.
 
+#### Signed CT log updates
+
+The [update verifier](../../src/crypto/ct_log_list.zig) checks an operator-signed
+list before it becomes a source of RFC 9162 log pins. See the
+[wire profile and ownership rules](../architecture/crypto.md#signed-ct-log-lists)
+and [CLI examples](../reference/armor-cli.md#verify-a-signed-ct-log-list).
+The list signature uses ML-DSA. Each log signs its own SCTs with Ed25519
+or P-256. Each TLS connection below uses X25519MLKEM768 and an ML-DSA-65
+handshake signature with an Ed25519 issuer.
+
+OpenSSL 3.5.9 and 4.1.1 each exercised Debug and ReleaseSafe clients on
+Linux x86-64 and Linux AArch64 under QEMU. Each of the eight combinations
+ran the following 50 cases, for **400 outcomes**.
+
+| Driver | Checks per combination |
+| --- | --- |
+| [Signed lists with s_client](../../tools/armor_ct_log_list.py) | Four TLS successes covered all three authority algorithms and two distinct logs. Two TLS refusals covered absent evidence and insufficient quorum. Eight refusals before TCP covered withdrawal, quorum floor, expiry, audience, rollback, changed contents at the same version, wrong authority and trailing whitespace. |
+| [Offline decisions](../../tools/armor_ct_list_rotation.py) | Nine decisions per authority covered first provisioning, re-signing, a conflicting version, withdrawal, rollback, replacement, future activation, expiry and the caller's quorum. The driver checked every JSON field, including the independently computed payload hash. |
+| [Outbound HTTPS](../../tools/armor_ct_list_fetch.zig) | Three accepted the replacement log. Six rejected a retired log or missing SCT. Each run injected a failed withdrawal commit, retried it, rejected a stale writer, reopened the store over the same in-memory journal and refused a different name before connecting. |
+
+```sh
+zig build install -Doptimize=safe
+python3 -B tools/armor_ct_log_list.py --armor zig-out/bin/armor --openssl "$OPENSSL"
+python3 -B tools/armor_ct_list_rotation.py --armor zig-out/bin/armor \
+  --openssl "$OPENSSL" --zig "$(command -v zig)"
+```
+
+**Linux process recovery.** The [checkpoint tool](../../tools/armor_ct_checkpoint_linux.zig)
+uses the [private directory store](../../tools/armor_mldsa_crl_store_linux.zig).
+Use one private directory per authority, reference name and quorum. Only an
+explicit `--bootstrap` can create the initial `ct-log-list-state` record.
+The tool locks the directory, checks the saved checkpoint and writes
+changes through a synced temporary file, atomic publication and a directory
+sync. The 145-byte record binds the authority DER hash, name hash, quorum,
+version and decoded-payload digest. The checksum detects accidental damage.
+
+```sh
+zig test -OReleaseSafe tools/armor_mldsa_crl_store_linux.zig
+zig test -OReleaseSafe --dep onyx_server \
+  -Mroot=tools/armor_ct_checkpoint_linux.zig -OReleaseSafe -Monyx_server=src/root.zig
+zig build-exe -OReleaseSafe --dep onyx_server \
+  -Mroot=tools/armor_ct_checkpoint_linux.zig -OReleaseSafe -Monyx_server=src/root.zig \
+  -femit-bin=.zig-cache/ct-checkpoint
+python3 -B tools/armor_ct_checkpoint_interop.py \
+  --client .zig-cache/ct-checkpoint --openssl "$OPENSSL"
+```
+
+To update an existing state directory, use the following command. Add
+`--bootstrap` only for a new directory with mode 0700 and trusted parents.
+
+```sh
+.zig-cache/ct-checkpoint --state "$private_dir" --name irc.example.net \
+  --authority list-authority.der --min-logs 2 --list next.jws
+```
+
+Save the complete record under exclusive ownership in a trusted location
+outside the machine backup. After a restore, pass `--restore-record FILE`
+to verify the binding before reconciliation. Alternatively a supervisor
+that independently enforces those bindings can supply
+`--checkpoint VERSION:SHA256`. Both flags together are rejected.
+An external floor can advance the record even when reading the signed list
+subsequently fails. Recheck the record after failures. A successful
+`withdraw` decision requires suspending use of the old pins. A local
+checksum cannot prove freshness or recover a lost external decision.
+
+The [process driver](../../tools/armor_ct_checkpoint_interop.py) passed
+for all three authority sizes with both OpenSSL versions on native Linux
+in both build modes. It covered independent processes, missing or corrupt
+state, locking, directory permissions, binding changes, a higher recovery floor
+with a missing list, and incompatible or damaged backups. Each mode passed
+eight file-store tests and seven checkpoint tests. A first restore test
+caught an exact-length read error. The corrected loader leaves room for
+the EOF check and still requires an exact record length.
+
+The shared storage change also passed both existing CRL roles, mixed
+credential scopes, process restart and issuer checkpoint recovery. The
+first Debug inherited-listener run stopped after 31 startup refusals
+because the next loopback listener failed to report readiness. The same
+binary subsequently passed four consecutive runs. The cause of the first
+failure remains unresolved. ReleaseSafe passed the handoff with OpenSSL 4.1.1.
+
+The [handoff driver](../../tools/armor_mixed_handoff.py) now reports the
+case, worker and process status on a readiness failure. It distinguishes
+a timeout from an exit, a signal and a log read failure, without exposing
+child output or paths. It also checks that the worker is still running
+when it announces the listener. The deadline and number of attempts are
+unchanged. All eight [diagnostic tests](../../tools/test_armor_mixed_handoff.py)
+passed. With these changes both build modes completed the handoff with
+OpenSSL 3.5.9 and 4.1.1. Each run included 31 expected startup refusals,
+six handoffs and two checkpoint restores.
+
+#### Offline CT tree checks
+
+A timestamp identifies a log's promise to include an entry. To check that
+promise, retain the verified leaf, issuer SPKI, single-item SCT list,
+log identity and last signed head. Use the exact committed list checkpoint.
+An observer must obtain the head and proofs separately. The [offline
+command](../../tools/armor_ct_monitor_main.zig) never sends the leaf or
+hostname to a log.
+
+```sh
+zig test -OReleaseSafe --dep onyx_server -Mroot=tools/armor_ct_monitor.zig \
+  -OReleaseSafe -Monyx_server=src/root.zig
+zig build-exe -OReleaseSafe --dep onyx_server -Mroot=tools/armor_ct_monitor_main.zig \
+  -OReleaseSafe -Monyx_server=src/root.zig -femit-bin=.zig-cache/ct-monitor
+python3 -B tools/armor_ct_monitor_interop.py --client .zig-cache/ct-monitor --openssl "$OPENSSL"
+
+.zig-cache/ct-monitor list-authority.der current.jws "$saved_checkpoint" \
+  irc.example.net 3600 leaf.der issuer-spki.der single-sct.list \
+  current.sth inclusion.proof prior.sth consistency.proof
+```
+
+Here `3600` is the allowed age of the current head in seconds. Supply the
+last two files together when checking continuity. Omit them only for the
+first observation. Use binary RFC 9162 TransItems for each head and proof.
+The [verifier](../../tools/armor_ct_monitor.zig) checks the SCT and head
+signatures, exact log identity, per-log validity and entry reconstruction.
+The [tree verifier](../../tools/armor_ct_tree.zig) checks inclusion in the
+current head and consistency with the prior one. A previous tree that
+already contained the entry must have a timestamp at least as recent as
+that SCT. A later append can have a newer SCT than the previous head.
+The command returns size, timestamp in milliseconds and root hash on
+success. Save the signed head itself for the next comparison.
+
+The [independent driver](../../tools/armor_ct_monitor_interop.py) generated
+P-256 and Ed25519 signatures with OpenSSL and constructed the trees, paths
+and wire encodings in Python. It tested trees with one, seven and 17 leaves,
+including growth from seven to 17 leaves. Each run checked eight successes
+and 38 refusals with exact error checks. These included mismatched log identity,
+incorrect timestamps, expired policy, bad signatures and invalid proofs.
+Debug and ReleaseSafe on Linux x86-64 and emulated AArch64 each passed with
+OpenSSL 3.5.9 and 4.1.1, for 64 accepted and 304 refused cases. The nine
+Zig tests passed in both native modes.
+
+On a Linux host, pass the [checkpoint tool](#signed-ct-log-updates) to the
+driver to repeat this matrix with actual state changes.
+
+```sh
+python3 -B tools/armor_ct_monitor_interop.py --client .zig-cache/ct-monitor \
+  --checkpoint-client .zig-cache/ct-checkpoint --openssl "$OPENSSL"
+```
+
+The native checkpoint process supplies the version and digest to the monitor,
+including when QEMU runs the monitor. For each log scheme the driver checks
+the same seven-to-17 tree growth after initial approval, reauthorization
+and restart. It requires separate refusals for a conflicting list version,
+a newer but uncommitted list, a committed withdrawal and an older version.
+An attempted conflict and rollback at the checkpoint tool leave the
+saved record byte-identical. Each extended run included the original
+46 cases and 14 more, for 112 acceptances and 368 expected refusals
+across the same eight combinations.
+
+This procedure checks one observer's history. It requires a previously
+verified certificate path, a trusted policy checkpoint and a retained head
+for continuity. It does not collect log data, compare observations across
+hosts or enforce a publication deadline.
+
 ### Certificate rollback on two local daemons
 
 The [recovery driver](../../tools/armor_daemon_recovery.py) starts two independent loopback daemons with separate stores and listener ports. Each requires TLS 1.3 and X25519MLKEM768. Both disposable CA roots are trusted throughout. Generation A is an Ed25519 leaf with an Ed25519 issuer. Generation B replaces the leaf and key and uses an ML-DSA-65 issuer. The serving keys remain classical.
@@ -1309,6 +1506,16 @@ The driver asks one daemon at a time to reload. It checks the operator reply and
 | Reapply B | Serve B |
 
 Debug and ReleaseFast each completed all ten operations. After each operation four clients on existing TLS connections received the exact PONG for their marker. Four new clients verified the current leaf and issuer DER, name, TLS version, direct group 4588, IRC ALPN and absence of resumption, then exchanged IRC traffic. Each build completed 40 new connections and 40 checks of held connections.
+
+The packaged build at `a1126ffe9a33` completed all ten operations with
+certificates generated by OpenSSL 3.5.9, then repeated them with 4.1.1.
+Each run verified 40 fresh connections and 40 PONGs on held connections.
+The driver checks the exact tool version and any reported library version.
+The original fixture used `-days 0`, which 4.1.1 refused. Both versions
+now issue the short-lived leaf with an explicit two-second validity
+interval. The driver waits past its final valid second and stops if the
+wall clock has not advanced far enough within five seconds. All ten
+[recovery harness tests](../../tools/test_armor_daemon_recovery.py) passed.
 
 The reported leaf lifetime converged to 13 days for A and 59 days for B within the allowed one-day tolerance. The test checks the transition across a 30-day threshold. It measures the leaf, independently of the short-lived test CA. It does not deliver an external alert, rotate trust roots or ticket keys, or exercise a live mesh.
 
@@ -1403,7 +1610,7 @@ To repeat, build `zig build quic-interop-server` and run `zig-out/bin/quic_inter
 
 ### Local peer suite
 
-The [peer runner](../../tools/armor_peer_suite.py) checks ten fixed scenarios in order and records whether its source and executable inputs changed. Run from a Git checkout on Linux with `/dev/full` available. The local run used Zig 0.17.0, OpenSSL 3.5.9 and 4.1.1 and an HTTP/3 build of curl 8.24.0. Supply the tools explicitly. The runner does not download dependencies.
+The [peer runner](../../tools/armor_peer_suite.py) checks eleven fixed scenarios in order and records whether its source and executable inputs changed. Run from a Git checkout on Linux with `/dev/full` available. The local run used Zig 0.17.0, OpenSSL 3.5.9 and 4.1.1 and an HTTP/3 build of curl 8.24.0. Supply the tools explicitly. The runner does not download dependencies.
 
 ```sh
 zig build install
@@ -1421,10 +1628,13 @@ python3 -B tools/armor_peer_suite.py \
 | QUIC | Two native certificate-path tests, then OpenSSL and curl on loopback with and without Retry and a controlled datagram loss |
 | Certificate compression | ML-DSA and Ed25519 proof matrices, disabled compression and the expected identity refusals |
 | [CT v2](#ct-v2-timestamp-verification) | Eleven direct client cases with OpenSSL 3.5 and eleven HTTP adapter cases with OpenSSL 4. Each row requires five successes and six precise refusals. |
+| [Signed CT lists](#signed-ct-log-updates) | OpenSSL 4 signatures, 27 offline decisions and nine HTTPS handshakes after rotation, with three accepted and six refused. |
 
-Check the exit status and the JSON `status`. A complete success has ten passing scenario rows and a passing `inputs.stability` row. A failing scenario stops the sequence. Later scenarios are marked as unexecuted. The runner hashes tracked files under `src/`, the selected drivers and supplied executables. Its private copy and fixtures are temporary. It reports aggregate results without copying raw peer output, transcripts, file paths or credentials into the JSON. The binary hashes let a reader compare inputs across runs. They cannot establish how a prebuilt executable was produced.
+Check the exit status and the JSON `status`. A complete success has eleven passing scenario rows and a passing `inputs.stability` row. A failing scenario stops the sequence. Later scenarios are marked as unexecuted. The runner hashes tracked files under `src/`, the selected drivers and supplied executables. Its private copy and fixtures are temporary. It reports aggregate results without copying raw peer output, transcripts, file paths or credentials into the JSON. The binary hashes let a reader compare inputs across runs. They cannot establish how a prebuilt executable was produced.
 
-The ten-scenario run passed every scenario and the input stability check. All 14 runner tests passed. An independent comparison with the receipt matched all six executables, all ten sets of results and the digest of 1,338 source and driver inputs. The runner now rejects a checkout missing the tracked source tree or the required CT and HTTP modules before starting a peer.
+All eleven scenarios and input stability passed with the signed-list driver. The receipt matched independent hashes of 1,345 tracked source and driver inputs and six executables. Both ECH rows included all 19 outcomes and the rotation counts. The signed-list row required nine decisions per authority plus acceptance of a replacement log and refusal of both a retired log and missing evidence. All 15 runner tests passed.
+
+The earlier ten-scenario run passed every scenario and the input stability check. All 14 runner tests passed. An independent comparison with the receipt matched all six executables, all ten sets of results and the digest of 1,338 source and driver inputs. The runner now rejects a checkout missing the tracked source tree or the required CT and HTTP modules before starting a peer.
 
 The original eight-scenario suite first stopped at native QUIC because its isolated copy was missing a Python import. The [runner tests](../../tools/test_armor_peer_suite.py) also caught a mismatch with the dated OpenSSL version line. Three corrected runs started from the beginning and passed all eight scenarios plus the input checks. The corrected anonymous-host fixture was part of the source inventory for the last run. A separate check matched all six executable hashes and the combined digest of the 1,327 source and driver inputs against the final receipt. Both ECH groups recorded all 19 expected outcomes. All 11 runner tests in that revision also passed. The daemon, browser, ECH binding helper, ACME, additional peer implementations and full Zig suites have separate checks.
 
