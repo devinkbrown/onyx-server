@@ -111,13 +111,19 @@ class AdmissionControl:
 
     @classmethod
     def start(cls, args, identity, state: Path, source: tuple[Path, int], count: int,
-              *, refresh: tuple[Path, int] | None = None, bootstrap: bool = True) -> "AdmissionControl":
+              *, refresh: tuple[Path, int] | None = None, bootstrap: bool = True,
+              interval_ms: int | None = None) -> "AdmissionControl":
         require(1 <= count <= MAX_SERVICE_WORKERS, "service worker count is out of range")
+        interval = ()
+        if interval_ms is not None:
+            require(refresh is not None and 1 <= interval_ms <= 0xFFFFFFFF,
+                    "invalid periodic update configuration")
+            interval = ("--refresh-interval-ms", interval_ms)
         supervisor, signer_control = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         proc: subprocess.Popen[bytes] | None = None
         try:
             command = custody.process_command(
-                args.qemu, args.signer, "--admit", signer_control.fileno(), count,
+                args.qemu, args.signer, "--admit", signer_control.fileno(), count, *interval,
                 identity.scheme, identity.ca["der"], identity.leaf,
                 "--crl", source[0], source[1],
                 "--bootstrap-crl-state" if bootstrap else "--crl-state", state,
@@ -169,7 +175,8 @@ class AdmissionControl:
         self.results[ordinal] = status
         return ordinal, status
 
-    def finish(self, *, failed: bool | None = None, timeout: float = RESULT_TIMEOUT) -> dict[int, int]:
+    def finish(self, *, failed: bool | None = None, refresh_failed: bool = False,
+               timeout: float = RESULT_TIMEOUT) -> dict[int, int]:
         require(self.next_ordinal == self.count + 1, "service count was not fully admitted")
         deadline = time.monotonic() + timeout
         while len(self.results) < self.count:
@@ -181,6 +188,8 @@ class AdmissionControl:
                 "service returned an invalid worker status")
         if failed is not None:
             require(had_failure == failed, "service failure summary did not match worker results")
+        # A periodic issuer transaction can fail without a failed worker.
+        process_failed = had_failure or refresh_failed
         try:
             status = self.process.wait(timeout=max(0.1, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
@@ -191,8 +200,8 @@ class AdmissionControl:
         trailing, ancillary, flags, _ = self.control.recvmsg(9, 0)
         require(not trailing and not ancillary and not (flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)),
                 "signer sent an extra control packet after its final result")
-        require(out == b"" and status == int(had_failure) and
-                err == (b"armor_custody_signer: failed\n" if had_failure else b""),
+        require(out == b"" and status == int(process_failed) and
+                err == (b"armor_custody_signer: failed\n" if process_failed else b""),
                 "signer terminal receipt or exit status was incorrect")
         return dict(self.results)
 
