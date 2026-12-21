@@ -89,6 +89,8 @@ class RecoveryHarnessTests(unittest.TestCase):
             self.assertIn('alpn = ["irc"]', text)
             self.assertIn("enable_tls12 = false", text)
             self.assertIn("enable_resumption = false", text)
+            self.assertNotIn("request_client_cert", text)
+            self.assertNotIn("allow_mldsa_client_cert", text)
             self.assertIn('bind = "127.0.0.1"', text)
             self.assertIn('interval = "1s"', text)
         self.assertIn("id = 1", one)
@@ -97,6 +99,39 @@ class RecoveryHarnessTests(unittest.TestCase):
         self.assertIn("42001", two)
         self.assertIn("one/accounts.wal", one)
         self.assertIn("two/accounts.wal", two)
+
+    def test_start_node_defaults_to_no_client_certificate_and_supports_mldsa_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cert = mock.Mock()
+            cert.leaf_cert = root / "leaf.pem"
+            cert.leaf_key = root / "leaf.key"
+            process = mock.Mock()
+            process.poll.return_value = None
+
+            with (
+                mock.patch.object(recovery, "check_config"),
+                mock.patch.object(recovery.subprocess, "Popen", return_value=process),
+                mock.patch.object(recovery.lifecycle, "wait_listener_endpoint_inodes", return_value={}),
+                mock.patch.object(recovery, "wait_daemon_ready"),
+                mock.patch.object(recovery, "stop_process_group"),
+                recovery.contextlib.ExitStack() as stack,
+            ):
+                default = recovery.start_node(
+                    stack, Path("/bin/true"), root / "default", 1, (41001, 41002, 41003), cert,
+                )
+                opted_in = recovery.start_node(
+                    stack, Path("/bin/true"), root / "opted-in", 1, (42001, 42002, 42003), cert,
+                    request_mldsa=True,
+                )
+
+            default_text = default.config.read_text(encoding="utf-8")
+            opt_in_text = opted_in.config.read_text(encoding="utf-8")
+        self.assertNotIn("request_client_cert", default_text)
+        self.assertNotIn("allow_mldsa_client_cert", default_text)
+        self.assertIn("request_client_cert = true", opt_in_text)
+        self.assertIn("allow_mldsa_client_cert = true", opt_in_text)
+        self.assertIn('alpn = ["irc"]', opt_in_text)
 
     def test_expiry_metric_parser_requires_one_exact_default_series(self) -> None:
         exposition = (

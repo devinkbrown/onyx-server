@@ -217,7 +217,7 @@ def write_trust_bundle(path: Path, generations: Sequence[CertificateGeneration])
 
 def render_config(node_id: int, irc_port: int, tls_port: int, metrics_port: int,
                   server_name: str, account_db: Path, certificate: Path, key: Path,
-                  node_secret: str, cloak_secret: str) -> str:
+                  node_secret: str, cloak_secret: str, request_mldsa: bool = False) -> str:
     require(node_id in SERVER_NAMES and server_name == SERVER_NAMES[node_id], "invalid fixture node identity")
     require(len({irc_port, tls_port, metrics_port}) == 3, "node listener ports are not distinct")
     return "\n".join((
@@ -251,6 +251,7 @@ def render_config(node_id: int, irc_port: int, tls_port: int, metrics_port: int,
         f'key_path = "{key.as_posix()}"',
         f'dns_name = "{TLS_NAME}"',
         "enable_tls12 = false",
+        *(("request_client_cert = true", "allow_mldsa_client_cert = true") if request_mldsa else ()),
         "require_hybrid_kex = true",
         f'groups = ["{GROUP}"]',
         'alpn = ["irc"]',
@@ -344,7 +345,8 @@ def wait_daemon_ready(node_process: subprocess.Popen[bytes], log_path: Path,
 
 
 def start_node(stack: contextlib.ExitStack, binary: Path, root: Path, node_id: int,
-               ports: tuple[int, int, int], cert_a: CertificateGeneration) -> RecoveryNode:
+               ports: tuple[int, int, int], cert_a: CertificateGeneration,
+               request_mldsa: bool = False) -> RecoveryNode:
     node_root = root / f"node-{node_id}"
     private = node_root / "private"
     private.mkdir(parents=True, mode=0o700)
@@ -364,6 +366,7 @@ def start_node(stack: contextlib.ExitStack, binary: Path, root: Path, node_id: i
         cert_a.leaf_key,
         node_secret,
         cloak_secret,
+        request_mldsa=request_mldsa,
     )
     atomic_write(config, initial)
     check_config(binary, config, node_root)
