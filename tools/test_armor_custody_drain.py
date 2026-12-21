@@ -123,5 +123,18 @@ class Drain(unittest.TestCase):
         self.child.kill.assert_not_called()
 
 
+class ServiceDiagnostics(unittest.TestCase):
+    def test_site_identifies_the_check_without_repeating_child_data(self):
+        marker = "private-fixture-path"
+        with patch.object(service, "recv_packet", side_effect=OSError(marker)):
+            try:
+                service.recv_result(Mock())
+            except OSError as exc:
+                self.assertRegex(service.failure_site(exc), r"^recv_result:[1-9][0-9]*$")
+            else:
+                self.fail("expected the simulated receive failure")
+        self.assertEqual(service.failure_site(custody.HarnessFailure(marker)), "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

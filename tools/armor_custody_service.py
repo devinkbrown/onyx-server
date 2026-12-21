@@ -605,6 +605,17 @@ def exercise(args, work: Path, issuer: str) -> None:
           f"next_client_2_ms={next_client_ms[1]}")
 
 
+def failure_site(exc: Exception) -> str:
+    """Identify the innermost check in this driver without printing child output."""
+    site = "unknown"
+    frame = exc.__traceback__
+    while frame is not None:
+        if frame.tb_frame.f_globals is globals():
+            site = f"{frame.tb_frame.f_code.co_name}:{frame.tb_lineno}"
+        frame = frame.tb_next
+    return site
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("signer", "server", "armor"):
@@ -625,5 +636,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(f"FAIL custody service acceptance ({type(exc).__name__})", file=sys.stderr)
+        print(f"FAIL custody service acceptance ({type(exc).__name__}) site={failure_site(exc)}",
+              file=sys.stderr)
         raise SystemExit(1) from None
