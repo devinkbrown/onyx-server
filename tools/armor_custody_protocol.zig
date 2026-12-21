@@ -16,7 +16,7 @@ pub const nowMs = ipc.nowMs;
 
 const Kind = enum(u8) { ready = 1, pin = 2, pinned = 3, digest = 4, proof = 5, cancel = 6 };
 const version = 1;
-const Scope = [2 + 32 + 32]u8;
+pub const Scope = [2 + 32 + 32]u8;
 const Packet = [4 + mldsa.MLDSA87.Signature.encoded_length]u8;
 
 comptime {
@@ -55,7 +55,9 @@ pub fn signatureLength(scheme: Scheme) !usize {
     };
 }
 
-fn scope(scheme: Scheme, leaf: []const u8, issuer: []const u8) !Scope {
+/// Public credential identifier only. Prepare it once for the signer's
+/// immutable activation. Each TLS worker derives its own expected bytes.
+pub fn scope(scheme: Scheme, leaf: []const u8, issuer: []const u8) !Scope {
     _ = try signatureLength(scheme);
     var result: Scope = undefined;
     std.mem.writeInt(u16, result[0..2], scheme.toInt(), .big);
@@ -85,8 +87,8 @@ fn checkHashLen(len: usize) !u8 {
     return @intCast(len);
 }
 
-pub fn sendReady(channel: *const Channel, scheme: Scheme, leaf: []const u8, issuer: []const u8, deadline: u64) !void {
-    const msg = header(.ready) ++ (try scope(scheme, leaf, issuer));
+pub fn sendReady(channel: *const Channel, identity: *const Scope, deadline: u64) !void {
+    const msg = header(.ready) ++ identity.*;
     try channel.send(&msg, deadline);
 }
 
@@ -106,13 +108,12 @@ pub fn requestPin(channel: *const Channel, scheme: Scheme, leaf: []const u8, iss
     if (ack[0] != len) return error.PinMismatch;
 }
 
-pub fn receivePin(channel: *const Channel, scheme: Scheme, leaf: []const u8, issuer: []const u8, deadline: u64) !?usize {
+pub fn receivePin(channel: *const Channel, identity: *const Scope, deadline: u64) !?usize {
     var packet: Packet = undefined;
     const received = try receive(channel, &packet, deadline);
     if (std.mem.eql(u8, received, &header(.cancel))) return null;
-    const identity = try scope(scheme, leaf, issuer);
     const got = try body(received, .pin, identity.len + 1);
-    if (!std.mem.eql(u8, got[0..identity.len], &identity)) return error.IdentityMismatch;
+    if (!std.mem.eql(u8, got[0..identity.len], identity)) return error.IdentityMismatch;
     return try checkHashLen(got[identity.len]);
 }
 
@@ -196,20 +197,43 @@ fn testChannels() ![2]Channel {
     return .{ try Channel.init(fds[0]), try Channel.init(fds[1]) };
 }
 
+test "prepared signer identity preserves READY and both PIN encodings" {
+    const t = std.testing;
+    var ends = try testChannels();
+    defer ends[0].close();
+    defer ends[1].close();
+    const deadline = nowMs() + 2000;
+    const identity = try scope(.mldsa65, "A", "CA");
+    // ML-DSA-65 followed by independent sha256sum outputs for A and CA.
+    var expected: [66]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, "0905" ++
+        "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd" ++
+        "4b650e5c4785025dee7bd65e3c5c527356717d7a1c0bfef5b4ada8ca1e9cbe17");
+    try sendReady(&ends[0], &identity, deadline);
+    var raw: [68]u8 = undefined;
+    try t.expectEqualSlices(u8, &([_]u8{ 1, 1 } ++ expected), try ends[1].receive(&raw, deadline));
+    for ([_]u8{ 32, 48 }) |len| {
+        const packet = [_]u8{ 1, 2 } ++ expected ++ [_]u8{len};
+        try ends[1].send(&packet, deadline);
+        try t.expectEqual(@as(?usize, len), try receivePin(&ends[0], &identity, deadline));
+    }
+}
+
 test "custody pin binds digest kind and both peers verify the same public identity" {
     const t = std.testing;
     var ends = try testChannels();
     defer ends[0].close();
     defer ends[1].close();
     const deadline = nowMs() + 2000;
-    try sendReady(&ends[0], .mldsa65, "A", "CA", deadline);
+    const identity = try scope(.mldsa65, "A", "CA");
+    try sendReady(&ends[0], &identity, deadline);
     try t.expectError(error.IdentityMismatch, expectReady(&ends[1], .mldsa65, "B", "CA", deadline));
     try sendPinned(&ends[0], 32, deadline);
     try t.expectError(error.PinMismatch, requestPin(&ends[1], .mldsa65, "A", "CA", 48, deadline));
-    try t.expectError(error.IdentityMismatch, receivePin(&ends[0], .mldsa65, "A", "other", deadline));
+    try t.expectError(error.IdentityMismatch, receivePin(&ends[0], &try scope(.mldsa65, "A", "other"), deadline));
     try t.expectError(error.UnsupportedDigestLength, requestPin(&ends[1], .mldsa65, "A", "CA", 64, deadline));
     try sendCancel(&ends[1], deadline);
-    try t.expect(try receivePin(&ends[0], .mldsa65, "A", "CA", deadline) == null);
+    try t.expect(try receivePin(&ends[0], &identity, deadline) == null);
     try sendCancel(&ends[1], deadline);
     try t.expect(try receiveDigest(&ends[0], 32, deadline) == null);
     try ends[1].send(&.{ version, @backingInt(Kind.cancel), 0 }, deadline);

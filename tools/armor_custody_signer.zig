@@ -42,7 +42,72 @@ const FdList = struct {
     len: usize = 0,
 };
 
-const RefreshState = enum { ready, pending, failed };
+// The first proof triggers a single issuer update. Work continues even if
+// that proof expires. No worker can sign until the durable transaction
+// and registry installation have both succeeded.
+const Refresh = struct {
+    start: std.Io.Event = .unset,
+    done: std.Io.Event = .unset,
+    requested: std.atomic.Value(bool) = .init(false),
+    succeeded: bool = false,
+
+    fn run(self: *Refresh, context: *WorkerContext) void {
+        self.start.waitUncancelable(context.io);
+        if (!self.requested.load(.acquire)) return; // shutdown before any proof
+        defer self.done.set(context.io);
+
+        context.crl_options.installRefreshWithState(
+            RefreshRegistry{ .context = context },
+            context.gpa,
+            context.io,
+            wallNow(context.io),
+            context.durable,
+        ) catch return;
+        self.succeeded = true;
+    }
+
+    fn beforeProof(self: *Refresh, io: std.Io, deadline_ms: u64) !void {
+        try requireBefore(deadline_ms);
+        if (!self.requested.swap(true, .acq_rel)) self.start.set(io);
+        while (!self.done.isSet()) {
+            const now = wire.nowMs();
+            if (now >= deadline_ms) return error.DeadlineExpired;
+            self.done.waitTimeout(io, .{ .duration = .{
+                .raw = .fromMilliseconds(@intCast(deadline_ms - now)),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout => continue, // includes spurious wakeups
+                else => return err,
+            };
+        }
+        try requireBefore(deadline_ms);
+        if (!self.succeeded) return error.CrlRefreshFailed;
+    }
+};
+
+// The issuer bytes are immutable. Serialize registry changes, leaving
+// the mutex available for pin and cancellation while storage is blocked.
+const RefreshRegistry = struct {
+    context: *WorkerContext,
+
+    pub fn issuerDer(self: RefreshRegistry) []const u8 {
+        return self.context.issuer_der;
+    }
+
+    pub fn installCrl(self: RefreshRegistry, der: []const u8, minimum: u160, _: i64) !void {
+        const context = self.context;
+        context.lock();
+        defer context.unlock();
+        try context.registry.installCrl(der, minimum, wallNow(context.io));
+    }
+
+    pub fn rejectCrl(self: RefreshRegistry, minimum: u160) void {
+        const context = self.context;
+        context.lock();
+        defer context.unlock();
+        context.registry.rejectCrl(minimum);
+    }
+};
 
 const WorkerContext = struct {
     gpa: std.mem.Allocator,
@@ -51,11 +116,12 @@ const WorkerContext = struct {
     crl_options: crl_args.Options,
     durable: ?*crl_args.DurableState,
     scheme: SignatureScheme,
+    public_scope: wire.Scope,
     issuer_der: []const u8,
     leaf_der: []const u8,
     leaf_copy: []u8,
     mutex: std.Io.Mutex = .init,
-    refresh_state: RefreshState,
+    refresh: Refresh = .{},
 
     fn lock(self: *WorkerContext) void {
         self.mutex.lockUncancelable(self.io);
@@ -169,11 +235,25 @@ fn run(init: std.process.Init) !void {
         .crl_options = crl_options,
         .durable = durable,
         .scheme = scheme,
+        .public_scope = try wire.scope(scheme, leaf_der, issuer_der),
         .issuer_der = issuer_der,
         .leaf_der = leaf_der,
         .leaf_copy = leaf_copy,
-        .refresh_state = if (crl_options.refresh == null) .ready else .pending,
     };
+
+    // Start before advertising readiness. Wake an unused worker on exit
+    // and join it before releasing the registry, issuer store or inputs.
+    const refresh_thread = if (crl_options.refresh != null)
+        try std.Thread.spawn(.{ .stack_size = thread_stack_size }, Refresh.run, .{ &context.refresh, &context })
+    else
+        null;
+    defer if (refresh_thread) |thread| {
+        context.refresh.start.set(io);
+        thread.join();
+    };
+    // No TLS or control peer should wait for blocked issuer storage once
+    // handlers have finished. This also closes any unstarted batch slots.
+    defer for (channels[0..initialized_channels]) |*channel| channel.close();
 
     if (admission_count) |count| {
         // The startup deadline ends at activation. Subsequent admissions
@@ -184,8 +264,8 @@ fn run(init: std.process.Init) !void {
     }
 
     if (descriptors.len == 1) {
-        const outcome = try processConnection(&context, &channels[0], 1, process_deadline_ms);
-        channels[0].close();
+        var outcome: Outcome = .failed;
+        workerMain(&context, &channels[0], 1, process_deadline_ms, &outcome);
         return writeOutcome(io, outcome, scheme);
     }
 
@@ -230,16 +310,10 @@ fn processConnection(context: *WorkerContext, channel: *const wire.Channel, ordi
     const owner: registry_mod.OwnerId = ordinal;
     try requireBefore(deadline_ms);
     const ready_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, deadline_ms);
-    try wire.sendReady(channel, context.scheme, context.leaf_der, context.issuer_der, ready_deadline_ms);
+    try wire.sendReady(channel, &context.public_scope, ready_deadline_ms);
 
     const pin_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, deadline_ms);
-    const hash_len = (try wire.receivePin(
-        channel,
-        context.scheme,
-        context.leaf_der,
-        context.issuer_der,
-        pin_deadline_ms,
-    )) orelse return .cancelled;
+    const hash_len = (try wire.receivePin(channel, &context.public_scope, pin_deadline_ms)) orelse return .cancelled;
     const digest_kind: registry_mod.DigestKind = switch (hash_len) {
         32 => .sha256,
         48 => .sha384,
@@ -273,26 +347,13 @@ fn processConnection(context: *WorkerContext, channel: *const wire.Channel, ordi
     try wire.sendPinned(channel, hash_len, lease_deadline_ms);
     const digest = (try wire.receiveDigest(channel, hash_len, lease_deadline_ms)) orelse return .cancelled;
 
+    if (context.crl_options.refresh != null)
+        try context.refresh.beforeProof(context.io, lease_deadline_ms);
+
     var signature: [max_signature_bytes]u8 = undefined;
     const signed = blk: {
         context.lock();
         defer context.unlock();
-
-        if (wire.nowMs() >= lease_deadline_ms) return error.DeadlineExpired;
-        if (context.refresh_state == .pending) {
-            // A failure latch is installed before CRL I/O can release another
-            // worker into proof generation.
-            context.refresh_state = .failed;
-            context.crl_options.installRefreshWithState(
-                context.registry,
-                context.gpa,
-                context.io,
-                wallNow(context.io),
-                context.durable,
-            ) catch return error.CrlRefreshFailed;
-            context.refresh_state = .ready;
-        }
-        if (context.refresh_state == .failed) return error.CrlRefreshFailed;
 
         const wall_now = wallNow(context.io);
         const monotonic_now = wire.nowMs();
@@ -308,11 +369,16 @@ fn processConnection(context: *WorkerContext, channel: *const wire.Channel, ordi
         }, wall_now, monotonic_now, &signature);
     };
     pin_live = false;
-    if (wire.nowMs() >= lease_deadline_ms) return error.DeadlineExpired;
-    if (signed.scheme != context.scheme.toInt()) return error.SignatureSchemeMismatch;
-    if (signed.signature.len > signature.len) return error.SignatureTooLarge;
+    return deliverProof(channel, context.scheme, signed, lease_deadline_ms);
+}
 
-    try wire.sendProof(channel, context.scheme, signed.signature, lease_deadline_ms);
+// Signing consumes the pin. Report success only after sending a proof
+// within its original lease, even if computation itself took too long.
+fn deliverProof(channel: *const wire.Channel, scheme: SignatureScheme, signed: registry_mod.CertificateVerify, deadline_ms: u64) !Outcome {
+    try requireBefore(deadline_ms);
+    if (signed.scheme != scheme.toInt()) return error.SignatureSchemeMismatch;
+    if (signed.signature.len > max_signature_bytes) return error.SignatureTooLarge;
+    try wire.sendProof(channel, scheme, signed.signature, deadline_ms);
     return .signed;
 }
 
@@ -450,6 +516,36 @@ fn writeBatchOutcome(io: std.Io, index: usize, outcome: Outcome, scheme: Signatu
         .failed => try std.fmt.bufPrint(&line, "SLOT {d} FAILED\n", .{index}),
     };
     try std.Io.File.stdout().writeStreamingAll(io, formatted);
+}
+
+test "completed proof is withheld after its lease expires" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const sockets = try admission.socketPair(std.posix.SOCK.SEQPACKET);
+    var signer = try wire.Channel.init(sockets[0]);
+    defer signer.close();
+    var peer = try wire.Channel.init(sockets[1]);
+    defer peer.close();
+    const scheme = SignatureScheme.mldsa44;
+    const proof: [std.crypto.sign.mldsa.MLDSA44.Signature.encoded_length]u8 = @splat(0);
+    try t.expectError(error.DeadlineExpired, deliverProof(&signer, scheme, .{
+        .scheme = scheme.toInt(),
+        .signature = &proof,
+    }, wire.nowMs()));
+    var packet: [16]u8 = undefined;
+    try t.expectError(error.DeadlineExpired, peer.receive(&packet, wire.nowMs() + 10));
+}
+
+test "a timed out refresh waiter cannot reset shared completion or extend a lease" {
+    const t = std.testing;
+    var refresh: Refresh = .{};
+    try t.expectError(error.DeadlineExpired, refresh.beforeProof(t.io, wire.nowMs()));
+    try t.expect(!refresh.start.isSet());
+    try t.expectError(error.DeadlineExpired, refresh.beforeProof(t.io, wire.nowMs() + 20));
+    try t.expect(refresh.start.isSet() and !refresh.done.isSet());
+    refresh.done.set(t.io); // storage operation failed
+    for (0..2) |_|
+        try t.expectError(error.CrlRefreshFailed, refresh.beforeProof(t.io, wire.nowMs() + 1000));
 }
 
 test "supervised service requires a finite canonical admission count" {
