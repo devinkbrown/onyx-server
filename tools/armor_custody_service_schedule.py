@@ -28,22 +28,30 @@ ISSUER = "mldsa65"
 def rejected_options(args, work, identity, first, second):
     """A configuration error must be reported even if key input never arrives."""
     cases = [
-        (True, ("0",), True),
-        (True, ("01",), True),
-        (True, ("4294967296",), True),
-        (True, ("+1",), True),
-        (True, ("1", "2"), True),
-        (True, ("1",), False),
-        (False, ("1",), True),
+        (True, ("--refresh-interval-ms", "0"), True),
+        (True, ("--refresh-interval-ms", "01"), True),
+        (True, ("--refresh-interval-ms", "4294967296"), True),
+        (True, ("--refresh-interval-ms", "+1"), True),
+        (True, ("--refresh-interval-ms", "1", "--refresh-interval-ms", "2"), True),
+        (True, ("--refresh-interval-ms", "1"), False),
+        (False, ("--refresh-interval-ms", "1"), True),
+        (True, ("--refresh-timeout-ms", "0"), True),
+        (True, ("--refresh-timeout-ms", "01"), True),
+        (True, ("--refresh-timeout-ms", "30001"), True),
+        (True, ("--refresh-timeout-ms", "-1"), True),
+        (True, ("--refresh-timeout-ms", "10", "--refresh-timeout-ms", "20"), True),
+        (True, ("--refresh-timeout-ms", "10", "--refresh-interval-ms", "20"), True),
+        (True, ("--refresh-timeout-ms", "10"), False),
+        (False, ("--refresh-timeout-ms", "10"), True),
+        (True, ("--refresh-interval-ms", "3000", "--refresh-timeout-ms", "10"), False),
     ]
-    for index, (supervised, intervals, refresh) in enumerate(cases):
+    for index, (supervised, flags, refresh) in enumerate(cases):
         state = custody.state_directory(work, f"invalid-{index}")
         with ExitStack() as stack:
             sender, control = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             stack.enter_context(sender)
             stack.enter_context(control)
             prefix = ("--admit", control.fileno(), 1) if supervised else (control.fileno(),)
-            flags = [arg for value in intervals for arg in ("--refresh-interval-ms", value)]
             command = custody.process_command(
                 args.qemu, args.signer, *prefix, *flags, identity.scheme,
                 identity.ca["der"], identity.leaf, "--crl", *first,
@@ -55,7 +63,7 @@ def rejected_options(args, work, identity, first, second):
             control.close()
             lifecycle.check_exit(signer, failed=True)
             require(not sender.recv(128) and not (state / custody.STATE_RECORD).exists(),
-                    "invalid interval configuration reached activation")
+                    "invalid refresh configuration reached activation")
     print(f"PASS rejected_before_key={len(cases)}", flush=True)
 
 
@@ -90,7 +98,7 @@ def shutdown(args, work, identity, first, second, baseline, accepted, pending, *
     print(f"PASS shutdown={label} cancelled=1 pending_before_read=true recovered=true", flush=True)
 
 
-def recurring(args, work, identity, first, second, third, accepted):
+def recurring(args, work, identity, first, second, third, accepted, *, read_timeout_ms=None):
     """Run two independent traffic waves while alternating a single issuer reader."""
     state = custody.state_directory(work, "waves")
     current = strict.accept(args, identity, ISSUER, custody.state_directory(work, "latest"),
@@ -100,6 +108,7 @@ def recurring(args, work, identity, first, second, third, accepted):
     with ExitStack() as stack:
         signer = stack.enter_context(service.AdmissionControl.start(
             args, identity, state, first, 4, refresh=(fifo, first[1]), interval_ms=interval_ms,
+            refresh_timeout_ms=read_timeout_ms,
         ))
         released = None
         for source, record in ((second, accepted), (third, current)):
@@ -127,7 +136,8 @@ def recurring(args, work, identity, first, second, third, accepted):
         signer.finish(failed=False)
     require(strict.accept(args, identity, ISSUER, state, third) == current,
             "successor lost the latest accepted list")
-    print("PASS two updates, four verified TLS retries and restart", flush=True)
+    print(f"PASS two updates, four verified TLS retries and restart read_timeout_ms={read_timeout_ms}",
+          flush=True)
 
 
 def first_proof_after_timer(args, work, identity, first, second, accepted):
@@ -219,6 +229,10 @@ def main():
         for supply in (False, True):
             shutdown(args, work, identity, first, second, baseline, accepted, pending, supply=supply)
         recurring(args, work, identity, first, second, third, accepted)
+        # The second acquisition starts after the first read budget expired.
+        timed = work / "timed"
+        timed.mkdir(mode=0o700)
+        recurring(args, timed, identity, first, second, third, accepted, read_timeout_ms=1500)
 
 
 if __name__ == "__main__":
