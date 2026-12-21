@@ -8,15 +8,12 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import select
-import socket
 import sys
 import tempfile
 
-import armor_custody_batch as batch
 import armor_custody_interop as custody
 import armor_custody_listener as shared
 import armor_custody_service as service
-import armor_custody_service_lifecycle as lifecycle
 import armor_custody_service_rollover as rollover
 import armor_custody_strict as strict
 import armor_mldsa_server_interop as peer
@@ -38,27 +35,6 @@ def connect(stack, args, listener, client, identity, state, source, *, bootstrap
     require(info[1].poll() is None and not select.select([listener], [], [], 0)[0],
             "worker did not retain the accepted connection")
     return info
-
-
-def refuse_activation(args, identity, state, source, expected):
-    """The listener stays with the supervisor when signer activation fails."""
-    with ExitStack() as stack:
-        control, channel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        stack.enter_context(control)
-        stack.enter_context(channel)
-        command = custody.process_command(
-            args.qemu, args.signer, "--admit", channel.fileno(), 1,
-            identity.scheme, identity.ca["der"], identity.leaf,
-            "--crl", *source, "--crl-state", state,
-        )
-        signer = batch.child(stack, command, (channel.fileno(),), private=True)
-        channel.close()
-        signer.stdin.write(identity.key)
-        signer.stdin.close()
-        lifecycle.check_exit(signer, failed=True)
-        control.settimeout(2)
-        require(not control.recv(64), "refused signer announced admission capacity")
-    require(custody.record_bytes(state) == expected, "activation did not preserve the latest decision")
 
 
 def record_limits(args, identity, issuer, state, source, expected):
@@ -127,8 +103,10 @@ def exercise(args, work: Path, issuer: str) -> None:
         # the stale list before selecting an eligible replacement. Keep
         # the next ClientHello in the listen queue throughout both refusals.
         third = shared.queue_client(stack, args, listener, replacement, retry=True)
-        refuse_activation(args, old, a_state, revoked, after)
-        refuse_activation(args, replacement, a_state, first, after)
+        for candidate, source in ((old, revoked), (replacement, first)):
+            service.refuse_activation(args, candidate, a_state, source)
+            require(custody.record_bytes(a_state) == after,
+                    "activation did not preserve the latest decision")
         require(select.select([listener], [], [], 0)[0] and third.process.poll() is None,
                 "refused candidates lost the queued client")
         third_worker = connect(stack, args, listener, third, replacement, a_state, revoked,

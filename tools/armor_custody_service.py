@@ -36,6 +36,7 @@ ACTIVATION_TIMEOUT = 15
 RESULT_TIMEOUT = 15
 MAX_REFRESH_MS = 30_000
 REAP_TIMEOUT = 3
+CHECKPOINT_SIZE = 158
 
 
 class DrainTimeout(custody.HarnessFailure):
@@ -109,6 +110,47 @@ def _stop_child(proc: subprocess.Popen[bytes]) -> None:
             stream.close()
 
 
+def _signer_command(args, identity, control_fd: int, count: int, state: Path,
+                    source: tuple[Path, int], *, bootstrap: bool, checkpoint: bytes | None,
+                    schedule: tuple = (), refresh: tuple[Path, int] | None = None) -> list[str]:
+    command = custody.process_command(
+        args.qemu, args.signer, "--admit", control_fd, count, *schedule,
+        identity.scheme, identity.ca["der"], identity.leaf,
+        "--crl", *source, "--bootstrap-crl-state" if bootstrap else "--crl-state", state,
+    )
+    if checkpoint is not None:
+        # Only the public AMCF record belongs in argv. The signer decodes it
+        # against the configured issuer and reconciles the complete history.
+        require(type(checkpoint) is bytes and len(checkpoint) == CHECKPOINT_SIZE and
+                checkpoint.startswith(b"AMCF\x01"), "invalid public issuer checkpoint")
+        command.extend(("--crl-checkpoint", checkpoint.hex()))
+    if refresh is not None:
+        command.extend(("--refresh-crl", str(refresh[0]), str(refresh[1])))
+    return command
+
+
+def refuse_activation(args, identity, state: Path, source: tuple[Path, int], *,
+                      checkpoint: bytes | None = None, bootstrap: bool = False) -> None:
+    """Require a controlled signer refusal without an admission announcement."""
+    with ExitStack() as stack:
+        supervisor, channel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        stack.enter_context(supervisor)
+        stack.enter_context(channel)
+        command = _signer_command(args, identity, channel.fileno(), 1, state, source,
+                                  bootstrap=bootstrap, checkpoint=checkpoint)
+        proc = batch.child(stack, command, (channel.fileno(),), private=True)
+        channel.close()
+        proc.stdin.write(identity.key)
+        proc.stdin.close()
+        supervisor.settimeout(ACTIVATION_TIMEOUT)
+        packet, ancillary, flags, _ = supervisor.recvmsg(9, 0)
+        require(not packet and not ancillary and not (flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)),
+                "refused signer announced admission capacity")
+        require(proc.wait(timeout=5) == 1 and proc.stdout.read() == b"" and
+                proc.stderr.read() == b"armor_custody_signer: failed\n",
+                "unexpected signer activation status or diagnostics")
+
+
 class AdmissionControl:
     """One admitted service process and its finite supervisor control plane.
 
@@ -134,7 +176,8 @@ class AdmissionControl:
     def start(cls, args, identity, state: Path, source: tuple[Path, int], count: int,
               *, refresh: tuple[Path, int] | None = None, bootstrap: bool = True,
               interval_ms: int | None = None,
-              refresh_timeout_ms: int | None = None) -> "AdmissionControl":
+              refresh_timeout_ms: int | None = None,
+              checkpoint: bytes | None = None) -> "AdmissionControl":
         require(1 <= count <= MAX_SERVICE_WORKERS, "service worker count is out of range")
         interval = ()
         if interval_ms is not None:
@@ -148,14 +191,10 @@ class AdmissionControl:
         supervisor, signer_control = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         proc: subprocess.Popen[bytes] | None = None
         try:
-            command = custody.process_command(
-                args.qemu, args.signer, "--admit", signer_control.fileno(), count, *interval,
-                identity.scheme, identity.ca["der"], identity.leaf,
-                "--crl", source[0], source[1],
-                "--bootstrap-crl-state" if bootstrap else "--crl-state", state,
+            command = _signer_command(
+                args, identity, signer_control.fileno(), count, state, source, bootstrap=bootstrap,
+                checkpoint=checkpoint, schedule=interval, refresh=refresh,
             )
-            if refresh is not None:
-                command.extend(("--refresh-crl", str(refresh[0]), str(refresh[1])))
             proc = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 pass_fds=(signer_control.fileno(),), close_fds=True,
