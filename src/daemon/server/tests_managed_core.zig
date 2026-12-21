@@ -9278,9 +9278,11 @@ test "cloak continuity: anonymous host is 128-bit opaque and the ban host still 
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
     defer server_mod.current_reactor = null;
     const allocator = std.testing.allocator;
+    var cloak_clock = server_mod.NativeCloakClock{ .wall_ms = .init(@as(i64, 20_808) * 86_400_000) };
     const server = createTestServer(allocator, .{
         .host = "127.0.0.1",
         .port = 0,
+        .reactor = .{ .ptr = &cloak_clock, .vtable = &server_mod.NativeCloakClock.vtable },
     }) catch |err| switch (err) {
         error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
         else => return err,
@@ -9302,9 +9304,24 @@ test "cloak continuity: anonymous host is 128-bit opaque and the ban host still 
     const visible = conn.session.host();
     try std.testing.expect(std.mem.endsWith(u8, visible, ".opq4.onyx"));
     try std.testing.expect(std.mem.indexOf(u8, visible, ".ip.") == null);
-    try std.testing.expect(std.mem.indexOf(u8, visible, "203") == null);
+    try std.testing.expect(std.mem.indexOf(u8, visible, "203.0.113.9") == null);
+    try std.testing.expect(std.mem.indexOf(u8, visible, "203.") == null);
     const dot = std.mem.indexOfScalar(u8, visible, '.') orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, cloak.wide_token_hex_len), dot);
+    var expected_host_buf: [cloak.max_cloak_len]u8 = undefined;
+    const expected_host = try cloak.cloakOpaqueEpochV4(
+        &expected_host_buf,
+        &server.config.cloak_key.?,
+        "203.0.113.9",
+        20_808,
+        86400,
+        .{ .suffix = "onyx" },
+    );
+    try std.testing.expectEqualStrings(
+        "8aefefe0e975babc8a1d13f73a2039a8.e5148.c15180.opq4.onyx",
+        expected_host,
+    );
+    try std.testing.expectEqualStrings(expected_host, visible);
 
     const other_id = try addTestLocalClient(server, "Neighbor", null);
     const other = server.connFor(other_id) orelse return error.TestUnexpectedResult;
