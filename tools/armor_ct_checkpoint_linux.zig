@@ -27,6 +27,7 @@ const Binding = struct {
 const Args = struct {
     state: []const u8,
     authority: []const u8,
+    replace_authority: ?[]const u8,
     name: []const u8,
     list: []const u8,
     min_logs: u8,
@@ -67,6 +68,10 @@ fn sameCheckpoint(a: Checkpoint, b: Checkpoint) bool {
     return a.version == b.version and std.mem.eql(u8, &a.payload_sha256, &b.payload_sha256);
 }
 
+fn matchesRequiredInitial(required: ?Checkpoint, next: Checkpoint) bool {
+    return if (required) |checkpoint| sameCheckpoint(checkpoint, next) else true;
+}
+
 fn readDurable(store: *disk.Store, io: std.Io, binding: Binding) !Checkpoint {
     var buf: [record_len]u8 = undefined;
     try store.read(io, &buf);
@@ -77,6 +82,8 @@ const Committer = struct {
     store: *disk.Store,
     io: std.Io,
     binding: Binding,
+    required_initial: ?Checkpoint = null,
+    replacement_mismatch: bool = false,
 };
 
 fn compareAndCommit(ctx: *anyopaque, expected: ?Checkpoint, next: Checkpoint) error{CheckpointUnavailable}!void {
@@ -91,6 +98,10 @@ fn compareAndCommit(ctx: *anyopaque, expected: ?Checkpoint, next: Checkpoint) er
             return;
         }
     } else {
+        if (!matchesRequiredInitial(self.required_initial, next)) {
+            self.replacement_mismatch = true;
+            return error.CheckpointUnavailable;
+        }
         if (!self.store.bootstrap_pending) return error.CheckpointUnavailable;
         if (readDurable(self.store, self.io, self.binding)) |_| {
             return error.CheckpointUnavailable;
@@ -122,6 +133,7 @@ fn parseCheckpoint(s: []const u8) !Checkpoint {
 fn parseArgs(argv: []const [:0]const u8) !Args {
     var state: ?[]const u8 = null;
     var authority: ?[]const u8 = null;
+    var replace_authority: ?[]const u8 = null;
     var name: ?[]const u8 = null;
     var list: ?[]const u8 = null;
     var min_logs: ?u8 = null;
@@ -139,6 +151,7 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
         const known = std.mem.eql(u8, key, "--state") or
             std.mem.eql(u8, key, "--authority") or
+            std.mem.eql(u8, key, "--replace-authority") or
             std.mem.eql(u8, key, "--name") or
             std.mem.eql(u8, key, "--list") or
             std.mem.eql(u8, key, "--min-logs") or
@@ -155,6 +168,9 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         } else if (std.mem.eql(u8, key, "--authority")) {
             if (authority != null) return error.DuplicateArgument;
             authority = value;
+        } else if (std.mem.eql(u8, key, "--replace-authority")) {
+            if (replace_authority != null) return error.DuplicateArgument;
+            replace_authority = value;
         } else if (std.mem.eql(u8, key, "--name")) {
             if (name != null) return error.DuplicateArgument;
             name = value;
@@ -175,9 +191,10 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         }
     }
 
-    return .{
+    const result: Args = .{
         .state = state orelse return error.MissingArgument,
         .authority = authority orelse return error.MissingArgument,
+        .replace_authority = replace_authority,
         .name = name orelse return error.MissingArgument,
         .list = list orelse return error.MissingArgument,
         .min_logs = min_logs orelse 1,
@@ -185,6 +202,16 @@ fn parseArgs(argv: []const [:0]const u8) !Args {
         .checkpoint = checkpoint,
         .restore_record = restore_record,
     };
+    if (result.replace_authority != null and
+        (!result.bootstrap or result.restore_record == null or result.checkpoint != null or min_logs == null))
+    {
+        return error.InvalidReplacementArguments;
+    }
+    return result;
+}
+
+fn sameAuthority(a: tls_mldsa.KeyView, b: tls_mldsa.KeyView) bool {
+    return a.scheme == b.scheme and std.mem.eql(u8, a.bytes, b.bytes);
 }
 
 fn isCanonicalDnsName(name: []const u8) bool {
@@ -220,17 +247,38 @@ fn run(init: std.process.Init) !void {
     if (!isCanonicalDnsName(args.name)) return error.InvalidName;
 
     const authority = try std.Io.Dir.cwd().readFileAlloc(io, args.authority, allocator, .limited(max_authority_len));
-    _ = tls_mldsa.parseSpki(authority) catch return error.InvalidAuthority;
+    const new_authority_key = tls_mldsa.parseSpki(authority) catch return error.InvalidAuthority;
 
     var binding: Binding = undefined;
     Sha256.hash(authority, &binding.authority, .{});
     Sha256.hash(args.name, &binding.name, .{});
     binding.quorum = args.min_logs;
 
+    var required_initial: ?Checkpoint = null;
+    if (args.replace_authority) |old_path| {
+        const old_authority = try std.Io.Dir.cwd().readFileAlloc(io, old_path, allocator, .limited(max_authority_len));
+        const old_authority_key = tls_mldsa.parseSpki(old_authority) catch return error.InvalidReplacementAuthority;
+        if (sameAuthority(new_authority_key, old_authority_key)) return error.ReplacementAuthoritySame;
+
+        var old_binding = binding;
+        Sha256.hash(old_authority, &old_binding.authority, .{});
+        const backup_path = args.restore_record orelse return error.InvalidReplacementArguments;
+        const backup = try std.Io.Dir.cwd().readFileAlloc(io, backup_path, allocator, .limited(record_len + 1));
+        required_initial = decodeRecord(backup, old_binding) catch |err| switch (err) {
+            error.BindingMismatch => return error.ReplacementRecordBindingMismatch,
+            else => return err,
+        };
+    }
+
     var store = try disk.Store.openFor(io, args.state, args.bootstrap, .ct_log_list);
     defer store.close(io);
 
-    var committer: Committer = .{ .store = &store, .io = io, .binding = binding };
+    var committer: Committer = .{
+        .store = &store,
+        .io = io,
+        .binding = binding,
+        .required_initial = required_initial,
+    };
 
     var previous: ?Checkpoint = null;
     if (!args.bootstrap) previous = try readDurable(&store, io, binding);
@@ -238,7 +286,7 @@ fn run(init: std.process.Init) !void {
     // The caller authenticates the external backup. A complete record also
     // lets us check its authority, audience and quorum before raising the
     // floor. Raw checkpoints require those bindings at the supervisor.
-    const floor = if (args.restore_record) |path| blk: {
+    const floor = if (args.replace_authority != null) null else if (args.restore_record) |path| blk: {
         // Leave a byte for the EOF check. decodeRecord requires exactly 145.
         const backup = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(record_len + 1));
         break :blk try decodeRecord(backup, binding);
@@ -271,7 +319,10 @@ fn run(init: std.process.Init) !void {
     });
     defer cts.deinit();
 
-    const committed = try cts.reload(compact, try currentTime());
+    const committed = cts.reload(compact, try currentTime()) catch |err| {
+        if (committer.replacement_mismatch) return error.ReplacementCheckpointMismatch;
+        return err;
+    };
 
     const durable = try readDurable(&store, io, binding);
     if (!sameCheckpoint(durable, committed)) return error.DurableMismatch;
@@ -358,6 +409,34 @@ test "authority, name and quorum bindings are enforced" {
     try std.testing.expectError(error.BindingMismatch, decodeRecord(&rec, other));
 }
 
+test "replacement authorities must have different validated public keys" {
+    const a = tls_mldsa.KeyView{ .scheme = .mldsa44, .bytes = "new public key" };
+    const same = tls_mldsa.KeyView{ .scheme = .mldsa44, .bytes = "new public key" };
+    const other_key = tls_mldsa.KeyView{ .scheme = .mldsa44, .bytes = "old public key" };
+    const other_scheme = tls_mldsa.KeyView{ .scheme = .mldsa65, .bytes = "new public key" };
+    try std.testing.expect(sameAuthority(a, same));
+    try std.testing.expect(!sameAuthority(a, other_key));
+    try std.testing.expect(!sameAuthority(a, other_scheme));
+}
+
+test "replacement initial checkpoint must exactly match version and decoded payload hash" {
+    const required = testCheckpoint();
+    try std.testing.expect(matchesRequiredInitial(required, required));
+    try std.testing.expect(matchesRequiredInitial(null, required));
+
+    var higher = required;
+    higher.version += 1;
+    try std.testing.expect(!matchesRequiredInitial(required, higher));
+
+    var lower = required;
+    lower.version -= 1;
+    try std.testing.expect(!matchesRequiredInitial(required, lower));
+
+    var conflict = required;
+    conflict.payload_sha256[0] ^= 1;
+    try std.testing.expect(!matchesRequiredInitial(required, conflict));
+}
+
 test "version zero is refused even with a valid checksum" {
     const b = testBinding();
     var cp = testCheckpoint();
@@ -392,6 +471,28 @@ test "recovery accepts exactly one trusted checkpoint representation" {
     try std.testing.expectError(error.DuplicateArgument, parseArgs(&(required ++ bound ++ bound)));
     try std.testing.expectEqualStrings("backup", (try parseArgs(&(required ++ bound))).restore_record.?);
     try std.testing.expectError(error.InvalidNumber, parseArgs(&(required ++ [_][:0]const u8{ "--min-logs", "25" })));
+}
+
+test "authority replacement requires bootstrap, a bound record and explicit quorum" {
+    const required = [_][:0]const u8{ "ct", "--list", "list", "--authority", "new.der", "--name", "localhost", "--state", "fresh" };
+    const valid = [_][:0]const u8{ "--bootstrap", "--replace-authority", "old.der", "--restore-record", "old.record", "--min-logs", "2" };
+    const args = try parseArgs(&(required ++ valid));
+    try std.testing.expect(args.bootstrap);
+    try std.testing.expectEqualStrings("old.der", args.replace_authority.?);
+    try std.testing.expectEqualStrings("old.record", args.restore_record.?);
+    try std.testing.expectEqual(@as(u8, 2), args.min_logs);
+
+    const without_bootstrap = [_][:0]const u8{ "--replace-authority", "old.der", "--restore-record", "old.record", "--min-logs", "2" };
+    try std.testing.expectError(error.InvalidReplacementArguments, parseArgs(&(required ++ without_bootstrap)));
+
+    const without_record = [_][:0]const u8{ "--bootstrap", "--replace-authority", "old.der", "--min-logs", "2" };
+    try std.testing.expectError(error.InvalidReplacementArguments, parseArgs(&(required ++ without_record)));
+
+    const without_quorum = [_][:0]const u8{ "--bootstrap", "--replace-authority", "old.der", "--restore-record", "old.record" };
+    try std.testing.expectError(error.InvalidReplacementArguments, parseArgs(&(required ++ without_quorum)));
+
+    const with_raw_checkpoint = [_][:0]const u8{ "--bootstrap", "--replace-authority", "old.der", "--checkpoint", "1:00000000000000000000000000000000000000000000000000000000000000ff", "--min-logs", "2" };
+    try std.testing.expectError(error.InvalidReplacementArguments, parseArgs(&(required ++ with_raw_checkpoint)));
 }
 
 test "dns names must be canonical lowercase" {
