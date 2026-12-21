@@ -41,6 +41,23 @@ zig-out/bin/armor verify -CAfile ca-bundle.pem -name irc.example.net leaf.pem
 
 Keep generated random bytes and private keys out of logs. `x509 -text` displays the certificate. Use `verify` with a trust anchor and an expected name to check the chain and identity.
 
+## Verify certificate status
+
+Use the serving leaf and the issuer that signed it. For a leaf-first chain file, `-fetch` takes the next certificate as the issuer unless you supply `-issuer`. These examples use separate files.
+
+```sh
+armor ocsp -fetch -cert leaf.pem -issuer issuer.pem \
+  -url https://ocsp.example.net/ -CAfile responder-roots.pem -out status.der
+armor ocsp -in status.der -inform der -noout -verify \
+  -CAfile issuer.pem -serial 2a
+```
+
+The two uses of `-CAfile` have different meanings. During a fetch it supplies the roots for the responder's HTTPS connection. For offline verification it supplies the issuing certificates that can authenticate the signed status. Replace `2a` with the leaf's hexadecimal serial number. Without `-verify`, viewing a saved response with `-text` only decodes it.
+
+The fetch command constructs the [OCSP CertID](https://www.rfc-editor.org/rfc/rfc6960.html#section-4.1.1) from the leaf's encoded issuer name and serial, and the issuer's public key. Offline serial verification has only the issuer certificate and uses its encoded subject name. If the two names compare equal but their DER encodings differ, use the leaf-aware fetch check. Without `-serial`, offline verification requires every entry in the response to be good and current under the issuer. It cannot confirm coverage for a specific leaf. Offline verification rejects a response at `nextUpdate`. The fetcher allows 300 seconds of clock skew, rejecting the response at `nextUpdate` plus 300 seconds. See the [exact CLI checks](../audit/armor-roadmap-validation.md#ocsp-request-encoding-and-cli-verification).
+
+A successful fetch requires a current good status for the requested certificate and an authenticated issuer or authorized delegated responder. Only then does the command save the response. A failed refresh can leave an older file in place. Check the command's exit status before using the file.
+
 ## Check a live TLS peer
 
 For a TLS listener on loopback, pass the DNS identity that appears in the certificate. `-servername` controls both SNI and name verification. If supplied, `-name` overrides both. The default is the host in `-connect`.

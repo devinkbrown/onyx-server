@@ -19,22 +19,26 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 
 | Selection | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
-| Full Debug suite, three test binaries | 12,614 | 313 | 0 |
-| Full ReleaseSafe suite, three test binaries | 12,614 | 313 | 0 |
-| TLS and CLI, Debug | 1,483 | 19 | 0 |
-| TLS and CLI, ReleaseSafe | 1,483 | 19 | 0 |
+| Full Debug suite, three test binaries | 12,632 | 313 | 0 |
+| Full ReleaseSafe suite, three test binaries | 12,632 | 313 | 0 |
+| TLS and CLI, Debug | 1,485 | 19 | 0 |
+| TLS and CLI, ReleaseSafe | 1,485 | 19 | 0 |
 | Separate fail-closed tests, each of Debug and ReleaseSafe | 179 | 0 | 0 |
 | Strict OpenSSL daemon checks | 64 | 0 | 0 |
 | GnuTLS selection, each of Debug, ReleaseSafe and ReleaseFast | 3 | 0 | 0 |
 | Onyx ECH reload, four runs with ten checks each | 40 | 0 | 0 |
 | Pinned BoGo selection | 207 | 3 | 0 |
 | Media and WebTransport selection, Debug | 844 | 35 | 0 |
-| QUIC connection, handshake, trust and listener tests, each of Debug and ReleaseSafe | 156 | 5 | 0 |
+| QUIC connection, handshake, trust and listener tests, each of Debug and ReleaseSafe | 167 | 5 | 0 |
+| Extended QUIC and HTTP/3 selection with HTTP/3 curl, each of Debug and ReleaseSafe | 372 | 3 | 0 |
 | Independent QUIC peers, both builds and both OpenSSL versions | 32 | 0 | 0 |
+| QUIC client with quic-go, each of Debug, ReleaseSafe and ReleaseFast | 32 | 0 | 0 |
+| [TLS status with OpenSSL 3.5.9](#tls-certificate-status-on-loopback), each of Debug, ReleaseSafe and ReleaseFast | 64 | 0 | 0 |
+| [CLI status verification](#ocsp-request-encoding-and-cli-verification), each of Debug and ReleaseFast | 128 | 0 | 0 |
 
-The final Debug and ReleaseSafe runs each accounted for all 12,927 discovered tests, with zero leaks and zero log errors. In each run the module binary passed 12,429 cases, the executable passed 74 and the CLI passed 111. The hashes of all 1,309 recorded source and build inputs matched before and after both runs. A separate check verified the hashes of the six test binaries and their worker logs, matched each worker to its list of test names and compared the outcomes by name. Both modes passed and skipped the same cases. The 313 skips comprised 306 daemon tests, five substrate tests, one protocol test and the [GnuTLS case](#gnutls-proof-interoperability).
+Both modes accounted for all 12,945 discovered tests, with zero failures, leaks or log errors. In each run the module binary passed 12,446 cases, the executable passed 74 and the CLI passed 112. The hashes of all 1,309 recorded source and build inputs matched before and after both runs. A separate check verified the hashes of the six test binaries and their worker logs, matched each worker to its list of test names and compared the outcomes by name. Both modes passed and skipped the same cases. The 313 skips comprised 306 daemon tests, five substrate tests, one protocol test and the [GnuTLS case](#gnutls-proof-interoperability).
 
-The focused results include 1,372 TLS passes, 19 TLS skips and 111 CLI passes in each build mode. The separate fail-closed tests overlap the TLS selection. Configuration setup, browser WSS, ECH reload and two Linux Helix upgrades also passed on the working tree. The only source change between those checks and the final full runs was the clock correction in the anonymous-host test.
+The focused results include 1,373 TLS passes, 19 TLS skips and 112 CLI passes per build mode. The separate fail-closed tests overlap the TLS selection. Browser WSS, ECH reload and two sequential Linux Helix upgrades passed on the working tree. Peer and CLI rows count outcomes matching the expected result, including required refusals. The [Windows upgrade fixture](#isolated-windows-checks) changed after the first Linux run.
 
 An earlier full run exposed a test helper that assumed both default clients had allocated the optional group 4587 key pair. The corrected default test asserts its absence. The four-group test requires both allocations and compares the public shares. Both focused tests and the complete rerun passed.
 
@@ -46,7 +50,25 @@ In another run the [compaction fixture](../../src/daemon/mesh_presence_authority
 
 A ReleaseSafe run after midnight UTC on 21 December failed one [anonymous host test](../../src/daemon/server/tests_managed_core.zig). The run reported 12,613 passes, 313 skips, one failure, zero leaks and zero log errors. The test treated the three digits `203` anywhere in a hexadecimal token as disclosure of an IPv4 address. Two earlier full-suite binaries and both combined-suite binaries each reproduced the failure twice on that day. The Debug traces identified the substring assertion. An independent HMAC-SHA256 calculation using the fixed fixture inputs confirmed that epoch 20,808 produces those digits inside its 32-character token. The previous epoch does not. The fixture now pins the clock to the failing day. It compares the full derived hostname with the independent expected value and with the hostname the client actually received. It still checks the address and token format, distinguishes neighboring clients and verifies WARD and both WHOIS views. The production cloak algorithm is unchanged. All 11 cloak continuity tests passed in focused Debug and ReleaseSafe runs.
 
-These results cover local development builds. Windows, FreeBSD and macOS received compile checks on the ECH binding helper. Native platform runs, a staging issuer, live fleet acceptance, an independent external security assessment and module validation remain outside this evidence.
+These results cover local development builds. Compile checks passed on x86-64 for Windows and FreeBSD and on AArch64 for macOS and Linux. Native hardware acceptance, a staging issuer, live fleet acceptance, an independent external security assessment and module validation remain open.
+
+### Isolated Windows checks
+
+The Windows x86-64 tests ran inside disposable Windows PE guests under QEMU/KVM, with no virtual network adapter. The checks used local loopback and isolated test storage. Each row gives one run in **each** of Debug and ReleaseSafe. The first six rows include 91 shared tests per selection. They overlap and cannot be added.
+
+| Selection | Passed | Skipped |
+| --- | ---: | ---: |
+| QUIC, X.509, OCSP and ML-DSA | 306 | 0 |
+| WebTransport | 94 | 0 |
+| HTTP, ACME, OCSP, mail and Web Push | 105 | 0 |
+| Helix key custody | 100 | 0 |
+| Local resolver, private key ACL and terminal TLS alerts | 95 | 0 |
+| Windows rollover and upgrade | 100 | 1 |
+| OpenSSL-generated OCSP issuer suites | 4 | 0 |
+
+Two setup problems surfaced. Localhost resolution first returned `HostNotFound`. Initializing networking with `wpeutil InitializeNetwork` and starting the DNS Client service allowed both builds to pass without changing the hosts file. The [Windows upgrade fixture](../../src/daemon/server/tests_cloak.zig) also reached candidate configuration validation with a placeholder file and no crypto I/O. The updated fixture supplies crypto I/O and a disposable configuration matching the bound listener. The replay-history assertions remain in place. All nine selected Windows operational tests passed. The one skip is Linux maintenance.
+
+The four issuer suites first establish trust with explicit anchors in Armor and then exercise the Windows refusal of the uninstalled private authority. An installed, managed issuer that Windows accepts still needs a separate test. The guest checks do not establish behavior under a production Windows service account.
 
 ### GnuTLS proof interoperability
 
@@ -59,6 +81,8 @@ The real handshake and both executable-selection controls passed in all three bu
 Two `zig build package -Doptimize=fast` runs used separate empty local caches and install prefixes, the same machine and a private `0077` umask. Both compiled the daemon and completed all eight build steps. The five installed files matched byte for byte, including the daemon, reference TOML, systemd unit, OpenRC script and OpenRC settings. The daemon and OpenRC script had mode `0700` and the three data files had mode `0600`. The first attempt to capture modes used a `find` option unavailable on this host. A separate check read the mode of each installed file directly.
 
 The working-tree binary identified itself as `0.13.0+c4f2a548dee1-dirty` and had SHA-256 `d29d7da299f21eb3a46606e23506e8549e491ebbc860f3e80e608258ff5f1152`. It passed the 64 strict OpenSSL checks, all ten ECH reload checks and the six setup checks. The setup run verified the same binary digest, IRC registration and PONG, hostname rejection and continued service for the original client. These results cover local builds of a development tree. A release still needs provenance tied to its clean revision and verification on the target hosts.
+
+After the QUIC and OCSP changes, a second comparison used two fresh local caches and prefixes. All five installed files still matched. The two packaged daemons and the separate ReleaseFast install had the same SHA-256 `fac955f0171d69ec6aa2579d8f73167b400e59f209f7af29711b24bdc23ab883`. This local build reported `0.13.0+ef8b1241477f-dirty`. The [longer-chain experiment](#daemon-comparison-with-a-five-certificate-chain) used that build.
 
 ## Standards and test map
 
@@ -279,7 +303,7 @@ The other 78 clients pause for memory measurements. In each batch the coordinato
 
 The early driver failed to pick up the daemon version printed on standard error and then failed to supply the nickname in the memory run. The corrected tool verifies the ready banner and both listener endpoints before taking its baseline. A cancellation check confirmed that the child was reaped and both listeners closed. The complete Debug run passed 156 client checks and recorded 90 process samples. A separate check recomputed the timing intervals, checked each signed memory change and verified both executable hashes.
 
-The following results use the [ReleaseFast package](#local-linux-package-comparison) on x86-64 Linux 6.18.57 with CPython 3.14.10 and OpenSSL 3.5.9. The compiler and both test suites had finished before the run. The 156 measured connections completed. At eight concurrent clients, the median time from connect to TLS completion was 13.257 ms with hybrid exchange and 10.990 ms with X25519. The first matching PONG took 74.246 ms and 67.068 ms respectively. The gap includes client scheduling and IRC processing. A longer run with representative traffic and network conditions is needed to choose operational thresholds.
+The following results use the earlier [ReleaseFast package](#local-linux-package-comparison) on x86-64 Linux 6.18.57 with CPython 3.14.10 and OpenSSL 3.5.9. The compiler and both test suites had finished before the run. The 156 measured connections completed. At eight concurrent clients, the median time from connect to TLS completion was 13.257 ms with hybrid exchange and 10.990 ms with X25519. The first matching PONG took 74.246 ms and 67.068 ms respectively. The gap includes client scheduling and IRC processing. A longer run with representative traffic and network conditions is needed to choose operational thresholds.
 
 The timing columns use milliseconds since the client started connecting. Each cell gives the median, nearest-rank p95 and nearest-rank p99. Each row pools three batches, so observations from the same batch share scheduling and server load. With three or twelve observations, both upper percentiles equal the largest observation. These are local samples, too few to establish a service objective.
 
@@ -310,6 +334,39 @@ zig build package -Doptimize=fast --prefix "$PWD/.zig-cache/armor-measure"
 python3 -B tools/armor_daemon_measure.py \
   --binary "$PWD/.zig-cache/armor-measure/bin/onyx-server" \
   --openssl "$(command -v openssl)" > .zig-cache/armor-daemon-results.json
+```
+
+#### Daemon comparison with a five-certificate chain
+
+The [measurement driver](../../tools/armor_daemon_measure.py) also accepts `--chain long-mldsa65`. Its Ed25519 leaf and four intermediates totalled 24,318 DER bytes. The issuer keys in leaf-first order were ML-DSA-44 followed by three ML-DSA-65 keys. The separate trust anchor also used ML-DSA-65. The short profile presented one 394-byte certificate. Both profiles used Ed25519 for CertificateVerify. The driver compares the certificate bytes in presentation order, the verified path through the root and the actual handshake proof. OpenSSL first verified the complete long chain and then refused it with the leaf issuer missing at depth zero or the highest intermediate missing at depth three.
+
+Both Debug and ReleaseFast completed 40 fresh daemon starts **per chain**. After excluding four warm-up batches, each run produced 78 timing observations, 78 separate clients for memory measurements and 90 RSS readings. The table gives ReleaseFast medians from the same host and CPU set during concurrent builds. Each memory change uses the idle RSS of its own daemon. The timing and memory columns come from different batches.
+
+| Chain | Group | Clients | TLS (ms) | PONG (ms) | RSS change at server Finished (KiB) | RSS change at PONG (KiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Short | X25519 | 1 | 2.339 | 45.726 | 1,256 | 2,540 |
+| Short | X25519 | 4 | 5.217 | 50.622 | 1,472 | 2,844 |
+| Short | X25519 | 8 | 8.812 | 57.513 | 1,760 | 3,204 |
+| Short | X25519MLKEM768 | 1 | 3.221 | 45.478 | 1,300 | 2,596 |
+| Short | X25519MLKEM768 | 4 | 5.491 | 49.232 | 1,548 | 2,884 |
+| Short | X25519MLKEM768 | 8 | 13.165 | 59.150 | 3,716 | 5,128 |
+| Long | X25519 | 1 | 5.682 | 48.313 | 1,440 | 2,720 |
+| Long | X25519 | 4 | 9.708 | 55.259 | 1,984 | 3,300 |
+| Long | X25519 | 8 | 27.527 | 73.948 | 2,596 | 6,024 |
+| Long | X25519MLKEM768 | 1 | 5.549 | 48.227 | 1,464 | 2,744 |
+| Long | X25519MLKEM768 | 4 | 10.135 | 55.201 | 2,028 | 3,348 |
+| Long | X25519MLKEM768 | 8 | 18.962 | 66.365 | 2,792 | 4,172 |
+
+At eight clients using the hybrid group, the long chain added 5.797 ms to median TLS completion and 7.215 ms to median first PONG in this sample. The RSS measurements varied enough that the shorter chain sometimes had the higher median. Repeat with representative arrivals, network conditions and an otherwise idle host before setting a capacity limit.
+
+```sh
+python3 -B tools/test_armor_daemon_measure.py
+for chain in short long-mldsa65
+do
+  python3 -B tools/armor_daemon_measure.py --chain "$chain" \
+    --binary "$PWD/.zig-cache/armor-measure/bin/onyx-server" \
+    --openssl "$(command -v openssl)" > ".zig-cache/armor-daemon-$chain.json"
+done
 ```
 
 ## Independent implementation checks
@@ -879,6 +936,28 @@ The [strict daemon harness](../../tools/openssl_interop.sh) passed 64 checks wit
 | Multi-shard upgrade | The two local shards sealed seven and six clients. The successor adopted both listeners. TLS PING/PONG, a WSS PING split across the upgrade, the reusable token and channel membership survived. | The predecessor and successor were two development builds from this change. The test used private accounts and ports. |
 | QUIC peer | OpenSSL completed four TLS 1.3 handshakes with ALPN `h3`, covering X25519 and X25519MLKEM768, directly and with Retry. | The local test ran with a disposable pinned certificate and verified `localhost`. HTTP response checks used a separate quic-go peer. |
 
+### Hybrid WebTransport across two Linux upgrades
+
+The [Linux Helix harness](../../tools/linux_helix_webtransport_smoke.py) runs an isolated Onyx Server, a real Chromium WebTransport session, verified TLS clients and a channel observer. For the strict run, Python must offer X25519MLKEM768. The local run used Python linked to OpenSSL 3.5.9. The fixture enables strict ALPN, limits TLS to 1.3 and hybrid key exchange, and disables early data on both transports.
+
+```sh
+zig build install
+python3 -B tools/test_linux_helix_webtransport_smoke.py -v
+ONYX_SMOKE_PRESENCE=1 python3 -B tools/linux_helix_webtransport_smoke.py \
+  zig-out/bin/onyx-server --hybrid-only --rotate-certificate
+```
+
+The observer receives the browser's message exactly once at each stage. The browser keeps the same session and stream. The authenticated TLS connection keeps its reusable session token. The certificate changes on disk before the first upgrade. Each new TLS probe requires the current leaf, the name `localhost`, TLS 1.3 and ALPN `irc`. The fixture checks the following [group counters](../design/armor-post-quantum-roadmap.md#73-telemetry-and-operator-decisions) independently.
+
+| Observation on the live daemon | Full TCP hybrid handshakes | Full QUIC hybrid handshakes |
+| --- | ---: | ---: |
+| Two verified TLS clients, before browser startup | 2 | 0 |
+| Browser registers, joins and sends a channel message | 2 | 1 |
+| Immediately after each exec and after the held stream sends again | 0 | 0 |
+| Fresh verified TLS probe on each successor | 1 | 0 |
+
+The counters start over in each process. The fresh TCP handshake forces a visible change in a new metrics snapshot. All other group counters, resumed handshakes and early-data outcomes must remain zero. A loopback UDP relay also requires traffic in both directions for each probe. It records aggregate packet and byte counts without retaining datagrams. Channel delivery proves the application result. These observations cover one local daemon across successive generations. Fleet handoff and cross-node migration require separate acceptance.
+
 ### QUIC server authentication and recovery
 
 The [QUIC client](../../src/proto/quic_conn.zig) can require a fresh server certificate path. Supply a [trust policy](../../src/proto/quic_server_trust.zig) through `ClientConfig.server_trust`. Keep its DNS name and DER trust anchors alive and unchanged throughout the handshake. Supply the verification time in Unix seconds for each new connection. A client without this option still checks the Ed25519 proof and Finished but does **not** establish a trusted DNS identity.
@@ -886,11 +965,14 @@ The [QUIC client](../../src/proto/quic_conn.zig) can require a fresh server cert
 | Client setting | Contract |
 | --- | --- |
 | `issuer_policy = .ed25519_only` | Every verified signature below the trust anchor must be Ed25519. |
-| `issuer_policy = .mldsa_only` | Every verified signature below the trust anchor must be ML-DSA-44, -65 or -87. The leaf public key and CertificateVerify proof are still Ed25519. |
+| `issuer_policy = .mldsa_only` | Every verified signature below the trust anchor must be ML-DSA-44, -65 or -87. Choose the endpoint proof separately. |
+| `proof_schemes` | Offer one to six distinct schemes in preference order. The default is Ed25519. See the [tested proof and issuer combinations](#quic-endpoint-proof-interoperability). |
+| `require_hybrid_kex = true` | At the connection level, restrict the key exchange to X25519MLKEM768. Supplying this setting alone does not enable server trust. |
 | Either policy | Require a nonempty CA set, a DNS name, and at least one verified link. Refuse a supplied ticket or 0-RTT request. Verify the SAN, leaf time and permitted uses, constraints and issuer path before installing application keys. |
+| `conn.verifiedProofId()` | Return the scheme of the server's verified CertificateVerify after establishment under a trust policy. Otherwise return `null`. |
 | `conn.verifiedIssuerIds()` | A verified client returns the selected path's signature IDs in leaf-first order after establishment. The anchor's self-signature is excluded. A server, an unfinished connection or a client without a trust policy returns `null`. |
 
-The [QUIC handshake](../../src/proto/quic_handshake.zig) emits an Ed25519 proof offer on the first ClientHello and after HelloRetryRequest. The strict client adds SNI and a separate certificate signature list. The server checks both lists for valid framing. On a full handshake, including fallback from a declined ticket, it requires the client to offer the configured Ed25519, P-256 or RSA-PSS proof in extension 13. Extension 50 cannot authorize the proof under [RFC 9846 §4.3.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.3). The server has one configured credential. The client enforces its issuer policy when building the path.
+The [QUIC handshake](../../src/proto/quic_handshake.zig) emits the configured proof offer on the first ClientHello and after HelloRetryRequest. The strict client adds SNI and a separate certificate signature list. The server checks both lists for valid framing. On a full handshake, including fallback from a declined ticket, it requires the client to offer the configured Ed25519, P-256 or RSA-PSS proof in extension 13. Extension 50 cannot authorize the proof under [RFC 9846 §4.3.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.3). The server has one configured credential. The client enforces its issuer policy when building the path.
 
 Once reassembled handshake data fails verification, the connection returns `HandshakeFailed` and cannot resume processing packets or timers. An authenticated connection ID mismatch records `TRANSPORT_PARAMETER_ERROR` under [RFC 9000 §7.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-7.3). Missing extensions and other handshake failures record local QUIC errors `0x016d` and `0x0128` using the [TLS alert mapping](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.8). An undecryptable datagram alone does not establish a handshake failure.
 
@@ -908,7 +990,7 @@ Both paths passed on native Linux x86-64 in Debug and ReleaseSafe and on emulate
 
 #### Closing a rejected handshake
 
-The [strict client](../../src/proto/quic_server_trust.zig) cannot validate a stapled OCSP response. It refuses a leaf that requires the `status_request` feature under [RFC 7633 §4.3.3](https://www.rfc-editor.org/rfc/rfc7633.html#section-4.3.3). This decision applies to the opt-in certificate policy. It provides no positive revocation evidence.
+The [strict client](../../src/proto/quic_server_trust.zig) refuses a leaf that requires the `status_request` feature without a verified OCSP response under [RFC 7633 §4.3.3](https://www.rfc-editor.org/rfc/rfc7633.html#section-4.3.3). The close test omits the response. The [OCSP policy](../architecture/crypto.md#verified-quic-connections) also defines when a verified response can satisfy this requirement.
 
 The [connection tests](../../src/proto/quic_conn.zig) decrypt a copy of the close packet with the receiving peer's keys, then deliver the original datagram to that peer. They require a single transport CONNECTION_CLOSE with an empty reason. The test client pads its Initial to at least 1,200 bytes. The server still enforces the address-validation budget and can retry a pending close after an allocation failure. The pre-establishment close path does no further ACK, CRYPTO or application work. A peer that has received the close stays silent at its prior timer deadline.
 
@@ -920,7 +1002,7 @@ The [connection tests](../../src/proto/quic_conn.zig) decrypt a copy of the clos
 
 The [WebTransport listener test](../../src/daemon/webtransport_listener.zig) also uses UDP on IPv4 loopback. An Ed25519-only client offers hybrid exchange to a P-256 server. The client receives the Initial close without installing Handshake or application keys. The listener retains no connection or connection ID entry and records no successful handshake. The listener tries to flush a pending local close once before releasing the connection. It does not reply to a received close. This is a best-effort send at one encryption level. Delivery across loss or a peer's key transition is outside this test. See [RFC 9000 §10.2.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2.3).
 
-The focused connection, handshake, trust and listener selection passed 156 tests in each native build mode. Three skips target Windows. The default curl lacked HTTP/3, so the two skipped curl scenarios ran separately with the HTTP/3 build below.
+The focused connection, handshake, trust and listener selection passed 167 tests in each native build mode. Three skips target Windows. The default curl lacked HTTP/3, so the two skipped curl scenarios ran separately with the HTTP/3 build below.
 
 #### Independent QUIC peers on loopback
 
@@ -944,6 +1026,110 @@ python3 -B tools/armor_quic_pq_peers.py --openssl /path/to/openssl \
   --curl /path/to/curl-with-http3 --optimize ReleaseSafe
 ```
 
+### QUIC endpoint proof interoperability
+
+The [Linux UDP client](../../tools/armor_quic_proof_client.zig) connects to a [quic-go v0.67.0 server](../../tools/armor_quic_proof_peer.go) on IPv4 loopback. The [driver](../../tools/armor_quic_proof_interop.py) builds the peer offline using Go 1.27.5 and pinned module checksums. The module cache must already contain `github.com/quic-go/quic-go` v0.67.0, `golang.org/x/crypto` v0.60.0, `golang.org/x/net` v0.64.0 and `golang.org/x/sys` v0.50.0. The server creates a new CA and leaf for each case. The client reads the public CA certificate and, for OCSP refusal controls, a known-good signed status response from temporary files. The Go process retains the private keys.
+
+```sh
+mkdir -p .zig-cache
+zig build-exe -OReleaseSafe --dep onyx_server \
+  -Mroot=tools/armor_quic_proof_client.zig -OReleaseSafe \
+  -Monyx_server=src/root.zig -femit-bin=.zig-cache/armor-quic-proof-client
+python3 -B tools/armor_quic_proof_interop.py \
+  --client .zig-cache/armor-quic-proof-client --go "$(command -v go)"
+```
+
+Each direct connection offers X25519MLKEM768 alone, ALPN `armor-test` and a single CertificateVerify scheme. The peer checks the offers. The client checks the validated issuer signature from the actual path. The issuer signs the leaf directly and the server sends just the leaf. The twelve successful pairs below also require TLS 1.3, QUIC v1, fresh authentication, no early data and a byte-exact request and response on stream 0 with FIN in both directions.
+
+| Offered and verified server proof | TLS ID | Ed25519 issuer | ML-DSA-65 issuer |
+| --- | --- | --- | --- |
+| Ed25519 | 0x0807 | Pass | Pass |
+| ECDSA P-256 with SHA-256 | 0x0403 | Pass | Pass |
+| RSA-PSS-RSAE with SHA-256 | 0x0804 | Pass | Pass |
+| ML-DSA-44 | 0x0904 | Pass | Pass |
+| ML-DSA-65 | 0x0905 | Pass | Pass |
+| ML-DSA-87 | 0x0906 | Pass | Pass |
+
+With an ML-DSA-65 leaf, the four refusal controls change either the DNS name or the issuer policy for each issuer. The client requires the complete server flight and checks the same certificate with the rejecting policy and with the corrected policy. There must be no application keys, usable stream, verified proof ID or issuer evidence. The peer must observe the expected offer and no successful connection. A timeout fails the test.
+
+Four more cases require QUIC Retry before accepting an Ed25519 or ML-DSA-44, -65 or -87 proof from an ML-DSA-65 issuer. The Go server requires an address check. The client requires the Retry source ID to match the value authenticated in the server's transport parameters. Three loss cases use an ML-DSA-65 leaf and issuer and drop the first UDP datagram containing a server Handshake packet. They cover a direct connection and Retry with and without a valid staple. The [relay](../../tools/armor_quic_pq_peers.py) checks the later Handshake packets for the original server source ID. It also checks that Retry packets and token-bearing Initials occur only in the Retry cases.
+
+Nine more cases cover delegated OCSP. Two require a good response, one with each issuer family. One accepts a missing optional staple. The other six refuse an absent required staple, a missing Must-Staple response, revoked status, a different serial, stale status or a responder without OCSP signing authorization. The client checks the same leaf with a good status as a control.
+
+All 32 cases passed in each of Debug, ReleaseSafe and ReleaseFast on Linux x86-64 and with a ReleaseSafe Linux AArch64 client under QEMU user-mode emulation. Each dropped datagram contained an Initial and a 1,121-byte Handshake packet, 1,200 bytes in total. In the Retry runs with loss the relay observed two Retry packets and five or six client datagrams carrying token-bearing Initials. The client processes only one Retry per connection, even when the server answers both initial fragments. These packet counts describe the runs. Scheduling and retransmission can change them.
+
+The [connection tests](../../src/proto/quic_conn.zig) exercise the one-byte to two-byte token length transition, arbitrary peer tokens through 1,024 bytes, packet number continuity and allocation failure before accepting a Retry. The client retains the TLS transcript and resends the same Initial CRYPTO stream with new packet protection. See [RFC 9000 §17.2.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5) and [RFC 9002 §6.3](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.3).
+
+The client also checks the source address before accepting a Retry. An ignored packet cannot establish the first server address or refresh client activity. After a client address change, the server can validate the new client path while continuing to reply from its own original address. The migration test checks payload delivery in both directions. Its first run mixed up the client and server source addresses on the return trip. The corrected fixture preserves the distinct addresses. See [RFC 9000 §9](https://www.rfc-editor.org/rfc/rfc9000.html#section-9) and [§10.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1).
+
+The proof identifiers and context follow the [TLS ML-DSA specification](https://www.ietf.org/archive/id/draft-ietf-tls-mldsa-06.html). The [trust adapter](../../src/proto/quic_server_trust.zig) requires absent ML-DSA parameters under [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html) and explicit NULL parameters for `rsaEncryption` under [RFC 4055 §1.2](https://www.rfc-editor.org/rfc/rfc4055.html#section-1.2). This test exercises peer verification in Armor. The Go process owns the signing keys.
+
+### OCSP for verified QUIC clients
+
+A client can [request or require a leaf staple](../architecture/crypto.md#verified-quic-connections). `.disabled` preserves the original ClientHello. `.request` permits absence on an ordinary leaf. `.require` needs a current authenticated response on every leaf. All modes enforce Must-Staple. A solicited response must occur exactly once on the leaf when present. The [Certificate parser](../../src/proto/quic_server_trust.zig) checks the framing of every entry, including certificates outside the selected path.
+
+The [OCSP verifier](../../src/crypto/ocsp.zig) accepts issuer signatures made with ML-DSA-44, -65 and -87 in addition to its classical options. It requires absent ML-DSA signature parameters and the corresponding issuer key. This is independent of the handshake signature. For example, a client can check an ML-DSA-65 server proof and an ML-DSA-44 status signature.
+
+- **Which certificate** is determined by the serial number, the hash of the issuer field encoded in the leaf and the hash of the public key of the issuer chosen by path validation. A name comparison during path building can accept equivalent names with different encodings. The [CertID rule in RFC 6960 §4.1.1](https://www.rfc-editor.org/rfc/rfc6960.html#section-4.1.1) still requires the bytes in the leaf.
+- **Who signed the response** is determined by verifying the signature and matching the ResponderID against the signer. The signer can be the issuer or an authorized responder directly certified by that issuer. See [RFC 6960 §4.2.2.3](https://www.rfc-editor.org/rfc/rfc6960.html#section-4.2.2.3).
+- **When to accept it** depends on a good status, a valid interval and the caller's verification time. The QUIC check requires `nextUpdate` later than `thisUpdate`, and expires the response at `nextUpdate` plus 60 seconds. Supplying a staple cannot override certificate expiry, name, chain or proof checks.
+
+The [OpenSSL driver](../../tools/armor_quic_status_interop.py) creates a disposable Ed25519 issuer and one issuer for each ML-DSA size. Each signs a Must-Staple ML-DSA-65 leaf. The [Zig checks](../../tools/armor_quic_status.zig) process six signed responses for each issuer. Both a good by-name response and a good by-key response must verify. Responses for a different serial, revoked and unknown verdicts and a missing next update must all fail the policy check. Repeating verification with a clock two hours earlier and later checks the validity window.
+
+```sh
+python3 -B tools/armor_quic_status_interop.py --optimize Debug
+python3 -B tools/armor_quic_status_interop.py --optimize ReleaseSafe
+python3 -B tools/armor_quic_status_interop.py --optimize ReleaseSafe \
+  --qemu /path/to/qemu-aarch64
+python3 -B tools/armor_quic_status_interop.py --optimize ReleaseSafe \
+  --target x86_64-windows --emit-bin .zig-cache/armor-status-windows.exe
+```
+
+The Windows command requires a new output path. Run the resulting executable in an isolated Windows environment. The test first verifies each path with an explicitly supplied private CA. It then checks that Windows receives the same leaf and selected issuer and refuses the uninstalled CA under its own policy. This refusal alone cannot identify which Windows policy or algorithm check failed. No system trust store is modified.
+
+#### OCSP request encoding and CLI verification
+
+The original one-entry request was 66 bytes for these certificates. OpenSSL generated 68. The [request encoder](../../src/crypto/ocsp.zig) was missing one sequence around the certificate identifier. The previous test stopped at the algorithm identifier. The corrected test walks all five nested sequences, from OCSPRequest through TBSRequest, requestList, Request and CertID. Each vector also requires byte equality with an independently encoded OpenSSL request, with no nonce. The structure and issuer-name rule come from [RFC 6960 §4.1.1](https://www.rfc-editor.org/rfc/rfc6960.html#section-4.1.1).
+
+Passing `--armor` exercises the built [CLI](../../src/cli/ocsp_cmd.zig). Each of four disposable issuers contributes 32 outcomes. The driver checks the exact HTTP POST and its content type, a single request per fetch, the bytes written on success and the expected error on refusal. It reads the response's actual validity times from OpenSSL. The verification clock advances independently of wall time.
+
+| Check across the four issuers | Accepted | Refused | Boundary observed |
+| --- | ---: | ---: | --- |
+| HTTP fetch for a particular leaf | 12 | 28 | Accept 299 seconds past nextUpdate, refuse at 300 |
+| Offline with the requested serial | 12 | 28 | Accept one second before nextUpdate, refuse at nextUpdate |
+| Offline without a serial | 20 | 28 | Accept from thisUpdate inclusive to nextUpdate exclusive |
+
+The 128 outcomes include 40 HTTP requests and 88 offline invocations. A current good response for serial 2b from the correct issuer illustrates why the modes matter. A fetch for leaf 2a reports `NoMatchingResponse`. An offline check for 2a reports `UnknownStatus`. Without a serial filter, the same response passes because every entry is current and good for the issuer. This last operation cannot establish that a given leaf is covered.
+
+```sh
+zig build install
+python3 -B tools/armor_quic_status_interop.py --optimize Debug \
+  --armor "$PWD/zig-out/bin/armor"
+```
+
+### TLS certificate status on loopback
+
+The [Zig client](../../tools/armor_tls_status_client.zig) and [OpenSSL driver](../../tools/armor_tls_status_interop.py) make a fresh connection per outcome. Each of the four issuer types signs a P-256 leaf for TLS 1.2 and an ML-DSA-65 leaf for TLS 1.3. All leaves require stapling. The TLS 1.2 profile uses ECDHE-ECDSA with P-256 and extended master secret. TLS 1.3 uses only X25519MLKEM768 and requires an ML-DSA-65 proof. Both use AES-128-GCM and verify the service name, CA and issuer signature scheme.
+
+The trace must show the expected ClientHello status request, leaf DER and handshake sequence. TLS 1.2 acknowledges a staple with an empty ServerHello extension and sends CertificateStatus. TLS 1.3 carries it on the leaf CertificateEntry. See [RFC 6066 §8](https://www.rfc-editor.org/rfc/rfc6066.html#section-8) and [RFC 9846 §4.4.2.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.4.2.1). Success requires client Finished and a decrypted HTTP 200 response. A refusal requires the expected client error with no client Finished. A crash, timeout or unexplained disconnect fails the run.
+
+| Input per issuer and protocol | Required outcome |
+| --- | --- |
+| Good status with responder identified by name or key hash | Complete TLS and read the response in both cases |
+| Revoked | `CertificateRevoked` |
+| Unknown, no nextUpdate, wrong serial, verification clock advanced two hours or absent | `BadCertificate` in each case |
+
+OpenSSL 3.5.9 delivered the exact expected responses in native Linux Debug, ReleaseSafe and ReleaseFast and with the ReleaseSafe Linux AArch64 client under QEMU. Each run completed 64 cases, with 16 successful exchanges and 48 expected refusals. The [trace and result tests](../../tools/test_armor_tls_status_interop.py) also passed 22 synthetic cases.
+
+The first OpenSSL 4.1.1 run stopped because the peer omitted the wrong-serial response. The explicit `--expect-serial-filter` profile requires that omission on all eight affected connections. Its ReleaseSafe run also produced 16 successful exchanges and 48 refusals. Eight refusals demonstrate the missing-staple policy a second time. Only the 3.5.9 runs demonstrated rejection of a mismatched serial delivered over TCP.
+
+```sh
+python3 -B tools/test_armor_tls_status_interop.py
+python3 -B tools/armor_tls_status_interop.py --optimize ReleaseSafe
+python3 -B tools/armor_tls_status_interop.py --optimize ReleaseSafe \
+  --openssl /path/to/openssl-4.1.1 --expect-serial-filter
+```
+
 ### WebTransport client compatibility
 
 The second IRC client used [webtransport-go v0.7.0](https://github.com/quic-go/webtransport-go/blob/v0.7.0/client.go) with quic-go v0.42.0 and Go 1.27.5. The private test used the same [bridge](../../tools/quic_interop_wt_server.zig) as Chromium. Set `ONYX_WT_BRIDGE_PORT` to the daemon's private IRC port and `ONYX_SMOKE_HYBRID_ONLY=1`. Without the port variable the fixture echoes arbitrary bytes, which cannot demonstrate IRC delivery.
@@ -956,7 +1142,7 @@ That result is specific to the negotiated profile. [webtransport-go v0.10.0](htt
 
 The [live TLS clock](../../src/daemon/tls_clock.zig) converts the platform's checked time to positive Unix seconds. HTTP, ACME and SMTP stop certificate processing if it cannot supply a time. ACME checks the same condition before generating a challenge certificate. The Windows ACME adapter requests TLS 1.3 explicitly so its retry policy matches the native ACME client.
 
-The focused HTTP, ACME, SMTP, OCSP, SCT, ECH configuration, certificate reload, clock and metrics selection ran 120 cases in each of Debug and ReleaseSafe. Each run passed 102 cases with zero leaks, log errors or failures. The 18 skipped cases all target Windows. The x86-64 Windows and FreeBSD daemon compile checks succeeded. These checks leave native OS trust, socket and key-store behavior unverified on those hosts.
+The focused HTTP, ACME, SMTP, OCSP, SCT, ECH configuration, certificate reload, clock and metrics selection ran 120 cases in each of Debug and ReleaseSafe. Each run passed 102 cases with zero leaks, log errors or failures. The 18 skipped cases all target Windows. The x86-64 Windows and FreeBSD daemon compile checks succeeded. The separate [Windows guest runs](#isolated-windows-checks) exercise selected networking, trust and key-handling paths. FreeBSD still needs runtime coverage.
 
 #### Revocation and transparency by caller
 
@@ -970,9 +1156,35 @@ The following checks concern fresh X.509 handshakes. An absent optional staple s
 | [Armor CLI](../../src/cli/s_client_cmd.zig), [native ACME](../../src/daemon/acme_runner.zig) and [SMTP relay](../../src/daemon/mail_sender/core.zig) | These callers use the TLS client’s staple handling. They do not install a CRL or a CT log set. Only count connections that enabled certificate verification. |
 | [Daemon serving certificates](../../src/daemon/ocsp_staple.zig) | The configured refresher checks the response against the serving leaf and issuer before publication. A failed refresh cannot replace an accepted staple with an unverified one. This check covers the service identity, independently of client authentication. |
 | [Experimental signing registry](../../tools/armor_mldsa_revocation.zig) | Once activated, mandatory issuer lists gate selection and signing. The [recovery checks](#local-crl-state-across-restarts) cover local state across process restarts. |
-| [QUIC client](../../src/proto/quic_server_trust.zig) | The opt-in policy proves name, path, time and issuer algorithms. A Must-Staple leaf is rejected. No OCSP, CRL or CT result is available. |
+| [QUIC client](../../src/proto/quic_server_trust.zig) | The opt-in policy verifies the endpoint proof, name, path, time and issuer algorithms. It can [request or require a current leaf OCSP staple](../architecture/crypto.md#verified-quic-connections). Only one solicited response on the leaf is accepted. A [Must-Staple leaf](#ocsp-for-verified-quic-clients) always needs a verified response. CRLs and CT remain outside this profile. |
 
 The TLS 1.3 client pools valid signed certificate timestamps from the embedded certificate, TLS extension and OCSP response by distinct pinned log. Three copies from one log count once. The signature check and minimum log count are separate settings. This is [CT v1](https://www.rfc-editor.org/rfc/rfc6962.html) coverage. [CT v2](https://www.rfc-editor.org/rfc/rfc9162.html) and management of a live log list remain separate work.
+
+### Certificate rollback on two local daemons
+
+The [recovery driver](../../tools/armor_daemon_recovery.py) starts two independent loopback daemons with separate stores and listener ports. Each requires TLS 1.3 and X25519MLKEM768. Both disposable CA roots are trusted throughout. Generation A is an Ed25519 leaf with an Ed25519 issuer. Generation B replaces the leaf and key and uses an ML-DSA-65 issuer. The serving keys remain classical.
+
+The driver asks one daemon at a time to reload. It checks the operator reply and the active certificate on both daemons after each step.
+
+| Candidate at the target | Required serving generation at the target |
+| --- | --- |
+| B with a missing private key | Keep A and report `FileNotFound` |
+| B with an expired leaf | Keep A and report `Expired` |
+| Complete B | Serve B |
+| Restore A | Serve A |
+| Reapply B | Serve B |
+
+Debug and ReleaseFast each completed all ten operations. After each operation four clients on existing TLS connections received the exact PONG for their marker. Four new clients verified the current leaf and issuer DER, name, TLS version, direct group 4588, IRC ALPN and absence of resumption, then exchanged IRC traffic. Each build completed 40 new connections and 40 checks of held connections.
+
+The reported leaf lifetime converged to 13 days for A and 59 days for B within the allowed one-day tolerance. The test checks the transition across a 30-day threshold. It measures the leaf, independently of the short-lived test CA. It does not deliver an external alert, rotate trust roots or ticket keys, or exercise a live mesh.
+
+```sh
+zig build install
+python3 -B tools/test_armor_daemon_recovery.py
+python3 -B tools/armor_daemon_recovery.py \
+  --server zig-out/bin/onyx-server --armor zig-out/bin/armor \
+  --openssl "$(command -v openssl)"
+```
 
 ### Local CA rehearsal
 
@@ -991,6 +1203,26 @@ TLS-ALPN-01, HTTP-01 and DNS-01 all passed this sequence. Across the six orders 
 On Linux the first DNS-01 run failed to start the hook. Opening `/dev/null` for both reading and writing conflicted with the daemon's filesystem sandbox. The hook now receives EOF through a closed input pipe. The parent discards stdout in bounded reads, checks a monotonic deadline and reaps the child. No sandbox permissions changed. Tests cover EOF, two MiB of output, an indefinitely writing child, a sleeping child, failure and a missing executable. Each successful DNS order recorded exactly one add and one delete against the local challenge server.
 
 The test uses a working ACME account throughout. Recovery from loss of the account key, public DNS publication and a production issuer's policy remain separate operational tests.
+
+#### ML-DSA issuance and renewal information
+
+The [Pebble driver](../../tools/armor_acme_interop.py) now has two explicit issuer profiles. Each uses one intermediate and no alternate roots. The default ECDSA chain must produce two issuer signature IDs of `0x0403`. With `--issuer mldsa`, Armor must accept the strict ML-DSA issuer policy and report two IDs of `0x0905`. The endpoint CertificateVerify remains ECDSA P-256 with SHA-256 in both cases. The checks run after initial issuance, after leaf and key replacement and while the local CA is unavailable.
+
+Both Debug and ReleaseFast passed all three challenge types under both profiles with Pebble v2.10.3 built using Go 1.27.5. Each build covered 12 orders and six simulated outages. On every replacement the account key remained stable, the served certificate matched the new file and the certificate identifier changed.
+
+With `--check-ari`, the [test helper](../../tools/armor_acme_ari.py) reads the directory and the advertised renewal resource using separate HTTPS GETs to the pinned local API. It accepts no redirects, uses no proxy and never follows a response's explanation URL. It constructs the identifier from the authority key identifier and the encoded serial, preserving the positive INTEGER sign octet when required by [RFC 9773 §4.1](https://www.rfc-editor.org/rfc/rfc9773.html#section-4.1). The first directory GET failed with HTTP 400 because the helper omitted the ACME User-Agent. Both requests now send it.
+
+For every issued leaf, the separate renewalInfo GET returned an ordered suggested window inside the leaf lifetime and a six-hour Retry-After. These are checks of this issuer's responses. The [12 helper tests](../../tools/test_armor_acme_ari.py) include the published identifier example. The daemon still used the configured day thresholds. Acting on renewal windows, spreading work across nodes and sending replacement information in new orders remain open.
+
+```sh
+python3 -B tools/test_armor_acme_ari.py
+for issuer in ecdsa mldsa
+do
+  python3 -B tools/armor_acme_interop.py zig-out/bin/onyx-server zig-out/bin/armor \
+    --pebble "$(command -v pebble)" --challtestsrv "$(command -v pebble-challtestsrv)" \
+    --issuer "$issuer" --check-ari
+done
+```
 
 ### Local mesh delivery
 

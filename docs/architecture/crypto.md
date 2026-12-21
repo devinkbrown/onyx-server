@@ -87,6 +87,47 @@ These restrictions reflect the application's privacy requirement. [RFC 9849 §6.
 
 See [the account of sending keys and record limits](../audit/armor-roadmap-validation.md#sender-record-accounting) for the application batch, control and Linux kernel rules. QUIC applies its own packet protection policy.
 
+### Verified QUIC connections
+
+A QUIC client can require a particular key exchange, handshake proof and issuer family independently. The following [connection configuration](../../src/proto/quic_conn.zig) selects hybrid exchange, a fresh ML-DSA-65 server proof and an ML-DSA certification path. The application supplies the client connection IDs, transport parameters, reference name, trust anchors and current Unix time.
+
+```zig
+const config: quic_conn.ClientConfig = .{
+    .local_cid = client_id,
+    .initial_dcid = initial_destination_id,
+    .transport_params = params,
+    .alpn_protocols = &.{"h3"},
+    .require_hybrid_kex = true,
+    .server_trust = .{
+        .server_name = dns_name,
+        .trust_anchors = roots,
+        .now_unix_seconds = now,
+        .issuer_policy = .mldsa_only,
+        .proof_schemes = &.{.mldsa65},
+    },
+};
+```
+
+Keep the name, anchors, proof list and all borrowed connection inputs alive and unchanged through the handshake. The [trust policy](../../src/proto/quic_server_trust.zig) accepts an ordered list of one to six distinct proof schemes. It defaults to Ed25519 and also supports ECDSA with P-256 and SHA-256, RSA-PSS-RSAE with SHA-256, and ML-DSA-44, -65 and -87. Specify either `.ed25519_only` or `.mldsa_only` separately for the certificate signatures. Both ClientHello messages in a handshake with a TLS retry advertise the proof list in extension 13 and the issuer policy in extension 50. See [RFC 9846 §4.3.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.3).
+
+The trusted profile requires a fresh certificate. It rejects configured resumption and early data, a certificate requiring an unavailable OCSP staple, and a path without a verified non-anchor signature. Omitting `server_trust` preserves the loopback client's Ed25519 signature check without service-name or CA verification. `offer_hybrid` adds a key share. `require_hybrid_kex` restricts the client's offer to X25519MLKEM768 and rules out early data.
+
+Select `server_trust.ocsp_policy` for the leaf certificate. A verified staple must identify the leaf by serial number and both issuer hashes, carry a valid signature, report good status and have a current validity window with an explicit `nextUpdate`. The [status verifier](../../src/crypto/ocsp.zig) allows 60 seconds of clock skew for this profile. Supply the current time for every connection. The client does no network lookups for status.
+
+| Mode | ClientHello | Missing staple | Present staple |
+| --- | --- | --- | --- |
+| `.disabled` (default) | Omit the status request | Reject a Must-Staple leaf | Reject the unsolicited extension |
+| `.request` | Request OCSP | Reject a Must-Staple leaf | Verify the response |
+| `.require` | Request OCSP | Reject every leaf without a staple | Verify the response |
+
+The client accepts a single status response on the leaf. It rejects duplicate, malformed and non-leaf status extensions. See [TLS 1.3 certificate status](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.4.2.1), [Must-Staple](https://www.rfc-editor.org/rfc/rfc7633.html) and [OCSP response validation](https://www.rfc-editor.org/rfc/rfc6960.html#section-3.2).
+
+After `isEstablished()`, check the selected ALPN and use `verifiedProofId()` for the peer's actual CertificateVerify signature and `verifiedIssuerIds()` for the chosen path in leaf-first order. Both return `null` without a completed, trusted, full client handshake. The issuer IDs borrow the connection. Under the same completion rules, `verifiedOcspStaple()` returns `true` for a verified staple and `false` for a permitted absence. It returns `null` when there is no trusted handshake result. The [real peer checks](../audit/armor-roadmap-validation.md#quic-endpoint-proof-interoperability) cover independent proof and issuer choices.
+
+Transport Retry and TLS HelloRetryRequest are independent. A QUIC v1 client accepts one valid Retry before it processes a server Initial. It checks the original destination ID in the [Retry integrity calculation](https://www.rfc-editor.org/rfc/rfc9001.html#section-5.8), copies the opaque token, changes the destination ID and Initial keys, and sends the original ClientHello bytes again. The client preserves its own connection ID and packet number sequence. The peer must later authenticate the connection IDs in its TLS transport parameters under [RFC 9000 §7.3](https://www.rfc-editor.org/rfc/rfc9000.html#section-7.3).
+
+The client accepts a token of 1 through 1,024 bytes. This local limit bounds both retained data and the space needed to send a padded Initial. A server requiring a larger token cannot complete that exchange. The separate [Onyx Retry token format](../../src/proto/quic_retry.zig) still issues at most 74 bytes. The server's existing address-validation policy and Helix snapshot format are unchanged.
+
 ## Primitive inventory
 
 | Surface | Implemented primitive / format | Source evidence |
