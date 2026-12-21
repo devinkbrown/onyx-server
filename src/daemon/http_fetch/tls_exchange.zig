@@ -167,7 +167,7 @@ pub fn getTls(
         .ct_logs = opts.ct_logs,
         .enforce_sct = opts.enforce_sct,
         .require_sct = opts.require_sct,
-        .ct_v2_policy = opts.ct_v2_policy,
+        .ct_v2_policy = try opts.ctV2Policy(host, now),
         .grease = outbound_grease,
         .ech_grease = outbound_ech_grease,
     });
@@ -200,6 +200,8 @@ pub fn getTls(
             },
         }
     }
+    // A list may expire while the peer is finishing its handshake.
+    if (opts.ct_v2_store != null) _ = try opts.ctV2Policy(host, wallClockSeconds());
     outbound_tls_stats.observe(opts.proof_service, &tc);
     application_phase.* = true;
     {

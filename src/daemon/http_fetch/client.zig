@@ -25,6 +25,14 @@ const closeFd = @import("native_io.zig").closeFd;
 const writeAll = @import("native_io.zig").writeAll;
 const win = @import("windows_abi.zig").win;
 
+// Check the signed list against the original host before any DNS lookup or
+// connect. Repeat after a blocking lookup, connect and TLS handshake.
+fn preflight(opts: Options, tls: bool, host: []const u8) Error!void {
+    if (opts.connect_established) |connected| connected.* = false;
+    try opts.validateTransport(tls);
+    if (opts.ct_v2_store != null) _ = try opts.ctV2Policy(host, @import("tls_exchange.zig").wallClockSeconds());
+}
+
 /// Perform one GET to `host` and return the full HTTP response (headers+body,
 /// caller owns). `request_bytes` is a complete HTTP/1.1 request (built by
 /// `geo_fetch`). On TLS, `server_name`/SNI is `host`.
@@ -36,8 +44,7 @@ pub fn get(
     request_bytes: []const u8,
     opts: Options,
 ) Error![]u8 {
-    if (opts.connect_established) |connected| connected.* = false;
-    try opts.validateTransport(tls);
+    try preflight(opts, tls, host);
     const lookup_host = endpointHost(host);
     const addr: net.IpAddress = if (comptime builtin.os.tag == .windows) blk: {
         // The Windows system resolver can have an AAAA answer with no A
@@ -85,8 +92,7 @@ pub fn getAtAddress(
     addr: net.IpAddress,
     opts: Options,
 ) Error![]u8 {
-    if (opts.connect_established) |connected| connected.* = false;
-    try opts.validateTransport(tls);
+    try preflight(opts, tls, host);
     const selected_port = switch (addr) {
         .ip4 => |a| a.port,
         .ip6 => |a| a.port,

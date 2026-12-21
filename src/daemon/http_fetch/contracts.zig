@@ -9,6 +9,7 @@ const tls_client = @import("../../crypto/tls_client.zig");
 const tls12_client = @import("../../crypto/tls12_client.zig");
 const sct = @import("../../crypto/sct.zig");
 const sct_v2 = @import("../../crypto/sct_v2.zig");
+const ct_log_store = @import("../../crypto/ct_log_store.zig");
 const outbound_tls_stats = @import("../outbound_tls_stats.zig");
 
 pub const Error = error{
@@ -67,11 +68,22 @@ pub const Options = struct {
     /// Optional RFC 9162 CT v2 log pins for the TLS 1.3 client. Independent of
     /// the v1 fields above. When both are set, both checks run. Null skips v2.
     ct_v2_policy: ?sct_v2.Policy = null,
+    /// Borrow a managed policy exclusively for the entire request. The caller
+    /// serializes reloads with requests. No fallback to static pins or TLS 1.2.
+    ct_v2_store: ?*ct_log_store.Store = null,
+
+    pub fn ctV2Policy(self: Options, host: []const u8, now: i64) Error!?sct_v2.Policy {
+        if (self.ct_v2_store) |store| {
+            if (self.ct_v2_policy != null) return error.BadSct;
+            return store.policy(host, now) catch return error.BadSct;
+        }
+        return self.ct_v2_policy;
+    }
 
     pub fn requiresTls13(self: Options) bool {
         return self.require_tls13 or self.require_hybrid_kex or self.require_mldsa or
             self.require_mldsa_issuers or self.require_sct != 0 or self.enforce_sct or
-            self.ct_v2_policy != null;
+            self.ct_v2_policy != null or self.ct_v2_store != null;
     }
 
     pub fn validateTransport(self: Options, tls: bool) Error!void {
@@ -79,6 +91,7 @@ pub const Options = struct {
             return error.BadCertificate;
         if (self.require_sct > self.ct_logs.len or (self.enforce_sct and self.ct_logs.len == 0))
             return error.InsufficientScts;
+        if (self.ct_v2_policy != null and self.ct_v2_store != null) return error.BadSct;
         if (self.ct_v2_policy) |policy| sct_v2.validatePolicy(policy) catch return error.BadSct;
     }
 };

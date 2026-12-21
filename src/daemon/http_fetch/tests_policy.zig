@@ -173,3 +173,35 @@ test "http_fetch CT v1 and v2 policies are checked independently" {
     try std.testing.expectError(error.InsufficientScts, (Options{ .ct_v2_policy = .{ .logs = &.{} }, .require_sct = 1 }).validateTransport(true));
     try std.testing.expect((Options{ .require_sct = 1 }).ct_v2_policy == null);
 }
+
+test "http_fetch managed CT v2 requires a current policy before resolution and connect" {
+    const managed = @import("../../crypto/ct_log_store.zig");
+    const Checkpoint = @import("../../crypto/ct_log_list.zig").Checkpoint;
+    const Never = struct {
+        fn persist(_: *anyopaque, _: ?Checkpoint, _: Checkpoint) error{CheckpointUnavailable}!void {
+            unreachable;
+        }
+    };
+    var connected = true;
+    var store = managed.Store.init(std.testing.allocator, .{
+        .authority_spki_der = "",
+        .audience = "localhost",
+    }, null, .{ .context = &connected, .compareAndCommit = Never.persist });
+    defer store.deinit();
+    const addr = try net.IpAddress.parse("127.0.0.1", 443);
+    var opts: Options = .{ .ct_v2_store = &store, .connect_established = &connected };
+    try std.testing.expect(opts.requiresTls13());
+    try std.testing.expectError(error.BadCertificate, opts.validateTransport(false));
+    try std.testing.expectError(error.ProtocolVersion, getTls12(std.testing.allocator, undefined, "localhost", "", opts));
+    try std.testing.expectError(error.BadSct, @import("client.zig").get(std.testing.allocator, "localhost", 443, true, "", opts));
+    try std.testing.expect(!connected);
+    connected = true;
+    try std.testing.expectError(error.BadSct, getAtAddress(std.testing.allocator, "localhost", 443, true, "", addr, opts));
+    try std.testing.expect(!connected);
+    opts.insecure_skip_verify = true;
+    try std.testing.expectError(error.BadCertificate, opts.validateTransport(true));
+    opts.insecure_skip_verify = false;
+    opts.ct_v2_policy = test_ct_v2_policy;
+    try std.testing.expectError(error.BadSct, opts.validateTransport(true));
+    try std.testing.expectError(error.BadSct, opts.ctV2Policy("localhost", 10));
+}
