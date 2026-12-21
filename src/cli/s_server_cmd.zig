@@ -229,6 +229,7 @@ fn wipeConfigKeys(cfg: *tls_server.Config) void {
         std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
     }
     if (cfg.mldsa_signing_key) |*kp| kp.wipe();
+    if (cfg.composite_signing_key) |*kp| kp.wipe();
     if (cfg.pq_signing_key) |*kp| kp.wipe();
     if (cfg.delegated_credential) |*dc| {
         switch (dc.private_key) {
@@ -236,6 +237,7 @@ fn wipeConfigKeys(cfg: *tls_server.Config) void {
             .ecdsa_p256 => |*kp| std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key)),
             .rsa => {},
             .mldsa => |*kp| kp.wipe(),
+            .composite => |*kp| kp.wipe(),
         }
     }
 }

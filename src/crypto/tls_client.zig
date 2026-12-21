@@ -56,6 +56,7 @@ const delegated_credential = @import("../proto/delegated_credential.zig");
 const supported_groups = @import("../proto/supported_groups.zig");
 const tls_policy = @import("tls.zig");
 const tls_mldsa = @import("tls_mldsa.zig");
+const composite_mldsa = @import("composite_mldsa.zig");
 const tls_local_issuer = @import("tls_local_issuer.zig");
 const cert_sig_scheme = @import("../proto/cert_sig_scheme.zig");
 const cert_compression = @import("../proto/cert_compression.zig");
@@ -287,6 +288,10 @@ pub const Options = struct {
     /// skipped certificate verification. Default false preserves the existing
     /// classical signature policy and ClientHello bytes.
     require_mldsa: bool = false,
+    /// Opt-in support for RFC 10073 / draft-ietf-tls-composite-mldsa server
+    /// signatures (`0x090a..0x090f`). Default false keeps `signature_algorithms`
+    /// unchanged.
+    allow_composite_mldsa: bool = false,
     /// Optional caller-supplied ECHConfigList (draft-ietf-tls-esni, version
     /// `0xfe0d`) — e.g. base64-decoded from a config file or a DNS HTTPS RR. This
     /// module never fetches it; the bytes are supplied out of band, mirroring how
@@ -579,6 +584,7 @@ pub const Client = struct {
     require_crl: bool = false,
     /// Require a fresh ML-DSA-authenticated CertificateVerify on this connection.
     require_mldsa: bool = false,
+    allow_composite_mldsa: bool = false,
     require_ech: bool = false,
 
     state: State = .idle,
@@ -670,6 +676,7 @@ pub const Client = struct {
     /// ML-DSA leaf verifier, present only in strict ML-DSA mode. Owns its
     /// verification state and is released by `deinit`.
     mldsa_leaf: ?tls_mldsa.Leaf = null,
+    composite_leaf: ?CompositeLeaf = null,
     /// Next-major-only client identity. Armor 1.x builds have `void` storage,
     /// with no callable `Next.init` entry point and no provider pointer.
     v2_mode: if (armor_tls_v2_client_enabled) bool else void = if (armor_tls_v2_client_enabled) false else {},
@@ -1026,6 +1033,7 @@ pub const Client = struct {
             .require_sct = options.require_sct,
             .require_crl = options.require_crl,
             .require_mldsa = options.require_mldsa,
+            .allow_composite_mldsa = options.allow_composite_mldsa,
             .require_ech = options.require_ech,
             .verify_time = options.now_unix_seconds,
             .offer_raw_public_key = options.offer_raw_public_key,
@@ -1077,6 +1085,7 @@ pub const Client = struct {
         self.post_handshake_recv.deinit(self.allocator);
         if (self.early_data) |data| self.allocator.free(data);
         if (self.mldsa_leaf) |*leaf| leaf.deinit(self.allocator);
+        if (self.composite_leaf) |*leaf| leaf.deinit(self.allocator);
         if (self.retry_hello) |r| self.allocator.free(r);
         if (self.resume_offer) |*offer| offer.wipe(self.allocator);
         if (self.captured_session_ticket) |ticket| self.allocator.free(ticket);
@@ -2115,12 +2124,20 @@ pub const Client = struct {
     /// signature_algorithms body (RFC 8446 §4.2.3), preceded by a GREASE scheme
     /// when enabled (RFC 8701 §3.1). Strict ML-DSA mode replaces the ordinary
     /// classical offer with only the ML-DSA schemes this client can verify.
-    fn signatureAlgorithmsBody(self: *const Client, buf: *[16]u8) Error![]const u8 {
+    fn signatureAlgorithmsBody(self: *const Client, buf: *[32]u8) Error![]const u8 {
+        const composite_schemes = [_]tls_signature_scheme.SignatureScheme{
+            .mldsa44_ed25519_sha512,
+            .mldsa65_ed25519_sha512,
+            .mldsa44_ecdsa_p256_sha256,
+            .mldsa65_ecdsa_p256_sha512,
+            .mldsa65_ecdsa_p384_sha512,
+            .mldsa87_ecdsa_p384_sha512,
+        };
         const real: []const tls_signature_scheme.SignatureScheme = if (self.require_mldsa)
             &tls_policy.mldsa_schemes
         else
             &tls_policy.default_signature_schemes;
-        var list: [tls_policy.default_signature_schemes.len + 1]tls_signature_scheme.SignatureScheme = undefined;
+        var list: [tls_policy.default_signature_schemes.len + composite_schemes.len + 1]tls_signature_scheme.SignatureScheme = undefined;
         var n: usize = 0;
         if (self.greaseValue(.signature_algorithm)) |g| {
             list[n] = tls_signature_scheme.SignatureScheme.fromInt(g);
@@ -2128,6 +2145,10 @@ pub const Client = struct {
         }
         @memcpy(list[n..][0..real.len], real);
         n += real.len;
+        if (self.allow_composite_mldsa and !self.require_mldsa) {
+            @memcpy(list[n..][0..composite_schemes.len], &composite_schemes);
+            n += composite_schemes.len;
+        }
         return tls_signature_scheme.build(buf, list[0..n]);
     }
 
@@ -2271,7 +2292,7 @@ pub const Client = struct {
         var groups_buf: [2 + (tls_policy.max_groups + 1) * 2]u8 = undefined;
         try eb.addTyped(.supported_groups, try self.supportedGroupsBody(&groups_buf));
 
-        var sigs_buf: [16]u8 = undefined;
+        var sigs_buf: [32]u8 = undefined;
         try eb.addTyped(.signature_algorithms, try self.signatureAlgorithmsBody(&sigs_buf));
         try self.appendCertSigAlgs(&eb);
 
@@ -2629,7 +2650,7 @@ pub const Client = struct {
         var groups_buf: [2 + (tls_policy.max_groups + 1) * 2]u8 = undefined;
         try ext_builder.addTyped(.supported_groups, try self.supportedGroupsBody(&groups_buf));
 
-        var sigs_buf: [16]u8 = undefined;
+        var sigs_buf: [32]u8 = undefined;
         try ext_builder.addTyped(.signature_algorithms, try self.signatureAlgorithmsBody(&sigs_buf));
         try self.appendCertSigAlgs(&ext_builder);
 
@@ -3550,6 +3571,17 @@ pub const Client = struct {
         if (self.require_mldsa) {
             if (self.mldsa_leaf != null) return error.BadState;
             self.mldsa_leaf = try tls_mldsa.Leaf.init(self.allocator, leaf_spki);
+        } else if (self.allow_composite_mldsa) {
+            if (composite_mldsa.parseSpki(leaf_spki)) |view| {
+                const raw = try self.allocator.alloc(u8, view.profile.publicKeyLen());
+                @memcpy(raw[0..view.mldsa_pk.len], view.mldsa_pk);
+                @memcpy(raw[view.mldsa_pk.len..], view.trad_pk);
+                if (self.composite_leaf) |*old| old.deinit(self.allocator);
+                self.composite_leaf = .{ .profile = view.profile, .raw = raw };
+            } else |_| {
+                self.leaf_key = try parsePublicKeyFromSpki(leaf_spki);
+                try self.ownLeafRsaKey();
+            }
         } else {
             self.leaf_key = try parsePublicKeyFromSpki(leaf_spki);
             try self.ownLeafRsaKey();
@@ -3700,6 +3732,13 @@ pub const Client = struct {
         if (self.require_mldsa) {
             const leaf = self.mldsa_leaf orelse return error.BadCertificate;
             try leaf.verify(scheme, input, sig_bytes);
+            self.verified_peer_signature_scheme = scheme;
+            return;
+        }
+        if (self.composite_leaf) |leaf| {
+            if (composite_mldsa.Profile.fromTlsScheme(scheme.toInt()) != leaf.profile) return error.BadSignature;
+            const view = composite_mldsa.splitPublicKey(leaf.profile, leaf.raw) catch return error.BadCertificate;
+            view.verify(input, "", sig_bytes) catch return error.BadSignature;
             self.verified_peer_signature_scheme = scheme;
             return;
         }
@@ -4198,6 +4237,16 @@ test "Armor 1.x TLS client has no next-major initializer without a v2 root provi
         try std.testing.expect(@TypeOf(@as(Client, undefined).v2_request_transcript_offset) == void);
     }
 }
+
+const CompositeLeaf = struct {
+    profile: composite_mldsa.Profile,
+    raw: []u8,
+
+    fn deinit(self: *CompositeLeaf, allocator: Allocator) void {
+        allocator.free(self.raw);
+        self.* = undefined;
+    }
+};
 
 const P256MlKemClientPair = struct {
     p256: ecdh_p256.KeyPair,

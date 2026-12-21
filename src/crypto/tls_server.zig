@@ -280,6 +280,9 @@ pub const Config = struct {
     /// ML-DSA-44/65/87 seed-only signing key whose public key is the leaf
     /// certificate's RFC 9881 SPKI.
     mldsa_signing_key: ?tls_mldsa_sign.SigningKey = null,
+    /// RFC 10073 composite ML-DSA signing key whose public key matches the leaf
+    /// certificate's composite SPKI.
+    composite_signing_key: ?composite_mldsa.SigningKey = null,
     /// Optional secondary post-quantum ML-DSA certificate chain and signing key
     /// paired with a classical default credential. Selected per ClientHello1
     /// according to `signature_algorithms` and `prefer_pq_cert`, and pinned
@@ -437,6 +440,7 @@ pub const Config = struct {
 // Keep the existing server API for config loaders and embedders.
 const tls_mldsa = @import("tls_mldsa.zig");
 const tls_mldsa_sign = @import("tls_mldsa_sign.zig");
+const composite_mldsa = @import("composite_mldsa.zig");
 const tls_policy = @import("tls.zig");
 const armor_tls_v2_enabled = @hasDecl(@import("root"), "ArmorTlsV2ServerIdentity");
 const ArmorTlsV2ServerIdentity = if (armor_tls_v2_enabled)
@@ -542,6 +546,7 @@ pub const SigningKey = union(enum) {
     ecdsa_p256: ecdsa_p256.KeyPair,
     rsa: rsa_sign.PrivateKey,
     mldsa: tls_mldsa_sign.SigningKey,
+    composite: composite_mldsa.SigningKey,
 };
 
 pub const FeedResult = union(enum) {
@@ -1005,6 +1010,7 @@ pub const Server = struct {
                 config.ecdsa_p256_signing_key != null or
                 config.rsa_signing_key != null or
                 config.mldsa_signing_key != null or
+                config.composite_signing_key != null or
                 config.pq_cert_chain.len != 0 or
                 config.pq_signing_key != null or
                 config.sni_certs.len != 0 or
@@ -3648,6 +3654,7 @@ pub const Server = struct {
                 if (tls_signature_scheme.offers(offered, tls_signature_scheme.SignatureScheme.fromInt(want)) and rsaPssFits(rsa, rsaPssHash(want).?)) break true;
             } else false,
             .mldsa => |mldsa| tls_signature_scheme.offers(offered, mldsa.scheme),
+            .composite => |comp| tls_signature_scheme.offers(offered, tls_signature_scheme.SignatureScheme.fromInt(comp.profile.toTlsScheme())),
         };
     }
 
@@ -4045,6 +4052,13 @@ pub const Server = struct {
                 try appendU16(self.allocator, &body, @intCast(sig_len));
                 try body.appendSlice(self.allocator, sig_buf[0..sig_len]);
             },
+            .composite => |key| {
+                var sig_buf: [composite_mldsa.max_signature_len]u8 = undefined;
+                const sig_len = key.signDeterministic(input, "", &sig_buf) catch return error.InternalError;
+                try appendU16(self.allocator, &body, key.profile.toTlsScheme());
+                try appendU16(self.allocator, &body, @intCast(sig_len));
+                try body.appendSlice(self.allocator, sig_buf[0..sig_len]);
+            },
         }
         try self.emit(out, .certificate_verify, body.items);
     }
@@ -4067,12 +4081,12 @@ pub const Server = struct {
         const offered = try checkedClientSignatureAlgorithms(self.client_sig_algs);
         if (self.activeDelegatedCredential() != null) return;
         const key = self.activeSigningKeyResolved() orelse return error.NoSigningKey;
-        const mldsa_candidate: [1]u16 = if (key == .mldsa) .{key.mldsa.scheme.toInt()} else .{0};
+        const mldsa_candidate: [1]u16 = if (key == .mldsa) .{key.mldsa.scheme.toInt()} else if (key == .composite) .{key.composite.profile.toTlsScheme()} else .{0};
         const candidates: []const u16 = switch (key) {
             .ed25519 => &.{scheme_ed25519},
             .ecdsa_p256 => &.{scheme_ecdsa_secp256r1_sha256},
             .rsa => &.{ scheme_rsa_pss_rsae_sha256, scheme_rsa_pss_rsae_sha384, scheme_rsa_pss_rsae_sha512 },
-            .mldsa => &mldsa_candidate,
+            .mldsa, .composite => &mldsa_candidate,
         };
         for (candidates) |want| {
             if (!tls_signature_scheme.offers(offered, tls_signature_scheme.SignatureScheme.fromInt(want))) continue;
@@ -4646,6 +4660,7 @@ pub fn validateServerNameExtension(data: []const u8) error{BadHandshake}!void {
 }
 
 fn activeSigningKey(config: Config) ?SigningKey {
+    if (config.composite_signing_key) |key| return .{ .composite = key };
     if (config.mldsa_signing_key) |key| return .{ .mldsa = key };
     if (config.rsa_signing_key) |key| return .{ .rsa = key };
     if (config.ecdsa_p256_signing_key) |key| return .{ .ecdsa_p256 = key };
@@ -4689,6 +4704,11 @@ fn leafKeyKindMatches(leaf_der: []const u8, key: SigningKey) bool {
             const cert = x509.Certificate.parse(leaf_der) catch return false;
             return mldsa.matchesLeafSpki(cert.spki_der);
         },
+        .composite => |comp| {
+            const cert = x509.Certificate.parse(leaf_der) catch return false;
+            const view = composite_mldsa.parseSpki(cert.spki_der) catch return false;
+            return view.profile == comp.profile;
+        },
         else => {},
     }
     const cert = x509.Certificate.parse(leaf_der) catch return true;
@@ -4697,7 +4717,7 @@ fn leafKeyKindMatches(leaf_der: []const u8, key: SigningKey) bool {
         .rsa => .rsa,
         .ecdsa_p256 => .ecdsa_p256,
         .ed25519 => .ed25519,
-        .mldsa => unreachable,
+        .mldsa, .composite => unreachable,
     };
     return std.meta.activeTag(pk) == want;
 }
@@ -4713,6 +4733,7 @@ fn signingKeyMatchesScheme(key: SigningKey, scheme: u16) bool {
         .ecdsa_p256 => .ecdsa_secp256r1_sha256,
         .rsa => .rsa_pss_rsae_sha256,
         .mldsa => |mldsa| mldsa.scheme,
+        .composite => |comp| tls_signature_scheme.SignatureScheme.fromInt(comp.profile.toTlsScheme()),
     };
     return want.toInt() == scheme;
 }

@@ -37,6 +37,12 @@ pub const rsa_pss_rsae_sha512: u16 = 0x0806;
 pub const mldsa44: u16 = 0x0904;
 pub const mldsa65: u16 = 0x0905;
 pub const mldsa87: u16 = 0x0906;
+pub const mldsa44_ed25519_sha512: u16 = 0x090a;
+pub const mldsa65_ed25519_sha512: u16 = 0x090b;
+pub const mldsa44_ecdsa_p256_sha256: u16 = 0x090c;
+pub const mldsa65_ecdsa_p256_sha512: u16 = 0x090d;
+pub const mldsa65_ecdsa_p384_sha512: u16 = 0x090e;
+pub const mldsa87_ecdsa_p384_sha512: u16 = 0x090f;
 
 // Certificate `signatureAlgorithm` OIDs (the outer AlgorithmIdentifier), as raw
 // DER OID bytes (tag/length stripped) — matching `x509.Certificate.signature_algorithm_oid`.
@@ -49,6 +55,12 @@ const oid_ed25519 = [_]u8{ 0x2B, 0x65, 0x70 }; // id-Ed25519
 const oid_mldsa44 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 };
 const oid_mldsa65 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };
 const oid_mldsa87 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13 };
+const oid_mldsa44_ed25519_sha512 = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x27 };
+const oid_mldsa44_ecdsa_p256_sha256 = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x28 };
+const oid_mldsa65_ecdsa_p256_sha512 = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x2D };
+const oid_mldsa65_ecdsa_p384_sha512 = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x2E };
+const oid_mldsa65_ed25519_sha512 = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x30 };
+const oid_mldsa87_ecdsa_p384_sha512 = [_]u8{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x31 };
 const der_null = [_]u8{ 0x05, 0x00 };
 
 /// Classify an exact certificate signature AlgorithmIdentifier. `params` is
@@ -76,6 +88,12 @@ pub fn schemeForCertAlgorithm(oid: []const u8, params: ?[]const u8) ?u16 {
     if (std.mem.eql(u8, oid, &oid_mldsa44)) return mldsa44;
     if (std.mem.eql(u8, oid, &oid_mldsa65)) return mldsa65;
     if (std.mem.eql(u8, oid, &oid_mldsa87)) return mldsa87;
+    if (std.mem.eql(u8, oid, &oid_mldsa44_ed25519_sha512)) return mldsa44_ed25519_sha512;
+    if (std.mem.eql(u8, oid, &oid_mldsa44_ecdsa_p256_sha256)) return mldsa44_ecdsa_p256_sha256;
+    if (std.mem.eql(u8, oid, &oid_mldsa65_ecdsa_p256_sha512)) return mldsa65_ecdsa_p256_sha512;
+    if (std.mem.eql(u8, oid, &oid_mldsa65_ecdsa_p384_sha512)) return mldsa65_ecdsa_p384_sha512;
+    if (std.mem.eql(u8, oid, &oid_mldsa65_ed25519_sha512)) return mldsa65_ed25519_sha512;
+    if (std.mem.eql(u8, oid, &oid_mldsa87_ecdsa_p384_sha512)) return mldsa87_ecdsa_p384_sha512;
     return null;
 }
 

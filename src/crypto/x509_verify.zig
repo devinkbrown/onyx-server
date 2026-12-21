@@ -38,6 +38,7 @@ const ecdsa_p256 = @import("ecdsa_p256.zig");
 const ed25519 = @import("sign.zig");
 const ml_dsa = @import("ml_dsa.zig");
 const slh_dsa = @import("slh_dsa.zig");
+const composite_mldsa = @import("composite_mldsa.zig");
 const cert_sig_scheme = @import("../proto/cert_sig_scheme.zig");
 
 /// std ECDSA over P-384 with SHA-384. Used only for the ecdsa-with-SHA384 chain
@@ -1365,6 +1366,14 @@ pub fn verifyCertSignature(
             if (!set.verify(pk, cert_tbs, &.{}, sig_value)) return error.BadSignature;
             return;
         }
+    }
+    // RFC 10073 composite ML-DSA: parameters MUST be absent, strict AND-verify.
+    if (composite_mldsa.Profile.fromOid(sig_alg_oid)) |profile| {
+        if (sig_alg_params != null) return error.UnsupportedSigAlg;
+        const view = composite_mldsa.parseSpki(issuer_spki) catch return error.UnsupportedKey;
+        if (view.profile != profile) return error.UnsupportedKey;
+        view.verify(cert_tbs, "", sig_value) catch return error.BadSignature;
+        return;
     }
     // ecdsa-with-SHA384 verifies under a P-384 issuer key, which the shared
     // x509.SubjectPublicKey union deliberately does not model (adding a member
@@ -3194,4 +3203,58 @@ test "TLS certificate scheme selection requires both ECDSA issuer curve and hash
     child.sig_alg_oid = &SigOid.ecdsa_sha384;
     try std.testing.expectEqual(@as(?u16, 0x0503), classifyLinkSignature(child, &spki384).scheme);
     try std.testing.expect(classifyLinkSignature(child, &spki256).scheme == null);
+}
+
+test "x509_verify: RFC 10073 composite ML-DSA dispatches strictly and rejects NULL params and component tamper" {
+    const profile = composite_mldsa.Profile.mldsa44_ed25519_sha512;
+    const m_seed: [32]u8 = @splat(0x33);
+    var t_seed: [48]u8 = @splat(0x44);
+    t_seed[0] = 0x12;
+    var sk = composite_mldsa.SigningKey{ .profile = profile, .mldsa_seed = m_seed, .trad_seed = t_seed };
+    defer sk.wipe();
+    const tbs = "synthetic TBS certificate bytes for composite verification";
+    var sig_buf: [composite_mldsa.max_signature_len]u8 = undefined;
+    const sig_len = try sk.signDeterministic(tbs, "", &sig_buf);
+
+    const mk = try std.crypto.sign.mldsa.MLDSA44.KeyPair.generateDeterministic(m_seed);
+    const tk = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(t_seed[0..32].*);
+    const m_pk = mk.public_key.toBytes();
+    const t_pk = tk.public_key.toBytes();
+    const raw_len = m_pk.len + t_pk.len; // 1344
+    const oid = profile.oid();
+    const alg_len: usize = 2 + oid.len; // 10
+    const bit_len: usize = 1 + raw_len; // 1345
+    const seq_len: usize = 2 + alg_len + 4 + bit_len;
+    var spki: [1400]u8 = undefined;
+    var p: usize = 0;
+    spki[p] = 0x30;
+    spki[p + 1] = 0x82;
+    spki[p + 2] = @intCast(seq_len >> 8);
+    spki[p + 3] = @intCast(seq_len & 0xff);
+    p += 4;
+    spki[p] = 0x30;
+    spki[p + 1] = @intCast(alg_len);
+    spki[p + 2] = 0x06;
+    spki[p + 3] = @intCast(oid.len);
+    p += 4;
+    @memcpy(spki[p..][0..oid.len], oid);
+    p += oid.len;
+    spki[p] = 0x03;
+    spki[p + 1] = 0x82;
+    spki[p + 2] = @intCast(bit_len >> 8);
+    spki[p + 3] = @intCast(bit_len & 0xff);
+    spki[p + 4] = 0x00;
+    p += 5;
+    @memcpy(spki[p..][0..m_pk.len], &m_pk);
+    p += m_pk.len;
+    @memcpy(spki[p..][0..t_pk.len], &t_pk);
+    p += t_pk.len;
+
+    try verifyCertSignature(tbs, sig_buf[0..sig_len], oid, null, spki[0..p]);
+    try std.testing.expectError(error.UnsupportedSigAlg, verifyCertSignature(tbs, sig_buf[0..sig_len], oid, &.{ 0x05, 0x00 }, spki[0..p]));
+    sig_buf[0] ^= 0x01;
+    try std.testing.expectError(error.BadSignature, verifyCertSignature(tbs, sig_buf[0..sig_len], oid, null, spki[0..p]));
+    sig_buf[0] ^= 0x01;
+    sig_buf[sig_len - 1] ^= 0x01;
+    try std.testing.expectError(error.BadSignature, verifyCertSignature(tbs, sig_buf[0..sig_len], oid, null, spki[0..p]));
 }

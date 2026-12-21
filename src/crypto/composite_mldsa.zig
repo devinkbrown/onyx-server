@@ -1,0 +1,474 @@
+// SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Composite ML-DSA X.509 & TLS 1.3 signatures (RFC 10073 /
+//! draft-ietf-tls-composite-mldsa).
+//!
+//! Pure-Zig, strict AND-verification of both the ML-DSA and traditional
+//! components with RFC 10073 §5 message representative:
+//!
+//!   M' = "CompositeAlgorithmSignatures2025" || Label || len(ctx) || ctx || PH(M)
+//!   ML-DSA.Verify(pk_mldsa, M', sig_mldsa, ctx = Label)
+//!   Trad.Verify(pk_trad, M', sig_trad)
+//!
+//! AlgorithmIdentifier parameters MUST be absent (not even ASN.1 NULL).
+const std = @import("std");
+
+const MLDSA44 = std.crypto.sign.mldsa.MLDSA44;
+const MLDSA65 = std.crypto.sign.mldsa.MLDSA65;
+const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
+const Ed25519 = std.crypto.sign.Ed25519;
+const EcdsaP256Sha256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+const EcdsaP256Sha512 = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P256, std.crypto.hash.sha2.Sha512);
+const EcdsaP384Sha512 = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P384, std.crypto.hash.sha2.Sha512);
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha512 = std.crypto.hash.sha2.Sha512;
+
+pub const domain_prefix = "CompositeAlgorithmSignatures2025";
+pub const max_context_len: usize = 255;
+pub const max_m_prime_len: usize = domain_prefix.len + 40 + 1 + max_context_len + 64;
+pub const max_signature_len: usize = MLDSA87.Signature.encoded_length + EcdsaP384Sha512.Signature.der_encoded_length_max;
+
+pub const Error = error{
+    UnsupportedAlgorithm,
+    InvalidAlgorithmParameters,
+    InvalidDer,
+    InvalidPublicKey,
+    InvalidSignature,
+    InvalidContext,
+    OutputTooSmall,
+    SigningFailed,
+};
+
+pub const Profile = enum(u16) {
+    mldsa44_ed25519_sha512 = 0x090a,
+    mldsa65_ed25519_sha512 = 0x090b,
+    mldsa44_ecdsa_p256_sha256 = 0x090c,
+    mldsa65_ecdsa_p256_sha512 = 0x090d,
+    mldsa65_ecdsa_p384_sha512 = 0x090e,
+    mldsa87_ecdsa_p384_sha512 = 0x090f,
+
+    pub fn fromTlsScheme(value: u16) ?Profile {
+        return switch (value) {
+            0x090a => .mldsa44_ed25519_sha512,
+            0x090b => .mldsa65_ed25519_sha512,
+            0x090c => .mldsa44_ecdsa_p256_sha256,
+            0x090d => .mldsa65_ecdsa_p256_sha512,
+            0x090e => .mldsa65_ecdsa_p384_sha512,
+            0x090f => .mldsa87_ecdsa_p384_sha512,
+            else => null,
+        };
+    }
+
+    pub fn toTlsScheme(self: Profile) u16 {
+        return @backingInt(self);
+    }
+
+    /// DER OID value bytes (without tag/length) for RFC 10073 §8 (1.3.6.1.5.5.7.6.X).
+    pub fn oid(self: Profile) []const u8 {
+        return switch (self) {
+            .mldsa44_ed25519_sha512 => &.{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x27 }, // .39
+            .mldsa44_ecdsa_p256_sha256 => &.{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x28 }, // .40
+            .mldsa65_ecdsa_p256_sha512 => &.{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x2D }, // .45
+            .mldsa65_ecdsa_p384_sha512 => &.{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x2E }, // .46
+            .mldsa65_ed25519_sha512 => &.{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x30 }, // .48
+            .mldsa87_ecdsa_p384_sha512 => &.{ 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x31 }, // .49
+        };
+    }
+
+    pub fn fromOid(oid_bytes: []const u8) ?Profile {
+        inline for (std.meta.tags(Profile)) |p| {
+            if (std.mem.eql(u8, oid_bytes, p.oid())) return p;
+        }
+        return null;
+    }
+
+    pub fn label(self: Profile) []const u8 {
+        return switch (self) {
+            .mldsa44_ed25519_sha512 => "COMPSIG-MLDSA44-Ed25519-SHA512",
+            .mldsa44_ecdsa_p256_sha256 => "COMPSIG-MLDSA44-ECDSA-P256-SHA256",
+            .mldsa65_ecdsa_p256_sha512 => "COMPSIG-MLDSA65-ECDSA-P256-SHA512",
+            .mldsa65_ecdsa_p384_sha512 => "COMPSIG-MLDSA65-ECDSA-P384-SHA512",
+            .mldsa65_ed25519_sha512 => "COMPSIG-MLDSA65-Ed25519-SHA512",
+            .mldsa87_ecdsa_p384_sha512 => "COMPSIG-MLDSA87-ECDSA-P384-SHA512",
+        };
+    }
+
+    pub fn mldsaPublicKeyLen(self: Profile) usize {
+        return switch (self) {
+            .mldsa44_ed25519_sha512, .mldsa44_ecdsa_p256_sha256 => MLDSA44.PublicKey.encoded_length,
+            .mldsa65_ed25519_sha512, .mldsa65_ecdsa_p256_sha512, .mldsa65_ecdsa_p384_sha512 => MLDSA65.PublicKey.encoded_length,
+            .mldsa87_ecdsa_p384_sha512 => MLDSA87.PublicKey.encoded_length,
+        };
+    }
+
+    pub fn mldsaSignatureLen(self: Profile) usize {
+        return switch (self) {
+            .mldsa44_ed25519_sha512, .mldsa44_ecdsa_p256_sha256 => MLDSA44.Signature.encoded_length,
+            .mldsa65_ed25519_sha512, .mldsa65_ecdsa_p256_sha512, .mldsa65_ecdsa_p384_sha512 => MLDSA65.Signature.encoded_length,
+            .mldsa87_ecdsa_p384_sha512 => MLDSA87.Signature.encoded_length,
+        };
+    }
+
+    pub fn tradPublicKeyLen(self: Profile) usize {
+        return switch (self) {
+            .mldsa44_ed25519_sha512, .mldsa65_ed25519_sha512 => Ed25519.PublicKey.encoded_length, // 32
+            .mldsa44_ecdsa_p256_sha256, .mldsa65_ecdsa_p256_sha512 => 65, // uncompressed SEC1 P-256
+            .mldsa65_ecdsa_p384_sha512, .mldsa87_ecdsa_p384_sha512 => 97, // uncompressed SEC1 P-384
+        };
+    }
+
+    pub fn publicKeyLen(self: Profile) usize {
+        return self.mldsaPublicKeyLen() + self.tradPublicKeyLen();
+    }
+};
+
+pub const PublicKeyView = struct {
+    profile: Profile,
+    mldsa_pk: []const u8,
+    trad_pk: []const u8,
+
+    /// Strict AND-verification of a composite signature over `message` with
+    /// optional `ctx` (empty for X.509 and TLS 1.3 CertificateVerify).
+    pub fn verify(self: PublicKeyView, message: []const u8, ctx: []const u8, sig: []const u8) Error!void {
+        const mldsa_sig_len = self.profile.mldsaSignatureLen();
+        if (sig.len <= mldsa_sig_len) return error.InvalidSignature;
+        var mp_buf: [max_m_prime_len]u8 = undefined;
+        const m_prime = try buildMPrime(&mp_buf, self.profile, message, ctx);
+        const mldsa_sig = sig[0..mldsa_sig_len];
+        const trad_sig = sig[mldsa_sig_len..];
+        const inner_ctx = self.profile.label();
+
+        const mldsa_ok = switch (self.profile) {
+            .mldsa44_ed25519_sha512, .mldsa44_ecdsa_p256_sha256 => verifyMldsa(MLDSA44, self.mldsa_pk, m_prime, inner_ctx, mldsa_sig),
+            .mldsa65_ed25519_sha512, .mldsa65_ecdsa_p256_sha512, .mldsa65_ecdsa_p384_sha512 => verifyMldsa(MLDSA65, self.mldsa_pk, m_prime, inner_ctx, mldsa_sig),
+            .mldsa87_ecdsa_p384_sha512 => verifyMldsa(MLDSA87, self.mldsa_pk, m_prime, inner_ctx, mldsa_sig),
+        };
+        const trad_ok = switch (self.profile) {
+            .mldsa44_ed25519_sha512, .mldsa65_ed25519_sha512 => verifyEd25519(self.trad_pk, m_prime, trad_sig),
+            .mldsa44_ecdsa_p256_sha256 => verifyEcdsa(EcdsaP256Sha256, self.trad_pk, m_prime, trad_sig),
+            .mldsa65_ecdsa_p256_sha512 => verifyEcdsa(EcdsaP256Sha512, self.trad_pk, m_prime, trad_sig),
+            .mldsa65_ecdsa_p384_sha512, .mldsa87_ecdsa_p384_sha512 => verifyEcdsa(EcdsaP384Sha512, self.trad_pk, m_prime, trad_sig),
+        };
+        if (!mldsa_ok or !trad_ok) return error.InvalidSignature;
+    }
+};
+
+pub const SigningKey = struct {
+    profile: Profile,
+    mldsa_seed: [32]u8,
+    trad_seed: [48]u8,
+
+    /// Deterministic signing for test vectors and composite TLS credentials.
+    pub fn signDeterministic(self: *const SigningKey, message: []const u8, ctx: []const u8, out: []u8) Error!usize {
+        var mp_buf: [max_m_prime_len]u8 = undefined;
+        const m_prime = try buildMPrime(&mp_buf, self.profile, message, ctx);
+        const inner_ctx = self.profile.label();
+        const mldsa_sig_len = self.profile.mldsaSignatureLen();
+        if (out.len < mldsa_sig_len) return error.OutputTooSmall;
+
+        const m_len = switch (self.profile) {
+            .mldsa44_ed25519_sha512, .mldsa44_ecdsa_p256_sha256 => try signMldsa(MLDSA44, self.mldsa_seed, m_prime, inner_ctx, out[0..mldsa_sig_len]),
+            .mldsa65_ed25519_sha512, .mldsa65_ecdsa_p256_sha512, .mldsa65_ecdsa_p384_sha512 => try signMldsa(MLDSA65, self.mldsa_seed, m_prime, inner_ctx, out[0..mldsa_sig_len]),
+            .mldsa87_ecdsa_p384_sha512 => try signMldsa(MLDSA87, self.mldsa_seed, m_prime, inner_ctx, out[0..mldsa_sig_len]),
+        };
+        const t_len = switch (self.profile) {
+            .mldsa44_ed25519_sha512, .mldsa65_ed25519_sha512 => try signEd25519(self.trad_seed[0..32].*, m_prime, out[m_len..]),
+            .mldsa44_ecdsa_p256_sha256 => try signEcdsa(EcdsaP256Sha256, self.trad_seed[0..32].*, m_prime, out[m_len..]),
+            .mldsa65_ecdsa_p256_sha512 => try signEcdsa(EcdsaP256Sha512, self.trad_seed[0..32].*, m_prime, out[m_len..]),
+            .mldsa65_ecdsa_p384_sha512, .mldsa87_ecdsa_p384_sha512 => try signEcdsa(EcdsaP384Sha512, self.trad_seed, m_prime, out[m_len..]),
+        };
+        return m_len + t_len;
+    }
+
+    pub fn wipe(self: *SigningKey) void {
+        std.crypto.secureZero(u8, &self.mldsa_seed);
+        std.crypto.secureZero(u8, &self.trad_seed);
+        self.* = undefined;
+    }
+};
+
+/// Build the RFC 10073 §5 message representative:
+/// `M' = "CompositeAlgorithmSignatures2025" || Label || len(ctx) || ctx || PH(M)`.
+pub fn buildMPrime(out: *[max_m_prime_len]u8, profile: Profile, message: []const u8, ctx: []const u8) Error![]const u8 {
+    if (ctx.len > max_context_len) return error.InvalidContext;
+    var pos: usize = 0;
+    @memcpy(out[pos..][0..domain_prefix.len], domain_prefix);
+    pos += domain_prefix.len;
+    const lbl = profile.label();
+    @memcpy(out[pos..][0..lbl.len], lbl);
+    pos += lbl.len;
+    out[pos] = @intCast(ctx.len);
+    pos += 1;
+    @memcpy(out[pos..][0..ctx.len], ctx);
+    pos += ctx.len;
+    switch (profile) {
+        .mldsa44_ecdsa_p256_sha256 => {
+            var digest: [32]u8 = undefined;
+            Sha256.hash(message, &digest, .{});
+            @memcpy(out[pos..][0..digest.len], &digest);
+            pos += digest.len;
+        },
+        else => {
+            var digest: [64]u8 = undefined;
+            Sha512.hash(message, &digest, .{});
+            @memcpy(out[pos..][0..digest.len], &digest);
+            pos += digest.len;
+        },
+    }
+    return out[0..pos];
+}
+
+/// Parse a DER `SubjectPublicKeyInfo` for any RFC 10073 composite ML-DSA profile.
+/// Rejects present AlgorithmIdentifier parameters (including ASN.1 NULL) and
+/// non-zero BIT STRING unused-bits.
+pub fn parseSpki(der: []const u8) Error!PublicKeyView {
+    const seq = readTlv(der, 0x30) catch return error.InvalidDer;
+    if (seq.rest.len != 0) return error.InvalidDer;
+    const alg = readTlv(seq.body, 0x30) catch return error.InvalidDer;
+    const oid_tlv = readTlv(alg.body, 0x06) catch return error.InvalidDer;
+    const profile = Profile.fromOid(oid_tlv.body) orelse return error.UnsupportedAlgorithm;
+    // RFC 10073 §8: parameters MUST be absent.
+    if (oid_tlv.rest.len != 0) return error.InvalidAlgorithmParameters;
+    const bitstr = readTlv(alg.rest, 0x03) catch return error.InvalidDer;
+    if (bitstr.rest.len != 0 or bitstr.body.len < 1 or bitstr.body[0] != 0) return error.InvalidDer;
+    const raw = bitstr.body[1..];
+    if (raw.len != profile.publicKeyLen()) return error.InvalidPublicKey;
+    const m_len = profile.mldsaPublicKeyLen();
+    return .{
+        .profile = profile,
+        .mldsa_pk = raw[0..m_len],
+        .trad_pk = raw[m_len..],
+    };
+}
+
+/// Split a raw composite public key (`ml_dsa_pk || trad_pk`) for a known profile.
+pub fn splitPublicKey(profile: Profile, raw: []const u8) Error!PublicKeyView {
+    if (raw.len != profile.publicKeyLen()) return error.InvalidPublicKey;
+    const m_len = profile.mldsaPublicKeyLen();
+    return .{
+        .profile = profile,
+        .mldsa_pk = raw[0..m_len],
+        .trad_pk = raw[m_len..],
+    };
+}
+
+fn verifyMldsa(comptime Dsa: type, pk_bytes: []const u8, msg: []const u8, ctx: []const u8, sig_bytes: []const u8) bool {
+    if (pk_bytes.len != Dsa.PublicKey.encoded_length or sig_bytes.len != Dsa.Signature.encoded_length) return false;
+    const pk = Dsa.PublicKey.fromBytes(pk_bytes[0..Dsa.PublicKey.encoded_length].*) catch return false;
+    const sig = Dsa.Signature.fromBytes(sig_bytes[0..Dsa.Signature.encoded_length].*) catch return false;
+    sig.verifyWithContext(msg, pk, ctx) catch return false;
+    return true;
+}
+
+fn signMldsa(comptime Dsa: type, seed: [32]u8, msg: []const u8, ctx: []const u8, out: []u8) Error!usize {
+    var kp = Dsa.KeyPair.generateDeterministic(seed) catch return error.SigningFailed;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    var sig = kp.signWithContext(msg, null, ctx) catch return error.SigningFailed;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&sig));
+    const bytes = sig.toBytes();
+    if (out.len < bytes.len) return error.OutputTooSmall;
+    @memcpy(out[0..bytes.len], &bytes);
+    return bytes.len;
+}
+
+fn verifyEd25519(pk_bytes: []const u8, msg: []const u8, sig_bytes: []const u8) bool {
+    if (pk_bytes.len != Ed25519.PublicKey.encoded_length or sig_bytes.len != Ed25519.Signature.encoded_length) return false;
+    const pk = Ed25519.PublicKey.fromBytes(pk_bytes[0..Ed25519.PublicKey.encoded_length].*) catch return false;
+    const sig = Ed25519.Signature.fromBytes(sig_bytes[0..Ed25519.Signature.encoded_length].*);
+    sig.verify(msg, pk) catch return false;
+    return true;
+}
+
+fn signEd25519(seed: [32]u8, msg: []const u8, out: []u8) Error!usize {
+    if (out.len < Ed25519.Signature.encoded_length) return error.OutputTooSmall;
+    var kp = Ed25519.KeyPair.generateDeterministic(seed) catch return error.SigningFailed;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const sig = kp.sign(msg, null) catch return error.SigningFailed;
+    const bytes = sig.toBytes();
+    @memcpy(out[0..bytes.len], &bytes);
+    return bytes.len;
+}
+
+fn verifyEcdsa(comptime EcdsaScheme: type, pk_bytes: []const u8, msg: []const u8, sig_bytes: []const u8) bool {
+    const pk = EcdsaScheme.PublicKey.fromSec1(pk_bytes) catch return false;
+    const sig = EcdsaScheme.Signature.fromDer(sig_bytes) catch return false;
+    sig.verify(msg, pk) catch return false;
+    return true;
+}
+
+fn signEcdsa(comptime EcdsaScheme: type, seed: [EcdsaScheme.SecretKey.encoded_length]u8, msg: []const u8, out: []u8) Error!usize {
+    var sk = EcdsaScheme.SecretKey.fromBytes(seed) catch return error.SigningFailed;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&sk));
+    var kp = EcdsaScheme.KeyPair.fromSecretKey(sk) catch return error.SigningFailed;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const sig = kp.sign(msg, null) catch return error.SigningFailed;
+    var der_buf: [EcdsaScheme.Signature.der_encoded_length_max]u8 = undefined;
+    const der = sig.toDer(&der_buf);
+    if (out.len < der.len) return error.OutputTooSmall;
+    @memcpy(out[0..der.len], der);
+    return der.len;
+}
+
+const Tlv = struct { body: []const u8, rest: []const u8 };
+
+fn readTlv(input: []const u8, expected_tag: u8) Error!Tlv {
+    if (input.len < 2 or input[0] != expected_tag) return error.InvalidDer;
+    var len: usize = 0;
+    var off: usize = 2;
+    if (input[1] < 0x80) {
+        len = input[1];
+    } else {
+        const nbytes = input[1] & 0x7f;
+        if (nbytes == 0 or nbytes > 3 or input.len < 2 + nbytes) return error.InvalidDer;
+        off = 2 + nbytes;
+        for (input[2..off]) |b| len = (len << 8) | b;
+        // Reject non-canonical DER lengths.
+        if (len < 0x80) return error.InvalidDer;
+    }
+    if (input.len - off < len) return error.InvalidDer;
+    return .{ .body = input[off .. off + len], .rest = input[off + len ..] };
+}
+
+fn encodeLen(out: []u8, len: usize) usize {
+    if (len < 0x80) {
+        out[0] = @intCast(len);
+        return 1;
+    }
+    if (len <= 0xff) {
+        out[0] = 0x81;
+        out[1] = @intCast(len);
+        return 2;
+    }
+    out[0] = 0x82;
+    out[1] = @intCast(len >> 8);
+    out[2] = @intCast(len & 0xff);
+    return 3;
+}
+
+test "composite_mldsa: all 6 RFC 10073 profiles round-trip, reject independent tampering and NULL params" {
+    const testing = std.testing;
+    const msg = "RFC 10073 composite signature test message";
+    inline for (std.meta.tags(Profile)) |profile| {
+        const m_seed: [32]u8 = @splat(0x21);
+        var t_seed: [48]u8 = @splat(0x55);
+        t_seed[0] = 0x11; // valid non-zero P-256/P-384 scalar
+        var sk = SigningKey{ .profile = profile, .mldsa_seed = m_seed, .trad_seed = t_seed };
+        defer sk.wipe();
+
+        var sig_buf: [max_signature_len]u8 = undefined;
+        const sig_len = try sk.signDeterministic(msg, "", &sig_buf);
+
+        var pk_buf: [4096]u8 = undefined;
+        const m_len = profile.mldsaPublicKeyLen();
+        const t_len = profile.tradPublicKeyLen();
+        switch (profile) {
+            .mldsa44_ed25519_sha512 => {
+                const mk = try MLDSA44.KeyPair.generateDeterministic(m_seed);
+                @memcpy(pk_buf[0..m_len], &mk.public_key.toBytes());
+                const tk = try Ed25519.KeyPair.generateDeterministic(t_seed[0..32].*);
+                @memcpy(pk_buf[m_len..][0..t_len], &tk.public_key.toBytes());
+            },
+            .mldsa65_ed25519_sha512 => {
+                const mk = try MLDSA65.KeyPair.generateDeterministic(m_seed);
+                @memcpy(pk_buf[0..m_len], &mk.public_key.toBytes());
+                const tk = try Ed25519.KeyPair.generateDeterministic(t_seed[0..32].*);
+                @memcpy(pk_buf[m_len..][0..t_len], &tk.public_key.toBytes());
+            },
+            .mldsa44_ecdsa_p256_sha256 => {
+                const mk = try MLDSA44.KeyPair.generateDeterministic(m_seed);
+                @memcpy(pk_buf[0..m_len], &mk.public_key.toBytes());
+                const tk = try EcdsaP256Sha256.KeyPair.fromSecretKey(try EcdsaP256Sha256.SecretKey.fromBytes(t_seed[0..32].*));
+                @memcpy(pk_buf[m_len..][0..t_len], &tk.public_key.toUncompressedSec1());
+            },
+            .mldsa65_ecdsa_p256_sha512 => {
+                const mk = try MLDSA65.KeyPair.generateDeterministic(m_seed);
+                @memcpy(pk_buf[0..m_len], &mk.public_key.toBytes());
+                const tk = try EcdsaP256Sha512.KeyPair.fromSecretKey(try EcdsaP256Sha512.SecretKey.fromBytes(t_seed[0..32].*));
+                @memcpy(pk_buf[m_len..][0..t_len], &tk.public_key.toUncompressedSec1());
+            },
+            .mldsa65_ecdsa_p384_sha512 => {
+                const mk = try MLDSA65.KeyPair.generateDeterministic(m_seed);
+                @memcpy(pk_buf[0..m_len], &mk.public_key.toBytes());
+                const tk = try EcdsaP384Sha512.KeyPair.fromSecretKey(try EcdsaP384Sha512.SecretKey.fromBytes(t_seed));
+                @memcpy(pk_buf[m_len..][0..t_len], &tk.public_key.toUncompressedSec1());
+            },
+            .mldsa87_ecdsa_p384_sha512 => {
+                const mk = try MLDSA87.KeyPair.generateDeterministic(m_seed);
+                @memcpy(pk_buf[0..m_len], &mk.public_key.toBytes());
+                const tk = try EcdsaP384Sha512.KeyPair.fromSecretKey(try EcdsaP384Sha512.SecretKey.fromBytes(t_seed));
+                @memcpy(pk_buf[m_len..][0..t_len], &tk.public_key.toUncompressedSec1());
+            },
+        }
+
+        const view = try splitPublicKey(profile, pk_buf[0 .. m_len + t_len]);
+        try view.verify(msg, "", sig_buf[0..sig_len]);
+
+        // Tampering ML-DSA half alone must fail.
+        sig_buf[0] ^= 0x01;
+        try testing.expectError(error.InvalidSignature, view.verify(msg, "", sig_buf[0..sig_len]));
+        sig_buf[0] ^= 0x01;
+
+        // Tampering traditional half alone must fail.
+        sig_buf[sig_len - 1] ^= 0x01;
+        try testing.expectError(error.InvalidSignature, view.verify(msg, "", sig_buf[0..sig_len]));
+        sig_buf[sig_len - 1] ^= 0x01;
+
+        // Wrong context must fail.
+        try testing.expectError(error.InvalidSignature, view.verify(msg, "other", sig_buf[0..sig_len]));
+
+        // Wrap in canonical SPKI DER and verify parseSpki succeeds, then reject NULL params.
+        var spki_buf: [4200]u8 = undefined;
+        var bit_hdr: [4]u8 = undefined;
+        bit_hdr[0] = 0x03;
+        const bh_len = 1 + encodeLen(bit_hdr[1..], 1 + m_len + t_len);
+        const alg_inner_len = 2 + profile.oid().len;
+        const seq_body_len = 2 + alg_inner_len + bh_len + 1 + m_len + t_len;
+        var p: usize = 0;
+        spki_buf[p] = 0x30;
+        p += 1;
+        p += encodeLen(spki_buf[p..], seq_body_len);
+        spki_buf[p] = 0x30;
+        spki_buf[p + 1] = @intCast(alg_inner_len);
+        spki_buf[p + 2] = 0x06;
+        spki_buf[p + 3] = @intCast(profile.oid().len);
+        p += 4;
+        @memcpy(spki_buf[p..][0..profile.oid().len], profile.oid());
+        p += profile.oid().len;
+        @memcpy(spki_buf[p..][0..bh_len], bit_hdr[0..bh_len]);
+        p += bh_len;
+        spki_buf[p] = 0x00;
+        p += 1;
+        @memcpy(spki_buf[p..][0 .. m_len + t_len], pk_buf[0 .. m_len + t_len]);
+        p += m_len + t_len;
+        const parsed = try parseSpki(spki_buf[0..p]);
+        try testing.expectEqual(profile, parsed.profile);
+        try parsed.verify(msg, "", sig_buf[0..sig_len]);
+
+        // Reject NULL parameters inside AlgorithmIdentifier.
+        var bad_spki: [4200]u8 = undefined;
+        const bad_alg_inner_len = alg_inner_len + 2;
+        const bad_seq_body_len = seq_body_len + 2;
+        var q: usize = 0;
+        bad_spki[q] = 0x30;
+        q += 1;
+        q += encodeLen(bad_spki[q..], bad_seq_body_len);
+        bad_spki[q] = 0x30;
+        bad_spki[q + 1] = @intCast(bad_alg_inner_len);
+        bad_spki[q + 2] = 0x06;
+        bad_spki[q + 3] = @intCast(profile.oid().len);
+        q += 4;
+        @memcpy(bad_spki[q..][0..profile.oid().len], profile.oid());
+        q += profile.oid().len;
+        bad_spki[q] = 0x05;
+        bad_spki[q + 1] = 0x00;
+        q += 2;
+        @memcpy(bad_spki[q..][0..bh_len], bit_hdr[0..bh_len]);
+        q += bh_len;
+        bad_spki[q] = 0x00;
+        q += 1;
+        @memcpy(bad_spki[q..][0 .. m_len + t_len], pk_buf[0 .. m_len + t_len]);
+        q += m_len + t_len;
+        try testing.expectError(error.InvalidAlgorithmParameters, parseSpki(bad_spki[0..q]));
+    }
+}

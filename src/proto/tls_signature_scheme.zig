@@ -45,6 +45,13 @@ pub const SignatureScheme = enum(u16) {
     mldsa44 = 0x0904,
     mldsa65 = 0x0905,
     mldsa87 = 0x0906,
+    /// RFC 10073 / draft-ietf-tls-composite-mldsa.
+    mldsa44_ed25519_sha512 = 0x090a,
+    mldsa65_ed25519_sha512 = 0x090b,
+    mldsa44_ecdsa_p256_sha256 = 0x090c,
+    mldsa65_ecdsa_p256_sha512 = 0x090d,
+    mldsa65_ecdsa_p384_sha512 = 0x090e,
+    mldsa87_ecdsa_p384_sha512 = 0x090f,
     _,
 
     /// Wrap a raw wire `u16` as a `SignatureScheme` (total over the enum).

@@ -9,6 +9,7 @@ pub const aead_stream = @import("aead_stream.zig");
 pub const aead = @import("aead.zig");
 pub const age = @import("age.zig");
 pub const argon2_kdf = @import("argon2_kdf.zig");
+pub const composite_mldsa = @import("composite_mldsa.zig");
 pub const cose = @import("cose.zig");
 pub const crl = @import("crl.zig");
 pub const ct_list_jws = @import("ct_list_jws.zig");
@@ -101,6 +102,7 @@ test {
     _ = aead;
     _ = age;
     _ = argon2_kdf;
+    _ = composite_mldsa;
     _ = cose;
     _ = crl;
     _ = ct_list_jws;
