@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -42,6 +43,7 @@ GROUP_ID = 4588
 CHALLENGES = ("tls-alpn-01", "http-01", "dns-01")
 PEBBLE_VALIDITY_SECONDS = 3_888_000
 EVIDENCE_TIMEOUT = 90.0
+ARI_ROUTE_LOG = "GET /draft-ietf-acme-ari-03/renewalInfo/ -> calling handler()"
 
 
 def port() -> int:
@@ -141,7 +143,8 @@ def make_dns_hook(path: Path, management_address: str, operations_path: Path) ->
 
 def server_config(path: Path, *, irc_port: int, tls_port: int, metrics_port: int,
                   http_port: int, api_port: int, api_cert: Path, account_key: Path,
-                  mode: str, renew_before_days: int, dns_hook: Path | None) -> None:
+                  mode: str, renew_before_days: int, dns_hook: Path | None,
+                  renewal_info: bool = False, check_interval: str = "12s") -> None:
     lines = [
         "[node]",
         "id = 1",
@@ -164,7 +167,8 @@ def server_config(path: Path, *, irc_port: int, tls_port: int, metrics_port: int
         f'directory_url = "https://{API_HOST}:{api_port}/dir"',
         f'domain = "{DOMAIN}"',
         f"renew_before_days = {renew_before_days}",
-        'check_interval = "12s"',
+        f"renewal_info = {str(renewal_info).lower()}",
+        f'check_interval = "{check_interval}"',
         f'challenge = "{mode}"',
         f"challenge_port = {http_port}",
         f'ca_bundle_path = "{api_cert}"',
@@ -355,6 +359,38 @@ def verify_issued_identity(ssl_bin: str, cert_path: Path, key_path: Path,
     return cert_path.read_bytes(), key_path.read_bytes()
 
 
+def certificate_not_after_unix(ssl_bin: str, cert_path: Path) -> int:
+    try:
+        result = subprocess.run(
+            (ssl_bin, "x509", "-in", str(cert_path), "-noout", "-enddate"),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+            env={"PATH": os.environ.get("PATH", "")},
+        )
+        output = result.stdout.decode("ascii").strip()
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        raise RuntimeError("could not read issued leaf expiry") from None
+    if result.returncode != 0 or len(output) > 128 or not output.startswith("notAfter="):
+        raise RuntimeError("could not read issued leaf expiry")
+    try:
+        return int(ssl.cert_time_to_seconds(output.removeprefix("notAfter=")))
+    except (OverflowError, ValueError):
+        raise RuntimeError("issued leaf expiry was not parseable") from None
+
+
+def local_certificate_id(ssl_bin: str, cert_path: Path) -> str:
+    """Derive a CertID locally with the advisory helper; perform no network I/O."""
+    try:
+        from armor_acme_ari import _leaf_info
+    except ImportError as exc:
+        raise RuntimeError("daemon ARI check requires tools/armor_acme_ari.py") from exc
+    cert_id, _, _ = _leaf_info(ssl_bin, cert_path)
+    return cert_id
+
+
 def check_private_mode(path: Path, description: str) -> None:
     check(path.is_file(), f"missing {description}")
     check(stat.S_IMODE(path.stat().st_mode) & 0o077 == 0,
@@ -370,7 +406,8 @@ def dns_operations(path: Path) -> list[str]:
 def write_config_for_threshold(config_path: Path, *, irc_port: int, tls_port: int,
                                metrics_port: int, http_port: int, api_port: int,
                                api_cert: Path, account_key: Path, mode: str,
-                               renew_before_days: int, dns_hook: Path | None) -> None:
+                               renew_before_days: int, dns_hook: Path | None,
+                               renewal_info: bool = False, check_interval: str = "12s") -> None:
     server_config(
         config_path,
         irc_port=irc_port,
@@ -383,11 +420,196 @@ def write_config_for_threshold(config_path: Path, *, irc_port: int, tls_port: in
         mode=mode,
         renew_before_days=renew_before_days,
         dns_hook=dns_hook,
+        renewal_info=renewal_info,
+        check_interval=check_interval,
     )
 
 
+def set_pebble_renewal_window(api_cert: Path, management_port: int, leaf_cert: Path,
+                              start: datetime, end: datetime) -> None:
+    """Set one local Pebble certificate's ARI response through its pinned admin API."""
+    check(1 <= management_port <= 65535 and start < end,
+          "invalid local Pebble renewal fixture parameters")
+    window = {
+        "suggestedWindow": {
+            "start": start.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "end": end.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        }
+    }
+    payload = json.dumps({
+        "Certificate": first_certificate_pem(leaf_cert),
+        "ARIResponse": json.dumps(window, separators=(",", ":")),
+    }, separators=(",", ":")).encode("ascii")
+    try:
+        context = ssl.create_default_context(cafile=str(api_cert))
+        request = urllib.request.Request(
+            f"https://{API_HOST}:{management_port}/set-renewal-info/",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "Armor-ACME-Interop/1",
+            },
+            method="POST",
+        )
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context)
+        )
+        with opener.open(request, timeout=3) as response:
+            check(response.status == 200, "local Pebble rejected its renewal fixture")
+            check(len(response.read(64 * 1024 + 1)) <= 64 * 1024,
+                  "local Pebble renewal fixture response exceeded its bound")
+    except (OSError, ssl.SSLError, urllib.error.URLError, TimeoutError):
+        raise RuntimeError("local Pebble renewal fixture request failed") from None
+
+
+def pebble_ari_read_count(log_path: Path) -> int:
+    contents = log_path.read_text(errors="replace") if log_path.exists() else ""
+    return contents.count(ARI_ROUTE_LOG)
+
+
+def wait_for_log_count(log_path: Path, server_proc, marker: str, count: int,
+                       timeout: float = EVIDENCE_TIMEOUT) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        contents = log_path.read_text(errors="replace") if log_path.exists() else ""
+        if contents.count(marker) >= count:
+            check(server_proc.poll() is None, "daemon exited before ACME scheduler evidence")
+            return contents
+        if server_proc.poll() is not None:
+            raise RuntimeError("daemon exited before ACME scheduler evidence")
+        time.sleep(0.1)
+    raise RuntimeError("timed out waiting for ACME scheduler evidence")
+
+
+def check_no_cert_id_in_log(contents: str, cert_ids: tuple[str, ...], reason: str) -> None:
+    lowered = contents.lower()
+    check(all(cert_id not in contents for cert_id in cert_ids) and
+          "renewalinfo/" not in lowered and "replaces" not in lowered, reason)
+
+
+def run_daemon_ari_check(daemon: Path, armor: Path, ssl_bin: str, mode: str,
+                         issuer: str, dns_hook: Path | None, *, config_path: Path,
+                         daemon_log: Path, pebble_log: Path, operations_path: Path,
+                         api_cert: Path,
+                         management_port: int, leaf_cert: Path, leaf_key: Path,
+                         account_key: Path, root_cert: Path, irc_port: int,
+                         tls_port: int, metrics_port: int, http_port: int,
+                         api_port: int, previous_cert: bytes, previous_key: bytes,
+                         account_bytes: bytes) -> tuple[bytes, bytes, str]:
+    """Exercise scheduler caching and an early renewal from a past Pebble window."""
+    write_config_for_threshold(
+        config_path,
+        irc_port=irc_port,
+        tls_port=tls_port,
+        metrics_port=metrics_port,
+        http_port=http_port,
+        api_port=api_port,
+        api_cert=api_cert,
+        account_key=account_key,
+        mode=mode,
+        renew_before_days=1,
+        dns_hook=dns_hook,
+        renewal_info=True,
+        check_interval="2s",
+    )
+    check(certificate_not_after_unix(ssl_bin, leaf_cert) - int(time.time()) > 86400,
+          "daemon ARI check requires the new 45-day leaf to exceed the one-day local threshold")
+    previous_cert_id = local_certificate_id(ssl_bin, leaf_cert)
+
+    initial_ari_reads = pebble_ari_read_count(pebble_log)
+    with process(daemon_log, daemon, config_path) as server:
+        scheduler_log = wait_for_log_count(
+            daemon_log, server, "acme renewal advisory accepted", 1
+        )
+        scheduler_log = wait_for_log_count(
+            daemon_log, server, "acme renewal not due", 2
+        )
+        check(scheduler_log.count("acme renewal advisory accepted") == 1,
+              "daemon accepted more than one ARI advisory before its retry window")
+        check(scheduler_log.count("acme renewal not due") == 2,
+              "daemon did not complete exactly two not-due scheduler checks")
+        check_no_cert_id_in_log(scheduler_log, (previous_cert_id,), "daemon logged an ACME CertID")
+        check(pebble_ari_read_count(pebble_log) == initial_ari_reads + 1,
+              "daemon re-polled ARI before its Retry-After window")
+        check(leaf_cert.read_bytes() == previous_cert and leaf_key.read_bytes() == previous_key,
+              "not-due scheduler checks changed the leaf or private key")
+        check(account_key.read_bytes() == account_bytes,
+              "not-due scheduler checks changed the account key")
+        if mode == "dns-01":
+            check(dns_operations(operations_path) == ["add", "del"] * 2,
+                  "not-due scheduler checks changed DNS hook operations")
+        check(server.poll() is None, "daemon exited during not-due scheduler checks")
+
+    now = datetime.now(timezone.utc)
+    set_pebble_renewal_window(
+        api_cert,
+        management_port,
+        leaf_cert,
+        now - timedelta(hours=2),
+        now - timedelta(hours=1),
+    )
+    past_window_ari_reads = pebble_ari_read_count(pebble_log)
+    with process(daemon_log, daemon, config_path) as server:
+        renewal_log = wait_renewal(daemon_log, server, "renewal wrote certs")
+        check(renewal_log.count("renewal wrote certs") == 1,
+              "past ARI window did not produce exactly one certificate renewal")
+        renewal_log = wait_for_log_count(
+            daemon_log, server, "acme renewal advisory accepted", 2
+        )
+        check(renewal_log.count("acme renewal advisory accepted") == 2,
+              "daemon did not fetch advice for the replacement leaf")
+        issued_cert, issued_key = verify_issued_identity(ssl_bin, leaf_cert, leaf_key, root_cert)
+        issued_cert_id = local_certificate_id(ssl_bin, leaf_cert)
+        check_no_cert_id_in_log(
+            renewal_log,
+            (previous_cert_id, issued_cert_id),
+            "daemon logged an ACME CertID",
+        )
+        check(issued_cert != previous_cert,
+              "past ARI window did not replace the leaf below the local threshold")
+        check(issued_key != previous_key, "past ARI window did not rotate the leaf key")
+        check(issued_cert_id != previous_cert_id,
+              "past ARI renewal did not issue a new certificate identifier")
+        check(account_key.read_bytes() == account_bytes,
+              "past ARI renewal changed the persistent account key")
+        check_private_mode(leaf_key, "issued leaf private key")
+        check_private_mode(account_key, "ACME account private key")
+        check(wait_served_identity(tls_port, root_cert, leaf_cert),
+              "past ARI renewal was not served by the TLS listener")
+        check_armor_session(armor, root_cert, tls_port, issuer)
+        check(pebble_ari_read_count(pebble_log) == past_window_ari_reads + 2,
+              "daemon did not query the past window and replacement leaf advice after restart")
+        if mode == "dns-01":
+            check(dns_operations(operations_path) == ["add", "del"] * 3,
+                  "past-window renewal did not add and remove one DNS record")
+        check(server.poll() is None, "daemon exited after past-window renewal")
+
+    check(leaf_cert.read_bytes() == issued_cert and leaf_key.read_bytes() == issued_key,
+          "active identity changed again after past-window daemon shutdown")
+    check(account_key.read_bytes() == account_bytes,
+          "account key changed after past-window daemon shutdown")
+    write_config_for_threshold(
+        config_path,
+        irc_port=irc_port,
+        tls_port=tls_port,
+        metrics_port=metrics_port,
+        http_port=http_port,
+        api_port=api_port,
+        api_cert=api_cert,
+        account_key=account_key,
+        mode=mode,
+        renew_before_days=60,
+        dns_hook=dns_hook,
+        renewal_info=True,
+        check_interval="2s",
+    )
+    print(f"PASS {mode}: daemon honored ARI with a one-day threshold and renewed on a past window")
+    return issued_cert, issued_key, issued_cert_id
+
+
 def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
-                ssl_bin: str, mode: str, issuer: str, check_ari: bool) -> None:
+                ssl_bin: str, mode: str, issuer: str, check_ari: bool,
+                check_daemon_ari: bool) -> None:
     ari_evaluate = None
     if check_ari:
         try:
@@ -417,6 +639,8 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
             account_key = work / "acme-account.key.pem"
             config_path = work / "onyx.toml"
             operations_path = work / "dns-operations.log"
+            daemon_ari_log = work / "daemon-ari.log"
+            daemon_ari_renewal_log = work / "daemon-ari-renewal.log"
             dns_hook = work / "dns-hook.py" if mode == "dns-01" else None
             generate_initial_certificates(ssl_bin, api_cert, api_key, leaf_cert, leaf_key)
             initial_cert, initial_key = leaf_cert.read_bytes(), leaf_key.read_bytes()
@@ -476,6 +700,7 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
             previous_cert, previous_key = initial_cert, initial_key
             account_bytes = None
             ari_cert_ids: list[str] = []
+            daemon_ari_cert_id = None
 
             with dns_context:
                 pebble_args = [pebble, "-config", pebble_path]
@@ -554,6 +779,35 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
                         else:
                             print(f"PASS {mode}: 60-day threshold replaced leaf and key after restart; account persisted")
 
+                    if check_daemon_ari:
+                        check(account_bytes is not None, "ACME account key was not created")
+                        previous_cert, previous_key, daemon_ari_cert_id = run_daemon_ari_check(
+                            daemon,
+                            armor,
+                            ssl_bin,
+                            mode,
+                            issuer,
+                            dns_hook,
+                            config_path=config_path,
+                            daemon_log=daemon_ari_log,
+                            pebble_log=pebble_log,
+                            operations_path=operations_path,
+                            api_cert=api_cert,
+                            management_port=management_port,
+                            leaf_cert=leaf_cert,
+                            leaf_key=leaf_key,
+                            account_key=account_key,
+                            root_cert=root_cert,
+                            irc_port=irc_port,
+                            tls_port=tls_port,
+                            metrics_port=metrics_port,
+                            http_port=http_port,
+                            api_port=api_port,
+                            previous_cert=previous_cert,
+                            previous_key=previous_key,
+                            account_bytes=account_bytes,
+                        )
+
             check(root_fingerprint is not None, "pinned Pebble root was not established")
             check(hashlib.sha256(certificate_der(root_cert)).hexdigest() == root_fingerprint,
                   "pinned Pebble test root changed during issuance")
@@ -564,11 +818,24 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
                       "ARI CertID did not change across certificate replacement")
             if mode == "dns-01":
                 operations = dns_operations(operations_path)
-                check(operations == ["add", "del", "add", "del"],
-                      "DNS hook operation history is not two exact add/del pairs", repr(operations))
+                expected_pairs = 3 if check_daemon_ari else 2
+                check(operations == ["add", "del"] * expected_pairs,
+                      "DNS hook operation history does not match completed issuances", repr(operations))
 
-            with process(daemon_log, daemon, config_path) as server:
-                wait_renewal(daemon_log, server, "renewal failed")
+            outage_log = daemon_ari_renewal_log if check_daemon_ari else daemon_log
+            with process(outage_log, daemon, config_path) as server:
+                outage_text = wait_renewal(outage_log, server, "renewal failed")
+                if check_daemon_ari:
+                    check("renewal_info = true" in config_path.read_text(encoding="ascii") and
+                          "renew_before_days = 60" in config_path.read_text(encoding="ascii"),
+                          "outage did not retain enabled ARI with the forced local threshold")
+                    check("acme renewal advisory accepted" not in outage_text,
+                          "local threshold did not bypass ARI advice during outage")
+                    check_no_cert_id_in_log(
+                        outage_text,
+                        (daemon_ari_cert_id,),
+                        "daemon logged an ACME CertID",
+                    )
                 check(server.poll() is None, "daemon exited after local CA became unavailable")
                 check(leaf_cert.read_bytes() == previous_cert and leaf_key.read_bytes() == previous_key,
                       "CA outage changed the active leaf or private key")
@@ -581,11 +848,13 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
                 check_private_mode(account_key, "ACME account private key")
                 if mode == "dns-01":
                     operations = dns_operations(operations_path)
-                    check(operations == ["add", "del", "add", "del"],
+                    expected_pairs = 3 if check_daemon_ari else 2
+                    check(operations == ["add", "del"] * expected_pairs,
                           "CA outage changed DNS hook operations", repr(operations))
             print(f"PASS {mode}: offline local CA preserved the exact serving identity and account")
             if ari_evaluate is not None:
-                print(f"PASS {mode}: ARI CertID changed across replacement; daemon scheduling was not tested")
+                if not check_daemon_ari:
+                    print(f"PASS {mode}: ARI CertID changed across replacement; daemon scheduling was not tested")
     finally:
         os.umask(old_umask)
 
@@ -602,6 +871,8 @@ def main() -> None:
                         help="Pebble issuer key algorithm (default: ecdsa)")
     parser.add_argument("--check-ari", action="store_true",
                         help="check public RFC 9773 CertIDs for both confirmed issuances")
+    parser.add_argument("--check-daemon-ari", action="store_true",
+                        help="exercise live renewal scheduling against local Pebble ARI advice")
     parser.add_argument("--challenge", choices=CHALLENGES,
                         help="run one profile; the default runs all three profiles")
     args = parser.parse_args()
@@ -623,7 +894,8 @@ def main() -> None:
               "Pebble challenge test server executable is unavailable")
     challtestsrv = Path(challtestsrv_value).resolve() if challtestsrv_value else Path(".")
     for mode in modes:
-        run_profile(daemon, armor, pebble, challtestsrv, ssl_bin, mode, args.issuer, args.check_ari)
+        run_profile(daemon, armor, pebble, challtestsrv, ssl_bin, mode, args.issuer,
+                    args.check_ari, args.check_daemon_ari)
 
 
 if __name__ == "__main__":
