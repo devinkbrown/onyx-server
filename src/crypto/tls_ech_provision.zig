@@ -138,6 +138,8 @@ pub const Provisioner = struct {
     pending: ?OutputKind = null,
     retry_used: bool = false,
     attempts: u8 = 0,
+    offer_compression: bool = false,
+    offer_delegated: bool = false,
 
     /// Create one caller-owned connection attempt from an authenticated
     /// binding. `requested_service_port` must be the port the application
@@ -196,6 +198,15 @@ pub const Provisioner = struct {
         self.* = undefined;
     }
 
+    /// Configure optional extensions before the first ClientHello. The same
+    /// offers apply to an authenticated retry on the fresh connection.
+    pub fn setOffers(self: *Provisioner, compression: bool, delegated: bool) Error!void {
+        if (self.phase != .idle) return error.BadState;
+        if (delegated and self.options.require_mldsa) return error.UnverifiedMode;
+        self.offer_compression = compression;
+        self.offer_delegated = delegated;
+    }
+
     /// Start attempt one. Call with a trustworthy current Unix timestamp for
     /// each attempt; null, zero, or negative time fails closed.
     pub fn start(self: *Provisioner, now_unix_seconds: ?i64) Error!Output {
@@ -216,7 +227,7 @@ pub const Provisioner = struct {
     /// Feed one received TLS byte sequence after all previous output has been
     /// flushed. ECH rejection is surfaced only after the client has generated
     /// its Finished; no server bytes can start a retry by themselves.
-    pub fn receive(self: *Provisioner, received: []const u8) Error!InputResult {
+    pub fn receive(self: *Provisioner, received: []const u8) tls_client.Error!InputResult {
         if (self.phase != .waiting_for_peer or self.pending != null) return error.BadState;
         const client = if (self.client) |*active| active else return error.BadState;
         const result = client.feed(received) catch |err| {
@@ -338,7 +349,10 @@ pub const Provisioner = struct {
         attempt_options.ech_config_list = config_list;
         attempt_options.require_ech = true;
         attempt_options.now_unix_seconds = now_unix_seconds;
-        return tls_client.Client.init(self.allocator, attempt_options);
+        var client = try tls_client.Client.init(self.allocator, attempt_options);
+        if (self.offer_compression) client.offerCertCompression();
+        if (self.offer_delegated) client.offerDelegatedCredentials();
+        return client;
     }
 
     fn checkTime(self: *Provisioner, now_unix_seconds: ?i64) Error!void {
@@ -505,6 +519,7 @@ test "ECH provisioner stale config retries once on a fresh connection with the s
     }, stale_list, 443, 2_100_000_000);
     defer provisioner.deinit();
 
+    try provisioner.setOffers(true, true);
     const alert = try driveToRejectedAlert(&provisioner, &rejecting_peer, 2_000_000_000);
     defer allocator.free(alert.bytes);
     try expectPeerEchRequired(&rejecting_peer, alert.bytes);
@@ -514,6 +529,9 @@ test "ECH provisioner stale config retries once on a fresh connection with the s
     const retry_hello = try provisioner.startRetry(2_000_000_002);
     defer allocator.free(retry_hello.bytes);
     try testing.expectEqual(OutputKind.retry_client_hello, retry_hello.kind);
+    try testing.expect(provisioner.client.?.offer_cert_compression);
+    try testing.expect(provisioner.client.?.offer_delegated_credential);
+    try testing.expectError(error.BadState, provisioner.setOffers(false, false));
     try testing.expect(std.mem.indexOf(u8, retry_hello.bytes, "origin.example") == null);
     try testing.expectEqual(@as(u8, 2), provisioner.attemptCount());
     try testing.expectEqual(endpoint.port, provisioner.destination().port);

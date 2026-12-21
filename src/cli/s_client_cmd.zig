@@ -26,6 +26,7 @@ const tls_client = onyx_server.crypto.tls_client;
 const tls_server = onyx_server.crypto.tls_server;
 const tls_policy = onyx_server.crypto.tls;
 const ct_list = @import("ct_list_cmd.zig");
+const ech_connect = @import("ech_connect.zig");
 const ct_log_list = onyx_server.crypto.ct_log_list;
 const x509 = onyx_server.crypto.x509;
 const report = @import("tls_report.zig");
@@ -57,6 +58,7 @@ pub const Options = struct {
     groups: ?transport.Groups = null,
     initial_share_count: ?usize = null,
     ech_file: ?[]const u8 = null,
+    ech_resolver: ech_connect.Settings = .{},
     offer_dc: bool = false,
     offer_certificate_compression: bool = false,
     middlebox_compat: bool = false,
@@ -85,6 +87,12 @@ pub fn usage(w: *Writer) Writer.Error!void {
         \\  -require-mldsa-issuers require ML-DSA signatures on certificates in the validated path
         \\  -alpn p1,p2          offer ALPN protocols in preference order
         \\  -ech <file>          require ECH using a binary or base64 ECHConfigList
+        \\  -ech-dot <ip:port>  require ECH via a validating DNS-over-TLS resolver
+        \\  -ech-resolver-name <dns> verify this resolver name, without OS lookup
+        \\  -ech-resolver-ca <file> PEM trust anchors for the resolver
+        \\  -ech-service irc|https  use SVCB or HTTPS for the original -connect name
+        \\  All four resolver flags and matching -alpn are required together.
+        \\  Resolver mode excludes -ech, -name and -servername.
         \\  -dc                  offer delegated credentials
         \\  -cert-compression    offer TLS certificate compression
         \\  -middlebox-compat   send the TLS 1.3 compatibility CCS
@@ -138,6 +146,8 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
             opts.initial_share_count = try parseInitialShareCount(try cur.value());
         } else if (std.mem.eql(u8, a, "-alpn")) {
             opts.alpn = try cur.value();
+        } else if (ech_connect.Settings.isFlag(a)) {
+            try opts.ech_resolver.add(a, try cur.value());
         } else if (std.mem.eql(u8, a, "-ech")) {
             opts.ech_file = try cur.value();
         } else if (std.mem.eql(u8, a, "-require-mldsa")) {
@@ -164,6 +174,7 @@ pub fn parseArgs(args: []const []const u8) common.Error!Options {
     if (opts.input == .json and opts.ign_eof) return error.Usage;
     if (ct_min_logs_seen and opts.ct_list_file == null) return error.Usage;
     try validateCtInputs(opts);
+    try opts.ech_resolver.validate(opts);
     const configured_group_count = if (opts.groups) |groups| groups.count else tls_server.default_groups.len;
     if (opts.initial_share_count) |count| if (count > configured_group_count) return error.Usage;
     return opts;
@@ -209,6 +220,7 @@ pub fn runWithDiagnostics(gpa: Allocator, io: std.Io, opts: Options, out: *Write
 
 fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *report.DiagnosticStage) !void {
     try validateCtInputs(opts);
+    try opts.ech_resolver.validate(opts);
     const spec = opts.connect orelse return error.Usage;
     if (opts.ca_file.len == 0) return error.Usage;
     const hp = transport.splitHostPort(spec) catch return error.Usage;
@@ -261,7 +273,7 @@ fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *rep
     const ct_v2_policy = if (verified_ct) |*verified| try verified.policy(verify_name, now) else null;
 
     stage.* = .configuration;
-    var client = try tls_client.Client.init(gpa, .{
+    const options: tls_client.Options = .{
         .server_name = verify_name,
         .now_unix_seconds = now,
         .ct_v2_policy = ct_v2_policy,
@@ -274,7 +286,23 @@ fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *rep
         .initial_share_count = opts.initial_share_count,
         .ech_config_list = ech_list,
         .require_ech = ech_list != null,
-    });
+    };
+    if (opts.ech_resolver.profile) |profile| {
+        const saved = if (verified_ct) |*v| v else null;
+        var selection = try ech_connect.lookup(gpa, io, opts.ech_resolver, options, hp.port, saved, stage);
+        defer selection.deinit();
+        const attempt = &selection.provisioner;
+        try attempt.setOffers(opts.offer_certificate_compression, opts.offer_dc);
+        var reader: transport.RecordReader = .{};
+        defer reader.deinit(gpa);
+        const socket = try ech_connect.establish(gpa, io, attempt, profile, saved, opts.middlebox_compat, &reader, stage);
+        defer socket.close();
+        const established = attempt.establishedClient() orelse return error.BadState;
+        if (opts.input != .json) try out.writeAll("CONNECTED (verified ECH)\n");
+        return reportAndRelay(gpa, io, opts, out, stage, socket.stream, established, &reader);
+    }
+
+    var client = try tls_client.Client.init(gpa, options);
     defer client.deinit();
     if (opts.offer_certificate_compression) client.offerCertCompression();
     if (opts.offer_dc) client.offerDelegatedCredentials();
@@ -310,22 +338,26 @@ fn runInner(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *rep
     };
     stage.* = .verification;
     if (verified_ct) |*verified| _ = try verified.policy(verify_name, common.wallClockSeconds());
+    return reportAndRelay(gpa, io, opts, out, stage, stream, &client, &rr);
+}
+
+fn reportAndRelay(gpa: Allocator, io: std.Io, opts: Options, out: *Writer, stage: *report.DiagnosticStage, stream: net.Stream, client: *tls_client.Client, rr: *transport.RecordReader) !void {
     if (opts.input == .json) {
-        _ = try report.checkedSession(&client);
+        _ = try report.checkedSession(client);
         stage.* = .report;
         var record = Writer.Allocating.init(gpa);
         defer record.deinit();
-        try report.writeSession(&client, &record.writer);
+        try report.writeSession(client, &record.writer);
         try out.writeAll(record.written());
     } else {
-        try writeSession(&client, out);
+        try writeSession(client, out);
     }
     try out.flush();
 
     switch (opts.input) {
-        .none, .json => sendCloseNotify(gpa, io, stream, &client),
-        .bytes => |b| try relayBytes(gpa, io, stream, &client, &rr, b, out),
-        .stdin => try relayStdin(gpa, io, stream, &client, &rr, opts.ign_eof, out),
+        .none, .json => sendCloseNotify(gpa, io, stream, client),
+        .bytes => |b| try relayBytes(gpa, io, stream, client, rr, b, out),
+        .stdin => try relayStdin(gpa, io, stream, client, rr, opts.ign_eof, out),
     }
 }
 
@@ -363,6 +395,7 @@ pub fn requestsJsonOutput(args: []const []const u8) bool {
             std.mem.eql(u8, arg, "-groups") or
             std.mem.eql(u8, arg, "-initial-shares") or
             std.mem.eql(u8, arg, "-alpn") or
+            ech_connect.Settings.isFlag(arg) or
             std.mem.eql(u8, arg, "-ech"))
         {
             i += @min(2, args.len - i);
@@ -1852,4 +1885,62 @@ test "armorcli s_client middlebox compatibility CCS is exact and precedes direct
     try checkClientFlight(gpa, der, kp, false, 0, &.{ 0x16, 0x16, 0x17 });
     try checkClientFlight(gpa, der, kp, true, 1, &.{ 0x16, 0x14, 0x17 });
     try checkClientFlight(gpa, der, kp, true, 0, &.{ 0x16, 0x14, 0x16, 0x17 });
+}
+
+const dot_args = [_][]const u8{
+    "-connect",         "chat.example:6697", "-CAfile",            "origin.pem",
+    "-ech-dot",         "127.0.0.1:853",     "-ech-resolver-name", "resolver.example",
+    "-ech-resolver-ca", "resolver.pem",      "-ech-service",       "irc",
+    "-alpn",            "irc",
+};
+
+test "armorcli ECH resolver keeps the two identities and trust inputs separate" {
+    const opts = try parseArgs(&(dot_args ++ .{ "-require-mldsa", "-require-mldsa-issuers", "-json" }));
+    try testing.expect(opts.require_mldsa and opts.require_mldsa_issuers and opts.input == .json);
+    try testing.expectEqualStrings("origin.pem", opts.ca_file);
+    try testing.expectEqualStrings("resolver.pem", opts.ech_resolver.ca.?);
+    try testing.expectEqualStrings("resolver.example", opts.ech_resolver.name.?);
+    try testing.expectEqualStrings("chat.example:6697", opts.connect.?);
+    try testing.expectEqual(@as(u16, 853), opts.ech_resolver.address.?.getPort());
+    try testing.expect(opts.ech_resolver.profile.? == .irc);
+    var https = dot_args;
+    https[1] = "www.example:443";
+    https[5] = "[::1]:853";
+    https[11] = "https";
+    https[13] = "h2,http/1.1";
+    const parsed = try parseArgs(&https);
+    try testing.expect(parsed.ech_resolver.profile.? == .https);
+    try testing.expect(parsed.ech_resolver.address.? == .ip6);
+}
+
+test "armorcli ECH resolver requires a complete configuration and literal resolver address" {
+    inline for (.{ 4, 6, 8, 10, 12 }) |i| {
+        try testing.expectError(error.Usage, parseArgs(&(dot_args[0..i].* ++ dot_args[i + 2 ..].*)));
+        try testing.expect(!requestsJsonOutput(&.{ dot_args[i], "-json" }));
+        try testing.expect(requestsJsonOutput(&.{ dot_args[i], "-json", "-json" }));
+    }
+    inline for (.{ 4, 6, 8, 10 }) |i| {
+        try testing.expectError(error.Usage, parseArgs(&(dot_args ++ dot_args[i .. i + 2].*)));
+    }
+    for ([_][]const u8{ "resolver.example:853", "[127.0.0.1]:853", "::1:853", "127.0.0.1:0", "127.0.0.1", "" }) |bad| {
+        var args = dot_args;
+        args[5] = bad;
+        try testing.expectError(error.Usage, parseArgs(&args));
+    }
+}
+
+test "armorcli ECH resolver rejects ambiguous origins and protocol offers before dialing" {
+    inline for (.{ "-name", "-servername", "-ech" }) |flag| {
+        try testing.expectError(error.Usage, parseArgs(&(dot_args ++ .{ flag, "alternate.example" })));
+    }
+    inline for (.{
+        .{ 1, "127.0.0.1:443" }, .{ 1, "bad..test:443" }, .{ 1, "host.test:0" },
+        .{ 7, "127.0.0.1" },     .{ 7, "bad..test" },     .{ 9, "-" },
+        .{ 11, "http" },         .{ 11, "https" },        .{ 13, "irc,h2" },
+        .{ 13, "h3" },           .{ 13, "" },
+    }) |item| {
+        var args = dot_args;
+        args[item[0]] = item[1];
+        try testing.expectError(error.Usage, parseArgs(&args));
+    }
 }

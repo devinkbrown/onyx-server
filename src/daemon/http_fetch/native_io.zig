@@ -14,6 +14,55 @@ const win = @import("windows_abi.zig").win;
 
 pub const Socket = if (builtin.os.tag == .windows) usize else sys.fd_t;
 
+/// A bounded connection to an already selected address. The std.Io view
+/// borrows the socket. Close the owner, including on failed TLS handshakes,
+/// so Winsock receives both closesocket and its matching cleanup.
+pub const PinnedStream = struct {
+    stream: net.Stream,
+
+    pub fn connect(address: net.IpAddress, timeout_ms: u31) Error!PinnedStream {
+        if (timeout_ms == 0) return error.ConnectTimeout;
+        if (comptime builtin.os.tag == .windows) {
+            var startup: [408]u8 align(8) = @splat(0);
+            if (win.WSAStartup(0x0202, &startup) != 0) return error.SocketUnavailable;
+        }
+        errdefer if (comptime builtin.os.tag == .windows) {
+            _ = win.WSACleanup();
+        };
+        const fd = try connectAddr(address, timeout_ms);
+        return .{ .stream = .{ .socket = .{
+            .handle = if (builtin.os.tag == .windows) @ptrFromInt(fd) else fd,
+            .address = address,
+        } } };
+    }
+
+    /// The Windows threaded Io backend cannot submit net_read/net_write
+    /// through a timed batch. The socket owner sets fresh Winsock timeouts
+    /// for each partial transfer. The caller supplies one absolute deadline.
+    pub fn windowsTransfer(
+        self: PinnedStream,
+        comptime writing: bool,
+        buf: if (writing) []const u8 else []u8,
+        timeout_ms: u31,
+    ) (Error || error{Timeout})!usize {
+        const fd = @intFromPtr(self.stream.socket.handle);
+        try setRecvTimeout(fd, timeout_ms);
+        const len: i32 = @intCast(@min(buf.len, std.math.maxInt(i32)));
+        const n = if (writing) win.send(fd, buf.ptr, len, 0) else win.recv(fd, buf.ptr, len, 0);
+        if (n >= 0) return @intCast(n);
+        return switch (win.WSAGetLastError()) {
+            win.timed_out, win.would_block => error.Timeout,
+            else => error.ConnectionClosed,
+        };
+    }
+
+    pub fn close(self: PinnedStream) void {
+        const handle = self.stream.socket.handle;
+        closeFd(if (builtin.os.tag == .windows) @intFromPtr(handle) else handle);
+        if (comptime builtin.os.tag == .windows) _ = win.WSACleanup();
+    }
+};
+
 // ---- raw socket helpers (mirror acme_runner / server idiom) ------------------
 
 pub fn connectAddr(addr: net.IpAddress, timeout_ms: u31) Error!Socket {
@@ -110,6 +159,19 @@ fn waitWritable(fd: sys.fd_t, timeout_ms: u31) Error!void {
 }
 
 fn socketTcpNonblock(family: u32) Error!sys.fd_t {
+    if (comptime builtin.os.tag.isDarwin()) {
+        // On Darwin the two socket creation flags below are Zig-only values.
+        const fd = sys.socket(family, posix.SOCK.STREAM, posix.IPPROTO.TCP);
+        if (fd < 0) return error.SocketUnavailable;
+        errdefer closeFd(fd);
+        if (sys.fcntl(fd, posix.F.SETFD, @as(c_int, posix.FD_CLOEXEC)) < 0) return error.SocketUnavailable;
+        const current = sys.fcntl(fd, posix.F.GETFL, @as(c_int, 0));
+        if (current < 0) return error.SocketUnavailable;
+        var flags: posix.O = @bitCast(@as(u32, @intCast(current)));
+        flags.NONBLOCK = true;
+        if (sys.fcntl(fd, posix.F.SETFL, @as(c_int, @bitCast(flags))) < 0) return error.SocketUnavailable;
+        return fd;
+    }
     const rc = sys.socket(family, posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
     return switch (posix.errno(rc)) {
         .SUCCESS => @intCast(rc),
@@ -145,7 +207,8 @@ pub fn setBlocking(fd: sys.fd_t) Error!void {
         return;
     }
     const flags = sys.fcntl(fd, posix.F.GETFL, @as(c_int, 0));
-    _ = sys.fcntl(fd, posix.F.SETFL, flags & ~@as(usize, posix.SOCK.NONBLOCK));
+    if (posix.errno(flags) != .SUCCESS or
+        posix.errno(sys.fcntl(fd, posix.F.SETFL, flags & ~@as(usize, posix.SOCK.NONBLOCK))) != .SUCCESS) return error.ConnectFailed;
 }
 
 pub fn setRecvTimeout(fd: Socket, timeout_ms: u31) Error!void {

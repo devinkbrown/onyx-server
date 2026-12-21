@@ -155,7 +155,7 @@ pub fn classifyFailure(stage: DiagnosticStage, err: anyerror) DiagnosticClass {
     switch (err) {
         error.OutOfMemory => return .resource,
         error.WriteFailed => return if (stage == .report) .output else .transport,
-        error.EchNotUsable, error.EchRejected, error.EchInconsistent => return .ech,
+        error.EchNotUsable, error.EchRejected, error.EchInconsistent, error.NoRetryConfigs, error.RetryExhausted => return .ech,
         error.TlsAlert => return .peer_refusal,
         error.CertificateNameMismatch => return .identity,
         error.IssuerSignaturePolicy,
@@ -167,6 +167,7 @@ pub fn classifyFailure(stage: DiagnosticStage, err: anyerror) DiagnosticClass {
         error.NoApplicationProtocol,
         => return .policy,
         error.UnknownCa,
+        error.BindingExpired,
         error.NotYetValid,
         error.Expired,
         error.CertificateRevoked,
@@ -179,6 +180,9 @@ pub fn classifyFailure(stage: DiagnosticStage, err: anyerror) DiagnosticClass {
         error.NetworkUnreachable,
         error.HostUnreachable,
         error.TimedOut,
+        error.Timeout,
+        error.ConnectTimeout,
+        error.ConnectionTimedOut,
         error.EndOfStream,
         => return .transport,
         else => {},
@@ -197,6 +201,7 @@ pub fn isVerificationFailure(err: anyerror) bool {
         error.CertificateNameMismatch,
         error.IssuerSignaturePolicy,
         error.UnknownCa,
+        error.BindingExpired,
         error.NotYetValid,
         error.Expired,
         error.CertificateRevoked,
@@ -215,6 +220,12 @@ fn writeLine(out: *Writer, data: anytype) !void {
 
 test "s_client diagnostic schema is stable and classifies issuer policy, peer, and output errors" {
     const testing = std.testing;
+    try testing.expect(isVerificationFailure(error.BindingExpired));
+    try testing.expectEqual(DiagnosticClass.trust, classifyFailure(.verification, error.BindingExpired));
+    try testing.expectEqual(DiagnosticClass.transport, classifyFailure(.verification, error.Timeout));
+    try testing.expectEqual(DiagnosticClass.transport, classifyFailure(.handshake, error.Timeout));
+    try testing.expectEqual(DiagnosticClass.ech, classifyFailure(.verification, error.NoRetryConfigs));
+    try testing.expectEqual(DiagnosticClass.ech, classifyFailure(.handshake, error.RetryExhausted));
     try testing.expectEqual(DiagnosticClass.peer_refusal, classifyFailure(.handshake, error.TlsAlert));
     try testing.expectEqual(DiagnosticClass.output, classifyFailure(.report, error.WriteFailed));
     try testing.expectEqual(DiagnosticClass.transport, classifyFailure(.handshake, error.WriteFailed));

@@ -10,11 +10,25 @@ const tls_client = @import("tls_client.zig");
 const provision = @import("tls_ech_provision.zig");
 const svcb_rdata = @import("../proto/svcb_rdata.zig");
 
-const max_rrs = 32;
-const max_addresses = 32;
-const max_rrset_bytes = 65535;
+pub const max_rrs = 32;
+pub const max_addresses = 32;
+pub const max_rrset_bytes = 65535;
+pub const max_chain = 8;
+pub const max_chain_bytes = 4 * max_rrset_bytes;
 
-pub const Profile = enum { https, irc };
+pub const Profile = enum {
+    https,
+    irc,
+
+    /// Only the supported TCP application protocols may be requested by
+    /// the resolver. Other ALPNs can require a different transport.
+    pub fn accepts(self: Profile, id: []const u8) bool {
+        return switch (self) {
+            .https => std.mem.eql(u8, id, "h2") or std.mem.eql(u8, id, "http/1.1"),
+            .irc => std.mem.eql(u8, id, "irc"),
+        };
+    }
+};
 
 /// Complete authenticated SVCB/HTTPS input for one requested service name.
 /// `owner` and each RDATA are borrowed; the selected ECH bytes must remain
@@ -90,9 +104,6 @@ pub fn initChain(
     now: i64,
     random: std.Random,
 ) Error!provision.Provisioner {
-    const max_chain = 8;
-    const max_chain_bytes = 4 * 65535;
-
     if (now <= 0) return error.NoUsableClock;
     if (requested_port == 0) return error.InvalidPort;
     if (chain.len == 0) return error.IncompleteAliasChain;
@@ -247,7 +258,7 @@ fn selectService(
     return provision.Provisioner.initAt(allocator, options, requested_port, binding, now);
 }
 
-fn expectedOwner(buf: []u8, profile: Profile, port: u16, hostname: []const u8) ?[]const u8 {
+pub fn expectedOwner(buf: []u8, profile: Profile, port: u16, hostname: []const u8) ?[]const u8 {
     const owner = switch (profile) {
         .https => if (port == 443)
             hostname
@@ -277,7 +288,7 @@ fn hasLiveAddress(
     return false;
 }
 
-fn alpnCompatible(profile: Profile, record: svcb_rdata.Record, client_alpn: []const []const u8) bool {
+pub fn alpnCompatible(profile: Profile, record: svcb_rdata.Record, client_alpn: []const []const u8) bool {
     switch (profile) {
         .https => {
             for (client_alpn) |protocol| {

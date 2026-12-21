@@ -122,6 +122,68 @@ pub fn readRecordBy(gpa: Allocator, io: std.Io, stream: net.Stream, rr: *RecordR
     }
 }
 
+pub const PinnedStream = onyx_server.daemon.http_fetch.PinnedStream;
+
+/// Zig 0.17's threaded connect has no timeout implementation.
+/// Route literal endpoints through the bounded native connector.
+pub fn connectUntil(io: std.Io, address: net.IpAddress, deadline: std.Io.Clock.Timestamp) !PinnedStream {
+    return PinnedStream.connect(address, try remainingMs(io, deadline));
+}
+
+fn remainingMs(io: std.Io, deadline: std.Io.Clock.Timestamp) error{Timeout}!u31 {
+    const left = deadline.durationFromNow(io).raw.toMilliseconds();
+    if (left <= 0) return error.Timeout;
+    return @intCast(@min(left, std.math.maxInt(u31)));
+}
+
+pub fn sendAllUntil(io: std.Io, connection: PinnedStream, bytes: []const u8, deadline: std.Io.Clock.Timestamp) !void {
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const timeout_ms = try remainingMs(io, deadline);
+        const count = if (comptime @import("builtin").os.tag == .windows)
+            try connection.windowsTransfer(true, bytes[offset..], timeout_ms)
+        else blk: {
+            const slices = [_][]const u8{bytes[offset..]};
+            const result = try io.operateTimeout(.{ .net_write = .{
+                .socket_handle = connection.stream.socket.handle,
+                .data = &slices,
+            } }, .{ .deadline = deadline });
+            break :blk try result.net_write;
+        };
+        if (count == 0) return error.ConnectionClosed;
+        offset += count;
+    }
+}
+
+pub fn readRecordUntil(
+    allocator: Allocator,
+    io: std.Io,
+    connection: PinnedStream,
+    records: *RecordReader,
+    deadline: std.Io.Clock.Timestamp,
+) !?[]const u8 {
+    var scratch: [16 * 1024]u8 = undefined;
+    while (true) {
+        const timeout_ms = try remainingMs(io, deadline);
+        if (try records.next()) |record| return record;
+        const n = if (comptime @import("builtin").os.tag == .windows)
+            try connection.windowsTransfer(false, &scratch, timeout_ms)
+        else blk: {
+            var buffers = [_][]u8{&scratch};
+            const result = try io.operateTimeout(.{ .net_read = .{
+                .socket_handle = connection.stream.socket.handle,
+                .data = &buffers,
+            } }, .{ .deadline = deadline });
+            break :blk (try result.net_read).data_len;
+        };
+        if (n == 0) {
+            if (records.hasPartial()) return error.TruncatedRecord;
+            return null;
+        }
+        try records.push(allocator, scratch[0..n]);
+    }
+}
+
 /// Write every byte of `bytes` to `stream`.
 pub fn sendAll(io: std.Io, stream: net.Stream, bytes: []const u8) !void {
     var w = stream.writer(io, &.{});
@@ -288,4 +350,33 @@ test "armorcli tls_transport readSome surfaces ConnectionResetByPeer instead of 
 
     var buf: [16]u8 = undefined;
     try testing.expectError(error.ConnectionResetByPeer, readSome(io, client, &buf));
+}
+
+test "armorcli pinned stream enforces the read deadline after a fragmented TLS header" {
+    const io = testing.io;
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    const connection = try connectUntil(io, listener.socket.address, deadline);
+    defer connection.close();
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    try sendAllUntil(io, connection, "query", deadline);
+    var bytes: [5]u8 = undefined;
+    var used: usize = 0;
+    while (used < bytes.len) {
+        const n = try readSome(io, peer, bytes[used..]);
+        if (n == 0) return error.ConnectionClosed;
+        used += n;
+    }
+    try testing.expectEqualStrings("query", &bytes);
+    try sendAll(io, peer, &.{ 0x16, 0x03 });
+
+    var records: RecordReader = .{};
+    defer records.deinit(testing.allocator);
+    const short = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(80), .clock = .awake });
+    try testing.expectError(error.Timeout, readRecordUntil(testing.allocator, io, connection, &records, short));
+    try testing.expect(records.hasPartial());
 }
