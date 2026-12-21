@@ -802,6 +802,7 @@ pub fn mapTlsBootConfig(cfg: config_format.Config) TlsBootConfig {
 /// borrow `cfg`; keep the parsed config alive while the scheduler is running.
 pub const AcmeBootConfig = struct {
     enabled: bool = false,
+    renewal_info: bool = false,
     directory_url: []const u8 = config_format.acme_default_directory_url,
     domain: ?[]const u8 = null,
     contact: ?[]const u8 = null,
@@ -1366,6 +1367,7 @@ pub fn listenerChangeError(
 pub fn mapAcmeBootConfig(cfg: config_format.Config) AcmeBootConfig {
     return .{
         .enabled = cfg.acme.enabled,
+        .renewal_info = cfg.acme.renewal_info,
         .directory_url = cfg.acme.directory_url,
         .domain = cfg.acme.domain,
         .contact = cfg.acme.contact,
@@ -2541,6 +2543,7 @@ test "acme section lifts onto the boot config" {
         \\irc = 6680
         \\[acme]
         \\enabled = true
+        \\renewal_info = true
         \\directory_url = "https://acme.example/directory"
         \\domain = "irc.example.test"
         \\contact = "mailto:admin@example.test"
@@ -2564,6 +2567,7 @@ test "acme section lifts onto the boot config" {
     defer loaded.deinit(allocator);
 
     try testing.expect(loaded.acme.enabled);
+    try testing.expect(loaded.acme.renewal_info);
     try testing.expectEqualStrings("https://acme.example/directory", loaded.acme.directory_url);
     try testing.expectEqualStrings("irc.example.test", loaded.acme.domain.?);
     try testing.expectEqualStrings("mailto:admin@example.test", loaded.acme.contact.?);
@@ -2581,6 +2585,10 @@ test "acme section lifts onto the boot config" {
     try testing.expectEqual(@as(u32, 32), loaded.acme.http01_listen_backlog);
     try testing.expectEqual(@as(u32, 500), loaded.acme.http01_accept_poll_ms);
     try testing.expectEqual(@as(u32, 10), loaded.acme.http01_conn_read_timeout_sec);
+
+    var defaults = try loadFromText(allocator, "[node]\nid=1\n[listen]\nirc=6680\n", .{ .port = 6680 }, .{});
+    defer defaults.deinit(allocator);
+    try testing.expect(!defaults.acme.renewal_info);
 }
 
 test "oper groups project configured privileges and titles" {

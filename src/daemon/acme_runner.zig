@@ -125,6 +125,157 @@ pub const Url = struct {
     }
 };
 
+/// RFC 9773 directory discovery and unauthenticated GET. Both requests use
+/// the configured origin, one DNS result and the same verified TLS policy.
+/// Only the second request carries the public certificate identifier.
+pub const RenewalInfo = struct {
+    const ari = @import("../proto/acme_ari.zig");
+    const Config = @import("config_format.zig").Config.Acme;
+    const Self = @This();
+    window: ari.Window,
+    retry_seconds: u32,
+
+    pub fn fetch(allocator: Allocator, io: std.Io, cfg: Config, anchors: []const []const u8, cert_id: []const u8, leaf_guard: anytype) !Self {
+        if (!cfg.renewal_info or anchors.len == 0) return error.NotConfigured;
+        const directory = try endpoint(cfg.directory_url);
+        var system = SystemResolver{
+            .allocator = allocator,
+            .io = io,
+            .resolv_conf_max_bytes = @intCast(cfg.resolv_conf_max_bytes),
+            .dns_port = cfg.dns_port,
+        };
+        const addr = try system.resolver().resolve(directory.host, directory.port);
+        const options = http_fetch.Options{
+            .require_tls13 = true,
+            .proof_service = .acme,
+            .trust_anchors = anchors,
+            .max_response_bytes = @intCast(@min(cfg.max_response_bytes, 64 * 1024)),
+            .connect_timeout_ms = 2500,
+            .recv_timeout_ms = 2000,
+        };
+        var headers: [64]http1.Header = undefined;
+        const raw_directory = try get(allocator, directory, addr, options);
+        defer allocator.free(raw_directory);
+        const dir = try response(raw_directory, &headers);
+        var path: [2304]u8 = undefined;
+        const target = try resource(allocator, directory, dir.body, cert_id, &path);
+        // Directory resolution and TLS can take time. Recheck the current
+        // leaf immediately before disclosing its identifier to the CA.
+        try leaf_guard.check();
+        const raw = try get(allocator, target, addr, options);
+        defer allocator.free(raw);
+        const info = try response(raw, &headers);
+        const now = tls_clock.realtimeUnixSeconds() orelse return error.ClockUnavailable;
+        return .{
+            .window = try ari.parseWindow(allocator, info.body),
+            .retry_seconds = try ari.retryAfter(try requiredHeader(info, "Retry-After"), now),
+        };
+    }
+
+    fn get(allocator: Allocator, url: Url, addr: net.IpAddress, options: http_fetch.Options) ![]u8 {
+        var buf: [4096]u8 = undefined;
+        const req = try buildAcmeRequest(&buf, "GET", url, &.{.{ .name = "Accept", .value = "application/json" }}, "");
+        return http_fetch.getAtAddress(allocator, url.host, url.port, true, req, addr, options);
+    }
+
+    fn endpoint(value: []const u8) !Url {
+        if (value.len > 2048) return error.InvalidUrl;
+        const url = try Url.parse(value);
+        if (url.host.len > 253 or url.port == 0) return error.InvalidUrl;
+        var labels = std.mem.splitScalar(u8, url.host, '.');
+        while (labels.next()) |label| {
+            if (label.len == 0 or label.len > 63 or label[0] == '-' or label[label.len - 1] == '-') return error.InvalidUrl;
+            for (label) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return error.InvalidUrl;
+        }
+        if (url.authority.len > url.host.len) {
+            const port = url.authority[url.host.len + 1 ..];
+            if (port.len == 0 or port.len > 5) return error.InvalidUrl;
+            for (port) |c| if (!std.ascii.isDigit(c)) return error.InvalidUrl;
+        }
+        var segments = std.mem.splitScalar(u8, url.path[1..], '/');
+        while (segments.next()) |s| {
+            if ((s.len == 0 and url.path.len != 1) or std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return error.InvalidUrl;
+            for (s) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != '~') return error.InvalidUrl;
+        }
+        return url;
+    }
+
+    fn resource(allocator: Allocator, directory: Url, body: []const u8, id: []const u8, buf: []u8) !Url {
+        if (id.len < 3 or id.len > 128) return error.InvalidCertId;
+        var dot = false;
+        for (id, 0..) |c, i| {
+            if (c == '.') {
+                if (dot or i == 0 or i + 1 == id.len) return error.InvalidCertId;
+                dot = true;
+            } else if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.InvalidCertId;
+        }
+        if (!dot) return error.InvalidCertId;
+        const json = try std.json.parseFromSlice(struct { renewalInfo: ari.JsonString }, allocator, body, .{ .ignore_unknown_fields = true });
+        defer json.deinit();
+        const base = try endpoint(json.value.renewalInfo.bytes);
+        if (!std.ascii.eqlIgnoreCase(directory.host, base.host) or directory.port != base.port) return error.ForeignAuthority;
+        var target = directory;
+        target.path = try std.fmt.bufPrint(buf, "{s}/{s}", .{ if (base.path.len == 1) "" else base.path, id });
+        return target;
+    }
+
+    fn requiredHeader(res: http1.Response, name: []const u8) ![]const u8 {
+        var found: ?[]const u8 = null;
+        for (res.headers) |h| {
+            if (!std.ascii.eqlIgnoreCase(h.name, name)) continue;
+            if (found != null) return error.DuplicateHeader;
+            found = h.value;
+        }
+        return found orelse error.MissingHeader;
+    }
+
+    fn response(raw: []u8, headers: []http1.Header) !http1.Response {
+        const res = try http1.parseResponse(raw, headers);
+        if (res.status >= 500 and res.status < 600) return error.TemporaryServerError;
+        if (res.status != 200) return error.BadStatus;
+        const mime = try requiredHeader(res, "Content-Type");
+        const media = mime[0 .. std.mem.indexOfScalar(u8, mime, ';') orelse mime.len];
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, media, " \t"), "application/json")) return error.BadMediaType;
+        return res;
+    }
+};
+
+test "ACME ARI keeps the configured authority and sends only one bounded resource path" {
+    const a = std.testing.allocator;
+    var path: [256]u8 = undefined;
+    const dir = try RenewalInfo.endpoint("https://ACME.example:443/dir");
+    const target = try RenewalInfo.resource(a, dir,
+        \\{"renewalInfo":"https://acme.example/v1/renew","meta":{}}
+    , "aB-_.AQ", &path);
+    try std.testing.expectEqualStrings("ACME.example:443", target.authority);
+    try std.testing.expectEqualStrings("/v1/renew/aB-_.AQ", target.path);
+    try std.testing.expectError(error.ForeignAuthority, RenewalInfo.resource(a, dir,
+        \\{"renewalInfo":"https://acme.example:8443/renew"}
+    , "a.b", &path));
+    try std.testing.expectError(error.ForeignAuthority, RenewalInfo.resource(a, dir,
+        \\{"renewalInfo":"https://side.example/renew"}
+    , "a.b", &path));
+    try std.testing.expectError(error.InvalidCertId, RenewalInfo.resource(a, dir, "{}", "a.b/c", &path));
+    for ([_][]const u8{ "http://acme.example/ari", "https://u@acme.example/", "https://acme.example:+443/", "https://acme.example/../ari", "https://acme.example/%2e", "https://acme.example/x?y", "https://acme.example/x#y", "https://acme.example//x", "https://acme.example/a\\b", "https://acme.example/\r\n" }) |value| {
+        if (RenewalInfo.endpoint(value)) |_| return error.TestUnexpectedResult else |_| {}
+    }
+}
+
+test "ACME ARI accepts JSON only and no redirects or ambiguous Retry-After" {
+    var headers: [8]http1.Header = undefined;
+    var ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nRetry-After: 123\r\n\r\n{}".*;
+    const good = try RenewalInfo.response(&ok, &headers);
+    try std.testing.expectEqualStrings("123", try RenewalInfo.requiredHeader(good, "Retry-After"));
+    var redirect = "HTTP/1.1 302 Found\r\nLocation: https://other.example\r\n\r\n".*;
+    try std.testing.expectError(error.BadStatus, RenewalInfo.response(&redirect, &headers));
+    var text = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n".*;
+    try std.testing.expectError(error.BadMediaType, RenewalInfo.response(&text, &headers));
+    var duplicate = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nRetry-After: 1\r\nretry-after: 60\r\n\r\n{}".*;
+    const ambiguous = try RenewalInfo.response(&duplicate, &headers);
+    try std.testing.expectError(error.DuplicateHeader, RenewalInfo.requiredHeader(ambiguous, "Retry-After"));
+    try std.testing.expectError(error.MissingHeader, RenewalInfo.requiredHeader(ambiguous, "Missing"));
+}
+
 /// Build the one-shot ACME wire request once for both transports. A hand-built
 /// Url can omit `authority`; in that case include a non-default port explicitly.
 fn buildAcmeRequest(
@@ -366,6 +517,7 @@ pub const HttpsTransport = struct {
     resolver: Resolver,
     trust_anchors: []const []const u8,
     last_response: ?[]u8 = null,
+    redact_order: bool = false,
     header_scratch: [64]http1.Header = undefined,
     /// When true, log every exchange; errors (status >= 300) are always logged.
     debug: bool = false,
@@ -395,8 +547,9 @@ pub const HttpsTransport = struct {
         body: []const u8,
     ) anyerror!acme.HttpResponse {
         const url = try Url.parse(url_str);
+        const display_url = if (self.redact_order) "[ACME endpoint]" else url_str;
         const raw = httpsRequest(self.allocator, self.resolver, self.trust_anchors, method, url, extra, body, self.max_response_bytes) catch |err| {
-            if (self.debug) dlog.log("acme!! {s} {s} transport error: {s}\n", .{ method, url_str, @errorName(err) });
+            if (self.debug) dlog.log("acme!! {s} {s} transport error: {s}\n", .{ method, display_url, @errorName(err) });
             return err;
         };
         if (self.last_response) |r| self.allocator.free(r);
@@ -409,7 +562,7 @@ pub const HttpsTransport = struct {
             const preview = escapedBodyPreview(resp.body, self.error_body_preview_bytes, &preview_buf);
             dlog.log("acme<- {s} {s} -> {d} (body {d}B) preview=\"{s}\"{s}\n", .{
                 method,
-                url_str,
+                display_url,
                 resp.status,
                 resp.body.len,
                 preview.text,
@@ -481,6 +634,9 @@ pub const ChallengeType = acme.ChallengeType;
 pub const IssueConfig = struct {
     directory_url: []const u8,
     domains: []const []const u8,
+    /// Optional RFC 9773 predecessor from a verified renewal response.
+    replaces: ?[]const u8 = null,
+    predecessor_guard: ?acme.PredecessorGuard = null,
     contacts: []const []const u8 = &.{},
     /// CA-API trust anchors (root CA DER) validating the ACME endpoint cert.
     trust_anchors: []const []const u8,
@@ -577,13 +733,17 @@ pub fn issue(
     var http_transport = HttpsTransport.init(allocator, active_resolver, cfg.trust_anchors);
     http_transport.debug = cfg.debug;
     http_transport.max_response_bytes = cfg.max_response_bytes;
-    http_transport.error_body_preview_bytes = cfg.error_body_preview_bytes;
+    // An order or problem document can reflect the predecessor CertID.
+    http_transport.redact_order = cfg.predecessor_guard != null or cfg.replaces != null;
+    http_transport.error_body_preview_bytes = if (http_transport.redact_order) 0 else cfg.error_body_preview_bytes;
     tls_client.debug_log = cfg.debug;
     defer http_transport.deinit();
 
     var client = acme.Acme.init(allocator, .{
         .directory_url = cfg.directory_url,
         .domains = cfg.domains,
+        .replaces = cfg.replaces,
+        .predecessor_guard = cfg.predecessor_guard,
         .contacts = cfg.contacts,
         .signer = account_es.signer(),
         .cert_signer = cert_es.signer(),
@@ -597,6 +757,7 @@ pub fn issue(
         .io = io,
         .dir = std.Io.Dir.cwd(),
         .cert_out_path = cfg.cert_out_path,
+        .predecessor_guard = cfg.predecessor_guard,
         .key_out_path = cfg.key_out_path,
         .cert_key = cert_key,
         .token_store = token_store,
@@ -1138,6 +1299,7 @@ pub const EffectSink = struct {
     txt_probe: ?TxtProbe = null,
     tls_alpn01: ?*TlsAlpn01Store = null,
     cert_written: bool = false,
+    predecessor_guard: ?acme.PredecessorGuard = null,
 
     tokens: Pending(256) = .{},
     dns_records: Pending(acme_challenge.dns01_label.len + acme_challenge.max_dns_name_len + 1 + 64) = .{},
@@ -1169,6 +1331,9 @@ pub const EffectSink = struct {
                 try store.put(c.domain, minted.der, minted.key_pair);
             },
             .write_cert => |c| {
+                // Issuance can outlast a manual rotation. Check the original
+                // leaf again at the publication boundary before either write.
+                if (self.predecessor_guard) |guard| try guard.check();
                 try writeCertAtomic(self.io, self.dir, self.cert_out_path, c.pem);
                 if (self.key_out_path) |kp| {
                     var pem_buf: [512]u8 = undefined;
@@ -2874,4 +3039,35 @@ test "outbound TLS client keeps RFC 8701 GREASE on and GREASE ECH off" {
     defer tc.deinit();
     try std.testing.expect(tc.grease != null);
     try std.testing.expect(!tc.ech_grease);
+}
+
+test "ACME predecessor guard refuses publication before writing either output" {
+    const stale = struct {
+        fn reject(_: *const anyopaque) anyerror!void {
+            return error.Replaced;
+        }
+    };
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = [_][]const u8{ "chain.pem", "key.pem" };
+    for (paths) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "newer generation" });
+    var key = ecdsa_p256.generate(io);
+    defer ecdsa_p256.wipeKeyPair(&key);
+    var sink = EffectSink{
+        .allocator = std.testing.allocator,
+        .io = io,
+        .dir = tmp.dir,
+        .cert_out_path = paths[0],
+        .key_out_path = paths[1],
+        .cert_key = key,
+        .predecessor_guard = .{ .ctx = &tmp, .checkFn = stale.reject },
+    };
+    try std.testing.expectError(error.Replaced, sink.handle(.{ .write_cert = .{ .pem = "old response" } }));
+    try std.testing.expect(!sink.cert_written);
+    for (paths) |path| {
+        const bytes = try tmp.dir.readFileAlloc(io, path, std.testing.allocator, .limited(128));
+        defer std.testing.allocator.free(bytes);
+        try std.testing.expectEqualStrings("newer generation", bytes);
+    }
 }

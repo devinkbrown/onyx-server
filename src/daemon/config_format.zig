@@ -1039,6 +1039,9 @@ pub const Config = struct {
         dns_hook: ?[]const u8 = null,
         dns_hook_timeout_ms: u32 = acme_runner.default_dns_hook_timeout_ms,
         dns_propagation_delay_ms: u32 = acme_runner.default_dns_propagation_delay_ms,
+        /// Poll the ACME Renewal Information endpoint as an advisory hint.
+        /// Disabled by default; it never replaces the configured renewal policy.
+        renewal_info: bool = false,
     };
 
     /// Server-side OCSP stapling. When `enabled` and the `[tls]` leaf carries an
@@ -2030,6 +2033,7 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
 
     // [acme]
     if (try optBool(&doc, "acme.enabled")) |b| cfg.acme.enabled = b;
+    if (try optBool(&doc, "acme.renewal_info")) |b| cfg.acme.renewal_info = b;
     try setStr(allocator, resolver, doc.getString("acme.directory_url"), &cfg.acme.directory_url);
     try setOpt(allocator, resolver, doc.getString("acme.domain"), &cfg.acme.domain);
     try setOpt(allocator, resolver, doc.getString("acme.contact"), &cfg.acme.contact);
@@ -5792,6 +5796,7 @@ test "parseToml: [acme] section projects onto Config" {
         \\irc = 6680
         \\[acme]
         \\enabled = true
+        \\renewal_info = true
         \\directory_url = "https://acme.example/directory"
         \\domain = "irc.example.test"
         \\contact = "mailto:admin@example.test"
@@ -5815,6 +5820,7 @@ test "parseToml: [acme] section projects onto Config" {
     defer cfg.deinit(allocator);
 
     try testing.expect(cfg.acme.enabled);
+    try testing.expect(cfg.acme.renewal_info);
     try testing.expectEqualStrings("https://acme.example/directory", cfg.acme.directory_url);
     try testing.expectEqualStrings("irc.example.test", cfg.acme.domain.?);
     try testing.expectEqualStrings("mailto:admin@example.test", cfg.acme.contact.?);
@@ -5938,6 +5944,7 @@ test "parseToml: [acme] omitted keeps renewal disabled defaults and validates ra
     defer cfg.deinit(allocator);
 
     try testing.expect(!cfg.acme.enabled);
+    try testing.expect(!cfg.acme.renewal_info);
     try testing.expectEqualStrings(acme_default_directory_url, cfg.acme.directory_url);
     try testing.expectEqual(@as(?[]const u8, null), cfg.acme.domain);
     try testing.expectEqual(@as(?[]const u8, null), cfg.acme.contact);
@@ -5981,6 +5988,15 @@ test "parseToml: [acme] omitted keeps renewal disabled defaults and validates ra
         \\irc = 6680
         \\[acme]
         \\check_interval = "0s"
+        \\
+    , .{}));
+    try testing.expectError(error.ParseError, parseToml(allocator,
+        \\[node]
+        \\id = 1
+        \\[listen]
+        \\irc = 6680
+        \\[acme]
+        \\renewal_info = "true"
         \\
     , .{}));
 }

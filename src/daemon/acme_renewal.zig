@@ -23,6 +23,8 @@ pub const dormant_spawn_options: std.Thread.SpawnConfig = .{};
 const dlog = @import("dlog.zig");
 const linux = std.os.linux;
 
+const ari = @import("../proto/acme_ari.zig");
+const tls_clock = @import("tls_clock.zig");
 const acme_cli = @import("acme_cli.zig");
 const acme_runner = @import("acme_runner.zig");
 const config_format = @import("config_format.zig");
@@ -39,7 +41,7 @@ const wake_poll_ms: u64 = 1000;
 /// First expiry check after a cold boot: the certificate may have entered its
 /// renewal window, or expired, while the daemon was down, so it is checked
 /// soon instead of a full `check_interval` later. A check that is not due only
-/// reads the local certificate file. Helix successors do not use this: they
+/// reads the local certificate file unless renewal_info is enabled. Helix successors
 /// restore the predecessor's exact schedule from the HXAC checkpoint.
 const initial_check_delay_ms: u64 = 60_000;
 const max_cert_file_bytes: usize = 256 * 1024;
@@ -51,6 +53,72 @@ pub fn shouldRenew(not_after_unix: i64, now_unix: i64, renew_before_days: u16) b
     const threshold_seconds: i64 = @as(i64, renew_before_days) * seconds_per_day;
     return (not_after_unix - now_unix) <= threshold_seconds;
 }
+
+pub const Advice = struct {
+    leaf_hash: [32]u8 = @splat(0),
+    window_start: i64 = 0,
+    window_end: i64 = 0,
+    due_unix: i64 = 0,
+    next_poll_ms: i64 = 0,
+    failures: u8 = 0,
+
+    pub fn validate(self: Advice) error{InvalidSnapshot}!void {
+        if (self.next_poll_ms == 0) {
+            if (!std.meta.eql(self, Advice{})) return error.InvalidSnapshot;
+            return;
+        }
+        if (self.next_poll_ms < 0 or std.mem.allEqual(u8, &self.leaf_hash, 0) or self.failures > 8) return error.InvalidSnapshot;
+        if (self.window_start == 0 and self.window_end == 0 and self.due_unix == 0) {
+            if (self.failures == 0) return error.InvalidSnapshot;
+        } else if (self.window_start < -62167305600 or self.window_end > 253402387200 or
+            self.due_unix < self.window_start or self.due_unix >= self.window_end) return error.InvalidSnapshot;
+    }
+
+    pub fn validateAt(self: Advice, captured_ms: i64, checks: u64) error{InvalidSnapshot}!void {
+        try self.validate();
+        if ((checks == 0 and self.next_poll_ms != 0) or
+            self.next_poll_ms > captured_ms +| (@as(i64, ari.max_retry_seconds) * 1000)) return error.InvalidSnapshot;
+    }
+
+    fn forLeaf(self: Advice, hash: [32]u8) bool {
+        return self.next_poll_ms > 0 and std.mem.eql(u8, &self.leaf_hash, &hash);
+    }
+
+    fn hasWindow(self: Advice) bool {
+        return self.window_end > self.window_start;
+    }
+
+    fn accept(self: *Advice, hash: [32]u8, info: acme_runner.RenewalInfo, mono: i64, io: std.Io) void {
+        const window = info.window;
+        if (!self.forLeaf(hash) or self.window_start != window.start or self.window_end != window.end) {
+            var seed: u64 = undefined;
+            io.random(std.mem.asBytes(&seed));
+            var prng = std.Random.DefaultPrng.init(seed);
+            const offset = prng.random().uintLessThan(u64, @intCast(window.end - window.start));
+            self.* = .{ .leaf_hash = hash, .window_start = window.start, .window_end = window.end, .due_unix = window.start + @as(i64, @intCast(offset)) };
+        }
+        self.failures = 0;
+        self.next_poll_ms = mono +| (@as(i64, info.retry_seconds) * 1000);
+    }
+
+    // Retain an accepted appointment while retrying a refresh. After seven
+    // transient errors, switch to the six-hour long-term interval (§4.3.3).
+    fn deferPoll(self: *Advice, hash: [32]u8, mono: i64, err: anyerror) void {
+        if (!self.forLeaf(hash)) self.* = .{ .leaf_hash = hash };
+        self.failures = switch (err) {
+            error.ConnectTimeout, error.RecvTimeout, error.ConnectionClosed, error.TemporaryServerError => @min(8, self.failures + 1),
+            else => 8,
+        };
+        const delay: i64 = if (self.failures == 8) 6 * 3600 else @as(i64, 60) << @intCast(self.failures - 1);
+        self.next_poll_ms = mono +| delay * 1000;
+    }
+
+    fn deadline(self: Advice, local_cutoff: i64, now: i64, mono: i64) i64 {
+        const due = if (self.hasWindow()) @min(local_cutoff, self.due_unix) else local_cutoff;
+        const next = mono +| (@max(0, due -| now) *| 1000);
+        return if (self.next_poll_ms > mono) @min(next, self.next_poll_ms) else next;
+    }
+};
 
 pub const Service = struct {
     allocator: std.mem.Allocator,
@@ -64,6 +132,7 @@ pub const Service = struct {
     next_check_ms: i64 = 0,
     completed_checks: u64 = 0,
     last_outcome: Outcome = .none,
+    advice: Advice = .{},
     /// Live tls-alpn-01 challenge certificates (empty outside an issuance).
     tls_alpn01: acme_runner.TlsAlpn01Store = .{},
 
@@ -173,7 +242,7 @@ pub const Service = struct {
         return self.captureCut(.unstarted);
     }
     fn captureCut(self: *Service, execution: Execution) !Snapshot {
-        return .{ .config_digest = try configDigest(self.acme, self.tls), .next_check_ms = self.next_check_ms, .completed_checks = self.completed_checks, .last_outcome = self.last_outcome, .captured_monotonic_ms = platform.monotonicMillis(), .execution = execution };
+        return .{ .config_digest = try configDigest(self.acme, self.tls), .next_check_ms = self.next_check_ms, .completed_checks = self.completed_checks, .last_outcome = self.last_outcome, .advice = if (self.acme.renewal_info) self.advice else null, .captured_monotonic_ms = platform.monotonicMillis(), .execution = execution };
     }
     /// Source arrival proves there is no live runIssue child: its deferred
     /// challenge.shutdown/join and TokenStore/key/anchor cleanup have finished.
@@ -199,6 +268,7 @@ pub const Service = struct {
         self.next_check_ms = snapshot.next_check_ms;
         self.completed_checks = snapshot.completed_checks;
         self.last_outcome = snapshot.last_outcome;
+        self.advice = snapshot.advice orelse .{};
     }
     fn worker(self: *Service) void {
         self.runtime.markEntered();
@@ -220,11 +290,17 @@ pub const Service = struct {
             }
             self.checkOnce();
             self.completed_checks += 1;
-            self.next_check_ms = platform.monotonicMillis() +| (std.math.cast(i64, self.acme.check_interval_ms) orelse std.math.maxInt(i64));
         }
     }
 
     fn checkOnce(self: *Service) void {
+        var wake: i64 = std.math.maxInt(i64);
+        self.checkAt(&wake);
+        const interval = std.math.cast(i64, self.acme.check_interval_ms) orelse std.math.maxInt(i64);
+        self.next_check_ms = @min(wake, platform.monotonicMillis() +| interval);
+    }
+
+    fn checkAt(self: *Service, wake: *i64) void {
         self.last_outcome = .skipped;
         const domain = self.acme.domain orelse {
             dlog.log("onyx-server: acme renewal skipped: [acme].domain is not configured\n", .{});
@@ -243,21 +319,34 @@ pub const Service = struct {
             return;
         };
 
-        const now = @divTrunc(platform.realtimeMillis(), 1000);
-        const not_after = certFileLeafNotAfterUnix(self.allocator, self.io, cert_path) catch |err| {
+        const leaf = readLeaf(self.allocator, self.io, cert_path, if (self.acme.renewal_info) domain else null) catch |err| {
             self.last_outcome = .failed;
             dlog.log("onyx-server: acme renewal skipped: cannot read TLS cert file {s} ({s})\n", .{ cert_path, @errorName(err) });
             return;
         };
+        const now = tls_clock.realtimeUnixSeconds() orelse {
+            self.last_outcome = .failed;
+            dlog.log("onyx-server: acme renewal skipped: clock unavailable\n", .{});
+            return;
+        };
+        const not_after = leaf.not_after;
+        if (self.acme.renewal_info and !self.advice.forLeaf(leaf.hash)) self.advice = .{};
+        const local_due = shouldRenew(not_after, now, self.acme.renew_before_days);
+        const early = !local_due and self.acme.renewal_info and (self.consult(cert_path, &leaf, wake) catch {
+            self.last_outcome = .failed;
+            wake.* = platform.monotonicMillis() +| 60_000;
+            dlog.log("onyx-server: acme renewal advisory interrupted, rechecking current leaf\n", .{});
+            return;
+        });
         const remaining_days: i64 = if (not_after > now) @divTrunc(not_after - now, seconds_per_day) else 0;
-        if (!shouldRenew(not_after, now, self.acme.renew_before_days)) {
+        if (!local_due and !early) {
             self.last_outcome = .not_due;
             dlog.log("onyx-server: acme renewal not due for {s}: leaf expires in {d}d\n", .{ domain, remaining_days });
             return;
         }
 
         dlog.log("onyx-server: acme renewal due for {s}: leaf expires in {d}d\n", .{ domain, remaining_days });
-        const wrote = self.runIssue(domain, cert_path, key_path) catch |err| {
+        const wrote = self.runIssue(domain, cert_path, key_path, &leaf) catch |err| {
             self.last_outcome = .failed;
             dlog.log("onyx-server: acme renewal failed for {s} ({s})\n", .{ domain, @errorName(err) });
             return;
@@ -273,13 +362,62 @@ pub const Service = struct {
             self.server.requestAcmeTlsReload();
             self.last_outcome = .reload_requested;
             dlog.log("onyx-server: acme renewal wrote certs for {s}; TLS reload requested on reactor 0\n", .{domain});
+            if (self.acme.renewal_info) self.afterIssue(cert_path, &leaf, wake);
         } else {
             self.last_outcome = .failed;
             dlog.log("onyx-server: acme renewal wrote certs for {s} but TLS reload is unsupported on this platform\n", .{domain});
         }
     }
 
-    fn runIssue(self: *Service, domain: []const u8, cert_path: []const u8, key_path: []const u8) !bool {
+    fn fetchAdvice(self: *Service, leaf: *const Leaf, guard: LeafGuard) !acme_runner.RenewalInfo {
+        const bundle = try std.Io.Dir.cwd().readFileAlloc(self.io, self.acme.ca_bundle_path, self.allocator, .limited(@intCast(self.acme.ca_bundle_max_bytes)));
+        defer self.allocator.free(bundle);
+        var anchors = try acme_cli.loadTrustAnchors(self.allocator, bundle);
+        defer freeTrustAnchors(self.allocator, &anchors);
+        return acme_runner.RenewalInfo.fetch(self.allocator, self.io, self.acme, anchors.items, leaf.id[0..leaf.id_len], guard);
+    }
+
+    // The local threshold always wins. Leave time for DNS and two bounded
+    // TLS exchanges before either an appointment or the local deadline.
+    fn consult(self: *Service, path: []const u8, leaf: *const Leaf, wake: *i64) !bool {
+        if (!self.advice.forLeaf(leaf.hash)) self.advice = .{};
+        const cutoff = leaf.not_after - @as(i64, self.acme.renew_before_days) * seconds_per_day;
+        var now = tls_clock.realtimeUnixSeconds() orelse return error.ClockUnavailable;
+        var mono = platform.monotonicMillisChecked() orelse return error.ClockUnavailable;
+        const first_due = if (self.advice.hasWindow()) @min(cutoff, self.advice.due_unix) else cutoff;
+        if (now >= first_due) return true;
+        if (leaf.id_len > 0 and mono >= self.advice.next_poll_ms and first_due - now > 60) {
+            const guard = LeafGuard{ .service = self, .cert_path = path, .hash = leaf.hash, .cutoff = cutoff };
+            const result = self.fetchAdvice(leaf, guard);
+            try guard.current();
+            now = tls_clock.realtimeUnixSeconds() orelse return error.ClockUnavailable;
+            mono = platform.monotonicMillisChecked() orelse return error.ClockUnavailable;
+            if (now >= cutoff) return true;
+            if (result) |info| {
+                self.advice.accept(leaf.hash, info, mono, self.io);
+                dlog.log("onyx-server: acme renewal advisory accepted\n", .{});
+            } else |err| {
+                self.advice.deferPoll(leaf.hash, mono, err);
+                dlog.log("onyx-server: acme renewal advisory unavailable, retaining renewal schedule\n", .{});
+            }
+        }
+        if (self.advice.hasWindow() and self.advice.due_unix <= now) return true;
+        wake.* = self.advice.deadline(cutoff, now, mono);
+        return false;
+    }
+
+    fn afterIssue(self: *Service, path: []const u8, previous: *const Leaf, wake: *i64) void {
+        self.advice = .{};
+        const leaf = readLeaf(self.allocator, self.io, path, self.acme.domain) catch return;
+        if (std.mem.eql(u8, &leaf.hash, &previous.hash)) return;
+        // Never recursively place another order, even if a new leaf is
+        // already due. Preserve the normal issuance retry interval.
+        _ = self.consult(path, &leaf, wake) catch return;
+    }
+
+    fn runIssue(self: *Service, domain: []const u8, cert_path: []const u8, key_path: []const u8, previous: *const Leaf) !bool {
+        const guard = LeafGuard{ .service = self, .cert_path = cert_path, .hash = previous.hash, .cutoff = previous.not_after };
+        if (self.acme.renewal_info) try guard.current();
         const bundle_text = try std.Io.Dir.cwd().readFileAlloc(self.io, self.acme.ca_bundle_path, self.allocator, .limited(@intCast(self.acme.ca_bundle_max_bytes)));
         defer self.allocator.free(bundle_text);
 
@@ -329,6 +467,9 @@ pub const Service = struct {
         const result = try acme_runner.issue(self.allocator, self.io, .{
             .directory_url = self.acme.directory_url,
             .domains = &domains,
+            .predecessor_guard = if (self.acme.renewal_info) .{ .ctx = &guard, .checkFn = LeafGuard.checkPredecessor } else null,
+            .replaces = if (self.acme.renewal_info and !account.created and previous.id_len != 0 and
+                self.advice.forLeaf(previous.hash) and self.advice.hasWindow()) previous.id[0..previous.id_len] else null,
             .contacts = contacts,
             .trust_anchors = anchors.items,
             .cert_out_path = cert_path,
@@ -365,21 +506,65 @@ fn sleepMs(ms: u32) void {
     _ = linux.nanosleep(&req, null);
 }
 
-pub fn certFileLeafNotAfterUnix(allocator: std.mem.Allocator, io: std.Io, cert_path: []const u8) !i64 {
+const Leaf = struct {
+    not_after: i64,
+    hash: [32]u8 = @splat(0),
+    id: [128]u8 = undefined,
+    id_len: usize = 0,
+
+    fn parse(der: []const u8, renewal_domain: ?[]const u8) !Leaf {
+        const cert = try x509.parse(der);
+        var result = Leaf{ .not_after = cert.not_after.epoch_seconds };
+        const domain = renewal_domain orelse return result;
+        std.crypto.hash.sha2.Sha256.hash(der, &result.hash, .{});
+        // Only disclose a CertID for the configured DNS identifier. In
+        // particular, an unrelated manually installed leaf is not a renewal.
+        for (cert.san_dns[0..cert.san_dns_count]) |dns| {
+            if (std.ascii.eqlIgnoreCase(dns, domain)) break;
+        } else return result;
+        const key_id = (x509.authorityKeyIdentifier(der) catch null) orelse return result;
+        const id = ari.certId(&result.id, key_id, cert.serial_der) catch return result;
+        result.id_len = id.len;
+        return result;
+    }
+};
+
+fn readLeaf(allocator: std.mem.Allocator, io: std.Io, cert_path: []const u8, renewal_domain: ?[]const u8) !Leaf {
     const raw = try std.Io.Dir.cwd().readFileAlloc(io, cert_path, allocator, .limited(max_cert_file_bytes));
     defer allocator.free(raw);
+    if (!isPem(raw)) return Leaf.parse(raw, renewal_domain);
+    const der_buf = try allocator.alloc(u8, raw.len);
+    defer allocator.free(der_buf);
+    return Leaf.parse(try pem.decode(raw, "CERTIFICATE", der_buf), renewal_domain);
+}
 
-    if (isPem(raw)) {
-        const der_buf = try allocator.alloc(u8, raw.len);
-        defer allocator.free(der_buf);
-        const der = try pem.decode(raw, "CERTIFICATE", der_buf);
-        const cert = try x509.parse(der);
-        return cert.not_after.epoch_seconds;
+pub fn certFileLeafNotAfterUnix(allocator: std.mem.Allocator, io: std.Io, cert_path: []const u8) !i64 {
+    return (try readLeaf(allocator, io, cert_path, null)).not_after;
+}
+
+const LeafGuard = struct {
+    service: *Service,
+    cert_path: []const u8,
+    hash: [32]u8,
+    cutoff: i64,
+
+    fn current(self: LeafGuard) !void {
+        if (self.service.stop_flag.load(.acquire)) return error.Stopped;
+        const actual = try readLeaf(self.service.allocator, self.service.io, self.cert_path, self.service.acme.domain);
+        if (!std.mem.eql(u8, &self.hash, &actual.hash)) return error.Replaced;
     }
 
-    const cert = try x509.parse(raw);
-    return cert.not_after.epoch_seconds;
-}
+    fn checkPredecessor(ctx: *const anyopaque) anyerror!void {
+        const guard: *const LeafGuard = @ptrCast(@alignCast(ctx));
+        try guard.current();
+    }
+
+    pub fn check(self: LeafGuard) !void {
+        try self.current();
+        const now = tls_clock.realtimeUnixSeconds() orelse return error.ClockUnavailable;
+        if (now >= self.cutoff) return error.LocalRenewalDue;
+    }
+};
 
 fn isPem(bytes: []const u8) bool {
     return std.mem.indexOf(u8, bytes, "-----BEGIN") != null;
@@ -388,6 +573,66 @@ fn isPem(bytes: []const u8) bool {
 fn freeTrustAnchors(allocator: std.mem.Allocator, anchors: *std.ArrayList([]u8)) void {
     for (anchors.items) |anchor| allocator.free(anchor);
     anchors.deinit(allocator);
+}
+
+test "ACME ARI keeps the appointment for an unchanged window and honors earlier local deadlines" {
+    const hash: [32]u8 = @splat(1);
+    var advice: Advice = .{};
+    const info = acme_runner.RenewalInfo{ .window = .{ .start = 1000, .end = 1200 }, .retry_seconds = 60 };
+    advice.accept(hash, info, 10, std.testing.io);
+    try advice.validate();
+    const due = advice.due_unix;
+    try std.testing.expect(due >= 1000 and due < 1200);
+    try std.testing.expectEqual(@as(i64, 60010), advice.deadline(1500, 900, 10));
+    try std.testing.expectEqual(@as(i64, 10010), advice.deadline(910, 900, 10));
+    try std.testing.expectEqual(@as(i64, 1010), advice.deadline(1400, due - 1, 10));
+    advice.accept(hash, info, 60010, std.testing.io);
+    try std.testing.expectEqual(due, advice.due_unix);
+    try std.testing.expectEqual(@as(i64, 120010), advice.next_poll_ms);
+    advice.accept(hash, .{ .window = .{ .start = 1, .end = 2 }, .retry_seconds = 120 }, 70000, std.testing.io);
+    try std.testing.expectEqual(@as(i64, 1), advice.due_unix);
+    try std.testing.expectEqual(@as(i64, 70000), advice.deadline(1400, 900, 70000));
+}
+
+test "ACME ARI refresh failures preserve an appointment, back off and reset for another leaf" {
+    const hash: [32]u8 = @splat(1);
+    var advice: Advice = .{};
+    advice.accept(hash, .{ .window = .{ .start = 42, .end = 43 }, .retry_seconds = 60 }, 100, std.testing.io);
+    for ([_]i64{ 60, 120, 240, 480, 960, 1920, 3840, 21600, 21600 }) |secs| {
+        advice.deferPoll(hash, 1000, error.RecvTimeout);
+        try advice.validate();
+        try std.testing.expectEqual(@as(i64, 42), advice.due_unix);
+        try std.testing.expectEqual(1000 + secs * 1000, advice.next_poll_ms);
+    }
+    const other: [32]u8 = @splat(2);
+    advice.deferPoll(other, 2000, error.TemporaryServerError);
+    try advice.validate();
+    try std.testing.expectEqual(@as(u8, 1), advice.failures);
+    try std.testing.expect(!advice.hasWindow() and !advice.forLeaf(hash));
+    advice.deferPoll(other, 3000, error.InvalidWindow);
+    try std.testing.expectEqual(@as(i64, 21603000), advice.next_poll_ms);
+    advice.accept(other, .{ .window = .{ .start = 123, .end = 124 }, .retry_seconds = 86400 }, std.math.maxInt(i64) - 1, std.testing.io);
+    try std.testing.expectEqual(@as(u8, 0), advice.failures);
+    try std.testing.expectEqual(std.math.maxInt(i64), advice.next_poll_ms);
+}
+
+test "ACME ARI only the exact current leaf can make an early renewal due" {
+    var server: server_mod.Server = undefined;
+    const tls: config_format.Config.Tls = .{};
+    var svc = Service.init(std.testing.allocator, std.testing.io, &server, .{ .enabled = true, .renewal_info = true, .renew_before_days = 1 }, &tls);
+    const now = tls_clock.realtimeUnixSeconds() orelse return error.SkipZigTest;
+    var leaf = Leaf{ .hash = @splat(3), .not_after = now + 45 * seconds_per_day };
+    svc.advice.accept(leaf.hash, .{ .window = .{ .start = now - 2, .end = now - 1 }, .retry_seconds = 600 }, 1, std.testing.io);
+    var wake: i64 = std.math.maxInt(i64);
+    try std.testing.expect(try svc.consult("unused", &leaf, &wake));
+    leaf.hash = @splat(4);
+    try std.testing.expect(!try svc.consult("unused", &leaf, &wake));
+    try std.testing.expectEqualDeep(Advice{}, svc.advice);
+    try std.testing.expect(wake > platform.monotonicMillis());
+    leaf.id_len = 1;
+    leaf.not_after = now - 1;
+    try std.testing.expect(try svc.consult("unused", &leaf, &wake));
+    try std.testing.expectEqualDeep(Advice{}, svc.advice);
 }
 
 test "shouldRenew: due inside threshold and at the boundary" {
@@ -474,8 +719,11 @@ pub const Snapshot = struct {
     last_outcome: Outcome,
     captured_monotonic_ms: i64,
     execution: Execution,
+    advice: ?Advice = null,
     pub fn validate(self: *const Snapshot, acme: config_format.Config.Acme, tls: *const config_format.Config.Tls) !void {
         try validateConfig(acme);
+        if (acme.renewal_info != (self.advice != null)) return error.ConfigMismatch;
+        if (self.advice) |advice| try advice.validateAt(self.captured_monotonic_ms, self.completed_checks);
         if (self.next_check_ms < 0 or self.captured_monotonic_ms < 0 or (self.completed_checks == 0 and self.last_outcome != .none)) return error.InvalidSnapshot;
         if (!std.mem.eql(u8, &self.config_digest, &try configDigest(acme, tls))) return error.ConfigMismatch;
     }
@@ -498,6 +746,7 @@ fn validateConfig(acme: config_format.Config.Acme) !void {
 /// any of them changes the digest, which correctly refuses a handoff to or
 /// from a binary that would ignore them.
 const post_v1_acme_fields = [_][]const u8{
+    "renewal_info",
     "account_key_path",
     "challenge",
     "dns_hook",
@@ -573,6 +822,9 @@ test "acme configDigest is unchanged for default post-v1 fields and covers them 
     const base = try configDigest(acme, &tls);
     try std.testing.expectEqualSlices(u8, &legacy.finalResult(), &base);
 
+    acme.renewal_info = true;
+    try std.testing.expect(!std.mem.eql(u8, &base, &try configDigest(acme, &tls)));
+    acme.renewal_info = false;
     acme.challenge = .dns_01;
     const with_challenge = try configDigest(acme, &tls);
     try std.testing.expect(!std.mem.eql(u8, &base, &with_challenge));
