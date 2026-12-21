@@ -97,7 +97,8 @@ def generate_initial_certificates(ssl_bin: str, api_cert: Path, api_key: Path,
 
 
 def pebble_config(path: Path, api_port: int, management_port: int,
-                  http_port: int, tls_port: int, api_cert: Path, api_key: Path) -> None:
+                  http_port: int, tls_port: int, api_cert: Path, api_key: Path,
+                  issuer: str) -> None:
     document = {
         "pebble": {
             "listenAddress": f"{API_HOST}:{api_port}",
@@ -106,7 +107,7 @@ def pebble_config(path: Path, api_port: int, management_port: int,
             "privateKey": str(api_key),
             "httpPort": http_port,
             "tlsPort": tls_port,
-            "keyAlgorithm": "ecdsa",
+            "keyAlgorithm": issuer,
             "profiles": {
                 "default": {
                     "description": "local-interop",
@@ -238,8 +239,8 @@ def wait_served_identity(tls_port: int, root_path: Path, leaf_path: Path,
     return False
 
 
-def check_armor_session(armor: Path, root_path: Path, tls_port: int) -> None:
-    report = run_json(
+def check_armor_session(armor: Path, root_path: Path, tls_port: int, issuer: str) -> None:
+    args = [
         armor,
         "s_client",
         "-connect",
@@ -252,8 +253,11 @@ def check_armor_session(armor: Path, root_path: Path, tls_port: int) -> None:
         GROUP,
         "-alpn",
         "irc",
-        "-json",
-    )
+    ]
+    if issuer == "mldsa":
+        args.append("-require-mldsa-issuers")
+    args.append("-json")
+    report = run_json(*args)
     check(report.get("schema_version") == 1 and report.get("protocol") == "TLSv1.3",
           "unexpected verified Armor session schema", repr(report))
     group = report.get("group")
@@ -265,9 +269,10 @@ def check_armor_session(armor: Path, root_path: Path, tls_port: int) -> None:
     check(type(signature) is dict and (signature.get("name"), signature.get("id")) ==
           ("ecdsa_secp256r1_sha256", 0x0403), "unexpected ACME leaf proof", repr(signature))
     certificate = report.get("certificate")
+    issuer_signature_ids = [0x0905, 0x0905] if issuer == "mldsa" else [0x0403, 0x0403]
     check(type(certificate) is dict and certificate.get("presented_count") == 2 and
           certificate.get("backend") == "native" and
-          certificate.get("issuer_signature_ids") == [0x0403, 0x0403],
+          certificate.get("issuer_signature_ids") == issuer_signature_ids,
           "unexpected issued certificate observation", repr(certificate))
 
 
@@ -382,7 +387,14 @@ def write_config_for_threshold(config_path: Path, *, irc_port: int, tls_port: in
 
 
 def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
-                ssl_bin: str, mode: str) -> None:
+                ssl_bin: str, mode: str, issuer: str, check_ari: bool) -> None:
+    ari_evaluate = None
+    if check_ari:
+        try:
+            from armor_acme_ari import evaluate as ari_evaluate
+        except ImportError as exc:
+            raise RuntimeError("--check-ari requires tools/armor_acme_ari.py") from exc
+
     cache = ROOT / ".zig-cache"
     cache.mkdir(exist_ok=True)
     old_umask = os.umask(0o077)
@@ -394,6 +406,8 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
             os.environ["PEBBLE_VA_NOSLEEP"] = "1"
             os.environ["PEBBLE_WFE_NONCEREJECT"] = "0"
             os.environ["PEBBLE_AUTHZREUSE"] = "0"
+            os.environ["PEBBLE_CHAIN_LENGTH"] = "1"
+            os.environ["PEBBLE_ALTERNATE_ROOTS"] = "0"
             os.environ["NO_PROXY"] = f"{API_HOST},localhost,127.0.0.1"
             os.environ["no_proxy"] = f"{API_HOST},localhost,127.0.0.1"
 
@@ -412,7 +426,7 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
             irc_port, metrics_port = port(), port()
             pebble_path = work / "pebble.json"
             pebble_config(pebble_path, api_port, management_port, http_port, tls_port,
-                          api_cert, api_key)
+                          api_cert, api_key, issuer)
 
             dns_server = address() if mode == "dns-01" else None
             dns_management = address() if mode == "dns-01" else None
@@ -461,6 +475,7 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
             root_fingerprint = None
             previous_cert, previous_key = initial_cert, initial_key
             account_bytes = None
+            ari_cert_ids: list[str] = []
 
             with dns_context:
                 pebble_args = [pebble, "-config", pebble_path]
@@ -501,7 +516,12 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
                             check_private_mode(account_key, "ACME account private key")
                             check(wait_served_identity(tls_port, root_cert, leaf_cert),
                                   "TLS listener did not serve the exact renewed leaf with ALPN irc")
-                            check_armor_session(armor, root_cert, tls_port)
+                            check_armor_session(armor, root_cert, tls_port, issuer)
+                            if ari_evaluate is not None:
+                                cert_id = ari_evaluate(ssl_bin, API_HOST, api_port, api_cert, leaf_cert)
+                                check(isinstance(cert_id, str) and bool(cert_id),
+                                      "ARI helper did not return a public CertID string")
+                                ari_cert_ids.append(cert_id)
                             check_challenge_withdrawn(armor, root_cert, tls_port)
                             if mode == "http-01":
                                 check_http_challenge_withdrawn(http_port, daemon_log)
@@ -538,6 +558,10 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
             check(hashlib.sha256(certificate_der(root_cert)).hexdigest() == root_fingerprint,
                   "pinned Pebble test root changed during issuance")
             check(account_bytes is not None, "ACME account key was not created")
+            if ari_evaluate is not None:
+                check(len(ari_cert_ids) == 2, "ARI check did not observe both confirmed issuances")
+                check(ari_cert_ids[0] != ari_cert_ids[1],
+                      "ARI CertID did not change across certificate replacement")
             if mode == "dns-01":
                 operations = dns_operations(operations_path)
                 check(operations == ["add", "del", "add", "del"],
@@ -552,7 +576,7 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
                       "CA outage changed the persistent account key")
                 check(wait_served_identity(tls_port, root_cert, leaf_cert),
                       "CA outage changed the exact verified serving identity")
-                check_armor_session(armor, root_cert, tls_port)
+                check_armor_session(armor, root_cert, tls_port, issuer)
                 check_private_mode(leaf_key, "active leaf private key")
                 check_private_mode(account_key, "ACME account private key")
                 if mode == "dns-01":
@@ -560,6 +584,8 @@ def run_profile(daemon: Path, armor: Path, pebble: Path, challtestsrv: Path,
                     check(operations == ["add", "del", "add", "del"],
                           "CA outage changed DNS hook operations", repr(operations))
             print(f"PASS {mode}: offline local CA preserved the exact serving identity and account")
+            if ari_evaluate is not None:
+                print(f"PASS {mode}: ARI CertID changed across replacement; daemon scheduling was not tested")
     finally:
         os.umask(old_umask)
 
@@ -572,6 +598,10 @@ def main() -> None:
     parser.add_argument("--challtestsrv", type=Path,
                         help="pebble-challtestsrv binary path (default: PATH lookup)")
     parser.add_argument("--openssl", default=os.environ.get("OPENSSL", "openssl"))
+    parser.add_argument("--issuer", choices=("ecdsa", "mldsa"), default="ecdsa",
+                        help="Pebble issuer key algorithm (default: ecdsa)")
+    parser.add_argument("--check-ari", action="store_true",
+                        help="check public RFC 9773 CertIDs for both confirmed issuances")
     parser.add_argument("--challenge", choices=CHALLENGES,
                         help="run one profile; the default runs all three profiles")
     args = parser.parse_args()
@@ -593,7 +623,7 @@ def main() -> None:
               "Pebble challenge test server executable is unavailable")
     challtestsrv = Path(challtestsrv_value).resolve() if challtestsrv_value else Path(".")
     for mode in modes:
-        run_profile(daemon, armor, pebble, challtestsrv, ssl_bin, mode)
+        run_profile(daemon, armor, pebble, challtestsrv, ssl_bin, mode, args.issuer, args.check_ari)
 
 
 if __name__ == "__main__":
