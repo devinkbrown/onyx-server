@@ -246,7 +246,18 @@ pub const sct_ocsp_extension_oid = [_]u8{ 0x2B, 0x06, 0x01, 0x04, 0x01, 0xD6, 0x
 /// shape as the X.509 extension), so `x509.parseSctList` peels the inner OCTET
 /// STRING to the TLS list bytes.
 pub fn sctListFromSingleExtensions(single_extensions_der: []const u8) Error!?[]const u8 {
+    return findSingleResponseList(single_extensions_der, &sct_ocsp_extension_oid, false);
+}
+
+/// Read a CT v2 TransItemList from the authenticated leaf SingleResponse.
+/// The caller verifies the OCSP signature, CertID and freshness first.
+pub fn transparencyInfoFromSingleExtensions(single_extensions_der: []const u8) Error!?[]const u8 {
+    return findSingleResponseList(single_extensions_der, &x509.transparency_info_oid, true);
+}
+
+fn findSingleResponseList(single_extensions_der: []const u8, target: []const u8, comptime require_unique: bool) Error!?[]const u8 {
     if (single_extensions_der.len == 0) return null;
+    var found: ?[]const u8 = null;
     var extensions = x509.DerReader.init(single_extensions_der);
     while (extensions.hasRemaining()) {
         const one_tlv = try extensions.readExpected(x509.Tag.sequence);
@@ -258,11 +269,14 @@ pub fn sctListFromSingleExtensions(single_extensions_der: []const u8) Error!?[]c
         }
         const value = try one.readExpected(x509.Tag.octet_string);
         try one.expectEmpty();
-        if (std.mem.eql(u8, oid_tlv.value, &sct_ocsp_extension_oid)) {
-            return try x509.parseSctList(value.value);
+        if (std.mem.eql(u8, oid_tlv.value, target)) {
+            if (found != null) return error.InvalidOcspResponse;
+            found = try x509.parseSctList(value.value);
+            // The v1 reader has always returned the first matching list.
+            if (!require_unique) return found;
         }
     }
-    return null;
+    return found;
 }
 
 /// Skew tolerance (seconds) applied to OCSP `thisUpdate`/`nextUpdate` when
@@ -1084,6 +1098,15 @@ test "ocsp parses successful basic response with one good single response" {
     try std.testing.expectEqual(@as(?[]const u8, null), try sctListFromSingleExtensions(single.single_extensions_der));
 }
 
+test "CT v2 SingleResponse reads the inner OCTET STRING and keeps v1 separate" {
+    const info = "\x30\x0e\x06\x03\x2b\x65\x4b\x04\x07\x04\x05hello";
+    try std.testing.expectEqualStrings("hello", (try transparencyInfoFromSingleExtensions(info)).?);
+    try std.testing.expect((try sctListFromSingleExtensions(info)) == null);
+    try std.testing.expect((try transparencyInfoFromSingleExtensions("")) == null);
+    try std.testing.expectError(error.InvalidOcspResponse, transparencyInfoFromSingleExtensions(info ++ info));
+    if (transparencyInfoFromSingleExtensions("\x30\x0c\x06\x03\x2b\x65\x4b\x04\x05hello")) |_| return error.TestUnexpectedResult else |_| {}
+}
+
 test "sctListFromSingleExtensions mines the OCSP SCT extension and fails closed" {
     // Empty singleExtensions ⇒ no SCTs.
     try std.testing.expectEqual(@as(?[]const u8, null), try sctListFromSingleExtensions(""));
@@ -1103,6 +1126,8 @@ test "sctListFromSingleExtensions mines the OCSP SCT extension and fails closed"
         0xAA, 0xBB,
     };
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0xAA, 0xBB }, (try sctListFromSingleExtensions(&ext)).?);
+
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xAA, 0xBB }, (try sctListFromSingleExtensions(&(ext ++ ext))).?);
 
     // A non-matching extension OID (basicConstraints) ⇒ null: not this source.
     const other = [_]u8{ 0x30, 0x08, 0x06, 0x03, 0x55, 0x1D, 0x13, 0x04, 0x01, 0x00 };

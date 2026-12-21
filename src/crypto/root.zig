@@ -43,6 +43,7 @@ pub const rsa_sign = @import("rsa_sign.zig");
 pub const rsa_verify = @import("rsa_verify.zig");
 pub const sasl_scram_client = @import("sasl_scram_client.zig");
 pub const sct = @import("sct.zig");
+pub const sct_v2 = @import("sct_v2.zig");
 pub const secret = @import("secret.zig");
 pub const secure_channel = @import("secure_channel.zig");
 pub const sframe = @import("sframe.zig");
@@ -126,6 +127,7 @@ test {
     _ = rsa_verify;
     _ = sasl_scram_client;
     _ = sct;
+    _ = sct_v2;
     _ = secret;
     _ = secure_channel;
     _ = sframe;

@@ -37,6 +37,7 @@ const x509_verify = @import("x509_verify.zig");
 const ocsp = @import("ocsp.zig");
 const crl = @import("crl.zig");
 const sct = @import("sct.zig");
+const sct_v2 = @import("sct_v2.zig");
 const hash = @import("hash.zig");
 const ecdsa_p256 = @import("ecdsa_p256.zig");
 const rsa_verify = @import("rsa_verify.zig");
@@ -336,6 +337,10 @@ pub const Options = struct {
     /// (presence + distinct-log quorum). Borrowed for the call; the client
     /// deep-copies it (both the slice and each `key_spki_der`).
     ct_logs: []const sct.CtLog = &.{},
+    /// RFC 9162. Require a separate quorum of v2 SCTs on a fresh, validated
+    /// X.509 handshake. A positive verification time and trust anchors are
+    /// mandatory. The client owns a copy of the pins after init.
+    ct_v2_policy: ?sct_v2.Policy = null,
     /// TAMPER DETECTION. When true AND `ct_logs` is non-empty, an SCT that is
     /// present, matches a pinned log, and whose signature is INVALID fails the
     /// handshake closed (`error.BadSct`). Default false: verification still runs
@@ -548,6 +553,7 @@ pub const Client = struct {
     /// `Options.ct_logs`). Empty when CT verification is not configured; each
     /// entry's `key_spki_der` is separately owned and freed on `deinit`.
     ct_logs: []sct.CtLog = &.{},
+    ct_v2_policy: ?sct_v2.Policy = null,
     /// When true and `ct_logs` is non-empty, a signature-invalid pinned SCT fails
     /// the handshake closed (see `Options.enforce_sct`).
     enforce_sct: bool = false,
@@ -847,6 +853,11 @@ pub const Client = struct {
         if ((options.require_mldsa or options.enforce_cert_signature_schemes) and options.offer_raw_public_key) return error.BadHandshake;
         // Raw public keys carry no X.509 chain for the required native policy.
         if (options.windows_chain_policy and options.offer_raw_public_key) return error.BadHandshake;
+        if (options.ct_v2_policy) |policy| {
+            if (options.offer_raw_public_key or options.trust_anchors.len == 0) return error.BadHandshake;
+            _ = try ctVerificationTime(options.now_unix_seconds);
+            sct_v2.validatePolicy(policy) catch return error.BadSct;
+        }
         if (options.receive_record_size_limit < tls_record.record_size_limit_min or options.receive_record_size_limit > tls_record.record_size_limit_max) return error.BadHandshake;
         var seed: [kx.X25519Kx.seed_len]u8 = undefined;
         try osEntropy(&seed);
@@ -884,6 +895,8 @@ pub const Client = struct {
         errdefer if (cert_sig_owned) |s| allocator.free(s);
         const ct_logs_owned = try dupeCtLogs(allocator, options.ct_logs);
         errdefer freeCtLogs(allocator, ct_logs_owned);
+        const v2_policy = if (options.ct_v2_policy) |policy| try dupeCtV2Policy(allocator, policy) else null;
+        errdefer if (v2_policy) |policy| freeCtV2Logs(allocator, policy.logs);
         var group_storage: [tls_policy.max_groups]supported_groups.NamedGroup = undefined;
         @memcpy(group_storage[0..options.groups.len], options.groups);
 
@@ -934,6 +947,7 @@ pub const Client = struct {
             .grease = grease_seed,
             .ech_grease = options.ech_grease,
             .ct_logs = ct_logs_owned,
+            .ct_v2_policy = v2_policy,
             .enforce_sct = options.enforce_sct,
             .require_sct = options.require_sct,
             .require_crl = options.require_crl,
@@ -998,6 +1012,7 @@ pub const Client = struct {
         if (self.ech_grease_ext) |g| self.allocator.free(g);
         if (self.ech_sealer) |*s| s.wipe();
         freeCtLogs(self.allocator, self.ct_logs);
+        if (self.ct_v2_policy) |policy| freeCtV2Logs(self.allocator, policy.logs);
         self.* = undefined;
     }
 
@@ -1050,6 +1065,8 @@ pub const Client = struct {
     pub fn start(self: *Client) Error![]u8 {
         if (self.read_failed or self.state != .idle) return error.BadState;
         try self.validateV2RuntimeState();
+        if (self.ct_v2_policy != null and (self.skip_cert_verify_for_test or self.offer_raw_public_key or
+            self.resume_offer != null or self.early_data != null)) return error.BadState;
         // These void test helpers predate the strict policy surface. Preserve
         // their API, but reject their request before committing a strict
         // ML-DSA handshake.
@@ -1265,7 +1282,7 @@ pub const Client = struct {
     /// 7-day cap, is not offered and cannot carry early data.
     pub fn setSessionTicket(self: *Client, serialized: []const u8, ticket_age_ms: u64) Error!void {
         // An abbreviated handshake does not present a chain to the native gate.
-        if (self.state != .idle or self.windows_chain_policy or self.require_mldsa or self.enforce_cert_signature_schemes) return error.BadState;
+        if (self.state != .idle or self.windows_chain_policy or self.require_mldsa or self.enforce_cert_signature_schemes or self.ct_v2_policy != null) return error.BadState;
         const decoded = try tls_resumption.decodeStoredSession(serialized);
         const suite = try CipherSuite.fromWire(decoded.suite);
         if (decoded.psk.len != suite.hashLen()) return error.BadSession;
@@ -2138,6 +2155,7 @@ pub const Client = struct {
         if (self.ct_logs.len != 0) {
             try eb.add(ext_signed_certificate_timestamp, &.{});
         }
+        if (self.ct_v2_policy != null) try eb.add(ext_transparency_info, &.{});
         if (self.offer_cert_compression) {
             try eb.addTyped(.compress_certificate, &[_]u8{ 2, 0x00, 0x01 });
         }
@@ -2501,6 +2519,7 @@ pub const Client = struct {
         if (self.ct_logs.len != 0) {
             try ext_builder.add(ext_signed_certificate_timestamp, &.{});
         }
+        if (self.ct_v2_policy != null) try ext_builder.add(ext_transparency_info, &.{});
 
         // RFC 8879 certificate compression: advertise the one algorithm we can
         // decode (zlib). algorithms_length=2, then the u16 zlib(1) code point. A
@@ -3202,7 +3221,7 @@ pub const Client = struct {
         // selected it; the default (.x509) falls straight through to the normal,
         // fully trust-verified chain path below.
         if (self.server_cert_type == .raw_public_key) {
-            if (self.require_mldsa or self.enforce_cert_signature_schemes) return error.BadCertificate;
+            if (self.require_mldsa or self.enforce_cert_signature_schemes or self.ct_v2_policy != null) return error.BadCertificate;
             return self.parseRawPublicKey(body);
         }
         if ((self.require_mldsa or self.enforce_cert_signature_schemes) and self.skip_cert_verify_for_test) return error.BadCertificate;
@@ -3223,6 +3242,7 @@ pub const Client = struct {
         // one otherwise. These SCTs sign the FINAL cert (`x509_entry`), unlike the
         // embedded extension's precert SCTs.
         var leaf_tls_ext_scts: ?[]const u8 = null;
+        var transparency_info: ?[]const u8 = null;
         // RFC 9345: raw DelegatedCredential from the leaf entry's extensions, only
         // captured when we advertised the extension (a server MUST NOT send one
         // otherwise; if it does we ignore it and take the normal cert-key path).
@@ -3248,6 +3268,10 @@ pub const Client = struct {
                         if (seen_sct) return error.BadHandshake;
                         seen_sct = true;
                         leaf_tls_ext_scts = entry_ext.data;
+                    } else if (entry_ext.ext_type == ext_transparency_info) {
+                        // Only a solicited leaf list can satisfy this policy.
+                        if (self.ct_v2_policy == null or count != 0 or transparency_info != null) return error.BadHandshake;
+                        transparency_info = entry_ext.data;
                     } else if (count == 0 and self.offer_delegated_credential and
                         entry_ext.ext_type == delegated_credential.extension_type)
                     {
@@ -3292,9 +3316,13 @@ pub const Client = struct {
         }
         const leaf = try x509.parse(chain[0]);
         try enforceOcspMustStaplePolicy(leaf.must_staple, leaf_ocsp_staple);
+        var ocsp_info: ?[]const u8 = null;
         if (leaf_ocsp_staple) |staple| {
             const issuer = try x509.parse(leaf_issuer_der);
-            try verifyOcspStapleForLeaf(staple, leaf, issuer, self.verify_time);
+            const single_exts = try verifyOcspStapleForLeaf(staple, leaf, issuer, self.verify_time);
+            if (self.ct_v2_policy != null) {
+                ocsp_info = ocsp.transparencyInfoFromSingleExtensions(single_exts) catch return error.BadSct;
+            }
         }
         if (self.crl) |crl_der| {
             const issuer_parts = try extractCertParts(leaf_issuer_der);
@@ -3312,6 +3340,17 @@ pub const Client = struct {
         // CT reads only the leaf and its issuer (issuer_key_hash).
         const sct_view = [_][]const u8{ chain[0], leaf_issuer_der };
         try verifyScts(&sct_view, leaf_tls_ext_scts, leaf_ocsp_staple, self.ct_logs, self.enforce_sct, self.require_sct);
+        if (self.ct_v2_policy) |policy| {
+            // An anchor-only path lacks a verified issuer link for the TBS.
+            if (!verify_path or self.skip_cert_verify_for_test or issuer_count == 0) return error.BadCertificate;
+            const issuer_spki = (try extractCertParts(leaf_issuer_der)).spki_der;
+            const sources: sct_v2.Sources = .{ .tls = transparency_info, .ocsp = ocsp_info };
+            _ = sct_v2.verify(self.allocator, policy, chain[0], issuer_spki, sources, try ctVerificationTime(self.verify_time)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InsufficientLogs => return error.InsufficientScts,
+                else => return error.BadSct,
+            };
+        }
         const leaf_spki = (try extractCertParts(chain[0])).spki_der;
         if (self.require_mldsa) {
             if (self.mldsa_leaf != null) return error.BadState;
@@ -3994,6 +4033,7 @@ const ext_status_request: u16 = 5;
 /// TLS-1.3 server may return in the leaf CertificateEntry — signing over the
 /// FINAL certificate (`x509_entry`), not the precertificate — can be collected.
 const ext_signed_certificate_timestamp: u16 = 18;
+const ext_transparency_info: u16 = 52; // RFC 9162 §6.5
 const hello_retry_request_random = [_]u8{
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
     0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
@@ -4395,7 +4435,8 @@ fn enforceOcspMustStaplePolicy(must_staple: bool, staple: ?[]const u8) Error!voi
     if (must_staple and staple == null) return error.BadCertificate;
 }
 
-fn verifyOcspStapleForLeaf(staple_der: []const u8, leaf: x509.Certificate, issuer: x509.Certificate, now_unix: ?i64) Error!void {
+/// Returns only the matched, authenticated SingleResponse's extensions.
+fn verifyOcspStapleForLeaf(staple_der: []const u8, leaf: x509.Certificate, issuer: x509.Certificate, now_unix: ?i64) Error![]const u8 {
     const parsed = try ocsp.parse(staple_der);
     if (parsed.response_status != .successful) return error.BadCertificate;
     if (!ocsp.verifyResponseSignatureWithIssuer(parsed, issuer, now_unix)) return error.BadCertificate;
@@ -4414,6 +4455,7 @@ fn verifyOcspStapleForLeaf(staple_der: []const u8, leaf: x509.Certificate, issue
         // Status is `good` for this CertID; reject stale or not-yet-valid data.
         if (!ocsp.singleServable(single, now, 60)) return error.BadCertificate;
     }
+    return single.single_extensions_der;
 }
 
 fn enforceOcspStatusForSerial(parsed: anytype, leaf_serial: []const u8) Error!void {
@@ -4464,6 +4506,41 @@ fn dupeCtLogs(allocator: Allocator, logs: []const sct.CtLog) Allocator.Error![]s
 fn freeCtLogs(allocator: Allocator, logs: []sct.CtLog) void {
     if (logs.len == 0) return;
     for (logs) |l| allocator.free(l.key_spki_der);
+    allocator.free(logs);
+}
+
+fn ctVerificationTime(seconds: ?i64) Error!u64 {
+    const now = seconds orelse return error.BadState;
+    if (now <= 0) return error.BadState;
+    return std.math.mul(u64, @intCast(now), 1000) catch return error.BadState;
+}
+
+fn dupeCtV2Policy(allocator: Allocator, policy: sct_v2.Policy) Allocator.Error!sct_v2.Policy {
+    const logs = try allocator.alloc(sct_v2.Log, policy.logs.len);
+    var made: usize = 0;
+    errdefer {
+        for (logs[0..made]) |log| {
+            allocator.free(log.log_id);
+            allocator.free(log.key_spki_der);
+        }
+        allocator.free(logs);
+    }
+    for (policy.logs, logs) |src, *dest| {
+        const id = try allocator.dupe(u8, src.log_id);
+        errdefer allocator.free(id);
+        dest.* = src;
+        dest.log_id = id;
+        dest.key_spki_der = try allocator.dupe(u8, src.key_spki_der);
+        made += 1;
+    }
+    return .{ .logs = logs, .min_distinct_logs = policy.min_distinct_logs };
+}
+
+fn freeCtV2Logs(allocator: Allocator, logs: []const sct_v2.Log) void {
+    for (logs) |log| {
+        allocator.free(log.log_id);
+        allocator.free(log.key_spki_der);
+    }
     allocator.free(logs);
 }
 
@@ -8631,6 +8708,164 @@ test "verifyScts: OCSP-delivered SCTs are ignored when the feature is off" {
     // (fail-open); require 1 with only the OCSP source ⇒ below quorum.
     const no_sct_staple = sctTestOcspStaple(a, &serial, null);
     try std.testing.expectError(error.InsufficientScts, verifyScts(&chain, null, no_sct_staple, &[_]sct.CtLog{o.log}, false, 1));
+}
+
+fn ctTestPolicy(a: Allocator) !sct_v2.Policy {
+    const kp = ecdsa_p256.KeyPair.generate(std.testing.io);
+    const logs = try a.alloc(sct_v2.Log, 1);
+    logs[0] = .{
+        .log_id = try a.dupe(u8, "\x2b\x06\x01\x03"),
+        .scheme = .ecdsa_secp256r1_sha256,
+        .key_spki_der = sctTestEcdsaSpki(a, kp.public_key.toUncompressedSec1()),
+    };
+    return .{ .logs = logs };
+}
+
+fn ctTestClientOwnership(a: Allocator, options: Options) !void {
+    var client = try Client.init(a, options);
+    defer client.deinit();
+    const src = options.ct_v2_policy.?.logs[0];
+    const copy = client.ct_v2_policy.?.logs[0];
+    try std.testing.expect(copy.log_id.ptr != src.log_id.ptr and copy.key_spki_der.ptr != src.key_spki_der.ptr);
+    try std.testing.expectEqualSlices(u8, src.log_id, copy.log_id);
+    try std.testing.expectEqualSlices(u8, src.key_spki_der, copy.key_spki_der);
+}
+
+test "CT v2 validates policy, owns every pin, and never resumes without a certificate" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const policy = try ctTestPolicy(arena.allocator());
+    var options = Options{ .server_name = "ct.test", .trust_anchors = &.{"anchor"}, .ct_v2_policy = policy };
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.BadState, Client.init(a, options));
+    options.now_unix_seconds = std.math.maxInt(i64);
+    try std.testing.expectError(error.BadState, Client.init(a, options));
+    options.now_unix_seconds = 1_750_000_000;
+    options.offer_raw_public_key = true;
+    try std.testing.expectError(error.BadHandshake, Client.init(a, options));
+    options.offer_raw_public_key = false;
+    options.ct_v2_policy.?.min_distinct_logs = 2;
+    try std.testing.expectError(error.BadSct, Client.init(a, options));
+    options.ct_v2_policy = policy;
+    try std.testing.checkAllAllocationFailures(a, ctTestClientOwnership, .{options});
+
+    var client = try Client.init(a, options);
+    defer client.deinit();
+    try std.testing.expectError(error.BadState, client.setSessionTicket("invalid", 0));
+    client.disableServerCertVerification();
+    try std.testing.expectError(error.BadState, client.start());
+}
+
+test "CT v2 advertises empty transparency_info alongside status_request independently of v1" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const policy = try ctTestPolicy(a);
+    const spki = policy.logs[0].key_spki_der;
+    const pin = sct.CtLog{ .key_spki_der = spki, .log_id = sct.logIdFromSpki(spki) };
+    for ([_]bool{ false, true }) |v1| {
+        for ([_]bool{ false, true }) |v2| {
+            var client = try Client.init(a, .{
+                .server_name = "ct.test",
+                .trust_anchors = &.{"anchor"},
+                .now_unix_seconds = 1_750_000_000,
+                .ct_logs = if (v1) &.{pin} else &.{},
+                .ct_v2_policy = if (v2) policy else null,
+            });
+            defer client.deinit();
+            const hello = try client.start();
+            var off: usize = 0;
+            const parsed = try parseHandshake(hello[tls_record.record_header_len..], &off);
+            const exts = clientHelloExtensions(parsed.body) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0 }, findClientExt(exts, 5).?);
+            try std.testing.expectEqual(v1, findClientExt(exts, 18) != null);
+            const info = findClientExt(exts, 52);
+            try std.testing.expectEqual(v2, info != null);
+            if (info) |data| try std.testing.expectEqual(@as(usize, 0), data.len);
+        }
+    }
+}
+
+fn ctTestMessage(a: Allocator, leaf: []const u8, lists: []const []const u8) ![]const u8 {
+    var exts: std.ArrayList(u8) = .empty;
+    for (lists) |list| {
+        try appendU16(a, &exts, ext_transparency_info);
+        try appendU16(a, &exts, @intCast(list.len));
+        try exts.appendSlice(a, list);
+    }
+    var body: std.ArrayList(u8) = .empty;
+    try body.append(a, 0);
+    try appendU24(a, &body, 3 + leaf.len + 2 + exts.items.len);
+    try appendU24(a, &body, leaf.len);
+    try body.appendSlice(a, leaf);
+    try appendU16(a, &body, @intCast(exts.items.len));
+    try body.appendSlice(a, exts.items);
+    return body.items;
+}
+
+test "CT v2 accepts a signed leaf CertificateEntry only with the validated issuer and opted-in quorum" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Ed = std.crypto.sign.Ed25519;
+    const root_kp = try Ed.KeyPair.generateDeterministic(@as([32]u8, @splat(0x17)));
+    const leaf_kp = try Ed.KeyPair.generateDeterministic(@as([32]u8, @splat(0x18)));
+    var root_buf: [1024]u8 = undefined;
+    var leaf_buf: [1024]u8 = undefined;
+    const root = try x509_verify.mintEd25519CertExt(&root_buf, "CT Root", "CT Root", root_kp.public_key.toBytes(), root_kp, 1_704_067_200, 1_924_991_999, .{ .is_ca = true });
+    const leaf = try x509_verify.mintEd25519CertExt(&leaf_buf, "CT Root", "ct.test", leaf_kp.public_key.toBytes(), root_kp, 1_704_067_200, 1_924_991_999, .{ .dns_names = &.{"ct.test"} });
+    const oid = "\x2b\x06\x01\x03";
+    const kp = ecdsa_p256.KeyPair.generate(std.testing.io);
+    const pin = sct_v2.Log{ .log_id = oid, .key_spki_der = sctTestEcdsaSpki(a, kp.public_key.toUncompressedSec1()), .scheme = .ecdsa_secp256r1_sha256 };
+    const ts = 1_750_000_000_000;
+    const wire = @import("../proto/ct_v2.zig");
+    const issuer_hash = hash.Sha256.hash((try extractCertParts(root)).spki_der);
+    var scratch: [2048]u8 = undefined;
+    const message = try wire.buildSignedData(&scratch, .{
+        .kind = .x509_sct,
+        .log_id = oid,
+        .timestamp_ms = ts,
+        .extensions = "",
+        .signature = "",
+    }, issuer_hash, (try x509_verify.linkInfo(leaf)).tbs_der);
+    var sig_buf: [ecdsa_p256.Signature.der_encoded_length_max]u8 = undefined;
+    const sig = try ecdsa_p256.signatureToDer(try ecdsa_p256.sign(message, kp), &sig_buf);
+    var item: std.ArrayList(u8) = .empty;
+    try item.appendSlice(a, "\x01\x02\x04" ++ oid);
+    var stamp: [8]u8 = undefined;
+    std.mem.writeInt(u64, &stamp, ts, .big);
+    try item.appendSlice(a, &stamp);
+    try appendU16(a, &item, 0);
+    try appendU16(a, &item, @intCast(sig.len));
+    try item.appendSlice(a, sig);
+    const list = sctTestListMulti(a, &.{item.items});
+    const options = Options{
+        .server_name = "ct.test",
+        .trust_anchors = &.{root},
+        .ct_v2_policy = .{ .logs = &.{pin} },
+        .now_unix_seconds = ts / 1000,
+    };
+    const body = try ctTestMessage(a, leaf, &.{list});
+    var client = try Client.init(std.testing.allocator, options);
+    defer client.deinit();
+    try client.parseAndVerifyCertificate(body);
+    try std.testing.expect(client.verified_certificate != null);
+
+    var other = options;
+    other.ct_v2_policy = null;
+    var disabled = try Client.init(a, other);
+    defer disabled.deinit();
+    try std.testing.expectError(error.BadHandshake, disabled.parseAndVerifyCertificate(body));
+    var missing = try Client.init(a, options);
+    defer missing.deinit();
+    try std.testing.expectError(error.InsufficientScts, missing.parseAndVerifyCertificate(try ctTestMessage(a, leaf, &.{})));
+    try std.testing.expectError(error.BadHandshake, missing.parseAndVerifyCertificate(try ctTestMessage(a, leaf, &.{ list, list })));
+    try std.testing.expectError(error.BadHandshake, missing.parseAndVerifyCertificate(try ctTestMessage(a, leaf, &.{ "", list })));
+    try std.testing.expectError(error.InsufficientScts, missing.parseAndVerifyCertificate(try ctTestMessage(a, leaf, &.{""})));
+    const bad = try a.dupe(u8, body);
+    bad[bad.len - 1] ^= 1;
+    try std.testing.expectError(error.BadSct, missing.parseAndVerifyCertificate(bad));
+    try std.testing.expect(missing.verified_certificate == null);
 }
 
 test "Client advertises the SCT extension only when CT logs are pinned" {

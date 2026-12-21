@@ -110,6 +110,7 @@ pub const e2ee_group_delivery = @import("e2ee_group_delivery.zig");
 pub const e2ee_policy = @import("e2ee_policy.zig");
 pub const ec_pkcs = @import("ec_pkcs.zig");
 pub const ech_config = @import("ech_config.zig");
+pub const ct_v2 = @import("ct_v2.zig");
 pub const svcb_rdata = @import("svcb_rdata.zig");
 pub const echo_message = @import("echo_message.zig");
 pub const ech = @import("ech.zig");
@@ -487,6 +488,7 @@ test {
     _ = e2ee_policy;
     _ = ec_pkcs;
     _ = ech_config;
+    _ = ct_v2;
     _ = svcb_rdata;
     _ = echo_message;
     _ = ech;
