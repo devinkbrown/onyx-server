@@ -50,7 +50,12 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 | QUIC connection, handshake, trust and listener tests, each of Debug and ReleaseSafe | 167 | 5 | 0 |
 | Extended QUIC and HTTP/3 selection with HTTP/3 curl, each of Debug and ReleaseSafe | 372 | 3 | 0 |
 | Independent QUIC peers, both builds and both OpenSSL versions | 32 | 0 | 0 |
-| QUIC client with quic-go, each of Debug, ReleaseSafe and ReleaseFast | 32 | 0 | 0 |
+| QUIC client with quic-go, each of three x86-64 and two emulated ARM64 builds | 48 | 0 | 0 |
+| QUIC timing checks for direct and mixed issuers, each of those five builds | 12 | 0 | 0 |
+| QUIC, each of Linux Debug and ReleaseSafe | 312 | 3 | 0 |
+| QUIC connection, handshake and trust selection, each of Windows PE Debug and ReleaseSafe | 232 | 0 | 0 |
+| [All twelve QUIC issuer signature schemes](#all-twelve-quic-issuer-signature-schemes), ten runs across Linux, ARM64 and Windows PE | 12 | 0 | 0 |
+| [Bounded custody service load](#one-listening-socket-across-signer-changes), eight runs across Linux and ARM64 | 64 | 0 | 0 |
 | [TLS certificate status](#tls-certificate-status-on-loopback), two OpenSSL versions and four client builds | 1,600 | 0 | 0 |
 | [CLI status verification](#ocsp-request-encoding-and-cli-verification), each of Debug and ReleaseFast | 128 | 0 | 0 |
 
@@ -954,6 +959,14 @@ slot reuse. They cannot predict service latency.
 | Native x86-64 | 90–225 ms | 30–46 ms |
 | Emulated ARM64 | 645–1,084 ms | 236–324 ms |
 
+**Failure-site diagnostics.** The [service driver](../../tools/armor_custody_service.py)
+now reports the innermost driver function and line on unexpected failures
+without echoing child output, exception text or private paths. Its
+[unit checks](../../tools/test_armor_custody_drain.py) verify that foreign
+frames are skipped and private markers are withheld. All eight runs across
+Debug and ReleaseSafe, native x86-64 and emulated ARM64, and OpenSSL
+3.5.9 and 4.1.1 passed again after that change.
+
 The [lifecycle](../../tools/armor_custody_service_lifecycle.py) and
 [restart](../../tools/armor_custody_service_restart.py) drivers ran with
 OpenSSL 4.1.1 in all four builds. Per build they verified the following.
@@ -1243,6 +1256,40 @@ These timings include the local relay, concurrent test load, TLS
 processing, serialized signing and the supervisor's observation time.
 They exclude setup and the wait for all eight retries in each group. They
 cannot isolate the cost of a signature or predict service throughput.
+
+**Bounded sustained admission load.** The [load driver](../../tools/armor_custody_service_load.py)
+and its [unit checks](../../tools/test_armor_custody_service_load.py) fed
+64 sequential ML-DSA-65 jobs through a bounded 16-entry FIFO on one
+unchanged inherited loopback listener. Eight real TLS 1.3
+HelloRetryRequests stayed pinned while alternating four-worker cohorts
+were released, verified, closed and replenished. The driver installs a
+`SIGTERM` handler for orderly cleanup of temporary fixtures and child
+processes. All eight runs verified 64 distinct signed receipts, 64
+verified TLS echoes with clean close and worker exit, eight overlapping
+live pins and an unchanged issuer record.
+
+| Linux target | Build | OpenSSL | Signed receipt p50 / p95 / max | Verified echo & exit p50 / p95 / max | Enqueue to complete p50 / p95 / max | Throughput |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Native x86-64 | Debug | 3.5.9 | 56.3 / 100.8 / 124.5 ms | 89.3 / 126.1 / 148.2 ms | 1,622.6 / 1,683.7 / 1,699.4 ms | 12.163 jobs/s |
+| Native x86-64 | Debug | 4.1.1 | 59.3 / 111.3 / 153.4 ms | 92.6 / 137.6 / 182.2 ms | 1,652.3 / 1,764.4 / 1,787.3 ms | 11.744 jobs/s |
+| Native x86-64 | ReleaseSafe | 3.5.9 | 6.0 / 9.4 / 11.6 ms | 65.9 / 103.6 / 105.9 ms | 663.9 / 770.1 / 771.8 ms | 29.480 jobs/s |
+| Native x86-64 | ReleaseSafe | 4.1.1 | 5.6 / 10.0 / 11.1 ms | 64.7 / 101.4 / 103.1 ms | 678.5 / 757.6 / 760.5 ms | 28.617 jobs/s |
+| Emulated ARM64 | Debug | 3.5.9 | 551.0 / 881.6 / 1,044.0 ms | 742.9 / 1,046.2 / 1,254.3 ms | 12,201.2 / 12,846.2 / 13,054.3 ms | 1.578 jobs/s |
+| Emulated ARM64 | Debug | 4.1.1 | 540.5 / 939.7 / 1,133.9 ms | 728.9 / 1,101.4 / 1,338.5 ms | 12,424.6 / 12,993.6 / 13,138.9 ms | 1.556 jobs/s |
+| Emulated ARM64 | ReleaseSafe | 3.5.9 | 48.3 / 73.0 / 98.7 ms | 84.6 / 106.7 / 141.1 ms | 2,392.8 / 2,442.9 / 2,465.3 ms | 8.299 jobs/s |
+| Emulated ARM64 | ReleaseSafe | 4.1.1 | 49.2 / 103.4 / 131.9 ms | 82.9 / 130.9 / 171.9 ms | 2,405.4 / 2,462.9 / 2,495.4 ms | 8.181 jobs/s |
+
+Each row summarizes one idle-host local run. The intervals include
+worker startup, signer scheduling, TLS, relay overhead and user-mode
+QEMU for ARM64; they do not isolate signing cost or claim remote
+capacity.
+
+```sh
+python3 -B tools/test_armor_custody_service_load.py
+python3 -B tools/armor_custody_service_load.py \
+  --signer /path/to/signer --server /path/to/server --armor /path/to/armor \
+  --openssl /path/to/openssl --jobs 64
+```
 
 **Failure before accept.** The [listener recovery driver](../../tools/armor_custody_service_listener.py)
 ran on all four builds with both OpenSSL versions. Each run checked
@@ -1891,15 +1938,16 @@ A further pair of ReleaseSafe runs used the build with renewal advice and the su
 
 ### QUIC server authentication and recovery
 
-The [QUIC client](../../src/proto/quic_conn.zig) can require a fresh server certificate path. Supply a [trust policy](../../src/proto/quic_server_trust.zig) through `ClientConfig.server_trust`. Keep its DNS name and DER trust anchors alive and unchanged throughout the handshake. Supply the verification time in Unix seconds for each new connection. A client without this option still checks the Ed25519 proof and Finished but does **not** establish a trusted DNS identity.
+The [QUIC client](../../src/proto/quic_conn.zig) can require a fresh server certificate path. Supply a [trust policy](../../src/proto/quic_server_trust.zig) through `ClientConfig.server_trust`. Keep its DNS name, DER trust anchors and any borrowed proof and issuer lists alive and unchanged throughout the handshake. Supply the verification time in Unix seconds for each new connection. A client without this option still checks the Ed25519 proof and Finished but does **not** establish a trusted DNS identity.
 
 | Client setting | Contract |
 | --- | --- |
 | `issuer_policy = .ed25519_only` | Every verified signature below the trust anchor must be Ed25519. |
 | `issuer_policy = .mldsa_only` | Every verified signature below the trust anchor must be ML-DSA-44, -65 or -87. Choose the endpoint proof separately. |
+| `issuer_policy = .{ .custom = &.{ .ecdsa_secp256r1_sha256, .mldsa65 } }` | Allow either of these signatures on each verified link. A custom list can contain one to twelve distinct supported schemes. See [configuration and migration](../architecture/crypto.md#verified-quic-connections). |
 | `proof_schemes` | Offer one to six distinct schemes in preference order. The default is Ed25519. See the [tested proof and issuer combinations](#quic-endpoint-proof-interoperability). |
 | `require_hybrid_kex = true` | At the connection level, restrict the key exchange to X25519MLKEM768. Supplying this setting alone does not enable server trust. |
-| Either policy | Require a nonempty CA set, a DNS name, and at least one verified link. Refuse a supplied ticket or 0-RTT request. Verify the SAN, leaf time and permitted uses, constraints and issuer path before installing application keys. |
+| All issuer policies | Require a nonempty CA set, a DNS name, and at least one verified link. Refuse a supplied ticket or 0-RTT request. Verify the SAN, leaf time and permitted uses, constraints and issuer path before installing application keys. |
 | `conn.verifiedProofId()` | Return the scheme of the server's verified CertificateVerify after establishment under a trust policy. Otherwise return `null`. |
 | `conn.verifiedIssuerIds()` | A verified client returns the selected path's signature IDs in leaf-first order after establishment. The anchor's self-signature is excluded. A server, an unfinished connection or a client without a trust policy returns `null`. |
 
@@ -1917,7 +1965,54 @@ The [socketless test](../../tools/armor_quic_chain.zig) uses real protected QUIC
 
 The [ML-DSA fixture](../../tools/armor_quic_pq_interop.py) uses disposable certificates and a public test-only Ed25519 seed. OpenSSL verifies the chain independently before the Zig test. The client reports `0x0904` and `0x0905` on the two-link path. Across the two paths the tests reject a different name, an expired leaf, an unrelated CA with the same name, both incompatible issuer policies and an omitted intermediate. Each refusal comes from the client, leaves no application keys or issuer report, and prevents opening a stream. These fixture checks establish the local failure result. The separate tests below check what the peer receives.
 
-Both paths passed on native Linux x86-64 in Debug and ReleaseSafe and on emulated AArch64 in ReleaseSafe with OpenSSL 3.5.9 fixtures. The native ReleaseSafe run also passed with OpenSSL 4.1.1 fixtures. The Ed25519 harness and the focused connection, trust and listener tests passed ReleaseSafe semantic compilation for Windows and FreeBSD on x86-64 and macOS on AArch64. These checks did not execute the tests on those platforms.
+Each path passed under its original preset and an explicit issuer list,
+with both OpenSSL versions and both Debug and ReleaseSafe on native
+Linux x86-64 and emulated Linux ARM64. The two-link test omitted each
+required scheme separately and required refusal each time. The
+nine-certificate test used four allowed schemes with Ed25519 last.
+The [peer suite](../../tools/armor_peer_suite.py) requires all four
+distinct exchanges, a dropped datagram and the pre-validation
+amplification bound for each. The Ed25519 harness and the focused connection, trust and listener tests passed ReleaseSafe semantic compilation for Windows and FreeBSD on x86-64 and macOS on AArch64. These checks did not execute the tests on those platforms.
+
+#### All twelve QUIC issuer signature schemes
+
+The [vector driver](../../tools/armor_quic_issuers_interop.py) generates
+disposable CAs for every supported `signature_algorithms_cert` value and
+issues an Ed25519 `quic.test` leaf under each one. Private issuer and
+leaf keys stay in a separate temporary directory and are removed before
+Zig compiles the [probe](../../tools/armor_quic_issuers.zig). OpenSSL
+checks the CA algorithm, curve, constraints and full verification result
+for each chain before the native test runs.
+
+| Family | TLS SignatureScheme IDs |
+| --- | --- |
+| RSA PKCS#1 v1.5 | `0x0401`, `0x0501`, `0x0601` |
+| ECDSA | `0x0403` (P-256/SHA-256), `0x0503` (P-384/SHA-384) |
+| EdDSA | `0x0807` (Ed25519) |
+| RSA-PSS-RSAE | `0x0804`, `0x0805`, `0x0806` |
+| ML-DSA | `0x0904`, `0x0905`, `0x0906` |
+
+For every scheme the probe checks that both the scrambled twelve-scheme
+offer and the singleton offer pass path verification, report the exact
+non-anchor scheme ID and verify the leaf proof with the public test
+seed. Removing that scheme to form an eleven-scheme list must fail with
+`error.IssuerSignaturePolicy` from the path verifier and
+`error.BadHandshake` from `ServerTrust.verify`. Each ClientHello must
+emit exactly one extension 13 carrying only `0x0807` and exactly one
+extension 50 carrying the exact configured issuer list in order.
+
+All **ten runs** passed 12 of 12 distinct tests with zero skips: Debug
+and ReleaseSafe on native Linux x86-64 and emulated Linux ARM64 with
+both OpenSSL 3.5.9 and 4.1.1 (eight runs), plus isolated Windows PE
+Debug and ReleaseSafe guests with OpenSSL 4.1.1 (two runs). Three
+[receipt tests](../../tools/test_armor_quic_issuers_interop.py) check
+exact case identity, ordering and single terminal summary enforcement.
+
+```sh
+python3 -B tools/test_armor_quic_issuers_interop.py
+python3 -B tools/armor_quic_issuers_interop.py \
+  --openssl /path/to/openssl --optimize ReleaseSafe
+```
 
 #### Closing a rejected handshake
 
@@ -1946,6 +2041,13 @@ The [peer driver](../../tools/armor_quic_pq_peers.py) starts a fresh [WebTranspo
 
 In the loss cases, a loopback UDP relay parses coalesced QUIC v1 packets and discards exactly the first server datagram containing a Handshake packet. The lost datagram also contains an Initial packet. The relay checks later Handshake packets for the same server source connection ID. Direct connections must have no Retry traffic. With Retry, the relay must observe a Retry packet and a client Initial carrying a token. The listener independently checks the count of accepted tokens. Successful recovery still requires the same certificate checks and application result. These observations do not identify a specific retransmission timer or CRYPTO offset.
 
+A separate curl 8.24.0 build with GnuTLS 3.8.14 returned exit code 7
+on the strict direct connection. Its effective priority list disabled
+all groups and then enabled only classical groups. The listener
+required X25519MLKEM768. The combined suite stopped at this row with
+that binary. Check the TLS backend and enabled groups when choosing
+an HTTP/3 client. The successful strict connections used the OpenSSL build.
+
 Each native build mode passed four baseline and four loss cases with each OpenSSL version, 32 connections in total. The relay dropped 1,213 bytes for OpenSSL or 1,233 bytes for curl. Each contained one Initial followed by a 1,160-byte Handshake packet. All four combinations of client and Retry mode recovered. Curl and the OpenSSL command use different QUIC implementations but share the OpenSSL family for certificate verification. These are local interoperability tests with a classical endpoint proof and ML-DSA issuers.
 
 ```sh
@@ -1970,7 +2072,7 @@ python3 -B tools/armor_quic_proof_interop.py \
   --client .zig-cache/armor-quic-proof-client --go "$(command -v go)"
 ```
 
-Each direct connection offers X25519MLKEM768 alone, ALPN `armor-test` and a single CertificateVerify scheme. The peer checks the offers. The client checks the validated issuer signature from the actual path. The issuer signs the leaf directly and the server sends just the leaf. The twelve successful pairs below also require TLS 1.3, QUIC v1, fresh authentication, no early data and a byte-exact request and response on stream 0 with FIN in both directions.
+Each direct connection offers X25519MLKEM768 alone, ALPN `armor-test` and a single CertificateVerify scheme. The peer checks the offers. The client checks the validated issuer signature from the actual path. In the first twelve cases the issuer signs the leaf directly and the server sends just the leaf. These pairs also require TLS 1.3, QUIC v1, fresh authentication, no early data and a byte-exact request and response on stream 0 with FIN in both directions.
 
 | Offered and verified server proof | TLS ID | Ed25519 issuer | ML-DSA-65 issuer |
 | --- | --- | --- | --- |
@@ -1981,13 +2083,61 @@ Each direct connection offers X25519MLKEM768 alone, ALPN `armor-test` and a sing
 | ML-DSA-65 | 0x0905 | Pass | Pass |
 | ML-DSA-87 | 0x0906 | Pass | Pass |
 
-With an ML-DSA-65 leaf, the four refusal controls change either the DNS name or the issuer policy for each issuer. The client requires the complete server flight and checks the same certificate with the rejecting policy and with the corrected policy. There must be no application keys, usable stream, verified proof ID or issuer evidence. The peer must observe the expected offer and no successful connection. A timeout fails the test.
+Four more direct connections used these issuer profiles. Each reported the
+chosen path in leaf-first order and completed an authenticated exchange.
 
-Four more cases require QUIC Retry before accepting an Ed25519 or ML-DSA-44, -65 or -87 proof from an ML-DSA-65 issuer. The Go server requires an address check. The client requires the Retry source ID to match the value authenticated in the server's transport parameters. Three loss cases use an ML-DSA-65 leaf and issuer and drop the first UDP datagram containing a server Handshake packet. They cover a direct connection and Retry with and without a valid staple. The [relay](../../tools/armor_quic_pq_peers.py) checks the later Handshake packets for the original server source ID. It also checks that Retry packets and token-bearing Initials occur only in the Retry cases.
+| Leaf proof | Certificate signatures below the anchor | Evidence |
+| --- | --- | --- |
+| ML-DSA-65 | ECDSA P-256/SHA-256 | Verified issuer ID `0x0403` |
+| ML-DSA-65 | RSA-PSS-RSAE/SHA-256 | Verified issuer ID `0x0804`. The configured root's self-signature used RSA PKCS#1 v1.5 with SHA-384, outside the advertised list. |
+| Ed25519 or ML-DSA-65 | ML-DSA-65 on the leaf, ECDSA P-256/SHA-256 on the intermediate | Both reported `0x0905, 0x0403` despite the reverse order in the offer. |
 
-Nine more cases cover delegated OCSP. Two require a good response, one with each issuer family. One accepts a missing optional staple. The other six refuse an absent required staple, a missing Must-Staple response, revoked status, a different serial, stale status or a responder without OCSP signing authorization. The client checks the same leaf with a good status as a control.
+The Go server requires exactly one certificate signature extension in
+the ClientHello. Its callback exposes extension IDs and the proof offer.
+The Python driver independently compares the public extension 50 bytes
+from the client's transcript with the expected vector for each case.
+This separates certificate preferences from the issuer IDs on the
+validated path. [RFC 9846 §4.3.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.3)
+describes the two signature extensions and the treatment of trust anchors.
 
-All 32 cases passed in each of Debug, ReleaseSafe and ReleaseFast on Linux x86-64 and with a ReleaseSafe Linux AArch64 client under QEMU user-mode emulation. Each dropped datagram contained an Initial and a 1,121-byte Handshake packet, 1,200 bytes in total. In the Retry runs with loss the relay observed two Retry packets and five or six client datagrams carrying token-bearing Initials. The client processes only one Retry per connection, even when the server answers both initial fragments. These packet counts describe the runs. Scheduling and retransmission can change them.
+Eight refusal controls used an ML-DSA-65 leaf. The first four changed the
+DNS name or issuer policy for the Ed25519 and ML-DSA-65 issuers. Two more
+excluded the ECDSA or RSA-PSS issuer. The remaining two omitted each
+required scheme in turn from the mixed path. The client required the
+complete server flight, rejection under the configured policy and a
+successful certificate check under the corrected policy. No usable stream,
+application keys, verified proof ID or issuer report could be available.
+The server had to observe the expected offer and no completed connection.
+A timeout failed the test.
+
+Five more cases required QUIC Retry. An ML-DSA-65 issuer signed leaves
+for Ed25519 and all three ML-DSA proofs. The mixed path used an ML-DSA-65
+proof. The client checked the Retry source ID against the authenticated
+transport parameters. Three loss cases used a direct ML-DSA-65 issuer and
+leaf. The [relay](../../tools/armor_quic_pq_peers.py) dropped the first
+datagram carrying a server Handshake packet and checked the source ID
+in later packets. These runs covered a direct connection and Retry with
+and without a valid staple.
+
+Sixteen cases exercised delegated OCSP. The leaf's immediate issuer
+authorized the responder, including when that issuer was an intermediate.
+A good staple passed under Ed25519, ML-DSA-65 and the mixed chain. One
+connection accepted a missing optional staple. For both the direct
+ML-DSA-65 issuer and the mixed path, six cases refused a missing required
+staple, missing Must-Staple response, revoked status, wrong serial, stale
+status or unauthorized responder. Replacing the leaf staple with the good
+response had to validate the same path, preserving any intermediate bytes.
+
+All **48 cases per build** passed with native Linux x86-64 Debug,
+ReleaseSafe and ReleaseFast clients and emulated Linux ARM64 Debug and
+ReleaseSafe clients. Each lost datagram contained an Initial and a
+1,121-byte Handshake packet, 1,200 bytes in total. Retry runs with loss
+recorded two Retry packets and five or six token-bearing client Initials.
+The client processes one Retry even if the server answers both initial
+fragments. The direct-only option also passed 41 cases on x86-64 Debug.
+Four [receipt tests](../../tools/test_armor_quic_proof_interop.py) check
+offer and path order, both omissions, peer extension counts and the
+status control.
 
 The [connection tests](../../src/proto/quic_conn.zig) exercise the one-byte to two-byte token length transition, arbitrary peer tokens through 1,024 bytes, packet number continuity and allocation failure before accepting a Retry. The client retains the TLS transcript and resends the same Initial CRYPTO stream with new packet protection. See [RFC 9000 §17.2.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.5) and [RFC 9002 §6.3](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.3).
 
@@ -2001,24 +2151,40 @@ The [UDP relay](../../tools/armor_quic_shaped_interop.py) measured a hybrid exch
 
 Before the fix the direct, delayed loss case reached its 20-second timeout in three runs. Once the server acknowledged the client Initial, the client could have no outstanding CRYPTO data and still need to send more bytes to let the server finish address validation. A probe timeout now sends available CRYPTO or an ack-eliciting PING. It uses Handshake keys when possible, otherwise a padded Initial. If the Handshake ACK and probe do not fit after the Initial, a second datagram carries them together. A Handshake ACK or handshake confirmation ends the client's need to probe with no packets in flight. The [timer](../../src/proto/quic_recovery.zig) uses the latest ack-eliciting send in each eligible space and chooses the earliest resulting deadline, as in [RFC 9002 §6.2](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2).
 
-These are single observations in milliseconds from the first client Initial to the verified client command returning. They include local scheduling and process overhead. The ARM64 row used Linux user-mode emulation. Each build also passed the 32 independent peer cases above.
+The timings below are single observations in milliseconds from the first
+client Initial to the verified client command returning. They include
+local scheduling and process overhead. The ARM64 clients used QEMU.
+The first profile has one verified link. The second adds an ECDSA P-256
+signature on the ML-DSA-65 intermediate. Both use the same proof algorithm.
+All 60 exchanges succeeded, including 20 with a lost flight.
 
-| Client | Direct | With delay | With delay and loss | Retry | Retry with delay | Retry with delay and loss |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| x86-64 Debug | 73 | 468 | 879 | 74 | 531 | 931 |
-| x86-64 ReleaseSafe | 7 | 407 | 813 | 7 | 469 | 831 |
-| x86-64 ReleaseFast | 6 | 406 | 809 | 6 | 469 | 831 |
-| ARM64 ReleaseSafe | 89 | 472 | 930 | 95 | 543 | 925 |
+| Issuer path | Client | Direct | With delay | With delay and loss | Retry | Retry with delay | Retry with delay and loss |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct issuer | x86-64 Debug | 69 | 467 | 870 | 87 | 525 | 893 |
+| Direct issuer | x86-64 ReleaseSafe | 7 | 407 | 813 | 8 | 473 | 835 |
+| Direct issuer | x86-64 ReleaseFast | 7 | 408 | 815 | 7 | 469 | 832 |
+| Direct issuer | ARM64 Debug | 609 | 890 | 1,567 | 633 | 937 | 1,466 |
+| Direct issuer | ARM64 ReleaseSafe | 88 | 478 | 932 | 103 | 530 | 921 |
+| Mixed | x86-64 Debug | 123 | 521 | 932 | 104 | 580 | 929 |
+| Mixed | x86-64 ReleaseSafe | 9 | 428 | 831 | 7 | 493 | 834 |
+| Mixed | x86-64 ReleaseFast | 8 | 430 | 833 | 8 | 492 | 836 |
+| Mixed | ARM64 Debug | 731 | 990 | 1,670 | 722 | 1,022 | 1,511 |
+| Mixed | ARM64 ReleaseSafe | 100 | 503 | 961 | 110 | 553 | 936 |
 
 Use the client built above with the same pinned Go peer dependencies.
 
 ```sh
+python3 -B tools/test_armor_quic_proof_interop.py
 python3 -B tools/test_armor_quic_shaped_interop.py
-python3 -B tools/armor_quic_shaped_interop.py \
-  --client .zig-cache/armor-quic-proof-client --go "$(command -v go)"
+for issuer in mldsa65 mixed-ecdsa-mldsa65
+do
+  python3 -B tools/armor_quic_shaped_interop.py \
+    --client .zig-cache/armor-quic-proof-client --go "$(command -v go)" \
+    --issuer "$issuer" || exit 1
+done
 ```
 
-The QUIC, HTTP/3, WebTransport and listener selection passed 381 tests in each of Debug and ReleaseSafe, with three skips in each. Local regression tests include the five-byte ACK boundary, sparse ACK ranges, allocation failures, repeated timeouts and both endpoints' address-validation states. Variable latency, reordering on live links and native ARM performance still require separate measurements.
+The earlier QUIC, HTTP/3, WebTransport and listener selection passed 381 tests in each of Debug and ReleaseSafe, with three skips in each. Local regression tests include the five-byte ACK boundary, sparse ACK ranges, allocation failures, repeated timeouts and both endpoints' address-validation states. Variable latency, reordering on live links and native ARM performance still require separate measurements.
 
 ### OCSP for verified QUIC clients
 
@@ -2589,7 +2755,7 @@ To repeat the original checks, build `zig build quic-interop-server` and run `zi
 
 ### Local peer suite
 
-The [peer runner](../../tools/armor_peer_suite.py) checks thirteen fixed scenarios in order and records whether its source and executable inputs changed. Run from a Git checkout on Linux with `/dev/full` available. The local run used Zig 0.17.0, OpenSSL 3.5.9 and 4.1.1 and an HTTP/3 build of curl 8.24.0. The signed CT over DoT check uses Python linked to OpenSSL 3.5.9. Supply the tools explicitly. The runner does not download dependencies.
+The [peer runner](../../tools/armor_peer_suite.py) checks thirteen fixed scenarios in order and records whether its source and executable inputs changed. Run from a Git checkout on Linux with `/dev/full` available. The local run used Zig 0.17.0, OpenSSL 3.5.9 and 4.1.1 and HTTP/3 curl 8.24.0 linked to OpenSSL 3.5.10. The signed CT over DoT check uses Python linked to OpenSSL 3.5.9. Supply the tools explicitly. The runner does not download dependencies.
 
 ```sh
 zig build install
@@ -2605,7 +2771,7 @@ python3 -B tools/armor_peer_suite.py \
 | TLS peers and tickets | Armor as both TLS client and server, full and resumed HTTP with a real ticket, and the eight-connection in-memory rotation test |
 | ECH over DoT | Six required result lines cover IRC, authenticated retry, changed destination, HTTPS, the paired lifetime test and refusals. A missing, extra or reordered result fails the row. |
 | ECH with two groups | Separate X25519MLKEM768 and SecP256r1MLKEM768 runs with direct and retried handshakes, key overlap, withdrawal and authenticated replacement |
-| QUIC | Two native certificate-path tests, then OpenSSL and curl on loopback with and without Retry and a controlled datagram loss |
+| QUIC | Two native tests cover four exchanges, one with a preset and one with a custom issuer list for each chain. OpenSSL and curl then connect over loopback with and without Retry and a controlled datagram loss. |
 | Certificate compression | 36 ML-DSA sessions, 12 Ed25519 sessions, one disabled-compression fallback and eight [path selections](#which-certificates-the-client-verified) across two trust bundle orders. Five trust or identity checks must fail. |
 | [CT v2](#ct-v2-timestamp-verification) | Eleven direct client cases with OpenSSL 3.5 and eleven HTTP adapter cases with OpenSSL 4. Each row requires five successes and six precise refusals. |
 | [Signed CT lists](#signed-ct-log-updates) | OpenSSL 4 signatures, 27 offline decisions and nine HTTPS handshakes after rotation, with three accepted and six refused. |
@@ -2613,8 +2779,17 @@ python3 -B tools/armor_peer_suite.py \
 
 Check the exit status and the JSON `status`. A complete success has thirteen passing scenario rows and a passing `inputs.stability` row. A failing scenario stops the sequence. Later scenarios are marked as unexecuted. The runner hashes tracked files under `src/`, the selected drivers and supplied executables. Its private copy and fixtures are temporary. It reports aggregate results without copying raw peer output, transcripts, file paths or credentials into the JSON. The binary hashes let a reader compare inputs across runs. They cannot establish how a prebuilt executable was produced.
 
-The thirteen-scenario ReleaseSafe run passed every scenario and the
-input stability check. The previous compression parser rejected the
+With custom QUIC issuer lists, all 13 ReleaseSafe scenarios and the
+input stability check passed using curl 8.24.0 with OpenSSL 3.5.10.
+A separate comparison checked every reported result, all six executable
+hashes and the combined digest of 1,353 source and driver files. All 19
+runner tests passed. The native QUIC row requires both preset exchanges
+and both custom exchanges, including the recovery and send budget checks.
+The [other curl build](#independent-quic-peers-on-loopback) stopped at
+the external QUIC row.
+
+The earlier thirteen-scenario ReleaseSafe run passed every scenario and
+the input stability check. The previous compression parser rejected the
 additional path results. Its replacement checks all four summaries in
 order, including the extra trust refusal. The new signed CT row requires
 all eight summaries and the dated OpenSSL version. All 18 runner tests

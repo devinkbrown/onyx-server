@@ -160,7 +160,7 @@ lists the two service profiles.
 
 ### Verified QUIC connections
 
-A QUIC client can require a particular key exchange, handshake proof and issuer family independently. The following [connection configuration](../../src/proto/quic_conn.zig) selects hybrid exchange, a fresh ML-DSA-65 server proof and an ML-DSA certification path. The application supplies the client connection IDs, transport parameters, reference name, trust anchors and current Unix time.
+A QUIC client can set independent requirements for key exchange, handshake proof and certificate signatures. The following [connection configuration](../../src/proto/quic_conn.zig) selects hybrid exchange, a fresh ML-DSA-65 server proof and an ML-DSA certification path. The application supplies the client connection IDs, transport parameters, reference name, trust anchors and current Unix time.
 
 ```zig
 const config: quic_conn.ClientConfig = .{
@@ -179,7 +179,33 @@ const config: quic_conn.ClientConfig = .{
 };
 ```
 
-Keep the name, anchors, proof list and all borrowed connection inputs alive and unchanged through the handshake. The [trust policy](../../src/proto/quic_server_trust.zig) accepts an ordered list of one to six distinct proof schemes. It defaults to Ed25519 and also supports ECDSA with P-256 and SHA-256, RSA-PSS-RSAE with SHA-256, and ML-DSA-44, -65 and -87. Specify either `.ed25519_only` or `.mldsa_only` separately for the certificate signatures. Both ClientHello messages in a handshake with a TLS retry advertise the proof list in extension 13 and the issuer policy in extension 50. See [RFC 9846 §4.3.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.3).
+Keep the name, anchors, proof list and any custom issuer list alive and unchanged through the handshake. The [trust policy](../../src/proto/quic_server_trust.zig) accepts an ordered list of one to six distinct proof schemes. It defaults to Ed25519 and also supports ECDSA with P-256 and SHA-256, RSA-PSS-RSAE with SHA-256, and ML-DSA-44, -65 and -87. For certificate signatures, choose `.ed25519_only`, `.mldsa_only` or an explicit list. Both ClientHello messages in a handshake with a TLS retry advertise the proof list in extension 13 and the issuer policy in extension 50. See [RFC 9846 §4.3.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.3).
+
+For a transition from an ECDSA P-256 root to an ML-DSA-65 intermediate,
+replace just the `issuer_policy` field in the example above.
+
+```zig
+.issuer_policy = .{ .custom = &.{ .ecdsa_secp256r1_sha256, .mldsa65 } },
+```
+
+The list permits each named scheme on **any** verified link below a
+configured root. It does not require both algorithms or constrain them
+to particular positions. In the [mixed-chain test](../audit/armor-roadmap-validation.md#quic-endpoint-proof-interoperability)
+the leaf carries an ML-DSA-65 signature and the intermediate carries an
+ECDSA signature. The client advertises `0x0403, 0x0905` and reports
+`0x0905, 0x0403` after verification. Use `.mldsa_only` when every
+non-anchor link must have an ML-DSA signature. Choose the required
+handshake proof independently.
+
+A custom list takes one to twelve distinct `SignatureScheme` values.
+Supported certificate signatures include Ed25519, ML-DSA-44, -65 and -87,
+ECDSA P-256/SHA-256 and P-384/SHA-384, and RSA PKCS#1 v1.5 or RSA-PSS
+with an RSA encryption key and SHA-256, SHA-384 or SHA-512. The verifier
+checks the issuing key and signature parameters when building the path.
+Empty, duplicate, unsupported and oversized lists fail before the offer.
+For callers that switch on `quic_handshake.IssuerPolicy`, the type is
+now a tagged union. Handle its `.custom` payload as a borrowed slice.
+Existing preset initializers are unchanged.
 
 The trusted profile requires a fresh certificate. It rejects configured resumption and early data, a certificate requiring an unavailable OCSP staple, and a path without a verified non-anchor signature. Omitting `server_trust` preserves the loopback client's Ed25519 signature check without service-name or CA verification. `offer_hybrid` adds a key share. `require_hybrid_kex` restricts the client's offer to X25519MLKEM768 and rules out early data.
 
