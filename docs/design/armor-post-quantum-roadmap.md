@@ -364,6 +364,14 @@ A failed acquisition stops signing until restart. Select an interval
 the issuer can sustain and account for an earlier read on first use
 or expiry.
 
+The [deadline tests](../audit/armor-roadmap-validation.md#refresh-read-and-shutdown-deadlines)
+exercise two independent limits. An optional read deadline covers one
+update through EOF. A separate supervisor grace period starts after
+the last result and control channel closure. A stalled publisher left
+the issuer decision pending through forced termination. Recovery required
+a newer signed list. The original queued client completed TLS on the
+same listener. Synchronous storage operations can still delay exit.
+
 Before adopting this design for a service, establish the following.
 
 1. Bind each worker to the intended service, issuer and supervisor
@@ -394,7 +402,7 @@ use disposable keys, loopback workers and local issuer records.
 | Cancellation or timeout | Close each endpoint, reuse all eight pin slots repeatedly and complete fresh handshakes after expiry. | Verify scheduling and overload decisions in the production supervisor. |
 | Issuer update during traffic | Refresh on the timer and before using expired status. Refuse waiting and new clients after revocation or failed acquisition. Recover the latest issuer history on restart. | Exercise issuer rollover and independent checkpoint recovery across hosts. Verify the managed publication schedule. |
 | Issuer key change | [Keep one listener](../audit/armor-roadmap-validation.md#one-listening-socket-across-signer-changes) while B serves a queued client and A completes or refuses a pinned retry. Keep established connections active through the return to an eligible A credential. | Verify distribution and retirement of managed anchors. Repeat changeover with the service supervisor and independent checkpoint recovery across hosts. |
-| Storage delay | Keep the refresh off the registry lock. A pending decision prevents proof delivery while other slots can cancel or expire. | Bound recovery and shutdown when the storage worker cannot finish. |
+| Storage delay | Keep refresh off the registry lock. Cancel or expire other slots during a pending update. [Limit a read and force shutdown](../audit/armor-roadmap-validation.md#refresh-read-and-shutdown-deadlines) without losing the pending decision. | Measure blocking storage and recovery on target hosts. Escalate unconfirmed exit without starting a replacement. |
 | Supervisor or signer loss | Drain retries after closing admission. Preserve a queued connection when a signer exits before accept. A lost worker cannot return its accepted stream to the queue. | Verify continuity and crash recovery with the actual supervisor and live listener. Define how to retire established connections after a credential withdrawal. |
 
 ## 4. Certificate operations, privacy and trust signals

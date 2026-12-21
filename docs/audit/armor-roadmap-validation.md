@@ -705,7 +705,7 @@ The [rotation driver](../../tools/armor_mldsa_rotation_interop.py) issued 18 dis
 
 OpenSSL and OpenJDK 25 each verified all 24 proofs. Each rejected all 48 pairings with the other two credentials and all 12 swaps of the A proofs across transcripts. The harness requires a specific invalid-signature result from both verifiers. Truncated input, a trailing byte and a mismatched second key each produced a typed failure with no signature output. The runner checks that the first selections from two registries cannot cancel one another. It also injects an allocation failure at each step of registry initialization and candidate staging, checks allocation balance, confirms the active generation survives and retries staging.
 
-These results passed on Linux x86-64 in Debug and ReleaseSafe and on Linux AArch64 ReleaseSafe under QEMU 11.0.5. OpenSSL 3.5.9 or 4.1.1 and OpenJDK 25 ran on the host. The scenarios interleave operations on one owner. They do not exercise simultaneous mutation from multiple threads.
+The rotation driver passed in Debug and ReleaseSafe on native Linux x86-64 and emulated Linux AArch64 under QEMU. OpenJDK 25 verified every run on the host, alongside OpenSSL 3.5.9 for Debug and 4.1.1 for ReleaseSafe. Each run also checked six revocation scenarios in separate registries. Credential A lost signing permission. B could still sign and C stayed staged. The scenarios interleave operations on one owner. They do not exercise simultaneous mutation from multiple threads.
 
 ```sh
 zig test -OReleaseSafe --dep onyx_server \
@@ -713,7 +713,8 @@ zig test -OReleaseSafe --dep onyx_server \
 zig build-exe -OReleaseSafe --dep onyx_server \
   -Mroot=tools/armor_mldsa_rotation.zig -Monyx_server=src/root.zig \
   -femit-bin=.zig-cache/armor-rotation
-python3 -B tools/armor_mldsa_rotation_interop.py --runner .zig-cache/armor-rotation
+python3 -B tools/armor_mldsa_rotation_interop.py --runner .zig-cache/armor-rotation \
+  --openssl /path/to/openssl-4.1.1
 ```
 
 ### Experimental ML-DSA server handshakes
@@ -846,6 +847,8 @@ zig build-exe -Osafe --dep onyx_server --dep tls_transport \
   -femit-bin="$out/server"
 python3 -B tools/test_armor_custody_interop.py
 python3 -B tools/test_armor_custody_listener.py
+python3 -B tools/test_armor_custody_drain.py
+zig test -Osafe tools/armor_custody_source.zig
 run_custody_check() {
   driver=$1
   shift
@@ -856,17 +859,18 @@ run_custody_check() {
 for driver in interop strict recovery lifecycle batch service \
     service_lifecycle service_storage service_periodic service_schedule \
     service_cadence service_rollover service_trust service_handoff \
-    service_continuity service_listener service_waves
+    service_continuity service_listener service_waves service_timeout service_drain
 do
   run_custody_check "$driver" || exit 1
 done
 run_custody_check service_restart --at-limit
 ```
 
-Each build also passed 37 cases rooted at `tools/armor_custody_server.zig`
-and 17 rooted at `tools/armor_mldsa_crl_args.zig`. Run `zig test` with
-the server module arguments above for the first selection. For the
-second, use the signer module arguments with
+Each build passed 11 cases rooted at `tools/armor_custody_source.zig`,
+37 at `tools/armor_custody_server.zig` and 17 at
+`tools/armor_mldsa_crl_args.zig`. Run `zig test` with the server module
+arguments above for the server cases. For CRL handling, use the
+signer module arguments with
 `-Mroot=tools/armor_mldsa_crl_args.zig`. Omit `-femit-bin` for native tests.
 A cross build needs `--test-no-exec`, an output path and an explicit run
 of the resulting binary under the emulator.
@@ -880,7 +884,7 @@ managed key storage, concurrent signing throughput or production handoff.
 The [batch driver](../../tools/armor_custody_batch.py) uses the same
 binaries and arguments as the single-connection checks. Each run covers
 three ML-DSA issuers. The four Linux builds each ran against OpenSSL
-3.5.9 and 4.1.1. Each build also passed the 51 cases rooted at
+3.5.9 and 4.1.1. Each build also passed the 52 cases rooted at
 `tools/armor_custody_signer.zig` with the signer module arguments above.
 
 | Check | Evidence across eight runs |
@@ -897,14 +901,13 @@ wait for that decision within their own leases.
 
 ### Supervised signer admission
 
-The eighteen drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
-completed 116 runs across four builds. Eleven drivers used both OpenSSL
-versions, including issuer rollover, trust, handoff, continuity,
-listener recovery and grouped retries. The two lifecycle drivers,
-restart, storage and three periodic update drivers used 4.1.1. The
-separate direct issuer, mixed handoff and listener mode checks
-contributed eight runs each,
-for 140 runs in total. Checksums matched for the input sources and
+The twenty drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
+completed 132 runs across four builds. Thirteen drivers used both
+OpenSSL versions, including the refresh and shutdown deadline checks.
+The two lifecycle drivers, restart, storage and three periodic update
+drivers used 4.1.1. Direct issuer, mixed handoff and listener mode checks
+contributed eight runs each. Four [rotation runs](#credential-rotation-with-outstanding-handshakes)
+brought the total to 160. Checksums matched for the input sources and
 binaries before and after the recorded runs.
 
 The [supervisor](../../tools/armor_custody_service.py) starts the
@@ -933,8 +936,8 @@ slot reuse. They cannot predict service latency.
 
 | Linux target | Debug | ReleaseSafe |
 | --- | --- | --- |
-| Native x86-64 | 82–199 ms | 16–25 ms |
-| Emulated ARM64 | 995–1,329 ms | 147–191 ms |
+| Native x86-64 | 78–179 ms | 21–38 ms |
+| Emulated ARM64 | 781–1,371 ms | 183–292 ms |
 
 The [lifecycle](../../tools/armor_custody_service_lifecycle.py) and
 [restart](../../tools/armor_custody_service_restart.py) drivers ran with
@@ -986,6 +989,48 @@ TLS process timeout. The signer stayed alive until the list arrived and
 saved the accepted decision despite the failed connection. A permanently
 blocked read can still delay process exit and release of the issuer lock.
 
+### Refresh read and shutdown deadlines
+
+Each of the four Linux builds ran both drivers with OpenSSL 3.5.9 and
+4.1.1. They used a disposable ML-DSA-65 issuer. The [read tests](../../tools/armor_custody_service_timeout.py)
+set `--refresh-timeout-ms 1500`. The signer starts the clock before
+saving the pending decision. The observer starts later, when it can
+read that exact record. Times below are observations rounded down to
+whole milliseconds.
+
+| Input | Result across eight runs |
+| --- | --- |
+| FIFO without a writer | The waiting TLS retry failed after 1,467–1,492 ms. |
+| Full signed list in two parts around 750 ms, writer still open | The retry failed after 1,468–1,492 ms. Receiving bytes did not renew the deadline. |
+| Idle periodic read with a stalled writer | The last worker cancelled in 0–1 ms. The signer reported a failed update after 1,467–1,528 ms despite the clean cancellation. |
+| Timely FIFO delivery with EOF or a regular file | All 16 retries completed with a verified echo and the expected accepted issuer record. |
+
+None of the 16 failed retries sent the server authentication messages.
+All 24 timeouts preserved the pending decision, prevented restart on
+the old list and recovered with a newer signed list.
+
+The [shutdown tests](../../tools/armor_custody_service_drain.py) kept a
+writer open through the last cancellation and control channel closure.
+The supervisor allowed two seconds for a successful update. A signed
+list supplied 50 ms after closure committed in each run. An empty
+update produced an ordinary failed exit and preserved the pending record.
+
+With a 500 ms grace period and no delivery, the supervisor confirmed
+termination by SIGKILL and reaped the signer 501 ms after observed
+control closure in all eight runs. The issuer lock was held before
+termination and free afterward. A late write failed with `EPIPE`.
+The exact pending record survived. All 16 attempts to restart on the
+old list failed, with and without an old checkpoint. Each replacement
+used a newer signed list and an eligible credential to complete TLS
+with the original client still queued on the retained socket.
+
+Ten [supervisor checks](../../tools/test_armor_custody_drain.py) cover
+the exit and receipt rules, including late observations and unconfirmed
+termination. These trials model local files and FIFOs. The [deadline
+rules](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
+do not guarantee timely return from a blocked kernel operation or
+authorize replacement before confirmed exit.
+
 ### Periodic issuer updates
 
 The [supervised signer](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
@@ -1001,7 +1046,7 @@ Each of the four Linux builds ran three checks with OpenSSL 4.1.1.
 | Driver | Observed behavior |
 | --- | --- |
 | [Periodic publication](../../tools/armor_custody_service_periodic.py) | With each of the three ML-DSA issuer types, the first proof committed a new list before the three-second timer. An idle update then withdrew a leaf pinned across HelloRetryRequest. Both that retry and a fresh connection failed. An eligible replacement recovered. |
-| [Scheduling and shutdown](../../tools/armor_custody_service_schedule.py) | Seven invalid configurations failed before key input. Cancelling before the first update left state unchanged. A first proof reused a completed idle update. Two pairs of held retries completed across two separate reads of a private FIFO. |
+| [Scheduling and shutdown](../../tools/armor_custody_service_schedule.py) | Sixteen invalid configurations failed before key input. Cancelling before the first update left state unchanged. A first proof reused a completed idle update. Four held retries completed across two FIFO reads, first without a deadline and then with 1,500 ms per read. The three-second interval exceeded the read budget. Both runs recovered on restart. |
 | [Wall-clock expiry](../../tools/armor_custody_service_cadence.py) | Three signers still held the second list when it expired before the 60-second timer. A held retry and a fresh selection each installed the third list and succeeded. A higher-numbered replacement with the same expired deadline failed. The pending record survived and a current list restored service. |
 
 A second publication test let the timer read an unchanged file. That
@@ -1107,10 +1152,10 @@ initialized reference.
 
 | Linux target | Build | Samples | Minimum | Median | Maximum |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Native x86-64 | Debug | 32 | 56.5 ms | 109.5 ms | 212.8 ms |
-| Native x86-64 | ReleaseSafe | 32 | 18.6 ms | 67.7 ms | 104.4 ms |
-| Emulated ARM64 | Debug | 32 | 456.7 ms | 1,159.1 ms | 1,890.9 ms |
-| Emulated ARM64 | ReleaseSafe | 32 | 59.3 ms | 119.2 ms | 200.9 ms |
+| Native x86-64 | Debug | 32 | 87.9 ms | 264.5 ms | 491.4 ms |
+| Native x86-64 | ReleaseSafe | 32 | 35.5 ms | 105.0 ms | 170.8 ms |
+| Emulated ARM64 | Debug | 32 | 449.6 ms | 1,423.2 ms | 2,792.1 ms |
+| Emulated ARM64 | ReleaseSafe | 32 | 137.1 ms | 219.8 ms | 284.2 ms |
 
 These timings include the local relay, concurrent test load, TLS
 processing, serialized signing and the supervisor's observation time.

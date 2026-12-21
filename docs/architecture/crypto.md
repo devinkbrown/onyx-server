@@ -866,10 +866,59 @@ original deadlines. A failed update blocks further signing until restart.
 A valid revocation can withdraw an already pinned leaf. Registry updates
 and signing share a lock. A proof already issued cannot be recalled.
 
-An expired pin does not cancel an issuer transaction. Shutdown closes
-the channels and joins the storage thread before closing the issuer
-store. An unsuccessful update makes the process fail even if the final
-worker cancelled cleanly. Stalled storage can delay exit.
+**Bounding a refresh read.** The Linux supervisor can request a fresh
+read deadline for each update. The signer accepts the following order
+before the scheme and certificate arguments.
+
+```text
+--admit CONTROL_FD COUNT [--refresh-interval-ms N] [--refresh-timeout-ms MS]
+```
+
+Both optional settings require `--refresh-crl PATH MIN`. The timeout
+accepts decimal milliseconds from 1 through 30,000 without a sign or
+leading zero. It applies to one-shot and recurring updates. It leaves
+the initial list load and the existing signing deadlines unchanged.
+
+The [timed reader](../../tools/armor_custody_source.zig) accepts a regular
+file or a [FIFO](https://man7.org/linux/man-pages/man7/fifo.7.html).
+It refuses a symbolic link in the final path component. The budget
+starts before persisting the pending issuer decision. The reader checks
+the same monotonic deadline through open, reads, EOF and close. A
+partial delivery never renews it. On a FIFO, [poll](https://man7.org/linux/man-pages/man2/poll.2.html)
+waits for data or a writer hangup. The reader drains any remaining bytes
+and requires EOF, even if a complete DER value arrived earlier. Use one
+publisher per FIFO and close the writer after each list. At most 1 MiB
+of DER can reach verification. A timeout blocks proofs and leaves a
+persisted pending decision in force.
+
+This read deadline excludes verification and commit of the accepted
+list. Linux [nonblocking mode](https://man7.org/linux/man-pages/man2/open.2.html)
+cannot interrupt synchronous file operations. A stalled open, read,
+write or sync can delay return. Omitting the option retains the original
+reader.
+
+**Draining after the last admission.** An expired pin does not cancel
+an issuer transaction. After joining the signing handlers, the signer
+stops scheduling updates and withdraws its only credential under the
+registry lock. Withdrawal wipes the credential's seed if it was still
+active. The signer closes control before joining storage. It retains
+the issuer directory lock while the public update drains. A failed
+update makes the process fail even if the final worker cancelled cleanly.
+
+The [test supervisor](../../tools/armor_custody_service.py) can call
+`finish(drain_timeout_ms=MS)` for a separate grace period of 1 to
+30,000 ms. It first requires every expected result and a closed control
+channel. An observed on-time exit must match the expected status and
+diagnostics. Once grace expires, the supervisor stops its own child and
+allows three seconds to confirm termination. A confirmed forced stop,
+an exit observed late and an unconfirmed exit are distinct failures.
+A second wait cannot recategorize a failed drain. Never start a
+replacement while exit is unconfirmed. After reaping, reopen the
+retained record and reconcile it with an independent checkpoint.
+If the decision is pending, supply a strictly newer signed list.
+The [shutdown exercises](../audit/armor-roadmap-validation.md#refresh-read-and-shutdown-deadlines)
+cover a held FIFO and local recovery. They cannot guarantee when a
+kernel operation or a remote filesystem will return.
 
 The signer requires an issuer state directory and a signed CRL. On
 restart use `--crl-state DIR`. For a new private store the supervisor can
