@@ -881,6 +881,14 @@ An older backup alone cannot establish whether a later decision exists.
 The supervisor must authenticate and retain the latest issuer record
 independently, including when a refresh failed.
 
+**Changing the issuing key.** In the [local rollover exercise](../audit/armor-roadmap-validation.md#issuer-rollover-and-client-trust),
+the supervisor gives a new signer its own credentials and issuer store.
+It sends new workers to that signer while the previous signer retains
+its selections. Each signer checks its own revocation list before
+signing. Trust distribution is independent. A client with only the
+old anchor can reject a new certificate even if the signer reports
+success. The two signers do not share pins, keys or checkpoints.
+
 The input, listener wait and TLS handshake have separate ten-second
 budgets. The signer limits a pin to ten seconds. Fixed batches have a
 30-second process budget. In supervised mode startup and each admitted

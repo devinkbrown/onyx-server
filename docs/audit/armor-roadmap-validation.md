@@ -853,7 +853,8 @@ run_custody_check() {
     --armor zig-out/bin/armor --openssl /path/to/openssl-4.1.1 "$@"
 }
 for driver in interop strict recovery lifecycle batch service \
-    service_lifecycle service_storage service_periodic service_schedule service_cadence
+    service_lifecycle service_storage service_periodic service_schedule \
+    service_cadence service_rollover service_trust
 do
   run_custody_check "$driver" || exit 1
 done
@@ -894,10 +895,11 @@ wait for that decision within their own leases.
 
 ### Supervised signer admission
 
-The twelve drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
-completed 68 runs across four builds. Five drivers used both OpenSSL
-versions. The two lifecycle drivers, restart, storage and the three
-periodic update drivers used 4.1.1.
+The fourteen drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
+completed 84 runs across four builds. Seven drivers used both OpenSSL
+versions, including the issuer rollover and trust checks. The two
+lifecycle drivers, restart, storage and the three periodic update
+drivers used 4.1.1.
 Checksums matched for the input sources and binaries before and after
 the recorded runs.
 
@@ -927,8 +929,8 @@ slot reuse. They cannot predict service latency.
 
 | Linux target | Debug | ReleaseSafe |
 | --- | --- | --- |
-| Native x86-64 | 71–123 ms | 15–24 ms |
-| Emulated ARM64 | 703–1,106 ms | 146–185 ms |
+| Native x86-64 | 73–168 ms | 17–29 ms |
+| Emulated ARM64 | 766–1,187 ms | 140–241 ms |
 
 The [lifecycle](../../tools/armor_custody_service_lifecycle.py) and
 [restart](../../tools/armor_custody_service_restart.py) drivers ran with
@@ -1011,6 +1013,59 @@ empty read kept the pending decision and caused the process to fail
 despite the clean cancellation. Each saved record matched a separately
 prepared reference. The tests used disposable credentials and a local
 publisher. They do not measure managed CA publication latency.
+
+### Issuer rollover and client trust
+
+Two local checks used ML-DSA-65 leaves and changed the issuing key
+without changing the issuer name or algorithm. Each ran with ML-DSA-44,
+ML-DSA-65 and ML-DSA-87 issuers, OpenSSL 3.5.9 and 4.1.1, and all four
+Linux builds. That gives 24 issuer pairs for each check.
+
+**Traffic during rollover.** The [supervisor](../../tools/armor_custody_service_rollover.py)
+started A and B with separate signing processes, socketpairs and issuer
+directories. A worker pinned to A waited at HelloRetryRequest. A new B
+worker completed an authenticated echo before A resumed. The retry
+then completed with A's original leaf. In a separate run, A read a
+revoking list at proof time after the retry was released. The held
+worker and a new A worker both failed without an authentication flight.
+B completed all six fresh echoes across the two runs for each pair.
+
+An eligible alternate under each issuer reopened its own store without
+bootstrap. The same B credential and newer list failed when supplied
+with A's older issuer record, either as local state or as a checkpoint.
+Restoring A from an older backup with its latest checkpoint refused
+the stale list and saved the new decision. The current list succeeded
+on the next restart without the checkpoint. B's record stayed unchanged.
+
+**Trust distribution.** The [client check](../../tools/armor_custody_service_trust.py)
+issued one leaf per CA, with distinct expiry times. Each server faced
+four client configurations. Both clients accepted the intended CA
+alone and both orders of the combined bundle. They refused the other
+CA alone. Across 384 signer receipts, OpenSSL verified 144 direct
+echoes and Armor verified 144 retries. In the other 96 attempts the
+signer issued a proof and the client rejected the server certificate.
+
+- OpenSSL checked the exact leaf DER even for the 48 refusals. Each
+  refusal produced verification error 20 and an outgoing `unknown_ca`
+  alert without a client Finished. The worker reported `BadRecord`.
+  The specific trust diagnosis comes from the client trace.
+- Armor checked the proof scheme, issuer signature, selected path,
+  trust anchor index and the expiry of the unique leaf on success.
+  Its 48 refusals reported `verification` and `trust`. The JSON
+  diagnostic does not expose certificate bytes.
+
+**Why include the authority key identifier.** In an initial ML-DSA-65
+trial, OpenSSL 4.1.1 generated a leaf without that extension. With
+the other same-name CA first in the bundle, both OpenSSL clients
+reported certificate signature failure. Armor selected the second
+anchor. The [test CA](../../tools/armor_pq_authority.py) now requests
+the [authority key identifier](https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2.1.1)
+explicitly and compares the issued value with the CA's subject key
+identifier. The signature and trust checks still apply.
+
+These workers used separate loopback listeners. The exercise does
+not establish continuity on a shared public socket, managed trust
+distribution or checkpoint recovery across hosts.
 
 ### Mixed server credentials
 
@@ -1214,7 +1269,7 @@ The [credential check](../../tools/armor_mldsa_credential.zig) enforces the sign
 | Signed CRLs | 24 checks across three issuers and both roles. Each rejected a damaged signature, a number below the trusted minimum and a withdrawn leaf. Refresh during a retry also stopped the pending proof. |
 | Two issuers on one listener | Eight echoes using an ML-DSA-44 issuer for an ML-DSA-65 leaf and an ML-DSA-87 issuer for an Ed25519 leaf. Removing only the preferred issuer switched the choice. Reusing the same issuing key for both histories failed without modifying either record. |
 
-OpenSSL 3.5.9 ran against native Linux x86-64 Debug and ReleaseSafe and AArch64 ReleaseSafe under QEMU. OpenSSL 4.1.1 ran against native ReleaseSafe. The regular Armor client ran natively in ReleaseSafe throughout. Both experimental peers passed semantic compilation for x86-64 Windows and FreeBSD and AArch64 macOS. This covers local issuance, selection and revocation. Production key custody, public CA support and live Onyx signing remain separate decisions.
+OpenSSL 3.5.9 and 4.1.1 each ran against native Linux x86-64 and emulated AArch64 peers in Debug and ReleaseSafe. The regular Armor client ran natively in the corresponding build mode. For AArch64 the two experimental executable paths pointed to launchers that invoked QEMU with the corresponding binary and forwarded every argument. Both experimental peers passed semantic compilation for x86-64 Windows and FreeBSD and AArch64 macOS. This covers local issuance, selection and revocation. Production key custody, public CA support and live Onyx signing remain separate decisions.
 
 Use the experimental peer builds above and the regular Armor executable. The command below runs the matrix on Linux with a local OpenSSL install.
 
