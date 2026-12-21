@@ -61,7 +61,27 @@ TOOL_INPUTS = (
     "tools/armor_quic_pq_server.zig",
     "tools/armor_quic_chain.zig",
     "tools/armor_ticket_rotation.zig",
+    "tools/armor_tls_status_interop.py",
+    "tools/armor_tls_status_client.zig",
+    "tools/armor_quic_status_interop.py",
+    "tools/armor_ct_v2_interop.py",
+    "tools/armor_ct_v2_carriers.py",
+    "tools/armor_ct_v2_tls.py",
 )
+CT_CASES = (
+    "PASS certificate-entry quorum=1 outcome=accepted",
+    "PASS no-evidence quorum=1 outcome=InsufficientScts",
+    "PASS one-log quorum=2 outcome=InsufficientScts",
+    "PASS embedded quorum=1 outcome=accepted",
+    "PASS empty-tls-extension quorum=1 outcome=accepted",
+    "PASS stapled quorum=1 outcome=accepted",
+    "PASS three-logs quorum=3 outcome=accepted",
+    "PASS duplicate-log quorum=3 outcome=InsufficientScts",
+    "PASS changed-tbs quorum=2 outcome=BadSct",
+    "PASS ocsp-changed-tbs quorum=2 outcome=BadSct",
+    "PASS missing-staple-log quorum=3 outcome=InsufficientScts",
+)
+CT_MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
 
 
 class SuiteFailure(Exception):
@@ -219,10 +239,14 @@ def public_input_paths(root: Path) -> list[str]:
         raise SuiteFailure("source_inventory_failed")
     names = {name.decode("utf-8", "strict") for name in result.stdout.split(b"\0") if name}
     names = {name for name in names if name.startswith("src/")}
+    if not names:
+        raise SuiteFailure("source_tree_empty")
+    required = {"src/root.zig", "src/crypto/sct_v2.zig", "src/proto/ct_v2.zig",
+                "src/daemon/http_fetch/contracts.zig", "src/daemon/http_fetch/tls_exchange.zig"}
+    if not required.issubset(names):
+        raise SuiteFailure("source_input_missing")
     names.update(TOOL_INPUTS)
     ordered = sorted(names)
-    if not ordered:
-        raise SuiteFailure("source_tree_empty")
     for relative in ordered:
         path = root / relative
         if not path.is_file():
@@ -356,6 +380,10 @@ def expected_rows() -> list[dict[str, Any]]:
             "loss_cases": 4, "peers": 2, "transports": 2}},
         {"id": "tls.pq_compression.openssl4", "expected": {"mldsa_sessions": 36,
             "ed25519_sessions": 12, "disabled_fallback_sessions": 1, "expected_rejects": 4}},
+        {"id": "tls.ct_v2.openssl35", "expected": {"cases": 11, "accepted": 5,
+            "refused": 6, "mode": "direct"}},
+        {"id": "tls.ct_v2.openssl4.http_fetch", "expected": {"cases": 11, "accepted": 5,
+            "refused": 6, "mode": "http_fetch"}},
     ]
 
 
@@ -413,6 +441,18 @@ def driver_specs(
             "tls.pq_compression.openssl4",
             (py, "-B", str(tools / "armor_pq_compression_interop.py"), str(armor), "--openssl", str(openssl4)),
             expected_rows()[7]["expected"], "compression", 900,
+        ),
+        RowSpec(
+            "tls.ct_v2.openssl35",
+            (py, "-B", str(tools / "armor_ct_v2_tls.py"), "--optimize", "ReleaseSafe",
+             "--openssl", str(openssl35), "--zig", str(zig)),
+            expected_rows()[8]["expected"], "ct_direct", 900,
+        ),
+        RowSpec(
+            "tls.ct_v2.openssl4.http_fetch",
+            (py, "-B", str(tools / "armor_ct_v2_tls.py"), "--optimize", "ReleaseSafe",
+             "--openssl", str(openssl4), "--zig", str(zig), "--http-fetch"),
+            expected_rows()[9]["expected"], "ct_http_fetch", 900,
         ),
     ])
     return specs
@@ -542,6 +582,31 @@ def validate_compression(output: bytes, version: str) -> dict[str, Any]:
             "disabled_fallback_sessions": 1, "expected_rejects": 4}
 
 
+def validate_ct(output: bytes, version: str, mode: str) -> dict[str, Any]:
+    lines = nonempty_lines(output)
+    suffix = ", http_fetch" if mode == "http_fetch" else ""
+    summary = re.compile(
+        rf"PASS {re.escape(version)} (?:0?[1-9]|[12][0-9]|3[01]) (?:{CT_MONTHS}) [0-9]{{4}} "
+        rf"TLS 1\.3, group 4588, ML-DSA-65 proof, Ed25519 issuer{re.escape(suffix)}"
+    )
+    if (len(lines) != len(CT_CASES) + 1 or tuple(lines[:len(CT_CASES)]) != CT_CASES
+            or summary.fullmatch(lines[-1]) is None):
+        raise SuiteFailure("summary_mismatch")
+    accepted = sum(line.endswith(" outcome=accepted") for line in CT_CASES)
+    refused = len(CT_CASES) - accepted
+    if (len(CT_CASES), accepted, refused) != (11, 5, 6):
+        raise SuiteFailure("summary_mismatch")
+    return {"cases": 11, "accepted": accepted, "refused": refused, "mode": mode}
+
+
+def validate_ct_direct(output: bytes, version: str) -> dict[str, Any]:
+    return validate_ct(output, version, "direct")
+
+
+def validate_ct_http_fetch(output: bytes, version: str) -> dict[str, Any]:
+    return validate_ct(output, version, "http_fetch")
+
+
 VALIDATORS = {
     "pq": validate_pq,
     "resume": validate_resume,
@@ -550,6 +615,8 @@ VALIDATORS = {
     "quic": validate_quic,
     "peers": validate_peers,
     "compression": validate_compression,
+    "ct_direct": validate_ct_direct,
+    "ct_http_fetch": validate_ct_http_fetch,
 }
 
 
@@ -684,6 +751,8 @@ def run_suite(arguments: argparse.Namespace) -> dict[str, Any]:
                 "quic": versions["openssl35"]["version"],
                 "peers": versions["openssl35"]["version"],
                 "compression": versions["openssl4"]["version"],
+                "ct_direct": versions["openssl35"]["version"],
+                "ct_http_fetch": versions["openssl4"]["version"],
             }
             for index, spec in enumerate(specs):
                 remaining = overall_deadline - time.monotonic()

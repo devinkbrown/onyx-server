@@ -82,6 +82,51 @@ def wait_gone(pid: int) -> bool:
 
 
 class ArmorPeerSuiteTests(unittest.TestCase):
+    def test_driver_allowlist_cannot_substitute_for_tracked_sources(self) -> None:
+        for inventory, expected in ((b"", "source_tree_empty"), (b"src/root.zig\0", "source_input_missing")):
+            with self.subTest(expected=expected), mock.patch.object(
+                suite.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, inventory)
+            ), self.assertRaises(suite.SuiteFailure) as raised:
+                suite.public_input_paths(Path("copy"))
+            self.assertEqual(expected, raised.exception.code)
+
+    def test_ct_drivers_are_fixed_and_recorded(self) -> None:
+        specs = suite.driver_specs(python_executable=Path("python3"), armor=Path("armor"),
+                                   zig=Path("zig"), openssl35=Path("openssl35"),
+                                   openssl4=Path("openssl4"), curl=Path("curl"),
+                                   driver_root=Path("copy"))
+        self.assertEqual([(s.row_id, s.expected) for s in specs],
+                         [(row["id"], row["expected"]) for row in suite.expected_rows()])
+        self.assertEqual(len({s.row_id for s in specs}), 10)
+        for spec, peer, mode in zip(specs[-2:], ("openssl35", "openssl4"), ("direct", "http_fetch")):
+            self.assertIn(spec.validator, suite.VALIDATORS)
+            self.assertEqual(spec.expected, {"mode": mode, "cases": 11, "accepted": 5, "refused": 6})
+            self.assertEqual(spec.command, ("python3", "-B", str(Path("copy/tools/armor_ct_v2_tls.py")),
+                                           "--optimize", "ReleaseSafe", "--openssl", peer, "--zig", "zig")
+                             + (("--http-fetch",) if mode == "http_fetch" else ()))
+        self.assertTrue({"tools/armor_ct_v2_tls.py", "tools/armor_ct_v2_carriers.py",
+                         "tools/armor_ct_v2_interop.py", "tools/armor_quic_status_interop.py",
+                         "tools/armor_tls_status_interop.py", "tools/armor_tls_status_client.zig"}
+                        .issubset(suite.TOOL_INPUTS))
+
+    def test_ct_parser_requires_exact_results_version_and_client_mode(self) -> None:
+        cases = "\n".join(suite.CT_CASES) + "\n"
+        version = "OpenSSL 3.5.9"
+        summary = "PASS OpenSSL 3.5.9 29 Sep 2026 TLS 1.3, group 4588, ML-DSA-65 proof, Ed25519 issuer"
+        for validator, mode, suffix in ((suite.validate_ct_direct, "direct", ""),
+                                         (suite.validate_ct_http_fetch, "http_fetch", ", http_fetch")):
+            complete = cases + summary + suffix + "\n"
+            self.assertEqual(validator(complete.encode(), version),
+                             {"mode": mode, "cases": 11, "accepted": 5, "refused": 6})
+            alternate = "" if suffix else ", http_fetch"
+            for bad in (complete.replace("3.5.9", "3.5.90"), complete.split("\n", 1)[1],
+                        complete.replace("outcome=BadSct", "outcome=accepted", 1),
+                        complete.replace("quorum=3", "quorum=2", 1),
+                        complete.replace(suite.CT_CASES[2], suite.CT_CASES[1]),
+                        complete + "PASS extra\n", cases + summary + alternate):
+                with self.subTest(mode=mode, bad=bad), self.assertRaises(suite.SuiteFailure):
+                    validator(bad.encode(), version)
+
     def test_version_normalization_requires_expected_peer_features(self) -> None:
         armor = suite.normalize_version("armor", suite.ProcessResult(
             0, "armor — pure-Zig crypto toolkit (test)\nusage: armor".encode(), b""))
