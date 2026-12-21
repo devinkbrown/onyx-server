@@ -767,9 +767,12 @@ checks the socket family, type, local and peer addresses, and sets
 close-on-exec. It rejects control messages, truncated data and empty
 packets. The two workers authenticate the intended public credential by
 comparing the scheme and SHA-256 fingerprints of the leaf and direct
-issuer against their own inputs. Possession of the inherited endpoint
-authorizes the local exchange. The fingerprints alone cannot authenticate
-a process.
+issuer against their own inputs. The signer prepares those 66 bytes
+once after credential activation. The TLS worker derives them independently.
+The signer's registry still checks every selection against the active leaf.
+A replacement credential needs a new activation and new fingerprints.
+Possession of the endpoint authorizes the local exchange. The fingerprints
+alone cannot authenticate a process.
 
 1. The [signer](../../tools/armor_custody_signer.zig) loads its own key,
    checks a signed CRL against the issuer's durable state, and validates
@@ -805,13 +808,45 @@ The signer joins the threads before printing a result per slot in input
 order. A failure in one slot makes the process exit unsuccessfully even
 when other connections succeeded.
 
-For a configured refresh the first digest triggers the update under
-the registry lock. A failed update prevents every slot from signing.
-An updated list can withdraw an already pinned leaf. A later file
-appearing on disk cannot make this batch retry the failed operation.
-Signing and storage are synchronous under that same lock. An idle
-peer can wait independently, but slow storage or slow signature
-generation can delay other ready workers.
+**Supervised admission.** On Linux the same signer also accepts
+`--admit CONTROL_FD COUNT` in place of the descriptor list. The supervisor
+supplies a trusted, unnamed control socket and an exact decimal count from 1 through 65,535.
+The [pool](../../tools/armor_custody_pool.zig) starts up to eight worker
+threads before announcing capacity. The control exchange uses one packet
+per operation with four-byte big-endian counts and ordinals.
+
+| Packet | Direction | Contents after the four-byte tag |
+| --- | --- | --- |
+| `AV01` | Signer to supervisor | Count, then one byte for the number of workers |
+| `AC01` | Supervisor to signer | Next consecutive ordinal starting at one, with one fresh endpoint via [SCM_RIGHTS](https://man7.org/linux/man-pages/man7/unix.7.html) |
+| `AR01` | Signer to supervisor | Ordinal, then one byte for proof sent (1), cancelled (2) or failed (3) |
+
+The [receiver](../../tools/armor_custody_admission.zig) requests
+[close-on-exec on receipt](https://man7.org/linux/man-pages/man2/recvmsg.2.html).
+It rejects malformed packets, unexpected metadata, and aliases of the
+signer's control endpoint or any active signing endpoint. The supervisor
+must create new pairs, discard its copies after transfer, track replies
+by ordinal and stay within the announced capacity. The signer keeps no
+history of retired socket identities. Each admission has its own pin
+owner even if Linux reuses a descriptor number.
+
+The signer closes the channel before reporting the result. A successful
+report means the signer sent the proof within the lease. The TLS worker
+still has to verify the proof and complete the handshake. A worker failure
+permits later admissions but makes the final exit unsuccessful. Control
+failure stops admission and allows accepted work to finish. A supervisor
+that loses contact must account for missing results as unresolved.
+
+**Issuer updates.** With a configured refresh the first digest wakes a
+single storage worker. It persists the pending decision, reads and checks
+the list and persists the accepted decision before updating the registry.
+Pin and cancellation operations can proceed during storage waits. All
+proofs wait for the same decision, each with its original deadline.
+Expiry of the initiating pin does not undo the issuer transaction.
+A failed update prevents signing for the remainder of the run. A valid
+revocation can withdraw an already pinned leaf. Registry updates and
+signing still share a lock. Shutdown joins the storage worker before
+closing the issuer store, so stalled storage can delay process exit.
 
 The signer requires an issuer state directory and a signed CRL. On
 restart use `--crl-state DIR`. For a new private store the supervisor can
@@ -824,11 +859,13 @@ The supervisor must authenticate and retain the latest issuer record
 independently, including when a refresh failed.
 
 The input, listener wait and TLS handshake have separate ten-second
-budgets. The signer also limits its pin to ten seconds within a 30-second
-process budget. These are monotonic checks on the local exchange and
-handshake. They cannot interrupt a stalled filesystem or preempt a
-synchronous cryptographic operation. Certificate validity and revocation
-use wall time.
+budgets. The signer limits a pin to ten seconds. Fixed batches have a
+30-second process budget. In supervised mode startup and each admitted
+connection have separate 30-second budgets. Activation, waiting for the
+next admission and sending a report each have a 30-second timeout.
+These monotonic checks cannot interrupt a stalled filesystem or preempt
+a synchronous cryptographic operation. Certificate validity and
+revocation use wall time.
 
 The [acceptance results](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing)
 cover disposable credentials. The launcher generates temporary key files,

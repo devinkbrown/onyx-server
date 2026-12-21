@@ -845,15 +845,22 @@ zig build-exe -Osafe --dep onyx_server --dep tls_transport \
   -Osafe --dep onyx_server -Mtls_transport=src/cli/tls_transport.zig \
   -femit-bin="$out/server"
 python3 -B tools/test_armor_custody_interop.py
-for driver in interop strict recovery lifecycle batch
-do
+run_custody_check() {
+  driver=$1
+  shift
   OPENSSL_CONF=/dev/null python3 -B "tools/armor_custody_$driver.py" \
     --signer "$out/signer" --server "$out/server" \
-    --armor zig-out/bin/armor --openssl /path/to/openssl-4.1.1 || exit 1
+    --armor zig-out/bin/armor --openssl /path/to/openssl-4.1.1 "$@"
+}
+for driver in interop strict recovery lifecycle batch service \
+    service_lifecycle service_storage
+do
+  run_custody_check "$driver" || exit 1
 done
+run_custody_check service_restart --at-limit
 ```
 
-Each build also passed 29 cases rooted at `tools/armor_custody_server.zig`
+Each build also passed 30 cases rooted at `tools/armor_custody_server.zig`
 and 17 rooted at `tools/armor_mldsa_crl_args.zig`. Run `zig test` with
 the server module arguments above for the first selection. For the
 second, use the signer module arguments with
@@ -870,7 +877,7 @@ managed key storage, concurrent signing throughput or production handoff.
 The [batch driver](../../tools/armor_custody_batch.py) uses the same
 binaries and arguments as the single-connection checks. Each run covers
 three ML-DSA issuers. The four Linux builds each ran against OpenSSL
-3.5.9 and 4.1.1. Each build also passed the 30 cases rooted at
+3.5.9 and 4.1.1. Each build also passed the 43 cases rooted at
 `tools/armor_custody_signer.zig` with the signer module arguments above.
 
 | Check | Evidence across eight runs |
@@ -881,9 +888,97 @@ three ML-DSA issuers. The four Linux builds each ran against OpenSSL
 | Cancellation and expiry | 24 cancellations before ClientHello, 24 cancellations after a verified retry and 24 idle selection deadlines. In every group a fourth slot completed a direct connection before the idle slot expired. |
 | Durable state | 120 successful single-worker controls or recoveries and 48 required restart refusals. The updated record matched the independent reference for the same issuer. |
 
-The socket waits can overlap. The signer performs cryptographic operations
-and refreshes serially. These checks establish protocol outcomes for a
-bounded batch. They give no throughput or latency guarantee.
+The socket waits can overlap. The signer serializes registry updates and
+signatures. The first proof can require an issuer refresh. All proofs
+wait for that decision within their own leases.
+
+### Supervised signer admission
+
+The nine drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
+completed 56 runs across four builds. Five drivers used both OpenSSL
+versions. The two lifecycle drivers, restart and storage used 4.1.1.
+Checksums matched for the input sources and binaries before and after
+the recorded runs.
+
+The [supervisor](../../tools/armor_custody_service.py) starts the
+[experimental Linux signer](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
+with `--admit`. It sends a new local channel for each TLS worker. The
+signer holds one issuer lock while its pool reuses up to eight threads.
+The peer runs on loopback with disposable credentials. A successful
+handshake requires both the signer receipt and the peer's own checks.
+
+Each Linux build ran the service driver with OpenSSL 3.5.9 and 4.1.1
+against all three ML-DSA issuers. The eight runs covered the following
+cases.
+
+| Case | Observed result |
+| --- | --- |
+| Reuse under load | In each of 24 groups the supervisor held eight real HelloRetryRequests. Seven siblings and two new workers completed while the first retry waited. All 240 handshakes completed. |
+| Cancellation | 24 cancellations before selection and 24 after a retry. All 24 following strict Armor connections succeeded. |
+| Revocation | 24 initiating workers, 24 waiting workers and 24 new workers failed. The signer persisted the same decision as an independent reference. A restart with the withdrawn credential failed. The replacement succeeded. |
+| Missing list | The same three workers per group failed even when the file became available after the first refusal. The pending record prevented restart on the old list. A valid newer list restored service. |
+
+The supervisor timed each new admission through verified TLS completion
+and receipt while the first retry waited. Each range covers twelve
+samples on this host, with other tests running concurrently. The ARM64
+measurements include user-mode QEMU. These are functional checks on
+slot reuse. They cannot predict service latency.
+
+| Linux target | Debug | ReleaseSafe |
+| --- | --- | --- |
+| Native x86-64 | 66–121 ms | 14–21 ms |
+| Emulated ARM64 | 692–1,046 ms | 129–194 ms |
+
+The [lifecycle](../../tools/armor_custody_service_lifecycle.py) and
+[restart](../../tools/armor_custody_service_restart.py) drivers ran with
+OpenSSL 4.1.1 in all four builds. Per build they verified the following.
+
+- Three invalid admission counts failed before key input. Thirty-two
+  consecutive groups each filled all eight registry slots, cancelled
+  all eight pins and checked channel closure. A direct connection and
+  a retry succeeded at ordinals 257 and 258.
+- Seven cancellations and one expired pin freed capacity. The signer
+  handled a new connection more than 30 seconds after activation.
+  A separate signer with no admissions expired. Both retained their
+  original issuer record.
+- A held retry completed after the supervisor disconnected. The signer
+  reported failure because control was lost. Two further groups of
+  three retries drained after the supervisor closed its write side,
+  one group spanning a successful list update.
+- Terminating the signer with three pins outstanding produced no worker
+  receipts and no authentication flight. New supervised connections
+  succeeded after the two drains and the interruption. Each recovered
+  the expected issuer history.
+
+The restart driver also ran with `--at-limit`. It used all 65,535
+admissions in a single signer per build. After 65,533 pin cancellations,
+a retry and a direct TLS connection completed on the final two ordinals.
+The proof on the retry required the newer signed CRL. A replacement
+signer accepted a fresh connection on the resulting issuer record.
+A fixed byte fixture checks the signer's public identity encoding for
+the initial announcement and both supported transcript hash lengths.
+
+**Delayed storage.** The [storage driver](../../tools/armor_custody_service_storage.py)
+ran on all four builds with OpenSSL 4.1.1. A private Linux FIFO held
+the reader after the pending issuer decision was durable. Eight other
+slots cancelled during that wait, including one admitted after a slot
+became free. The largest observed cancellation time, rounded down to
+whole milliseconds, was 1 ms. The driver enforces a 1,000 ms test limit.
+
+The supervisor released a second retry roughly four seconds after the
+first. The first expired while the second remained live. After the
+supervisor supplied the newer list, the second completed and the saved
+issuer record matched a separately initialized reference. In another
+run the reader received an empty list. Both released retries and a
+new worker failed. Restart on the old list failed, then the newer list
+restored service.
+
+The single-worker control kept a duplicate of the TLS endpoint so it
+could observe the signer closing its side at expiry, independently of the
+TLS process timeout. The signer stayed alive until the list arrived and
+saved the accepted decision despite the failed connection. A permanently
+blocked read can still delay process exit and release of the issuer lock.
+The experiment covers one configured refresh per activation.
 
 ### Mixed server credentials
 
