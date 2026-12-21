@@ -307,7 +307,18 @@ The experimental peers can retain a [local CRL minimum](../audit/armor-roadmap-v
 
 For a mixed listener, supply both issuer records together. Validate both against the configured issuing certificates before writing either one. Save both reconciled minima before reading the first candidate list. Keep the independent copies available across failures. A pair of filesystem writes can leave one directory updated if the second write fails.
 
-The supervisor must retain higher minima and pending refreshes even when the process exits unsuccessfully. The experiment supplies those records explicitly. Authenticated distribution, independent retention through storage loss, coordination between hosts and simultaneous access by multiple signing processes remain open.
+The [supervisor checkpoint](../audit/armor-roadmap-validation.md#supervisor-checkpoint-retention)
+keeps the issuer decision in a second private directory. Capture the
+source record after a confirmed exit, including a failed activation.
+A failed read can still have raised the required minimum. Reconcile
+before replacing any local data. A missing or damaged source must
+stop ordinary capture. Recover separately using the newest trusted
+record and signed list.
+
+A second directory cannot protect uncollected changes or survive a
+rollback of both directories. Verify independent storage, authenticated
+distribution and coordination between hosts before using this model
+with managed credentials. The local trial serializes ownership.
 
 ### 3.9 One listener with two identities
 

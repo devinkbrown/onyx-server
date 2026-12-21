@@ -848,7 +848,10 @@ zig build-exe -Osafe --dep onyx_server --dep tls_transport \
 python3 -B tools/test_armor_custody_interop.py
 python3 -B tools/test_armor_custody_listener.py
 python3 -B tools/test_armor_custody_drain.py
+python3 -B tools/test_armor_custody_checkpoint.py
 zig test -Osafe tools/armor_custody_source.zig
+zig test -Osafe tools/armor_custody_checkpoint.zig
+zig build-exe -Osafe tools/armor_custody_checkpoint.zig -femit-bin="$out/checkpoint"
 run_custody_check() {
   driver=$1
   shift
@@ -864,6 +867,7 @@ do
   run_custody_check "$driver" || exit 1
 done
 run_custody_check service_restart --at-limit
+run_custody_check service_checkpoint --checkpoint "$out/checkpoint"
 ```
 
 Each build passed 11 cases rooted at `tools/armor_custody_source.zig`,
@@ -901,13 +905,13 @@ wait for that decision within their own leases.
 
 ### Supervised signer admission
 
-The twenty drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
-completed 132 runs across four builds. Thirteen drivers used both
-OpenSSL versions, including the refresh and shutdown deadline checks.
+The 21 drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
+completed 140 runs across four builds. Fourteen drivers used both
+OpenSSL versions, including the refresh, shutdown and checkpoint checks.
 The two lifecycle drivers, restart, storage and three periodic update
 drivers used 4.1.1. Direct issuer, mixed handoff and listener mode checks
 contributed eight runs each. Four [rotation runs](#credential-rotation-with-outstanding-handshakes)
-brought the total to 160. Checksums matched for the input sources and
+brought the total to 168. Checksums matched for the input sources and
 binaries before and after the recorded runs.
 
 The [supervisor](../../tools/armor_custody_service.py) starts the
@@ -936,8 +940,8 @@ slot reuse. They cannot predict service latency.
 
 | Linux target | Debug | ReleaseSafe |
 | --- | --- | --- |
-| Native x86-64 | 78–179 ms | 21–38 ms |
-| Emulated ARM64 | 781–1,371 ms | 183–292 ms |
+| Native x86-64 | 92–128 ms | 16–39 ms |
+| Emulated ARM64 | 688–1,348 ms | 149–234 ms |
 
 The [lifecycle](../../tools/armor_custody_service_lifecycle.py) and
 [restart](../../tools/armor_custody_service_restart.py) drivers ran with
@@ -973,7 +977,7 @@ ran on all four builds with OpenSSL 4.1.1. A private Linux FIFO held
 the reader after the pending issuer decision was durable. Eight other
 slots cancelled during that wait, including one admitted after a slot
 became free. The largest observed cancellation time, rounded down to
-whole milliseconds, was 2 ms. The driver enforces a 1,000 ms test limit.
+whole milliseconds, was 1 ms. The driver enforces a 1,000 ms test limit.
 
 The supervisor released a second retry roughly four seconds after the
 first. The first expired while the second remained live. After the
@@ -989,6 +993,38 @@ TLS process timeout. The signer stayed alive until the list arrived and
 saved the accepted decision despite the failed connection. A permanently
 blocked read can still delay process exit and release of the issuer lock.
 
+### Supervisor checkpoint retention
+
+The [checkpoint tool](../../tools/armor_custody_checkpoint.zig) and
+[supervised recovery driver](../../tools/armor_custody_service_checkpoint.py)
+ran on Linux x86-64 and emulated ARM64, in Debug and ReleaseSafe.
+Each of the eight runs used OpenSSL 3.5.9 or 4.1.1 with three separate
+ML-DSA issuers. The 24 issuer trials checked the complete 158-byte
+record after each change. All signing keys were disposable.
+
+| Event | Observed result |
+| --- | --- |
+| Failed refresh | A missing file stopped both the original worker and a later one. All 48 workers failed before sending authentication messages. Capture failed while the signer held the lock and succeeded after exit. |
+| Restored storage | The pending decision prevented an old list from reopening either a fresh directory or an older backup. A newer signed list allowed all 48 supervised connections to complete a verified echo. |
+| Revocation during startup | The signer rejected its retiring credential before activation but retained the newly verified list. A capture from an older source could not lower that decision. |
+| Unavailable original directory | After moving the original directory offline, the supervisor read the retained record. The retiring credential failed again. Each eligible replacement served the original queued client on the same listener, for 24 verified echoes. |
+| Higher minimum without a list | Failed first startup retained the required number without claiming a verified snapshot. The supervisor combined it with an older verified record. An intermediate signed list failed. All 24 connections using the required list and an eligible credential succeeded. |
+| Invalid input | A different issuer, damaged source record, absent source directory and absent retained directory each caused a controlled failure. Valid records stayed unchanged. |
+
+Each build passed 24 Zig cases rooted at the checkpoint tool. Five
+[supervisor checks](../../tools/test_armor_custody_checkpoint.py)
+cover argument framing and distinguish controlled refusals from crashes,
+wrong diagnostics and unexpected activation. In a separate local check,
+redirecting the tool's stdout to `/dev/full` made initial capture and
+replacement exit unsuccessfully on each build. Reopening recovered
+the new record in all eight cases. A failed acknowledgement does not
+prove the old state survived.
+
+The [capture procedure](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
+requires trusted directories and one supervisor. These tests model an
+unavailable source after a successful copy. They do not cover a loss
+before capture, rollback of both stores or a second host.
+
 ### Refresh read and shutdown deadlines
 
 Each of the four Linux builds ran both drivers with OpenSSL 3.5.9 and
@@ -1000,9 +1036,9 @@ whole milliseconds.
 
 | Input | Result across eight runs |
 | --- | --- |
-| FIFO without a writer | The waiting TLS retry failed after 1,467–1,492 ms. |
-| Full signed list in two parts around 750 ms, writer still open | The retry failed after 1,468–1,492 ms. Receiving bytes did not renew the deadline. |
-| Idle periodic read with a stalled writer | The last worker cancelled in 0–1 ms. The signer reported a failed update after 1,467–1,528 ms despite the clean cancellation. |
+| FIFO without a writer | The waiting TLS retry failed after 1,468–1,493 ms. |
+| Full signed list in two parts around 750 ms, writer still open | The retry failed after 1,466–1,492 ms. Receiving bytes did not renew the deadline. |
+| Idle periodic read with a stalled writer | The last worker cancelled in 0–3 ms. The signer reported a failed update after 1,484–1,525 ms despite the clean cancellation. |
 | Timely FIFO delivery with EOF or a regular file | All 16 retries completed with a verified echo and the expected accepted issuer record. |
 
 None of the 16 failed retries sent the server authentication messages.
@@ -1016,7 +1052,7 @@ list supplied 50 ms after closure committed in each run. An empty
 update produced an ordinary failed exit and preserved the pending record.
 
 With a 500 ms grace period and no delivery, the supervisor confirmed
-termination by SIGKILL and reaped the signer 501 ms after observed
+termination by SIGKILL and reaped the signer 501–503 ms after observed
 control closure in all eight runs. The issuer lock was held before
 termination and free afterward. A late write failed with `EPIPE`.
 The exact pending record survived. All 16 attempts to restart on the
@@ -1152,10 +1188,10 @@ initialized reference.
 
 | Linux target | Build | Samples | Minimum | Median | Maximum |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Native x86-64 | Debug | 32 | 87.9 ms | 264.5 ms | 491.4 ms |
-| Native x86-64 | ReleaseSafe | 32 | 35.5 ms | 105.0 ms | 170.8 ms |
-| Emulated ARM64 | Debug | 32 | 449.6 ms | 1,423.2 ms | 2,792.1 ms |
-| Emulated ARM64 | ReleaseSafe | 32 | 137.1 ms | 219.8 ms | 284.2 ms |
+| Native x86-64 | Debug | 32 | 68.6 ms | 164.2 ms | 287.9 ms |
+| Native x86-64 | ReleaseSafe | 32 | 30.1 ms | 73.2 ms | 118.1 ms |
+| Emulated ARM64 | Debug | 32 | 442.0 ms | 1,084.0 ms | 1,826.2 ms |
+| Emulated ARM64 | ReleaseSafe | 32 | 69.6 ms | 164.4 ms | 255.7 ms |
 
 These timings include the local relay, concurrent test load, TLS
 processing, serialized signing and the supervisor's observation time.

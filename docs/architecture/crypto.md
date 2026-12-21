@@ -930,6 +930,39 @@ An older backup alone cannot establish whether a later decision exists.
 The supervisor must authenticate and retain the latest issuer record
 independently, including when a refresh failed.
 
+**Keeping a second issuer record.** The experimental Linux
+[checkpoint tool](../../tools/armor_custody_checkpoint.zig) keeps a
+separate copy of the public issuer decision. Provision two distinct
+private directories, each mode `0700`. Supply the same trusted issuing
+certificate in DER form as for the signer. Serialize the following
+operations in the supervisor.
+
+1. Confirm that the signer has exited, even after failed startup or an
+   interrupted refresh. Keep the source directory intact.
+2. Run `checkpoint --bootstrap ISSUER_DER SOURCE_DIR RETAINED_DIR` only
+   to create the first independent record. On later stops run
+   `checkpoint ISSUER_DER SOURCE_DIR RETAINED_DIR`. The tool locks both
+   directories, checks the issuer, reconciles their histories and
+   writes the result only to the retained directory. Never fall back to
+   bootstrap after a failed update.
+3. Require exit status zero and exactly 158 bytes of binary output.
+   A failed write or missing output can leave the destination advanced.
+   Stop and reopen both records before retrying. Do not substitute an
+   older backup or trust partial output.
+4. After restoring signer storage, use
+   `checkpoint --read ISSUER_DER RETAINED_DIR` to recover the saved
+   decision. Pass the returned bytes to
+   `AdmissionControl.start(..., checkpoint=record)` with the current
+   signed list. The signer still verifies the list and the credential
+   before admitting a worker.
+
+This [recovery exercise](../audit/armor-roadmap-validation.md#supervisor-checkpoint-retention)
+uses separate directories owned by one user. Both input records must
+come from trusted storage. A checksum cannot establish that a record
+is the latest one. Changes since the last completed copy can be lost
+if the signer storage disappears before capture. Restoring both stores
+from the same old backup also loses that protection.
+
 **Changing the issuing key.** In the [local rollover exercise](../audit/armor-roadmap-validation.md#issuer-rollover-and-client-trust),
 the supervisor gives a new signer its own credentials and issuer store.
 It sends new workers to that signer while the previous signer retains
