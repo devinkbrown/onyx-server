@@ -60,8 +60,9 @@
 //!   * Congestion control is NewReno (RFC 9002 §7) including the
 //!     persistent-congestion collapse (§7.6); ECN and pacing are deferred (typed
 //!     gaps).
-//!   * One connection id per side; no Retry (handled by the listener layer), no
-//!     stateless-reset *emit* (also the listener's job; the server only
+//!   * One connection id per side; the client accepts one integrity-checked
+//!     QUIC v1 Retry before learning the server's Initial SCID. Stateless-reset
+//!     *emit* is the listener's job; the server only
 //!     advertises the token it is configured with, and the client detects a
 //!     reset per RFC 9000 §10.3.1). 0-RTT is accepted server-side when the
 //!     handshake accepted early data (RFC 9001 §4.6; frames restricted per RFC
@@ -92,6 +93,7 @@ const quic_conn_state = @import("quic_conn_state.zig");
 const quic_handshake = @import("quic_handshake.zig");
 const quic_transport_params = @import("quic_transport_params.zig");
 const quic_recovery = @import("quic_recovery.zig");
+const quic_retry = @import("quic_retry.zig");
 const secure_fns = @import("secure_fns.zig");
 const kx = @import("../crypto/kx.zig");
 
@@ -355,6 +357,10 @@ pub const ClientConfig = struct {
     /// Opt in to the X25519MLKEM768 ClientHello share. The default remains the
     /// existing X25519-only ClientHello.
     offer_hybrid: bool = false,
+    /// Require X25519MLKEM768 as the only advertised and offered key exchange.
+    /// This also refuses any configured early-data request. Default false
+    /// preserves the existing X25519-capable offer policy.
+    require_hybrid_kex: bool = false,
     /// Deterministic hybrid ephemeral seed for tests.
     hybrid_seed: ?[kx.HybridKx.seed_len]u8 = null,
     client_random: ?[32]u8 = null,
@@ -1253,6 +1259,9 @@ pub const Conn = struct {
     started: bool = false,
     /// (Client) whether we have adopted the server's SCID as our DCID yet.
     server_cid_learned: bool = false,
+    /// Opaque token from the single accepted client Retry. Kept until Initial
+    /// keys are discarded because it must accompany every retransmitted Initial.
+    retry_token: ?[]u8 = null,
     /// True once both directions of 1-RTT keys exist and the handshake is done.
     established: bool = false,
     /// Set when a CONNECTION_CLOSE was received or we initiated a close.
@@ -1411,12 +1420,13 @@ pub const Conn = struct {
     }
 
     pub fn initClient(allocator: Allocator, config: ClientConfig) Error!Conn {
+        if (config.require_hybrid_kex and config.offer_early_data) return error.HandshakeFailed;
         var client = quic_handshake.Client.initConfig(allocator, .{
             .alpn_protocols = config.alpn_protocols,
             .transport_params = config.transport_params,
             .server_trust = config.server_trust,
             .x25519_seed = config.x25519_seed,
-            .offer_hybrid = config.offer_hybrid,
+            .offer_hybrid = config.offer_hybrid or config.require_hybrid_kex,
             .hybrid_seed = config.hybrid_seed,
             .client_random = config.client_random,
             // RFC 9000 §7.3: authenticate the server's connection-id transport
@@ -1426,6 +1436,7 @@ pub const Conn = struct {
             .session = config.session,
             .ticket_age_ms = config.ticket_age_ms,
             .offer_early_data = config.offer_early_data,
+            .advertise_groups = if (config.require_hybrid_kex) &.{.x25519mlkem768} else &.{.x25519},
         }) catch return error.HandshakeFailed;
         errdefer client.deinit();
 
@@ -1510,6 +1521,7 @@ pub const Conn = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(&self.key_update));
         std.crypto.secureZero(u8, std.mem.asBytes(&self.zero_rtt_keys));
         std.crypto.secureZero(u8, &self.initial_secret_dcid);
+        self.discardRetryToken();
         self.* = undefined;
     }
 
@@ -1842,6 +1854,27 @@ pub const Conn = struct {
         };
     }
 
+    /// TLS SignatureScheme registry ID used by the authenticated server leaf
+    /// CertificateVerify. Exposed only after a trusted client handshake is
+    /// established; issuer-chain signature IDs remain available separately.
+    pub fn verifiedProofId(self: *const Conn) ?u16 {
+        if (!self.established) return null;
+        return switch (self.handshake) {
+            .client => |*client| client.verifiedProofId(),
+            .server => null,
+        };
+    }
+
+    /// Whether the trusted client accepted the server's stapled OCSP response.
+    /// Only available after this client connection is established.
+    pub fn verifiedOcspStaple(self: *const Conn) ?bool {
+        if (!self.established) return null;
+        return switch (self.handshake) {
+            .client => |*client| client.verifiedOcspStaple(),
+            .server => null,
+        };
+    }
+
     /// Whether the peer's address is validated (RFC 9000 §8.1) and the 3×
     /// anti-amplification send limit no longer applies. Always true for a client.
     pub fn isAddressValidated(self: *const Conn) bool {
@@ -1890,6 +1923,14 @@ pub const Conn = struct {
         self.initial_keys = KeySet.initInitial(dcid, is_server);
         @memcpy(self.initial_secret_dcid[0..dcid.len], dcid);
         self.initial_secret_dcid_len = @intCast(dcid.len);
+    }
+
+    fn discardRetryToken(self: *Conn) void {
+        if (self.retry_token) |token| {
+            std.crypto.secureZero(u8, token);
+            self.allocator.free(token);
+            self.retry_token = null;
+        }
     }
 
     /// Pull any newly-available keys out of the handshake and install them,
@@ -1975,6 +2016,7 @@ pub const Conn = struct {
             // our Initial — can still be processed and sent.)
             self.initial_keys = null;
             self.initial_discarded = true;
+            self.discardRetryToken();
             // RFC 9002 §6.4: discard the Initial space's recovery state with its
             // keys, and confirm the handshake — which discards the Handshake
             // space too and switches the PTO to include max_ack_delay (§6.2.1).
@@ -2029,7 +2071,19 @@ pub const Conn = struct {
     fn recvDatagramImpl(self: *Conn, datagram: []const u8, src: ?PathAddress, now: u64) Error!void {
         if (self.handshake_failed) return error.HandshakeFailed;
         if (self.closing) return error.PeerClosed;
-        self.last_recv_ns = now;
+
+        // A client chooses its path. Once it has one, packets from another
+        // server address are discarded before touching activity, amplification,
+        // Retry, or packet state (RFC 9000 §§9, 10.1).
+        if (self.role == .client) {
+            if (src) |s| {
+                if (self.path.isSet() and !self.path.eql(s)) return;
+            }
+        } else {
+            // Keep server receive/amplification accounting for every datagram,
+            // including packets which are later discarded.
+            self.last_recv_ns = now;
+        }
 
         // Thread the source address through to the 1-RTT intake so an off-path
         // packet can be detected (RFC 9000 §9). Cleared when the call returns so a
@@ -2043,11 +2097,11 @@ pub const Conn = struct {
             self.recv_open_failed = false;
         }
 
-        // Adopt the very first addressed path as the current one (no migration on
-        // first contact — it IS the connection's path). Migration is only ever
-        // considered once a path is established AND the address changes.
+        // Servers retain their existing first-address and candidate accounting.
+        // A client learns its first path only after an authenticated packet is
+        // successfully processed, or after an accepted Retry commits below.
         if (src) |s| {
-            if (!self.path.isSet()) self.path = s;
+            if (self.role == .server and !self.path.isSet()) self.path = s;
             // Candidate-path anti-amplification accounting (RFC 9000 §9.3.1):
             // count bytes received on an in-flight candidate path toward its 3×
             // budget so the response/echo we owe stays within it.
@@ -2132,10 +2186,10 @@ pub const Conn = struct {
     fn recvLongPacket(self: *Conn, input: []const u8, now: u64) Error!usize {
         const dec = quic_packet.decodeLongHeader(input) catch return error.MalformedPacket;
         if (dec.header.version != quic_version_1) {
-            // Version negotiation / Retry are out of scope; treat as malformed
-            // so the caller can drop the datagram rather than half-process it.
             return error.UnsupportedVersion;
         }
+
+        if (dec.header.packet_type == .retry) return self.recvRetry(input, dec.consumed, dec.header.dcid, dec.header.scid, now);
 
         if (dec.header.packet_type == .zero_rtt) return self.recvZeroRttPacket(input, dec.consumed, now);
 
@@ -2143,7 +2197,7 @@ pub const Conn = struct {
             .initial => .initial,
             .handshake => .handshake,
             .zero_rtt => unreachable,
-            .retry => return error.MalformedPacket, // Retry handled by the listener layer (typed gap here)
+            .retry => unreachable,
         };
 
         // The server learns the client's DCID from the first Initial and derives
@@ -2180,6 +2234,72 @@ pub const Conn = struct {
         const peer_scid: ?ConnectionId = if (level == .initial) dec.header.scid else null;
         try self.openAndIntake(level, input[0..packet_end], pn_offset, peer_scid, now);
         return packet_end;
+    }
+
+    /// Process one standalone QUIC v1 Retry. The integrity tag authenticates
+    /// the original destination CID and the complete packet body. All checks
+    /// that can reject peer input run before the Retry token, CID, or Initial
+    /// state changes; the only fallible mutation is the token copy, which is
+    /// staged before the handshake records the Retry SCID.
+    fn recvRetry(
+        self: *Conn,
+        input: []const u8,
+        header_len: usize,
+        retry_dcid: ConnectionId,
+        retry_scid: ConnectionId,
+        now: u64,
+    ) Error!usize {
+        if (self.role != .client or input.len != self.recv_len or self.server_cid_learned or
+            self.initial_keys == null or self.initial_discarded or self.retry_token != null or
+            self.engine.space(.initial).largest_received != null or
+            self.recovery.sent[0].largest_sent_ack_eliciting == null or self.hasRetryScid())
+            return error.MalformedPacket;
+
+        if (!std.mem.eql(u8, retry_dcid.slice(), self.scid.slice())) return error.MalformedPacket;
+        if (self.initial_secret_dcid_len > self.initial_secret_dcid.len or
+            std.mem.eql(u8, retry_scid.slice(), self.initial_secret_dcid[0..self.initial_secret_dcid_len]))
+            return error.MalformedPacket;
+        if (input.len < header_len + quic_retry.tag_len) return error.MalformedPacket;
+
+        const token_end = input.len - quic_retry.tag_len;
+        const token = input[header_len..token_end];
+        if (token.len == 0 or token.len > quic_retry.max_peer_token_len) return error.MalformedPacket;
+
+        const expected_tag = quic_retry.retryIntegrityTag(
+            self.initial_secret_dcid[0..self.initial_secret_dcid_len],
+            input[0..token_end],
+        ) catch return error.MalformedPacket;
+        if (!secure_fns.ctEq(input[token_end..], &expected_tag)) return error.MalformedPacket;
+
+        // Allocation is the only fallible action remaining. If it fails, the
+        // connection retains the original CID, keys, recovery and TLS state.
+        const token_copy = try self.allocator.dupe(u8, token);
+        errdefer self.allocator.free(token_copy);
+        switch (self.handshake) {
+            .client => |*client| client.setRetryScid(retry_scid.slice()) catch return error.MalformedPacket,
+            .server => unreachable,
+        }
+
+        self.retry_token = token_copy;
+        self.dcid = retry_scid;
+        self.setInitialKeys(retry_scid.slice(), false);
+        self.send.crypto_initial.send_offset = 0;
+        self.recovery.discardSpace(.initial);
+        self.recovery.onPathMigration();
+        self.pto_probe_pending = false;
+        self.refreshTimer(now);
+        if (self.recv_src) |src| {
+            if (!self.path.isSet()) self.path = src;
+        }
+        self.last_recv_ns = now;
+        return input.len;
+    }
+
+    fn hasRetryScid(self: *const Conn) bool {
+        return switch (self.handshake) {
+            .client => |client| client.retry_scid != null,
+            .server => true,
+        };
     }
 
     fn recvShortPacket(self: *Conn, input: []const u8, now: u64) Error!usize {
@@ -2532,6 +2652,11 @@ pub const Conn = struct {
         if (result.duplicate) return;
 
         self.last_recv_ns = now;
+        if (self.role == .client) {
+            if (self.recv_src) |src| {
+                if (!self.path.isSet()) self.path = src;
+            }
+        }
         // A CONNECTION_CLOSE is terminal. Do not feed co-carried CRYPTO into
         // the TLS state machine, install keys, or replay buffered packets after
         // the peer has ended the connection.
@@ -3087,7 +3212,7 @@ pub const Conn = struct {
         try self.appendAckFrame(&payload, level);
 
         const send_buf = self.send.cryptoBuf(level).?;
-        const header_budget: usize = long_header_max;
+        const header_budget = self.longHeaderBudget(level);
         while (send_buf.pending() > 0) {
             const used = datagram.items.len + header_budget + payload.items.len + quic_protect.aead_tag_len;
             const room = if (max_datagram > used) max_datagram - used else 0;
@@ -3136,7 +3261,7 @@ pub const Conn = struct {
     fn sealLong(self: *Conn, datagram: *std.ArrayList(u8), level: EncryptionLevel, keys: quic_protect.PacketKeys, payload: []const u8) Error!SealedInfo {
         const pn = self.engine.space(level).nextPacketNumber();
         const pn_len: usize = 4;
-        var header_buf: [long_header_max]u8 = undefined;
+        var header_buf: [long_header_scratch_max]u8 = undefined;
         const header_len = try self.buildLongHeader(&header_buf, level, pn, pn_len, payload.len);
 
         const total = header_len + payload.len + quic_protect.aead_tag_len;
@@ -3158,10 +3283,18 @@ pub const Conn = struct {
     /// The exact long-header length (first byte … packet number) for this
     /// connection at `level` with the fixed 4-byte pn + 2-byte Length varint.
     fn longHeaderLen(self: *const Conn, level: EncryptionLevel) usize {
-        // 1 (first) + 4 (version) + 1 + dcid + 1 + scid + token_len(1, Initial)
-        // + 2 (Length varint) + 4 (pn).
-        const token = if (level == .initial) @as(usize, 1) else 0;
-        return 1 + 4 + 1 + self.dcid.len + 1 + self.scid.len + token + 2 + 4;
+        const token = if (level == .initial) self.retry_token orelse &.{} else &.{};
+        const token_field_len = if (level == .initial) varIntLen(@intCast(token.len)) + token.len else 0;
+        return 1 + 4 + 1 + self.dcid.len + 1 + self.scid.len + token_field_len + 2 + 4;
+    }
+
+    /// Conservative packet-budget estimate used while choosing the CRYPTO data
+    /// length. The 64-byte base leaves room for the CRYPTO frame header; include
+    /// the opaque Retry token and any extra token-length varint bytes separately.
+    fn longHeaderBudget(self: *const Conn, level: EncryptionLevel) usize {
+        if (level != .initial) return long_header_max;
+        const token = self.retry_token orelse return long_header_max;
+        return long_header_max + token.len + varIntLen(@intCast(token.len)) - 1;
     }
 
     /// Build the 1-RTT (short-header) application flight. The FIRST packet always
@@ -3683,9 +3816,9 @@ pub const Conn = struct {
 
         const pn = self.engine.space(level).nextPacketNumber();
         const pn_len: usize = 4;
-        var header_buf: [long_header_max]u8 = undefined;
+        var header_buf: [long_header_scratch_max]u8 = undefined;
         const header_len = if (level == .application)
-            try self.buildShortHeader(&header_buf, pn, pn_len)
+            try self.buildShortHeader(header_buf[0..long_header_max], pn, pn_len)
         else
             try self.buildLongHeader(&header_buf, level, pn, pn_len, payload.items.len);
 
@@ -3730,7 +3863,7 @@ pub const Conn = struct {
     /// the layout is deterministic and `longHeaderLen` mirrors it.
     fn buildLongHeader(
         self: *Conn,
-        out: *[long_header_max]u8,
+        out: []u8,
         level: EncryptionLevel,
         pn: u64,
         pn_len: usize,
@@ -3751,11 +3884,15 @@ pub const Conn = struct {
         };
         var pos = quic_packet.encodeLongHeader(out, header) catch return error.MalformedPacket;
 
-        // Initial packets carry an (empty) Token before Length.
+        // Initial packets carry an opaque Retry Token (possibly empty) before
+        // Length. The token length uses the RFC 9000 variable-integer encoding.
         if (level == .initial) {
-            if (pos + 1 > out.len) return error.MalformedPacket;
-            out[pos] = 0x00; // token length varint = 0
-            pos += 1;
+            const token = self.retry_token orelse &.{};
+            const token_len = quic_frame.encodeVarInt(@intCast(token.len), out[pos..]) catch return error.MalformedPacket;
+            pos += token_len;
+            if (token.len > out.len - pos) return error.MalformedPacket;
+            @memcpy(out[pos .. pos + token.len], token);
+            pos += token.len;
         }
 
         // Length = pn_len + payload + tag, encoded as a fixed 2-byte varint.
@@ -4367,10 +4504,14 @@ fn decodeVarIntAt(input: []const u8, off: usize) quic_frame.WireError!quic_frame
     return .{ .value = value, .len = len };
 }
 
-/// Upper bound on a long header (first byte … 4-byte pn) for this driver:
-/// 1 (first) + 4 (version) + 1 + 20 (max dcid) + 1 + 20 (max scid) + 1 (token
-/// len) + 2 (Length varint) + 4 (pn) = 54. Round up for slack.
+/// Conservative long-header estimate used for application send pacing and
+/// CRYPTO frame budget. Retry token bytes are accounted for separately by
+/// `longHeaderBudget`; actual header sealing uses the larger scratch below.
 const long_header_max: usize = 64;
+/// Scratch for a maximum QUIC v1 header plus a peer Retry token up to 1024
+/// bytes. `long_header_max` already includes one token-length byte; add room
+/// for the token and up to seven extra length-varint bytes.
+const long_header_scratch_max: usize = long_header_max + quic_retry.max_peer_token_len + 7;
 
 // ===========================================================================
 // Tests — the milestone self-test (loopback handshake + byte-exact app data)
@@ -6719,6 +6860,7 @@ test "quic migration — a valid PATH_RESPONSE migrates the primary path and app
     // (the candidate path). The server validates + migrates.
     now += 1000;
     _ = try pumpFrom(alloc, &lb.server, &lb.client, addr_a, now); // challenge → client
+    try testing.expect(lb.client.currentPath().eql(addr_a));
     now += 1000;
     _ = try pumpFrom(alloc, &lb.client, &lb.server, addr_b, now); // response from B
 
@@ -6736,7 +6878,10 @@ test "quic migration — a valid PATH_RESPONSE migrates the primary path and app
     // And the server replies; the client reads it back byte-exact.
     try lb.server.sendStream(sid2, "server-reply-on-new-path", true);
     now += 1000;
-    _ = try pumpFrom(alloc, &lb.server, &lb.client, addr_b, now);
+    // `addr_b` is the client's migrated source address as seen by the server.
+    // The server's source address, as seen by the client, remains addr_a.
+    _ = try pumpFrom(alloc, &lb.server, &lb.client, addr_a, now);
+    try testing.expect(lb.client.currentPath().eql(addr_a));
     try testing.expectEqualSlices(u8, "server-reply-on-new-path", rbuf[0..lb.client.readStream(sid2, &rbuf)]);
 }
 
@@ -7039,6 +7184,359 @@ fn firstFlight(alloc: Allocator, client: *Conn) ![]OutDatagram {
     }
     if (client.send.crypto_initial.pending() != 0) return error.TestUnexpectedResult;
     return out.toOwnedSlice(alloc);
+}
+
+fn craftPeerRetry(
+    alloc: Allocator,
+    retry_dcid: []const u8,
+    retry_scid: []const u8,
+    token: []const u8,
+    original_dcid: []const u8,
+) ![]u8 {
+    if (token.len > quic_retry.max_peer_token_len) return error.TestUnexpectedResult;
+    const max_without_tag = 1 + 4 + 1 + quic_packet.max_connection_id_len +
+        1 + quic_packet.max_connection_id_len + quic_retry.max_peer_token_len;
+    var packet: [max_without_tag + quic_retry.tag_len]u8 = undefined;
+    var pos = try quic_packet.encodeLongHeader(&packet, .{
+        .packet_type = .retry,
+        .version = quic_version_1,
+        .dcid = try ConnectionId.init(retry_dcid),
+        .scid = try ConnectionId.init(retry_scid),
+    });
+    @memcpy(packet[pos .. pos + token.len], token);
+    pos += token.len;
+    const tag = try quic_retry.retryIntegrityTag(original_dcid, packet[0..pos]);
+    @memcpy(packet[pos .. pos + quic_retry.tag_len], &tag);
+    pos += quic_retry.tag_len;
+    return try alloc.dupe(u8, packet[0..pos]);
+}
+
+fn decryptClientInitialCrypto(
+    alloc: Allocator,
+    datagrams: []const OutDatagram,
+    write_keys: PacketKeys,
+) ![]u8 {
+    var collected: std.ArrayList(u8) = .empty;
+    errdefer collected.deinit(alloc);
+
+    for (datagrams) |datagram| {
+        var packet_pos: usize = 0;
+        while (packet_pos < datagram.bytes.len) {
+            if (datagram.bytes[packet_pos] == 0) break;
+            const packet = datagram.bytes[packet_pos..];
+            const dec = try quic_packet.decodeLongHeader(packet);
+            try testing.expectEqual(quic_packet.LongPacketType.initial, dec.header.packet_type);
+
+            var cursor = dec.consumed;
+            const token_len = try decodeVarIntAt(packet, cursor);
+            cursor += token_len.len;
+            cursor += std.math.cast(usize, token_len.value) orelse return error.TestUnexpectedResult;
+            const length = try decodeVarIntAt(packet, cursor);
+            cursor += length.len;
+            const pn_offset = cursor;
+            const packet_len = std.math.cast(usize, length.value) orelse return error.TestUnexpectedResult;
+            if (packet_len > packet.len - pn_offset) return error.TestUnexpectedResult;
+            const end = pn_offset + packet_len;
+            const mutable = try alloc.dupe(u8, packet[0..end]);
+            defer alloc.free(mutable);
+            const plaintext = try alloc.alloc(u8, packet_len);
+            defer alloc.free(plaintext);
+            PnDecodeCtx.current = .{ .largest = null };
+            const opened = try quic_protect.openPacketSuite(
+                plaintext,
+                mutable,
+                pn_offset,
+                write_keys,
+                PnDecodeCtx.decode,
+            );
+            var frames = try quic_frame.decodeFrames(alloc, plaintext[0..opened.plaintext_len]);
+            defer frames.deinit();
+            for (frames.frames) |frame| switch (frame) {
+                .CRYPTO => |crypto_frame| {
+                    try testing.expectEqual(@as(u64, @intCast(collected.items.len)), crypto_frame.offset);
+                    try collected.appendSlice(alloc, crypto_frame.data);
+                },
+                else => {},
+            };
+            packet_pos += end;
+        }
+    }
+    return try collected.toOwnedSlice(alloc);
+}
+
+fn expectRetryIgnored(client: *Conn, datagram: []const u8) !void {
+    return expectRetryIgnoredFrom(client, datagram, null, 10);
+}
+
+fn expectRetryIgnoredFrom(client: *Conn, datagram: []const u8, src: ?PathAddress, now: u64) !void {
+    const dcid_before = client.dcid;
+    const keys_before = client.initial_keys;
+    const pn_before = client.engine.space(.initial).next_outbound;
+    const largest_sent_before = client.recovery.sent[0].largest_sent_ack_eliciting;
+    const crypto_offset_before = client.send.crypto_initial.send_offset;
+    const pto_before = client.pto_probe_pending;
+    const timer_before = client.timer_deadline_ns;
+    const timer_kind_before = client.timer_kind;
+    const pto_count_before = client.recovery.pto_count;
+    const bytes_in_flight_before = client.recovery.bytesInFlight();
+    const server_cid_learned_before = client.server_cid_learned;
+    const token_before = client.retry_token;
+    const retry_scid_before = client.handshake.client.retry_scid;
+    const initial_secret_dcid_before = client.initial_secret_dcid;
+    const initial_secret_dcid_len_before = client.initial_secret_dcid_len;
+    const path_before = client.path;
+    const last_recv_before = client.last_recv_ns;
+
+    if (src) |address| {
+        try client.recvDatagramFrom(datagram, address, now);
+    } else {
+        try client.recvDatagramAt(datagram, now);
+    }
+
+    try testing.expectEqualSlices(u8, dcid_before.slice(), client.dcid.slice());
+    try testing.expectEqual(pn_before, client.engine.space(.initial).next_outbound);
+    try testing.expectEqual(largest_sent_before, client.recovery.sent[0].largest_sent_ack_eliciting);
+    try testing.expectEqual(crypto_offset_before, client.send.crypto_initial.send_offset);
+    try testing.expectEqual(pto_before, client.pto_probe_pending);
+    try testing.expectEqual(timer_before, client.timer_deadline_ns);
+    try testing.expectEqual(timer_kind_before, client.timer_kind);
+    try testing.expectEqual(pto_count_before, client.recovery.pto_count);
+    try testing.expectEqual(bytes_in_flight_before, client.recovery.bytesInFlight());
+    try testing.expectEqual(server_cid_learned_before, client.server_cid_learned);
+    try testing.expectEqual(token_before, client.retry_token);
+    try testing.expectEqual(retry_scid_before, client.handshake.client.retry_scid);
+    try testing.expectEqual(initial_secret_dcid_before, client.initial_secret_dcid);
+    try testing.expectEqual(initial_secret_dcid_len_before, client.initial_secret_dcid_len);
+    try testing.expectEqual(path_before, client.path);
+    try testing.expectEqual(last_recv_before, client.last_recv_ns);
+    if (keys_before) |before| {
+        const after = client.initial_keys orelse return error.TestUnexpectedResult;
+        try testing.expectEqualSlices(u8, &before.write.key, &after.write.key);
+        try testing.expectEqualSlices(u8, &before.write.iv, &after.write.iv);
+        try testing.expectEqualSlices(u8, &before.write.hp, &after.write.hp);
+        try testing.expectEqualSlices(u8, &before.read.key, &after.read.key);
+        try testing.expectEqualSlices(u8, &before.read.iv, &after.read.iv);
+        try testing.expectEqualSlices(u8, &before.read.hp, &after.read.hp);
+    } else {
+        try testing.expect(client.initial_keys == null);
+    }
+}
+
+test "quic conn client Retry retransmits the full fragmented ClientHello under new Initial keys" {
+    const alloc = testing.allocator;
+    var fp: FeatPair = undefined;
+    try fp.init();
+    var server_config = fp.serverConfig();
+    server_config.transport_params.retry_source_connection_id = &test_server_cid;
+
+    var client = try Conn.initClient(alloc, FeatPair.hybridClientConfig());
+    defer client.deinit();
+    var server = try Conn.initServer(alloc, server_config);
+    defer server.deinit();
+
+    const initial = try firstFlight(alloc, &client);
+    defer freeOutDatagrams(alloc, initial);
+    try testing.expect(initial.len >= 2);
+    for (initial) |datagram| try testing.expect(datagram.bytes.len >= min_initial_datagram);
+    const original_crypto = try decryptClientInitialCrypto(alloc, initial, client.initial_keys.?.write);
+    defer alloc.free(original_crypto);
+    try testing.expectEqualSlices(u8, client.send.crypto_initial.buf.items, original_crypto);
+
+    var retry_token: [97]u8 = undefined;
+    for (&retry_token, 0..) |*byte, i| byte.* = @intCast((i * 3 + 1) % 256);
+    const retry = try craftPeerRetry(alloc, &test_client_cid, &test_server_cid, &retry_token, &test_initial_dcid);
+    defer alloc.free(retry);
+
+    const pn_before_retry = client.engine.space(.initial).next_outbound;
+    try testing.expect(client.recovery.bytesInFlight() > 0);
+    client.recovery.pto_count = 3;
+    client.pto_probe_pending = true;
+    try client.recvDatagramFrom(retry, addr_a, 99);
+
+    try testing.expectEqualSlices(u8, &test_server_cid, client.dcid.slice());
+    try testing.expect(client.path.eql(addr_a));
+    try testing.expectEqual(@as(u64, 99), client.last_recv_ns);
+    try testing.expectEqualSlices(u8, &retry_token, client.retry_token.?);
+    try testing.expectEqualSlices(u8, &test_server_cid, client.initial_secret_dcid[0..client.initial_secret_dcid_len]);
+    try testing.expect(!client.server_cid_learned);
+    try testing.expectEqual(pn_before_retry, client.engine.space(.initial).next_outbound);
+    try testing.expectEqual(@as(u64, 0), client.send.crypto_initial.send_offset);
+    try testing.expect(client.recovery.sent[0].largest_sent_ack_eliciting == null);
+    try testing.expectEqual(@as(u64, 0), client.recovery.bytesInFlight());
+    try testing.expectEqual(@as(u32, 0), client.recovery.pto_count);
+    try testing.expect(!client.pto_probe_pending);
+    const expected_timer = client.recovery.nextTimer(99, client.largestAckedBySpace());
+    try testing.expectEqual(expected_timer.kind, client.timer_kind);
+    try testing.expectEqual(
+        if (expected_timer.kind == .none) @as(?u64, null) else expected_timer.deadline_ns,
+        client.timer_deadline_ns,
+    );
+    const expected_keys = KeySet.initInitial(&test_server_cid, false);
+    try testing.expectEqualSlices(u8, &expected_keys.write.key, &client.initial_keys.?.write.key);
+    try testing.expectEqualSlices(u8, &expected_keys.read.key, &client.initial_keys.?.read.key);
+
+    const retransmitted = try firstFlight(alloc, &client);
+    defer freeOutDatagrams(alloc, retransmitted);
+    try testing.expect(retransmitted.len >= 2);
+    for (retransmitted) |datagram| try testing.expect(datagram.bytes.len >= min_initial_datagram);
+    const retried_crypto = try decryptClientInitialCrypto(alloc, retransmitted, client.initial_keys.?.write);
+    defer alloc.free(retried_crypto);
+    try testing.expectEqualSlices(u8, original_crypto, retried_crypto);
+    try testing.expect(client.engine.space(.initial).next_outbound > pn_before_retry);
+
+    for (retransmitted) |datagram| try server.recvDatagramAt(datagram.bytes, 100);
+    try featDrive(alloc, &client, &server);
+    try testing.expect(server.isEstablished());
+    try testing.expect(client.isEstablished());
+    try testing.expect(client.server_cid_learned);
+    try testing.expect(client.retry_token == null);
+}
+
+test "quic conn client Retry accepts opaque 63, 64, 97 and 1024 byte tokens" {
+    const alloc = testing.allocator;
+    const lengths = [_]usize{ 63, 64, 97, quic_retry.max_peer_token_len };
+    for (lengths) |token_len| {
+        var client = try Conn.initClient(alloc, FeatPair.clientConfig());
+        defer client.deinit();
+        const initial = try firstFlight(alloc, &client);
+        defer freeOutDatagrams(alloc, initial);
+        var token_storage: [quic_retry.max_peer_token_len]u8 = undefined;
+        for (token_storage[0..token_len], 0..) |*byte, i| byte.* = @truncate(i ^ token_len);
+        const token = token_storage[0..token_len];
+        const retry = try craftPeerRetry(alloc, &test_client_cid, &test_server_cid, token, &test_initial_dcid);
+        defer alloc.free(retry);
+
+        try client.recvDatagramAt(retry, 20 + token_len);
+        try testing.expectEqualSlices(u8, token, client.retry_token.?);
+        const retried = try firstFlight(alloc, &client);
+        defer freeOutDatagrams(alloc, retried);
+        try testing.expect(retried.len > 0);
+        try testing.expect(retried[0].bytes.len >= min_initial_datagram);
+        const dec = try quic_packet.decodeLongHeader(retried[0].bytes);
+        var cursor = dec.consumed;
+        const encoded_len = try decodeVarIntAt(retried[0].bytes, cursor);
+        cursor += encoded_len.len;
+        try testing.expectEqual(@as(u64, token_len), encoded_len.value);
+        try testing.expectEqualSlices(u8, token, retried[0].bytes[cursor .. cursor + token_len]);
+        const opened_crypto = try decryptClientInitialCrypto(alloc, retried, client.initial_keys.?.write);
+        defer alloc.free(opened_crypto);
+        try testing.expectEqualSlices(u8, client.send.crypto_initial.buf.items, opened_crypto);
+    }
+}
+
+test "quic conn client Retry rejects invalid, duplicate and non-standalone packets transactionally" {
+    const alloc = testing.allocator;
+    var client = try Conn.initClient(alloc, FeatPair.clientConfig());
+    defer client.deinit();
+    const initial = try firstFlight(alloc, &client);
+    defer freeOutDatagrams(alloc, initial);
+
+    const token = "retry-token";
+    const good = try craftPeerRetry(alloc, &test_client_cid, &test_server_cid, token, &test_initial_dcid);
+    defer alloc.free(good);
+    var wrong_version = try alloc.dupe(u8, good);
+    defer alloc.free(wrong_version);
+    std.mem.writeInt(u32, wrong_version[1..5], quic_version_1 + 1, .big);
+    try expectRetryIgnoredFrom(&client, wrong_version, addr_b, 10);
+
+    var wrong_tag = try alloc.dupe(u8, good);
+    defer alloc.free(wrong_tag);
+    wrong_tag[wrong_tag.len - 1] ^= 0x80;
+    try expectRetryIgnoredFrom(&client, wrong_tag, addr_b, 11);
+
+    const other_cid = [_]u8{ 0x91, 0x92, 0x93, 0x94 };
+    const wrong_dcid = try craftPeerRetry(alloc, &other_cid, &test_server_cid, token, &test_initial_dcid);
+    defer alloc.free(wrong_dcid);
+    try expectRetryIgnored(&client, wrong_dcid);
+
+    const same_as_odcid = try craftPeerRetry(alloc, &test_client_cid, &test_initial_dcid, token, &test_initial_dcid);
+    defer alloc.free(same_as_odcid);
+    try expectRetryIgnored(&client, same_as_odcid);
+
+    const empty_token = try craftPeerRetry(alloc, &test_client_cid, &test_server_cid, &.{}, &test_initial_dcid);
+    defer alloc.free(empty_token);
+    try expectRetryIgnored(&client, empty_token);
+
+    const decoded = try quic_packet.decodeLongHeader(good);
+    const recv_len_before = client.recv_len;
+    client.recv_len = good.len + 1;
+    try testing.expectError(error.MalformedPacket, client.recvRetry(good, decoded.consumed, decoded.header.dcid, decoded.header.scid, 50));
+    client.recv_len = recv_len_before;
+
+    // Once accepted, the same Retry is a duplicate and leaves the new CID, token,
+    // recovery state and packet-number space untouched.
+    try client.recvDatagramFrom(good, addr_a, 60);
+    try testing.expectEqualSlices(u8, &test_server_cid, client.dcid.slice());
+    try testing.expect(client.path.eql(addr_a));
+    try testing.expectEqual(@as(u64, 60), client.last_recv_ns);
+    try expectRetryIgnoredFrom(&client, good, addr_a, 70);
+    // A server packet from a different source is dropped before any duplicate
+    // Retry or activity processing once the client path is known.
+    try expectRetryIgnoredFrom(&client, good, addr_b, 80);
+}
+
+test "quic conn client Retry requires an emitted Initial and rejects a late Retry" {
+    const alloc = testing.allocator;
+    var unsent = try Conn.initClient(alloc, FeatPair.clientConfig());
+    defer unsent.deinit();
+    unsent.started = true;
+    unsent.engine.space(.initial).next_outbound = 7;
+    const retry_before_send = try craftPeerRetry(alloc, &test_client_cid, &test_server_cid, "token", &test_initial_dcid);
+    defer alloc.free(retry_before_send);
+    try expectRetryIgnored(&unsent, retry_before_send);
+
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    const initial = try firstFlight(alloc, &lb.client);
+    defer freeOutDatagrams(alloc, initial);
+    for (initial) |datagram| try lb.server.recvDatagram(datagram.bytes);
+    var server_flight = try collectSend(&lb.server, 30);
+    defer freeOut(alloc, &server_flight);
+    for (server_flight.items) |datagram| try lb.client.recvDatagram(datagram.bytes);
+    try testing.expect(lb.client.server_cid_learned);
+
+    const late_retry = try craftPeerRetry(alloc, &test_client_cid, &test_server_cid, "late-token", &test_initial_dcid);
+    defer alloc.free(late_retry);
+    try expectRetryIgnored(&lb.client, late_retry);
+}
+
+test "quic conn client Retry token-copy OOM leaves the client transaction unchanged" {
+    const alloc = testing.allocator;
+    var client = try Conn.initClient(alloc, FeatPair.clientConfig());
+    defer client.deinit();
+    const initial = try firstFlight(alloc, &client);
+    defer freeOutDatagrams(alloc, initial);
+    const retry = try craftPeerRetry(alloc, &test_client_cid, &test_server_cid, "oom-token", &test_initial_dcid);
+    defer alloc.free(retry);
+
+    const dcid_before = client.dcid;
+    const keys_before = client.initial_keys.?;
+    const pn_before = client.engine.space(.initial).next_outbound;
+    const sent_before = client.recovery.sent[0].largest_sent_ack_eliciting;
+    const offset_before = client.send.crypto_initial.send_offset;
+    client.pto_probe_pending = true;
+    client.recovery.pto_count = 2;
+    const timer_before = client.timer_deadline_ns;
+    const original_allocator = client.allocator;
+    var failing = testing.FailingAllocator.init(alloc, .{});
+    client.allocator = failing.allocator();
+    failing.fail_index = failing.alloc_index;
+    const failed = client.recvDatagramFrom(retry, addr_a, 100);
+    client.allocator = original_allocator;
+    try testing.expectError(error.OutOfMemory, failed);
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqualSlices(u8, dcid_before.slice(), client.dcid.slice());
+    try testing.expectEqualSlices(u8, &keys_before.write.key, &client.initial_keys.?.write.key);
+    try testing.expectEqual(pn_before, client.engine.space(.initial).next_outbound);
+    try testing.expectEqual(sent_before, client.recovery.sent[0].largest_sent_ack_eliciting);
+    try testing.expectEqual(offset_before, client.send.crypto_initial.send_offset);
+    try testing.expect(client.retry_token == null);
+    try testing.expect(client.handshake.client.retry_scid == null);
+    try testing.expect(client.pto_probe_pending);
+    try testing.expectEqual(@as(u32, 2), client.recovery.pto_count);
+    try testing.expectEqual(timer_before, client.timer_deadline_ns);
+    try testing.expectEqual(@as(u64, 0), client.last_recv_ns);
+    try testing.expect(!client.path.isSet());
 }
 
 test "quic conn resumption — the ticket rides 1-RTT CRYPTO and a later connection resumes" {

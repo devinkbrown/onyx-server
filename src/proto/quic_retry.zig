@@ -145,10 +145,18 @@ pub fn retryIntegrityTag(
     return tag;
 }
 
+/// Maximum opaque Retry token accepted from a peer by the QUIC client. This is
+/// intentionally independent of `max_token_len`, which bounds tokens minted by
+/// this server's address-validation format.
+pub const max_peer_token_len: usize = 1024;
+
 /// Upper bound on the Retry pseudo-packet:
 ///   1 (ODCIL) + 20 (ODCID)
-/// + 1 (first) + 4 (version) + 1 + 20 (DCID) + 1 + 20 (SCID) + max_token_len.
-const pseudo_packet_max: usize = 1 + 20 + 1 + 4 + 1 + 20 + 1 + 20 + max_token_len;
+/// + 1 (first) + 4 (version) + 1 + 20 (DCID) + 1 + 20 (SCID) + max_peer_token_len.
+/// The opaque peer token bound is used here because a client verifies tokens
+/// minted by other implementations; the server's token encoder remains bounded
+/// by `max_token_len` and `retry_packet_max` below.
+const pseudo_packet_max: usize = 1 + 20 + 1 + 4 + 1 + 20 + 1 + 20 + max_peer_token_len;
 
 // ===========================================================================
 // RFC 9000 §17.2.5 — Retry packet encode
@@ -177,6 +185,7 @@ pub fn encodeRetry(
     if (dcid.len > quic_packet.max_connection_id_len or
         scid.len > quic_packet.max_connection_id_len)
         return error.ConnectionIdTooLong;
+    if (token.len > max_token_len) return error.BufferTooSmall;
 
     const needed = 1 + 4 + 1 + dcid.len + 1 + scid.len + token.len + tag_len;
     if (out.len < needed) return error.BufferTooSmall;
@@ -677,6 +686,27 @@ test "encodeRetry produces a packet whose tag verifies against the pseudo-packet
     defer allocator.free(expected_body);
     try testing.expectEqualSlices(u8, expected_body, out[0 .. n - tag_len]);
     try testing.expectEqualSlices(u8, &fromHex(16, a4_expected_tag), out[n - tag_len .. n]);
+}
+
+test "Retry tag accepts opaque peer tokens up to 1024 bytes while server tokens stay bounded" {
+    const odcid: [quic_packet.max_connection_id_len]u8 = @splat(0x31);
+    const max_retry_without_tag = 1 + 4 + 1 + quic_packet.max_connection_id_len +
+        1 + quic_packet.max_connection_id_len + max_peer_token_len;
+    var peer_retry: [max_retry_without_tag]u8 = @splat(0x5a);
+    _ = try retryIntegrityTag(&odcid, &peer_retry);
+    var oversized_peer_retry: [max_retry_without_tag + 1]u8 = @splat(0x5a);
+    try testing.expectError(error.BufferTooSmall, retryIntegrityTag(&odcid, &oversized_peer_retry));
+
+    const cid: [quic_packet.max_connection_id_len]u8 = @splat(0x70);
+    const server_token: [max_token_len]u8 = @splat(0x19);
+    var encoded: [retry_packet_max]u8 = undefined;
+    const n = try encodeRetry(&encoded, &cid, &cid, &server_token, &odcid);
+    try testing.expectEqual(retry_packet_max, n);
+    const oversized_server_token: [max_token_len + 1]u8 = @splat(0x19);
+    try testing.expectError(
+        error.BufferTooSmall,
+        encodeRetry(&encoded, &cid, &cid, &oversized_server_token, &odcid),
+    );
 }
 
 test "Retry token round-trips: seal then verify for the same IP and DCID" {

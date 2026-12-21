@@ -405,12 +405,18 @@ fn signingKeyScheme(key: *const SigningKey) tls_signature_scheme.SignatureScheme
     };
 }
 
-/// All current QUIC clients verify Ed25519 CertificateVerify proofs only.
-fn addClientSignatureAlgorithms(builder: *tls_extension.Builder) Error!void {
-    var sig_buf: [4]u8 = undefined;
+/// Default QUIC clients verify Ed25519 CertificateVerify proofs only; a strict
+/// server-trust policy supplies its separately validated ordered proof list.
+const default_client_proof_schemes = [_]tls_signature_scheme.SignatureScheme{.ed25519};
+
+fn addClientSignatureAlgorithms(
+    builder: *tls_extension.Builder,
+    schemes: []const tls_signature_scheme.SignatureScheme,
+) Error!void {
+    var sig_buf: [2 + 2 * quic_server_trust.max_proof_schemes]u8 = undefined;
     try builder.addTyped(
         .signature_algorithms,
-        try tls_signature_scheme.build(&sig_buf, &.{.ed25519}),
+        tls_signature_scheme.build(&sig_buf, schemes) catch return error.BadState,
     );
 }
 
@@ -1950,7 +1956,7 @@ fn cidEql(expected: *const CidBuf, got: ?[]const u8) bool {
 // ClientHello (x25519 + supported_versions + ALPN + transport params),
 // processes the server flight (ServerHello → install handshake keys; then the
 // encrypted flight: EncryptedExtensions, Certificate, CertificateVerify,
-// Finished), verifies the server CertificateVerify (Ed25519) and Finished, and
+// Finished), verifies the server CertificateVerify and Finished, and
 // emits the client Finished. It derives the same traffic secrets so both sides
 // agree on the handshake AND application keys.
 //
@@ -2030,7 +2036,6 @@ pub const Client = struct {
     hybrid_pair: ?kx.HybridKx.KeyPair = null,
     selected_group: ?KeyExchangeGroup = null,
     client_random: [32]u8,
-    leaf_pubkey: ?Ed25519.PublicKey = null,
     selected_alpn: ?[]const u8 = null,
     /// Owned copy of the selected ALPN bytes so `selectedAlpn()` stays valid
     /// after the EncryptedExtensions CRYPTO buffer it was parsed from is freed.
@@ -2093,6 +2098,8 @@ pub const Client = struct {
     saw_certificate_verify: bool = false,
     verified_issuer_ids: [x509_verify.max_path_certs]u16 = undefined,
     verified_issuer_count: usize = 0,
+    verified_proof_id: ?u16 = null,
+    verified_ocsp_stapled: ?bool = null,
     /// resumption_master_secret (RFC 8446 §7.1) and the last ticket received.
     resumption_master_secret: [max_hash_len]u8 = @splat(0),
     recv_application: std.ArrayList(u8) = .empty,
@@ -2180,12 +2187,28 @@ pub const Client = struct {
     /// Issuer registry ids from the chain accepted by `server_trust`, once
     /// CertificateVerify and the server Finished have authenticated.
     pub fn verifiedIssuerIds(self: *const Client) ?[]const u16 {
-        if (self.server_trust == null or !self.done or self.psk_accepted or
+        if (self.server_trust == null or !self.done or !self.hs_done or self.psk_accepted or
             !self.saw_certificate or !self.saw_certificate_verify or self.verified_issuer_count == 0)
         {
             return null;
         }
         return self.verified_issuer_ids[0..self.verified_issuer_count];
+    }
+
+    /// TLS SignatureScheme registry ID used by the authenticated leaf
+    /// CertificateVerify. Available only for a fresh, complete trusted QUIC
+    /// handshake; issuer IDs are separate certificate-chain evidence.
+    pub fn verifiedProofId(self: *const Client) ?u16 {
+        if (!self.hs_done or !self.done or self.verifiedIssuerIds() == null) return null;
+        return self.verified_proof_id;
+    }
+
+    /// Whether a fresh OCSP staple was authenticated for the trusted leaf.
+    /// `false` means a completed trusted handshake had no staple under the
+    /// optional/disabled policy; `null` means no eligible completed proof.
+    pub fn verifiedOcspStaple(self: *const Client) ?bool {
+        if (self.verifiedProofId() == null) return null;
+        return self.verified_ocsp_stapled;
     }
 
     /// The server's `stateless_reset_token` transport parameter (RFC 9000
@@ -2487,12 +2510,16 @@ pub const Client = struct {
         var ext_builder = try tls_extension.Builder.begin(&ext_storage);
         var sv_buf: [8]u8 = undefined;
         try ext_builder.addTyped(.supported_versions, try tls_supported_versions.buildClient(&sv_buf, &.{tls_supported_versions.tls13}));
-        try addClientSignatureAlgorithms(&ext_builder);
+        const proof_schemes = if (self.server_trust) |trust| trust.proof_schemes else &default_client_proof_schemes;
+        try addClientSignatureAlgorithms(&ext_builder, proof_schemes);
         if (self.server_trust) |trust| try trust.addExtensions(&ext_builder);
         var groups: [16]supported_groups.NamedGroup = undefined;
         var group_count: usize = 0;
         if (self.advertise_groups.len > groups.len) return error.BadState;
-        for (self.advertise_groups) |g| {
+        for (self.advertise_groups, 0..) |g, i| {
+            for (self.advertise_groups[0..i]) |previous| {
+                if (previous == g) return error.BadState;
+            }
             groups[group_count] = supported_groups.NamedGroup.fromInt(g.toInt());
             group_count += 1;
         }
@@ -2668,6 +2695,7 @@ pub const Client = struct {
     fn feedHandshake(self: *Client, data: []const u8) !std.ArrayList(u8) {
         var pos: usize = 0;
         var saw_ee = false;
+        var proof_key: ?quic_server_trust.ProofKey = null;
         while (true) {
             var off: usize = 0;
             const msg = parseHandshakeMaybe(data[pos..], &off) orelse break;
@@ -2681,13 +2709,13 @@ pub const Client = struct {
                 .certificate => {
                     // RFC 8446 §2.2: a PSK handshake carries no Certificate.
                     if (self.psk_accepted or !saw_ee or self.saw_certificate) return error.BadHandshake;
-                    try self.parseCertificate(msg.body);
+                    proof_key = try self.parseCertificate(msg.body);
                     self.saw_certificate = true;
                     try self.transcript.appendSlice(self.allocator, msg.raw);
                 },
                 .certificate_verify => {
                     if (!self.saw_certificate or self.saw_certificate_verify) return error.BadHandshake;
-                    try self.verifyCertificateVerify(msg.body);
+                    try self.verifyCertificateVerify(msg.body, proof_key orelse return error.BadHandshake);
                     self.saw_certificate_verify = true;
                     try self.transcript.appendSlice(self.allocator, msg.raw);
                 },
@@ -2768,6 +2796,11 @@ pub const Client = struct {
             .x25519mlkem768 => .x25519mlkem768,
             else => return error.UnsupportedGroup,
         };
+        if (!self.advertisesGroup(peer.group)) return error.UnsupportedGroup;
+        // A server cannot derive a shared secret from a group for which this
+        // ClientHello sent no key_share. Such a client must first receive and
+        // answer an HRR naming its one requested group.
+        if (!self.offer_key_share and !self.hrr_received) return error.UnsupportedGroup;
         if (self.hrr_received and self.retry_group != group) return error.BadHandshake;
         self.selected_group = group;
 
@@ -2835,13 +2868,13 @@ pub const Client = struct {
         if (!have_params) return error.MissingExtension;
     }
 
-    fn parseCertificate(self: *Client, body: []const u8) !void {
+    fn parseCertificate(self: *Client, body: []const u8) !quic_server_trust.ProofKey {
         if (self.server_trust) |trust| {
             const verified = try trust.verify(body);
-            self.leaf_pubkey = verified.key;
             self.verified_issuer_ids = verified.issuer_ids;
             self.verified_issuer_count = verified.issuer_count;
-            return;
+            self.verified_ocsp_stapled = verified.ocsp_stapled;
+            return verified.proof_key;
         }
         var c = Cursor.init(body);
         const ctx = try c.take(try c.readU8());
@@ -2851,25 +2884,33 @@ pub const Client = struct {
         var lc = Cursor.init(list);
         const der_len = (@as(usize, (try lc.take(1))[0]) << 16) | (@as(usize, (try lc.take(1))[0]) << 8) | (try lc.take(1))[0];
         const der = try lc.take(der_len);
-        self.leaf_pubkey = try ed25519KeyFromCert(der);
+        return .{ .scheme = .ed25519, .key = .{ .ed25519 = try ed25519KeyFromCert(der) } };
     }
 
-    fn verifyCertificateVerify(self: *Client, body: []const u8) !void {
+    fn verifyCertificateVerify(self: *Client, body: []const u8, proof_key: quic_server_trust.ProofKey) !void {
         if (body.len < 4) return error.BadHandshake;
-        const scheme = std.mem.readInt(u16, body[0..2], .big);
+        const scheme = tls_signature_scheme.SignatureScheme.fromInt(std.mem.readInt(u16, body[0..2], .big));
         const sig_len = std.mem.readInt(u16, body[2..4], .big);
         if (body.len != 4 + @as(usize, sig_len)) return error.BadHandshake;
         const sig = body[4..];
-        if (scheme != @backingInt(tls_signature_scheme.SignatureScheme.ed25519)) return error.BadHandshake;
-        if (sig.len != Ed25519.Signature.encoded_length) return error.BadHandshake;
+        if (self.server_trust) |trust| {
+            var offered = false;
+            for (trust.proof_schemes) |candidate| if (candidate == scheme) {
+                offered = true;
+            };
+            if (!offered) return error.BadHandshake;
+        } else {
+            if (scheme != .ed25519 or sig.len != Ed25519.Signature.encoded_length) return error.BadHandshake;
+        }
         var th: [max_hash_len]u8 = undefined;
         const th_len = self.transcriptHash(&th);
         var in_buf: [cert_verify_input_max]u8 = undefined;
         const input = buildCertVerifyInput(&in_buf, server_cert_verify_context, th[0..th_len]);
-        const pk = self.leaf_pubkey orelse return error.BadHandshake;
-        var sig_bytes: [Ed25519.Signature.encoded_length]u8 = undefined;
-        @memcpy(&sig_bytes, sig[0..Ed25519.Signature.encoded_length]);
-        Ed25519.Signature.fromBytes(sig_bytes).verify(input, pk) catch return error.FinishedMismatch;
+        proof_key.verify(scheme, input, sig) catch |err| {
+            if (self.server_trust == null and err == error.BadHandshake) return error.FinishedMismatch;
+            return error.BadHandshake;
+        };
+        self.verified_proof_id = if (self.server_trust != null) scheme.toInt() else null;
     }
 
     fn installHandshakeKeys(self: *Client, shared: []const u8) !void {
@@ -3380,7 +3421,7 @@ test "quic handshake rejects a ClientHello with no transport parameters" {
     var ext_builder = try tls_extension.Builder.begin(&ext_storage);
     var sv_buf: [8]u8 = undefined;
     try ext_builder.addTyped(.supported_versions, try tls_supported_versions.buildClient(&sv_buf, &.{tls_supported_versions.tls13}));
-    try addClientSignatureAlgorithms(&ext_builder);
+    try addClientSignatureAlgorithms(&ext_builder, &default_client_proof_schemes);
     var ks_inner: [64]u8 = undefined;
     const ks = try tls_keyshare.buildClientShares(&ks_inner, &.{.{ .group = .x25519, .key_exchange = &pair.public_key }});
     try ext_builder.addTyped(.key_share, ks);
@@ -3532,7 +3573,7 @@ test "quic handshake accepts an X25519MLKEM768 hybrid key_share and emits a hybr
     var ext_builder = try tls_extension.Builder.begin(&ext_storage);
     var sv_buf: [8]u8 = undefined;
     try ext_builder.addTyped(.supported_versions, try tls_supported_versions.buildClient(&sv_buf, &.{tls_supported_versions.tls13}));
-    try addClientSignatureAlgorithms(&ext_builder);
+    try addClientSignatureAlgorithms(&ext_builder, &default_client_proof_schemes);
     var ks_inner: [hybrid_client_share_len + 16]u8 = undefined;
     const ks = try tls_keyshare.buildClientShares(&ks_inner, &.{.{ .group = .x25519mlkem768, .key_exchange = &client_share }});
     try ext_builder.addTyped(.key_share, ks);
@@ -3865,6 +3906,7 @@ const FeatServer = struct {
 const HandshakeTrustFixture = struct {
     root: []const u8,
     leaf: []const u8,
+    root_key: Ed25519.KeyPair,
     leaf_key: Ed25519.KeyPair,
 };
 
@@ -3893,7 +3935,101 @@ fn makeHandshakeTrustFixture(root_buf: *[768]u8, leaf_buf: *[768]u8) !HandshakeT
         not_after,
         .{ .dns_names = &.{"quic.example.test"}, .key_usage_digital_signature = true },
     );
-    return .{ .root = root, .leaf = leaf, .leaf_key = leaf_key };
+    return .{ .root = root, .leaf = leaf, .root_key = root_key, .leaf_key = leaf_key };
+}
+
+fn appendDerTlv(alloc: Allocator, out: *std.ArrayList(u8), tag: u8, contents: []const u8) !void {
+    try out.append(alloc, tag);
+    if (contents.len < 0x80) {
+        try out.append(alloc, @intCast(contents.len));
+    } else {
+        var len_bytes: [@sizeOf(usize)]u8 = undefined;
+        var len = contents.len;
+        var count: usize = 0;
+        while (len != 0) : (len >>= 8) {
+            len_bytes[len_bytes.len - count - 1] = @truncate(len);
+            count += 1;
+        }
+        try out.append(alloc, 0x80 | @as(u8, @intCast(count)));
+        try out.appendSlice(alloc, len_bytes[len_bytes.len - count ..]);
+    }
+    try out.appendSlice(alloc, contents);
+}
+
+fn buildP256SpkiForTest(alloc: Allocator, sec1: []const u8) ![]u8 {
+    var algorithm_body: std.ArrayList(u8) = .empty;
+    defer algorithm_body.deinit(alloc);
+    try appendDerTlv(alloc, &algorithm_body, 0x06, &.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 });
+    try appendDerTlv(alloc, &algorithm_body, 0x06, &.{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 });
+    var algorithm: std.ArrayList(u8) = .empty;
+    defer algorithm.deinit(alloc);
+    try appendDerTlv(alloc, &algorithm, 0x30, algorithm_body.items);
+
+    var key_bits: std.ArrayList(u8) = .empty;
+    defer key_bits.deinit(alloc);
+    try key_bits.append(alloc, 0);
+    try key_bits.appendSlice(alloc, sec1);
+    var spki_body: std.ArrayList(u8) = .empty;
+    defer spki_body.deinit(alloc);
+    try spki_body.appendSlice(alloc, algorithm.items);
+    try appendDerTlv(alloc, &spki_body, 0x03, key_bits.items);
+
+    var spki: std.ArrayList(u8) = .empty;
+    errdefer spki.deinit(alloc);
+    try appendDerTlv(alloc, &spki, 0x30, spki_body.items);
+    return spki.toOwnedSlice(alloc);
+}
+
+fn replaceCertificateSpkiAndSign(
+    alloc: Allocator,
+    certificate: []const u8,
+    new_spki: []const u8,
+    signer: Ed25519.KeyPair,
+) ![]u8 {
+    const x509 = @import("../crypto/x509.zig");
+    const link = try x509_verify.linkInfo(certificate);
+    var top = x509.DerReader.init(certificate);
+    const cert_seq = try top.readExpected(x509.Tag.sequence);
+    var cert = try top.child(cert_seq);
+    const tbs_tlv = try cert.readExpected(x509.Tag.sequence);
+    const old_algorithm = try cert.readExpected(x509.Tag.sequence);
+
+    var old_tbs_top = x509.DerReader.init(link.tbs_der);
+    const old_tbs_seq = try old_tbs_top.readExpected(x509.Tag.sequence);
+    var old_tbs = try old_tbs_top.child(old_tbs_seq);
+    var tbs_body: std.ArrayList(u8) = .empty;
+    defer tbs_body.deinit(alloc);
+    var replaced_spki = false;
+    while (old_tbs.hasRemaining()) {
+        const field = try old_tbs.readTlv();
+        if (std.mem.eql(u8, field.raw, link.spki_der)) {
+            try tbs_body.appendSlice(alloc, new_spki);
+            replaced_spki = true;
+        } else {
+            try tbs_body.appendSlice(alloc, field.raw);
+        }
+    }
+    if (!replaced_spki) return error.TestUnexpectedResult;
+
+    var tbs: std.ArrayList(u8) = .empty;
+    defer tbs.deinit(alloc);
+    try appendDerTlv(alloc, &tbs, 0x30, tbs_body.items);
+    const signature = try Ed25519.KeyPair.sign(signer, tbs.items, null);
+    const signature_bytes = signature.toBytes();
+    var signature_bits: [Ed25519.Signature.encoded_length + 1]u8 = undefined;
+    signature_bits[0] = 0;
+    @memcpy(signature_bits[1..], &signature_bytes);
+
+    var cert_body: std.ArrayList(u8) = .empty;
+    defer cert_body.deinit(alloc);
+    try cert_body.appendSlice(alloc, tbs.items);
+    try cert_body.appendSlice(alloc, old_algorithm.raw);
+    try appendDerTlv(alloc, &cert_body, 0x03, &signature_bits);
+    var output: std.ArrayList(u8) = .empty;
+    errdefer output.deinit(alloc);
+    try appendDerTlv(alloc, &output, 0x30, cert_body.items);
+    _ = tbs_tlv;
+    return output.toOwnedSlice(alloc);
 }
 
 fn featClient(alloc: Allocator, overrides: ClientConfig) !Client {
@@ -3939,6 +4075,54 @@ fn expectClientHelloSignatureOffer(hello: []const u8, expect_signature_algorithm
     }
     try testing.expect(saw_signature_algorithms);
     try testing.expectEqual(expect_signature_algorithms_cert, saw_signature_algorithms_cert);
+}
+
+fn expectClientHelloProofSchemes(hello: []const u8, expected: []const tls_signature_scheme.SignatureScheme) !void {
+    var offset: usize = 0;
+    const msg = parseHandshakeMaybe(hello, &offset) orelse return error.TestUnexpectedResult;
+    if (msg.typ != .client_hello or offset != hello.len) return error.TestUnexpectedResult;
+    var cursor = Cursor.init(msg.body);
+    _ = try cursor.readU16();
+    _ = try cursor.take(32);
+    _ = try cursor.take(try cursor.readU8());
+    _ = try cursor.take(try cursor.readU16());
+    _ = try cursor.take(try cursor.readU8());
+    const ext_block = try cursor.take(try cursor.readU16());
+    if (cursor.remaining() != 0) return error.TestUnexpectedResult;
+
+    var found = false;
+    var ext_it = tls_extension.Iterator.init(ext_block);
+    while (try ext_it.next()) |ext| {
+        if (ext.ext_type != @backingInt(tls_extension.ExtensionType.signature_algorithms)) continue;
+        if (found) return error.TestUnexpectedResult;
+        found = true;
+        var schemes = try tls_signature_scheme.parse(ext.data);
+        for (expected) |scheme| try testing.expectEqual(scheme, schemes.next() orelse return error.TestUnexpectedResult);
+        try testing.expect(schemes.next() == null);
+    }
+    try testing.expect(found);
+}
+
+fn expectClientHelloStatusRequest(hello: []const u8, expected: bool) !void {
+    var offset: usize = 0;
+    const msg = parseHandshakeMaybe(hello, &offset) orelse return error.TestUnexpectedResult;
+    if (msg.typ != .client_hello or offset != hello.len) return error.TestUnexpectedResult;
+    var cursor = Cursor.init(msg.body);
+    _ = try cursor.readU16();
+    _ = try cursor.take(32);
+    _ = try cursor.take(try cursor.readU8());
+    _ = try cursor.take(try cursor.readU16());
+    _ = try cursor.take(try cursor.readU8());
+    const ext_block = try cursor.take(try cursor.readU16());
+    if (cursor.remaining() != 0) return error.TestUnexpectedResult;
+
+    var seen = false;
+    var it = tls_extension.Iterator.init(ext_block);
+    while (try it.next()) |ext| if (ext.typed() == .status_request) {
+        if (seen or ext.data.len != 5 or !std.mem.eql(u8, ext.data, &.{ 1, 0, 0, 0, 0 })) return error.TestUnexpectedResult;
+        seen = true;
+    };
+    try testing.expectEqual(expected, seen);
 }
 
 fn expectClientHelloError(
@@ -4002,6 +4186,32 @@ fn expectClientHelloGroups(
     try testing.expect((try share_it.next()) == null);
 }
 
+fn buildServerHelloBodyForTest(
+    alloc: Allocator,
+    group: tls_keyshare.NamedGroup,
+    key_exchange: []const u8,
+) !std.ArrayList(u8) {
+    var body: std.ArrayList(u8) = .empty;
+    errdefer body.deinit(alloc);
+    try appendU16(alloc, &body, legacy_version);
+    try body.appendSlice(alloc, &(@as([32]u8, @splat(0x71))));
+    try body.append(alloc, 0);
+    try appendU16(alloc, &body, @backingInt(CipherSuite.tls_aes_128_gcm_sha256));
+    try body.append(alloc, 0);
+
+    var ext_storage: [hybrid_server_share_len + 128]u8 = undefined;
+    var ext_builder = try tls_extension.Builder.begin(&ext_storage);
+    var version: [2]u8 = undefined;
+    std.mem.writeInt(u16, &version, tls_supported_versions.tls13, .big);
+    try ext_builder.addTyped(.supported_versions, &version);
+    var share_buf: [hybrid_server_share_len + 8]u8 = undefined;
+    const share = try tls_keyshare.buildServerShare(&share_buf, .{ .group = group, .key_exchange = key_exchange });
+    try ext_builder.addTyped(.key_share, share);
+    const extensions = try ext_builder.finish();
+    try body.appendSlice(alloc, extensions);
+    return body;
+}
+
 /// Pump the public `feedCrypto`/`takeFlight` surfaces until both sides are
 /// complete, including an HRR round and the post-handshake ticket.
 fn featPump(alloc: Allocator, server: *Server, client: *Client) !void {
@@ -4038,6 +4248,7 @@ test "quic ClientHello supported groups and key shares preserve advertised order
     var default_hello = try default.buildClientHello();
     defer default_hello.deinit(alloc);
     try expectClientHelloSignatureOffer(default_hello.items, false);
+    try expectClientHelloStatusRequest(default_hello.items, false);
 
     var ordered = try featClient(alloc, .{
         .offer_hybrid = true,
@@ -4055,6 +4266,10 @@ test "quic ClientHello supported groups and key shares preserve advertised order
     defer hybrid_only.deinit();
     try expectClientHelloGroups(&hybrid_only, &.{.x25519mlkem768}, &.{.x25519mlkem768});
 
+    var duplicate_groups = try featClient(alloc, .{ .advertise_groups = &.{ .x25519, .x25519 } });
+    defer duplicate_groups.deinit();
+    try testing.expectError(error.BadState, duplicate_groups.buildClientHello());
+
     var fs: FeatServer = undefined;
     try fs.init();
     const owned = try featIssueSession(alloc, fs.config());
@@ -4069,6 +4284,48 @@ test "quic ClientHello supported groups and key shares preserve advertised order
     try testing.expect(resumed.psk_offered);
 }
 
+test "quic client refuses ServerHello groups without an offered share or HRR" {
+    const alloc = testing.allocator;
+    const x25519_share = @as([kx.X25519Kx.public_len]u8, @splat(0x31));
+    const hybrid_share = @as([hybrid_server_share_len]u8, @splat(0));
+
+    var no_share_client = try featClient(alloc, .{
+        .offer_key_share = false,
+        .advertise_groups = &.{.x25519},
+    });
+    defer no_share_client.deinit();
+    var direct_x25519 = try buildServerHelloBodyForTest(alloc, .x25519, &x25519_share);
+    defer direct_x25519.deinit(alloc);
+    try testing.expectError(error.UnsupportedGroup, no_share_client.parseServerHello(direct_x25519.items));
+
+    var x25519_only = try featClient(alloc, .{});
+    defer x25519_only.deinit();
+    var unoffered_hybrid = try buildServerHelloBodyForTest(alloc, .x25519mlkem768, &hybrid_share);
+    defer unoffered_hybrid.deinit(alloc);
+    try testing.expectError(error.UnsupportedGroup, x25519_only.parseServerHello(unoffered_hybrid.items));
+}
+
+test "quic hybrid-only client completes without advertising or accepting X25519" {
+    const alloc = testing.allocator;
+    var fs: FeatServer = undefined;
+    try fs.init();
+    var server_config = fs.config();
+    server_config.group_order = &.{.x25519mlkem768};
+    var server = try Server.init(alloc, server_config);
+    defer server.deinit();
+    var client = try featClient(alloc, .{
+        .offer_hybrid = true,
+        .hybrid_seed = @as([kx.HybridKx.seed_len]u8, @splat(0x6d)),
+        .advertise_groups = &.{.x25519mlkem768},
+    });
+    defer client.deinit();
+
+    try expectClientHelloGroups(&client, &.{.x25519mlkem768}, &.{.x25519mlkem768});
+    try featPump(alloc, &server, &client);
+    try testing.expectEqual(@as(?KeyExchangeGroup, .x25519mlkem768), client.keyExchangeGroup());
+    try testing.expectEqual(SelectedGroup.x25519mlkem768, server.selected_group);
+}
+
 test "quic CertificateVerify scheme mapping follows the configured signing key" {
     var key: SigningKey = .{ .ed25519 = undefined };
     try testing.expectEqual(tls_signature_scheme.SignatureScheme.ed25519, signingKeyScheme(&key));
@@ -4078,7 +4335,7 @@ test "quic CertificateVerify scheme mapping follows the configured signing key" 
     try testing.expectEqual(tls_signature_scheme.SignatureScheme.rsa_pss_rsae_sha256, signingKeyScheme(&key));
 }
 
-test "quic ClientHello advertises Ed25519 signature_algorithms on both HRR flights" {
+test "quic ClientHello preserves exact trusted proof-scheme order on both HRR flights" {
     const alloc = testing.allocator;
     var root_buf: [768]u8 = undefined;
     var leaf_buf: [768]u8 = undefined;
@@ -4088,6 +4345,8 @@ test "quic ClientHello advertises Ed25519 signature_algorithms on both HRR fligh
         .server_name = "quic.example.test",
         .now_unix_seconds = feat_now,
         .issuer_policy = .ed25519_only,
+        .proof_schemes = &.{ .mldsa65, .ecdsa_secp256r1_sha256, .ed25519 },
+        .ocsp_policy = .request,
     };
     var fs: FeatServer = undefined;
     try fs.init();
@@ -4100,6 +4359,8 @@ test "quic ClientHello advertises Ed25519 signature_algorithms on both HRR fligh
     const ch1 = try client.takeFlight(.initial);
     defer alloc.free(ch1);
     try expectClientHelloSignatureOffer(ch1, true);
+    try expectClientHelloProofSchemes(ch1, trust.proof_schemes);
+    try expectClientHelloStatusRequest(ch1, true);
     try server.feedCrypto(.initial, ch1);
     const hrr = try server.takeFlight(.initial);
     defer alloc.free(hrr);
@@ -4109,6 +4370,8 @@ test "quic ClientHello advertises Ed25519 signature_algorithms on both HRR fligh
     defer alloc.free(ch2);
     try testing.expect(client.hrr_received);
     try expectClientHelloSignatureOffer(ch2, true);
+    try expectClientHelloProofSchemes(ch2, trust.proof_schemes);
+    try expectClientHelloStatusRequest(ch2, true);
 }
 
 test "quic full handshake requires signature_algorithms and ignores signature_algorithms_cert for proof" {
@@ -4267,6 +4530,7 @@ test "quic strict client trust exposes issuer ids after authenticated completion
     var client = try featClient(alloc, .{ .server_trust = trust });
     defer client.deinit();
     try testing.expect(client.verifiedIssuerIds() == null);
+    try testing.expect(client.verifiedProofId() == null);
 
     var hello = try client.buildClientHello();
     defer hello.deinit(alloc);
@@ -4275,6 +4539,45 @@ test "quic strict client trust exposes issuer ids after authenticated completion
     const issuer_ids = client.verifiedIssuerIds() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 1), issuer_ids.len);
     try testing.expectEqual(tls_signature_scheme.SignatureScheme.ed25519.toInt(), issuer_ids[0]);
+    try testing.expectEqual(tls_signature_scheme.SignatureScheme.ed25519.toInt(), client.verifiedProofId().?);
+}
+
+test "quic trusted endpoint proof ID is distinct from its authenticated issuer signature ID" {
+    const alloc = testing.allocator;
+    var root_buf: [768]u8 = undefined;
+    var leaf_buf: [768]u8 = undefined;
+    const fixture = try makeHandshakeTrustFixture(&root_buf, &leaf_buf);
+    const endpoint_key = ecdsa_p256.KeyPair.generate(testing.io);
+    const endpoint_sec1 = endpoint_key.public_key.toUncompressedSec1();
+    const spki = try buildP256SpkiForTest(alloc, &endpoint_sec1);
+    defer alloc.free(spki);
+    const endpoint_leaf = try replaceCertificateSpkiAndSign(alloc, fixture.leaf, spki, fixture.root_key);
+    defer alloc.free(endpoint_leaf);
+
+    var server = try Server.init(alloc, .{
+        .cert_chain = &.{endpoint_leaf},
+        .signing_key = .{ .ecdsa_p256 = endpoint_key },
+        .alpn_protocols = &.{"h3"},
+        .transport_params = test_server_params,
+    });
+    defer server.deinit();
+    var client = try featClient(alloc, .{
+        .server_trust = .{
+            .trust_anchors = &.{fixture.root},
+            .server_name = "quic.example.test",
+            .now_unix_seconds = feat_now,
+            .issuer_policy = .ed25519_only,
+            .proof_schemes = &.{.ecdsa_secp256r1_sha256},
+        },
+    });
+    defer client.deinit();
+    try testing.expect(client.verifiedProofId() == null);
+    try featPump(alloc, &server, &client);
+
+    const issuer_ids = client.verifiedIssuerIds() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 1), issuer_ids.len);
+    try testing.expectEqual(tls_signature_scheme.SignatureScheme.ed25519.toInt(), issuer_ids[0]);
+    try testing.expectEqual(tls_signature_scheme.SignatureScheme.ecdsa_secp256r1_sha256.toInt(), client.verifiedProofId().?);
 }
 
 /// Copy a session out of a client (its ticket slice borrows client storage).
