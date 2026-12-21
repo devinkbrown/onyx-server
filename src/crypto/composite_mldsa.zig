@@ -13,6 +13,7 @@
 //!
 //! AlgorithmIdentifier parameters MUST be absent (not even ASN.1 NULL).
 const std = @import("std");
+const random_mod = @import("random.zig");
 
 const MLDSA44 = std.crypto.sign.mldsa.MLDSA44;
 const MLDSA65 = std.crypto.sign.mldsa.MLDSA65;
@@ -159,8 +160,21 @@ pub const SigningKey = struct {
     mldsa_seed: [32]u8,
     trad_seed: [48]u8,
 
-    /// Deterministic signing for test vectors and composite TLS credentials.
+    /// Hedged signing for live TLS/X.509 credentials using OS entropy for the
+    /// ML-DSA noise input (FIPS 204 §5.2).
+    pub fn sign(self: *const SigningKey, message: []const u8, ctx: []const u8, out: []u8) Error!usize {
+        var noise: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &noise);
+        random_mod.fillOsEntropy(&noise) catch return error.SigningFailed;
+        return self.signWithNoise(message, ctx, out, noise);
+    }
+
+    /// Deterministic signing for test vectors and reproducible checks.
     pub fn signDeterministic(self: *const SigningKey, message: []const u8, ctx: []const u8, out: []u8) Error!usize {
+        return self.signWithNoise(message, ctx, out, null);
+    }
+
+    fn signWithNoise(self: *const SigningKey, message: []const u8, ctx: []const u8, out: []u8, mldsa_noise: ?[32]u8) Error!usize {
         var mp_buf: [max_m_prime_len]u8 = undefined;
         const m_prime = try buildMPrime(&mp_buf, self.profile, message, ctx);
         const inner_ctx = self.profile.label();
@@ -168,9 +182,9 @@ pub const SigningKey = struct {
         if (out.len < mldsa_sig_len) return error.OutputTooSmall;
 
         const m_len = switch (self.profile) {
-            .mldsa44_ed25519_sha512, .mldsa44_ecdsa_p256_sha256 => try signMldsa(MLDSA44, self.mldsa_seed, m_prime, inner_ctx, out[0..mldsa_sig_len]),
-            .mldsa65_ed25519_sha512, .mldsa65_ecdsa_p256_sha512, .mldsa65_ecdsa_p384_sha512 => try signMldsa(MLDSA65, self.mldsa_seed, m_prime, inner_ctx, out[0..mldsa_sig_len]),
-            .mldsa87_ecdsa_p384_sha512 => try signMldsa(MLDSA87, self.mldsa_seed, m_prime, inner_ctx, out[0..mldsa_sig_len]),
+            .mldsa44_ed25519_sha512, .mldsa44_ecdsa_p256_sha256 => try signMldsa(MLDSA44, self.mldsa_seed, m_prime, inner_ctx, mldsa_noise, out[0..mldsa_sig_len]),
+            .mldsa65_ed25519_sha512, .mldsa65_ecdsa_p256_sha512, .mldsa65_ecdsa_p384_sha512 => try signMldsa(MLDSA65, self.mldsa_seed, m_prime, inner_ctx, mldsa_noise, out[0..mldsa_sig_len]),
+            .mldsa87_ecdsa_p384_sha512 => try signMldsa(MLDSA87, self.mldsa_seed, m_prime, inner_ctx, mldsa_noise, out[0..mldsa_sig_len]),
         };
         const t_len = switch (self.profile) {
             .mldsa44_ed25519_sha512, .mldsa65_ed25519_sha512 => try signEd25519(self.trad_seed[0..32].*, m_prime, out[m_len..]),
@@ -179,6 +193,25 @@ pub const SigningKey = struct {
             .mldsa65_ecdsa_p384_sha512, .mldsa87_ecdsa_p384_sha512 => try signEcdsa(EcdsaP384Sha512, self.trad_seed, m_prime, out[m_len..]),
         };
         return m_len + t_len;
+    }
+
+    /// Return true iff `spki_der` encodes this exact profile and both derived
+    /// public keys (ML-DSA and traditional) match byte-for-byte.
+    pub fn matchesLeafSpki(self: *const SigningKey, spki_der: []const u8) bool {
+        const view = parseSpki(spki_der) catch return false;
+        if (view.profile != self.profile) return false;
+        const m_ok = switch (self.profile) {
+            .mldsa44_ed25519_sha512, .mldsa44_ecdsa_p256_sha256 => mldsaMatchesSpki(MLDSA44, self.mldsa_seed, view.mldsa_pk),
+            .mldsa65_ed25519_sha512, .mldsa65_ecdsa_p256_sha512, .mldsa65_ecdsa_p384_sha512 => mldsaMatchesSpki(MLDSA65, self.mldsa_seed, view.mldsa_pk),
+            .mldsa87_ecdsa_p384_sha512 => mldsaMatchesSpki(MLDSA87, self.mldsa_seed, view.mldsa_pk),
+        };
+        const t_ok = switch (self.profile) {
+            .mldsa44_ed25519_sha512, .mldsa65_ed25519_sha512 => ed25519MatchesSpki(self.trad_seed[0..32].*, view.trad_pk),
+            .mldsa44_ecdsa_p256_sha256 => ecdsaMatchesSpki(EcdsaP256Sha256, self.trad_seed[0..32].*, view.trad_pk),
+            .mldsa65_ecdsa_p256_sha512 => ecdsaMatchesSpki(EcdsaP256Sha512, self.trad_seed[0..32].*, view.trad_pk),
+            .mldsa65_ecdsa_p384_sha512, .mldsa87_ecdsa_p384_sha512 => ecdsaMatchesSpki(EcdsaP384Sha512, self.trad_seed, view.trad_pk),
+        };
+        return m_ok and t_ok;
     }
 
     pub fn wipe(self: *SigningKey) void {
@@ -261,10 +294,36 @@ fn verifyMldsa(comptime Dsa: type, pk_bytes: []const u8, msg: []const u8, ctx: [
     return true;
 }
 
-fn signMldsa(comptime Dsa: type, seed: [32]u8, msg: []const u8, ctx: []const u8, out: []u8) Error!usize {
+fn mldsaMatchesSpki(comptime Dsa: type, seed: [32]u8, expected_pk: []const u8) bool {
+    if (expected_pk.len != Dsa.PublicKey.encoded_length) return false;
+    var kp = Dsa.KeyPair.generateDeterministic(seed) catch return false;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const derived = kp.public_key.toBytes();
+    return std.crypto.timing_safe.eql([Dsa.PublicKey.encoded_length]u8, derived, expected_pk[0..Dsa.PublicKey.encoded_length].*);
+}
+
+fn ed25519MatchesSpki(seed: [32]u8, expected_pk: []const u8) bool {
+    if (expected_pk.len != Ed25519.PublicKey.encoded_length) return false;
+    var kp = Ed25519.KeyPair.generateDeterministic(seed) catch return false;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const derived = kp.public_key.toBytes();
+    return std.crypto.timing_safe.eql([Ed25519.PublicKey.encoded_length]u8, derived, expected_pk[0..Ed25519.PublicKey.encoded_length].*);
+}
+
+fn ecdsaMatchesSpki(comptime EcdsaScheme: type, seed: [EcdsaScheme.SecretKey.encoded_length]u8, expected_pk: []const u8) bool {
+    var sk = EcdsaScheme.SecretKey.fromBytes(seed) catch return false;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&sk));
+    var kp = EcdsaScheme.KeyPair.fromSecretKey(sk) catch return false;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const derived = kp.public_key.toUncompressedSec1();
+    if (expected_pk.len != derived.len) return false;
+    return std.crypto.timing_safe.eql([derived.len]u8, derived, expected_pk[0..derived.len].*);
+}
+
+fn signMldsa(comptime Dsa: type, seed: [32]u8, msg: []const u8, ctx: []const u8, noise: ?[32]u8, out: []u8) Error!usize {
     var kp = Dsa.KeyPair.generateDeterministic(seed) catch return error.SigningFailed;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
-    var sig = kp.signWithContext(msg, null, ctx) catch return error.SigningFailed;
+    var sig = kp.signWithContext(msg, noise, ctx) catch return error.SigningFailed;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&sig));
     const bytes = sig.toBytes();
     if (out.len < bytes.len) return error.OutputTooSmall;
@@ -323,8 +382,9 @@ fn readTlv(input: []const u8, expected_tag: u8) Error!Tlv {
         if (nbytes == 0 or nbytes > 3 or input.len < 2 + nbytes) return error.InvalidDer;
         off = 2 + nbytes;
         for (input[2..off]) |b| len = (len << 8) | b;
-        // Reject non-canonical DER lengths.
+        // Reject non-canonical DER lengths (short form < 0x80; minimal long form).
         if (len < 0x80) return error.InvalidDer;
+        if (nbytes >= 2 and input[2] == 0) return error.InvalidDer;
     }
     if (input.len - off < len) return error.InvalidDer;
     return .{ .body = input[off .. off + len], .rest = input[off + len ..] };
@@ -445,6 +505,20 @@ test "composite_mldsa: all 6 RFC 10073 profiles round-trip, reject independent t
         try testing.expectEqual(profile, parsed.profile);
         try parsed.verify(msg, "", sig_buf[0..sig_len]);
 
+        // Verify matchesLeafSpki accepts matching seeds and rejects tampered seeds.
+        try testing.expect(sk.matchesLeafSpki(spki_buf[0..p]));
+        var bad_sk = sk;
+        bad_sk.mldsa_seed[0] ^= 0xff;
+        try testing.expect(!bad_sk.matchesLeafSpki(spki_buf[0..p]));
+        bad_sk = sk;
+        bad_sk.trad_seed[0] ^= 0xff;
+        try testing.expect(!bad_sk.matchesLeafSpki(spki_buf[0..p]));
+
+        // Verify hedged live signing verifies strictly against the same SPKI.
+        var hedged_buf: [max_signature_len]u8 = undefined;
+        const hedged_len = try sk.sign(msg, "", &hedged_buf);
+        try parsed.verify(msg, "", hedged_buf[0..hedged_len]);
+
         // Reject NULL parameters inside AlgorithmIdentifier.
         var bad_spki: [4200]u8 = undefined;
         const bad_alg_inner_len = alg_inner_len + 2;
@@ -471,4 +545,7 @@ test "composite_mldsa: all 6 RFC 10073 profiles round-trip, reject independent t
         q += m_len + t_len;
         try testing.expectError(error.InvalidAlgorithmParameters, parseSpki(bad_spki[0..q]));
     }
+    // Reject non-canonical multi-byte DER lengths (e.g. 0x82 0x00 0x01).
+    try testing.expectError(error.InvalidDer, readTlv(&.{ 0x30, 0x82, 0x00, 0x01, 0x00 }, 0x30));
+    try testing.expectError(error.InvalidDer, readTlv(&.{ 0x30, 0x83, 0x00, 0x01, 0x00 }, 0x30));
 }

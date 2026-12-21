@@ -681,7 +681,13 @@ pub const Terminator = struct {
             ch.selectPreferredGroup() orelse return null
         else
             msg13.KeyGroup.fromCookieFlag(flags) orelse return null;
-        // After an HRR the client MUST present a key_share for the selected group.
+        // After an HRR the client MUST present a key_share for the selected group
+        // and no extra supported-group key shares after a group-selecting HRR.
+        if (flags != 0) {
+            for (ch.key_shares, 0..) |ks, idx| {
+                if (ks != null and idx != @backingInt(selected_group)) return null;
+            }
+        }
         const client_share = ch.keyShare(selected_group) orelse return null;
 
         // Retransmitted CH2 for an in-flight session: resend the cached flight.

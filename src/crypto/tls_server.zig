@@ -2496,6 +2496,7 @@ pub const Server = struct {
             // this exact suite context only on success so ClientHelloOuter2
             // opens as message 1 after HRR.
             var shared = hpke.decapAny(cfg.kem_id, found.enc, key.privateKeySlice()) catch continue;
+            defer secureZero(&shared);
             var ctx: EchReceiverContext = if (cfg.kem_id == ech.kem_id and found.kdf_id == ech.kdf_id)
                 if (found.aead_id == ech.aead_id_aes128_gcm)
                     .{ .aes128_gcm = hpke.Aes128Gcm.Context.setupBaseR(shared, info) }
@@ -2503,7 +2504,6 @@ pub const Server = struct {
                     .{ .chacha20_poly1305 = hpke.ChaCha20Poly1305.Context.setupBaseR(shared, info) }
             else
                 .{ .any = hpke.AnyContext.setupBaseR(cfg.kem_id, found.kdf_id, found.aead_id, shared, info) catch continue };
-            secureZero(&shared);
             defer ctx.wipe();
             const opened = ctx.open(self.allocator, aad, found.payload) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -3789,8 +3789,10 @@ pub const Server = struct {
     }
 
     /// The OCSP staple to attach for this handshake (SNI-selected or default).
+    /// Never attach the classical default staple to the secondary PQ chain.
     fn activeOcspStaple(self: *const Server) []const u8 {
         if (self.sni_cert) |i| return self.config.sni_certs[i].ocsp_staple;
+        if (self.use_pq_cert) return &.{};
         return self.config.ocsp_staple;
     }
 
@@ -3806,9 +3808,11 @@ pub const Server = struct {
     /// RFC 9345: the DC configured for the selected certificate — the SNI entry's
     /// own `delegated_credential` when an SNI cert was selected, else the
     /// default `Config.delegated_credential`. Never the default DC for an SNI
-    /// cert: a DC is bound to one leaf key and must not ride another leaf.
+    /// cert or the secondary PQ chain: a DC is bound to one leaf key and must
+    /// not ride another leaf.
     fn selectedDelegatedCredential(self: *const Server) ?DelegatedCredential {
         if (self.sni_cert) |i| return self.config.sni_certs[i].delegated_credential;
+        if (self.use_pq_cert) return null;
         return self.config.delegated_credential;
     }
 
@@ -3816,6 +3820,7 @@ pub const Server = struct {
     /// The wire was validated at init, so a parse failure here cannot happen;
     /// it still maps to null (no DC) rather than presenting anything.
     fn selectedDelegatedCredentialScheme(self: *const Server) ?u16 {
+        if (self.use_pq_cert) return null;
         if (self.sni_cert == null) return self.dc_scheme;
         const dc = self.selectedDelegatedCredential() orelse return null;
         const parsed = delegated_credential.parse(dc.wire) catch return null;
@@ -4065,7 +4070,7 @@ pub const Server = struct {
             },
             .composite => |key| {
                 var sig_buf: [composite_mldsa.max_signature_len]u8 = undefined;
-                const sig_len = key.signDeterministic(input, "", &sig_buf) catch return error.InternalError;
+                const sig_len = key.sign(input, "", &sig_buf) catch return error.InternalError;
                 try appendU16(self.allocator, &body, key.profile.toTlsScheme());
                 try appendU16(self.allocator, &body, @intCast(sig_len));
                 try body.appendSlice(self.allocator, sig_buf[0..sig_len]);
@@ -4717,8 +4722,7 @@ fn leafKeyKindMatches(leaf_der: []const u8, key: SigningKey) bool {
         },
         .composite => |comp| {
             const cert = x509.Certificate.parse(leaf_der) catch return false;
-            const view = composite_mldsa.parseSpki(cert.spki_der) catch return false;
-            return view.profile == comp.profile;
+            return comp.matchesLeafSpki(cert.spki_der);
         },
         else => {},
     }
@@ -15512,4 +15516,23 @@ test "TLS certificate scheme list framing applies with and without chain enforce
             }
         }
     }
+}
+
+test "dual PQ/classical credential never leaks classical OCSP staple or DC onto PQ chain" {
+    const a = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    const fx = try groupTestCert(&buf, 0x98);
+    var server = try Server.init(a, .{
+        .cert_chain = &.{fx.der},
+        .signing_key = fx.kp,
+        .ocsp_staple = "classical-ocsp",
+    });
+    defer server.deinit();
+    server.dc_scheme = 0x0807;
+    try std.testing.expectEqualStrings("classical-ocsp", server.activeOcspStaple());
+    try std.testing.expectEqual(@as(?u16, 0x0807), server.selectedDelegatedCredentialScheme());
+    server.use_pq_cert = true;
+    try std.testing.expectEqual(@as(usize, 0), server.activeOcspStaple().len);
+    try std.testing.expect(server.selectedDelegatedCredential() == null);
+    try std.testing.expect(server.selectedDelegatedCredentialScheme() == null);
 }

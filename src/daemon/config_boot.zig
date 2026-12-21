@@ -236,11 +236,20 @@ pub fn mapToServerConfig(cfg: config_format.Config, base: server.Config) server.
     if (cfg.geo.news_ca_bundle) |v| out.geo_news_ca_bundle = v;
     // [tls] groups / delegated_credentials and the [webtransport] QUIC policy.
     // The groups slice borrows `cfg`, which main keeps for the process
-    // lifetime (TLS settings are boot-only).
+    // lifetime (TLS settings are boot-only). Re-enforce `require_hybrid_kex`
+    // here so programmatic callers cannot bypass TOML validation.
+    const tls_policy = @import("../crypto/tls.zig");
     if (cfg.tls.groups) |groups| {
-        out.tls_groups = groups;
+        if (cfg.tls.require_hybrid_kex) {
+            const all_hybrid = for (groups) |g| {
+                if (!tls_policy.isHybridGroup(g)) break false;
+            } else true;
+            out.tls_groups = if (all_hybrid) groups else &tls_policy.hybrid_only_groups;
+        } else {
+            out.tls_groups = groups;
+        }
     } else if (cfg.tls.require_hybrid_kex) {
-        out.tls_groups = &@import("../crypto/tls.zig").hybrid_only_groups;
+        out.tls_groups = &tls_policy.hybrid_only_groups;
     }
     out.tls_delegated_credentials = cfg.tls.delegated_credentials;
     out.webtransport_quic = .{

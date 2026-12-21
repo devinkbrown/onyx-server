@@ -2611,8 +2611,9 @@ fn parseTlsPolicy(allocator: std.mem.Allocator, resolver: Resolver, doc: toml.Do
         tls_server.validateGroups(list) catch return error.@"tls.groups";
         // WebTransport requires at least one QUIC-implemented group.
         if (cfg.listen.webtransport != 0) {
+            const webtransport_listener = @import("webtransport_listener.zig");
             const quic_capable = for (list) |group| {
-                if (group != .secp256r1) break true;
+                if (webtransport_listener.quicGroupFor(group) != null) break true;
             } else false;
             if (!quic_capable) return error.@"tls.groups";
         }
