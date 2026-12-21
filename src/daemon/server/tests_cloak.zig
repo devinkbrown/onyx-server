@@ -9626,9 +9626,36 @@ test "Windows Helix drains an accepted shard queue before the seal and keeps rol
     try std.testing.expectEqualStrings("boundary", retained.session.displayName());
 }
 
+const NativeUpgradeConfigFixture = struct {
+    temporary: std.testing.TmpDir,
+    allocator: std.mem.Allocator,
+    path: []u8,
+
+    fn deinit(self: *@This()) void {
+        self.temporary.cleanup();
+        self.allocator.free(self.path);
+    }
+};
+
+fn createNativeUpgradeConfigFixture(allocator: std.mem.Allocator, port: u16) !NativeUpgradeConfigFixture {
+    var temporary = std.testing.tmpDir(.{});
+    errdefer temporary.cleanup();
+
+    const path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/upgrade.toml", .{temporary.sub_path});
+    errdefer allocator.free(path);
+
+    var text_buffer: [96]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buffer, "[node]\nid=1\n[listen]\nhost=\"127.0.0.1\"\nirc={d}\n", .{port});
+    try temporary.dir.writeFile(std.testing.io, .{ .sub_path = "upgrade.toml", .data = text });
+
+    return .{ .temporary = temporary, .allocator = allocator, .path = path };
+}
+
 test "Windows UPGRADE with replay-backed TLS reaches candidate preflight without consuming history" {
     if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
+    var config_fixture: ?NativeUpgradeConfigFixture = null;
+    defer if (config_fixture) |*fixture| fixture.deinit();
     const server = try allocator.create(Server);
     defer allocator.destroy(server);
     server.initInPlace(allocator, .{
@@ -9636,11 +9663,14 @@ test "Windows UPGRADE with replay-backed TLS reaches candidate preflight without
         .port = 0,
         .tls_enable_resumption = true,
         .tls_early_data_max_size = 4096,
+        .crypto_io = std.testing.io,
     }) catch |err| switch (err) {
         error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
         else => return err,
     };
     defer server.deinit();
+    server.config.port = try server.boundPort();
+    config_fixture = try createNativeUpgradeConfigFixture(allocator, server.config.port);
 
     const Hooks = struct {
         fn begin(ctx: *anyopaque, _: []const u8) anyerror!void {
@@ -9661,7 +9691,7 @@ test "Windows UPGRADE with replay-backed TLS reaches candidate preflight without
         .abort = Hooks.abort,
     };
     server.config.exe_path = "unused-native-test-image";
-    server.config.config_path = "unused-native-test-config";
+    server.config.config_path = config_fixture.?.path;
     server.config.windows_helix_source_digest = @splat(0x44);
     server.config.windows_helix_explicit_node_secret = true;
     server.config.windows_helix_explicit_cloak_secret = true;
@@ -9744,6 +9774,8 @@ test "Windows descriptor rollover defers once and backs off without replacing op
 test "Windows rollover yields to signal and target UPGRADE on another reactor" {
     if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
+    var config_fixture: ?NativeUpgradeConfigFixture = null;
+    defer if (config_fixture) |*fixture| fixture.deinit();
     const server = try allocator.create(Server);
     defer allocator.destroy(server);
     server.initInPlace(allocator, .{ .host = "127.0.0.1", .port = 0, .num_shards = 2, .crypto_io = std.testing.io }) catch |err| switch (err) {
@@ -9751,6 +9783,8 @@ test "Windows rollover yields to signal and target UPGRADE on another reactor" {
         else => return err,
     };
     defer server.deinit();
+    server.config.port = try server.boundPort();
+    config_fixture = try createNativeUpgradeConfigFixture(allocator, server.config.port);
     defer server_mod.current_reactor = null;
     try std.testing.expectEqual(@as(usize, 2), server.reactors.len);
 
@@ -9790,7 +9824,7 @@ test "Windows rollover yields to signal and target UPGRADE on another reactor" {
         .abort = Hooks.abort,
     };
     server.config.exe_path = "unused-native-test-image";
-    server.config.config_path = "unused-native-test-config";
+    server.config.config_path = config_fixture.?.path;
     server.config.windows_helix_source_digest = @splat(0x44);
     server.config.windows_helix_explicit_node_secret = true;
     server.config.windows_helix_explicit_cloak_secret = true;
@@ -9827,6 +9861,8 @@ test "Windows rollover yields to signal and target UPGRADE on another reactor" {
 test "Windows descriptor rollover requires pinned-image launch hook" {
     if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
     const allocator = std.testing.allocator;
+    var config_fixture: ?NativeUpgradeConfigFixture = null;
+    defer if (config_fixture) |*fixture| fixture.deinit();
     const server = try allocator.create(Server);
     defer allocator.destroy(server);
     server.initInPlace(allocator, .{ .host = "127.0.0.1", .port = 0, .crypto_io = std.testing.io }) catch |err| switch (err) {
@@ -9834,6 +9870,8 @@ test "Windows descriptor rollover requires pinned-image launch hook" {
         else => return err,
     };
     defer server.deinit();
+    server.config.port = try server.boundPort();
+    config_fixture = try createNativeUpgradeConfigFixture(allocator, server.config.port);
 
     const Hooks = struct {
         const Counts = struct { path: usize = 0, pinned: usize = 0 };
@@ -9861,7 +9899,7 @@ test "Windows descriptor rollover requires pinned-image launch hook" {
         .abort = Hooks.abort,
     };
     server.config.exe_path = "unused-native-test-image";
-    server.config.config_path = "unused-native-test-config";
+    server.config.config_path = config_fixture.?.path;
     server.config.windows_helix_source_digest = @splat(0x44);
     server.config.windows_helix_explicit_node_secret = true;
     server.config.windows_helix_explicit_cloak_secret = true;
