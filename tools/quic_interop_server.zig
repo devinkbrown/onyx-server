@@ -15,7 +15,9 @@
 //! handshake + H3 framing against an independent implementation, not IRC.
 //!
 //! Output contract (read by the harness):
-//!   * Prints exactly one line `PORT=<n>\n` to stdout once bound, then flushes.
+//!   * By default print just `PORT=<n>\n` after binding.
+//!   * With --local-cert, bind only loopback and also print the public
+//!     certificate as `CERT=<DER in hex>\n` for the parent test process.
 //!   * Runs until killed (SIGTERM/SIGKILL).
 
 const std = @import("std");
@@ -47,6 +49,7 @@ pub fn main() !void {
     // to re-send its Initial carrying the token. A real client (curl/ngtcp2) must
     // handle that round trip transparently and still complete the handshake.
     const want_retry = cmdlineHasFlag("--retry");
+    const local_cert = cmdlineHasFlag("--local-cert");
 
     // Bind an ephemeral UDP port (0); the harness reads the chosen port back
     // from the `PORT=<n>` line we print below.
@@ -77,7 +80,8 @@ pub fn main() !void {
     defer listener.deinit();
     if (want_retry) listener.retry_policy = .always;
 
-    listener.start(any_be, port) catch |err| {
+    const address = if (local_cert) onyx_server.daemon.webtransport_listener.loopback_be else any_be;
+    listener.start(address, port) catch |err| {
         std.debug.print("quic_interop_server: bind failed: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -87,6 +91,10 @@ pub fn main() !void {
     var line_buf: [64]u8 = undefined;
     const line = std.fmt.bufPrint(&line_buf, "PORT={d}\n", .{listener.port}) catch unreachable;
     writeAll(1, line);
+    if (local_cert) {
+        var public_buf: [2 * cert_buf.len + 6]u8 = undefined;
+        writeAll(1, try std.fmt.bufPrint(&public_buf, "CERT={x}\n", .{cert}));
+    }
 
     // Block forever; the harness kills the process when done. The listener runs
     // its own pump thread, so the main thread just parks.
