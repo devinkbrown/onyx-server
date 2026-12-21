@@ -70,7 +70,7 @@ For outbound HTTP, [request options](../../src/daemon/http_fetch/contracts.zig) 
 
 Live [HTTP](../../src/daemon/http_fetch/tls_exchange.zig), [ACME](../../src/daemon/acme_runner.zig) and [SMTP](../../src/daemon/mail_sender/core.zig) clients require a positive Unix time for peer verification. The ACME client also checks the clock before minting a temporary TLS-ALPN-01 certificate. A successful clock read alone cannot establish that the host is synchronized. [Outbound counters](../../src/daemon/outbound_tls_stats.zig) record the service and proof source after a verified TLS 1.3 handshake. See [TLS metrics](../reference/config.md#tls-metrics) for the labels and their scope.
 
-When the service name must stay private, set `Options.require_ech` and provide an authenticated, usable ECHConfigList. The CLI does this for `-ech`. A missing or unusable list fails before the driver sends a ClientHello. The default library option permits a normal hello if it cannot construct an ECH offer.
+When the service name must stay private, set `Options.require_ech` and provide an authenticated, usable ECHConfigList. The CLI does this for `-ech` and for the selected configuration in `-ech-dot` mode. A missing or unusable list fails before the driver sends a ClientHello. The default library option permits a normal hello if it cannot construct an ECH offer.
 
 An ECH-aware driver must write every `bytes_to_send` flight returned by `feed`, including the final client Finished. Use `transportHandshakeDone()` to end that loop. If `echRejectionReady()` is true, send the one-shot batch from `takeAlert(error.EchRejected)`, release its storage and close the transport. A caller that needs an authenticated replacement list can copy `echRetryConfigs()` before destroying the client. Never use a cover handshake to send the private request. Only `handshakeDone()` permits application traffic.
 
@@ -91,7 +91,7 @@ See [the account of sending keys and record limits](../audit/armor-roadmap-valid
 
 The [SVCB selector](../../src/crypto/tls_ech_svcb.zig) builds the same provisioner from authenticated input. Call `init` with a single ServiceMode RRset or `initChain` with the RRsets for the original owner, up to seven successive aliases and a final service selection. The limit is eight RRsets including the original and final owners. Each entry contains the profile, owner, complete list of uncompressed RDATA values and an absolute expiry. Supply authenticated address records separately. An address hint in an RR cannot supply this evidence.
 
-The caller is responsible for obtaining and authenticating the records, following CNAMEs, calculating remaining lifetimes and refreshing expired data. A caller-supplied alias path must link each owner to an actual AliasMode target from the preceding RRset. An AliasMode record takes precedence over ServiceMode records in the same set. A missing link, loop, profile change or expired hop stops selection. A ServiceMode target of `.` refers to the final owner. The original service name remains the reference identity for TLS. See [RFC 9460 §§2–3](https://www.rfc-editor.org/rfc/rfc9460.html#section-2.4).
+When using the selector directly, the caller is responsible for obtaining and authenticating the records, following CNAMEs, calculating remaining lifetimes and refreshing expired data. A caller-supplied alias path must link each owner to an actual AliasMode target from the preceding RRset. An AliasMode record takes precedence over ServiceMode records in the same set. A missing link, loop, profile change or expired hop stops selection. A ServiceMode target of `.` refers to the final owner. The original service name remains the reference identity for TLS. See [RFC 9460 §§2–3](https://www.rfc-editor.org/rfc/rfc9460.html#section-2.4).
 
 | Application profile | Original owner | Required protocol overlap |
 | --- | --- | --- |
@@ -101,6 +101,52 @@ The caller is responsible for obtaining and authenticating the records, followin
 Supply the complete TLS-over-TCP protocol list in `Options.alpn_protocols`. Omit QUIC-only protocols. The selector checks for overlap and preserves the full offer for negotiation, as described in [RFC 9460 §7.1.2](https://www.rfc-editor.org/rfc/rfc9460.html#section-7.1.2) and [RFC 9848 §5.2](https://www.rfc-editor.org/rfc/rfc9848.html#section-5.2). The current client exposes the same ALPN list in both ClientHellos.
 
 The [decoder](../../src/proto/svcb_rdata.zig) checks all records before selection. Limits are 32 records and 65,535 RDATA bytes per RRset, 262,140 bytes per path, 64 parameters per record and 32 address records. The lowest usable priority wins. The supplied random source breaks ties and selects a matching live address. A record needs supported mandatory parameters, a usable ECHConfigList and a nonzero effective port. The binding ends at the earliest expiry among all RRsets and the chosen address. The selection clock also sets the lower bound for starting the handshake. Keep options and selected RDATA immutable and alive until teardown.
+
+#### Acquiring ECH settings over DNS over TLS
+
+The [resolver](../../src/crypto/tls_ech_resolver.zig) feeds the selector directly.
+Call `resolve` with the original service, TLS options, a random source and a
+`Channel` that already authenticates a validating DNS resolver. The
+[CLI implementation](../../src/cli/ech_dot.zig) uses a numeric resolver
+endpoint, a distinct name for SNI and certificate verification, and a
+dedicated trust bundle. It requires a fresh TLS 1.3 handshake with
+X25519MLKEM768 and ALPN `dot`. Requiring that group and ALPN is local policy.
+The channel carries serialized queries in [RFC 7858 §3.3](https://www.rfc-editor.org/rfc/rfc7858.html#section-3.3)
+frames. A single ten-second deadline covers the connection and all queries.
+
+The resolver operator can see the requested names and controls the DNSSEC
+verdict. Only configure a resolver trusted for both roles.
+[Section 5.7 of RFC 6840](https://www.rfc-editor.org/rfc/rfc6840.html#section-5.7)
+describes requesting the authenticated data bit. [RFC 4035 §4.9.3](https://www.rfc-editor.org/rfc/rfc4035.html#section-4.9.3)
+describes when a stub can trust that bit. The
+[wire decoder](../../src/proto/dns/ech_answer.zig) requires AD on every reply,
+including a successful response with no records for an address family.
+Armor does no local DNSSEC signature or denial proof validation.
+
+* Match the transaction ID, question, owner, type and Internet class.
+  Reject truncation, checking disabled, errors, unsolicited OPT records
+  and trailing data. The channel does not request EDNS. It uses only the
+  answer section for selection. A separate A and AAAA lookup supplies
+  addresses, even when a service record contains hints.
+* Follow up to eight service RRsets and four distinct usable targets.
+  The transaction stops at 16 questions, 32 answers per question, 256 total
+  resource records per message and 32 candidate addresses. The profile
+  rejects CNAME chains and multiple distinct AliasMode targets.
+* Start each lifetime before its query and cap it at 24 hours. A failed
+  refresh returns no selection. Callers can obtain a new selection by
+  starting again at the original service. The returned `Resolution` owns
+  the selected ECH bytes and provisioner. Keep the TLS options and trust
+  inputs alive until `Resolution.deinit()`.
+
+The [connection driver](../../src/cli/ech_connect.zig) connects only to the
+selected numeric destination. Each handshake gets a separate ten-second
+deadline. Ordinary flights and session publication require a live binding
+and current CT policy. A verified rejection can authorize one new socket
+at that same destination after the client writes Finished and the
+`ech_required` alert. The driver has no fallback to cleartext DNS, a different
+resolver or a ClientHello with the private name in the clear. The CLI
+[usage guide](../reference/armor-cli.md#discover-ech-through-a-trusted-resolver)
+lists the two service profiles.
 
 ### Verified QUIC connections
 
@@ -443,11 +489,11 @@ Armor is the pure-Zig crypto and TLS surface in `src/crypto` and
 `src/proto/tls_*`; the daemon wires it directly for client TLS, ACME HTTPS, and
 secured S2S.
 
-Onyx Server owns the shared source. To build standalone ArmorTLS, use
-[`packaging/export-armor.py`](../../packaging/export-armor.py) with a pinned
-ArmorTLS checkout for the standalone build files and module entry point. The
-archive copies the shared sources from a committed Onyx revision and records
-both commits in `ONYX_SOURCE`.
+Onyx Server owns the shared source. The standalone export requires the
+separate `packaging/export-armor.py` helper and a pinned ArmorTLS checkout
+for the build files and module entry point. When the helper is available,
+the following command copies the shared sources from a committed Onyx
+revision and records both commits in `ONYX_SOURCE`.
 
 ```sh
 python3 packaging/export-armor.py /path/to/ArmorTLS armor-tls.tar \

@@ -24,7 +24,7 @@ The [dispatcher](../../src/cli/armor_main.zig) and [CLI root](../../src/cli/root
 | [`ocsp`](../../src/cli/ocsp_cmd.zig) | Read and verify a response offline or fetch one from an OCSP responder. | `[-in path] [-inform pem\|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex] [-at epoch]` or `-fetch -cert path [-issuer path] [-url url] [-CAfile bundle] [-out path] [-at epoch] [-text]` |
 | [`crl`](../../src/cli/crl_cmd.zig) | Inspect or authenticate a CRL and check a certificate serial. | `[-in path] [-inform pem\|der] [-text] [-noout] [-verify -CAfile bundle] [-serial hex] [-at epoch]` |
 | [`ct-list`](../../src/cli/ct_list_cmd.zig) | Check a signed CT v2 list and print its decision and checkpoint. | `-name dns -ct-list file -ct-authority der (-bootstrap\|-ct-checkpoint version:digest) [-ct-min-logs n]` |
-| [`s_client`](../../src/cli/s_client_cmd.zig) | Verify a TLS 1.3 server and report the session or relay data. | `-connect host:port -CAfile bundle [-servername dns] [-name dns] [-alpn proto] [-groups list] [-initial-shares N] [-require-mldsa] [-require-mldsa-issuers] [-ech file] [-dc] [-ct-list file -ct-authority der -ct-checkpoint version:digest [-ct-min-logs n]] [-brief] [-json] [-ign_eof]` |
+| [`s_client`](../../src/cli/s_client_cmd.zig) | Verify a TLS 1.3 server and report the session or relay data. | `-connect host:port -CAfile bundle [-servername dns] [-name dns] [-alpn proto] [-groups list] [-initial-shares N] [-require-mldsa] [-require-mldsa-issuers] [-ech file] [-ech-dot ip:port -ech-resolver-name dns -ech-resolver-ca file -ech-service profile] [-dc] [-ct-list file -ct-authority der -ct-checkpoint version:digest [-ct-min-logs n]] [-brief] [-json] [-ign_eof]` |
 | [`s_server`](../../src/cli/s_server_cmd.zig) | Start a TLS 1.3 echo server. | `-accept [host:]port -cert path -key path [-groups list] [-request-client-cert] [-allow-mldsa-client-cert] [-alpn proto] [-status_file path] [-ech-config path -ech-key path] [-dc path -dc-key path] [-naccept n]` |
 | [`enc`](../../src/cli/enc_cmd.zig) | Encrypt or decrypt an ARMORENC v1 file using Argon2id and authenticated encryption. Supply the passphrase in a file. | `[-e\|-d] -passfile path [-in path] [-out path] [-cipher aead]` |
 | [`ech-gen`](../../src/cli/ech_gen_cmd.zig) | Generate an X25519 key and ECHConfigList for the server. | `-public-name dns -config-out path -key-out path` |
@@ -163,7 +163,7 @@ The following fields are an excerpt from a successful check, formatted for reada
 | `certificate.issuer_signature_ids` | TLS scheme IDs for the validated path, leaf first. The anchor's own signature is excluded. An empty array indicates direct trust of the leaf. A `null` entry means the signature has no recognized TLS mapping. |
 | `alpn`, `alpn_hex` | A UTF-8 protocol name appears in `alpn`. A binary name that fails UTF-8 validation appears as lowercase hex in `alpn_hex`. Both are `null` when the peer selected no protocol. |
 | `certificate_compressed`, `hello_retry_request` | Whether the connection used certificate compression or a retry, respectively. |
-| `ech_accepted` | `true` for accepted ECH, `null` when ECH was absent. The command aborts on ECH rejection. |
+| `ech_accepted` | `true` for accepted ECH, `null` when ECH was absent. A rejected offer never yields a session. In `-ech-dot` mode, an authenticated rejection can permit one retry. |
 | `resumed`, `early_data_accepted` | This command performs a fresh authenticated handshake. These values are `false` and `null`. [Library callers](../architecture/crypto.md#tls-client-session-information) can also observe resumed sessions. |
 
 `armor ciphers -json` lists `tls13_suites`, `tls12_suites`, `tls13_groups`, `default_signature_schemes` and `mldsa_verification_schemes`. Each entry has the same `id` and `name` fields as the session. The default signature offer includes schemes for certificate issuers. The ML-DSA list describes opt-in verification. Neither list identifies the server's signing key.
@@ -179,7 +179,7 @@ With `s_client -json`, a failed verification can produce the following single st
 | Stage | Interpretation |
 | --- | --- |
 | `configuration`, `input` | Invalid arguments, missing files or unusable input. Usage errors exit with status 2. |
-| `connect` | Network connection failed before TLS negotiation. |
+| `connect` | Connection setup failed. In `-ech-dot` mode this stage includes TLS setup for the resolver. |
 | `handshake` | A peer alert gives `peer_refusal`. A protocol or transport failure has its own class. |
 | `verification` | Check name matching for `identity`, the certificate path and validity for `trust`, and local requirements for `policy`. |
 | `report` | An `output` failure means the destination did not accept the report. Discard any partial stdout. |
@@ -199,13 +199,54 @@ With a matching ECH configuration and a compatible delegated credential, expect 
 
 The file for `-ech` is a binary ECHConfigList. Obtain it through a trusted channel. The client selects the first compatible configuration in list order. For X25519 with HKDF-SHA256 it accepts either ChaCha20-Poly1305 or AES-128-GCM and prefers ChaCha20-Poly1305 within a configuration that offers both. This encryption protects the inner ClientHello. The `group` and `cipher` fields describe the resulting TLS connection.
 
-If the server declines ECH and the client authenticates the public name and Finished, the client sends `ech_required` and closes. In JSON mode this yields exit 1, empty stdout and a `handshake` error of class `ech` on stderr. Refresh the configuration from the trusted source before trying again. The CLI never reconnects automatically with the private name exposed.
+In file mode, if the server declines ECH and the client authenticates the public name and Finished, the client sends `ech_required` and closes. In JSON mode this yields exit 1, empty stdout and a `handshake` error of class `ech` on stderr. Refresh the configuration from the trusted source before trying again. The CLI never reconnects automatically with the private name exposed.
 
 Use the [ECH interoperability test](../../tools/armor_ech_interop.py) with an ECH-capable OpenSSL 4 build to verify both roles. The test creates disposable credentials, checks direct and retried hybrid handshakes and requires the cover server to receive alert 121 for a stale configuration.
 
 ```sh
 python3 -B tools/armor_ech_interop.py zig-out/bin/armor --openssl /path/to/openssl
 ```
+
+#### Discover ECH through a trusted resolver
+
+To obtain a fresh ECH configuration at connection time, specify a validating
+DNS-over-TLS resolver and its trust bundle. The following example uses a
+documentation address. Replace it with the address of a resolver you trust
+to validate the service records and its address answers.
+
+```sh
+armor s_client -connect chat.example:6697 -CAfile origin-ca.pem \
+  -ech-dot 192.0.2.53:853 -ech-resolver-name resolver.example \
+  -ech-resolver-ca resolver-ca.pem -ech-service irc -alpn irc \
+  -groups X25519MLKEM768 -json
+```
+
+Supply all four resolver options together and set `-alpn` for the service.
+Use a literal IPv4 address or a bracketed IPv6 address with a nonzero port
+for `-ech-dot`. Pass a PEM certificate bundle file to `-ech-resolver-ca`.
+Give both `-ech-resolver-name` and `-connect` DNS names without a trailing
+dot. The name in `-connect` is the private TLS identity even when DNS
+selects another endpoint. Omit `-ech`, `-name` and `-servername`. On
+Windows use `-json` or `-brief` because interactive stdin relay is unavailable.
+
+| Service | First query | Permitted `-alpn` |
+| --- | --- | --- |
+| `-ech-service irc` | SVCB for `_6697._irc.chat.example` in this example. This is an Onyx service convention. | `irc` |
+| `-ech-service https` | HTTPS for the DNS name on port 443, or `_<port>._https.<name>` on another port. | `h2`, `http/1.1` or a comma-separated list of both |
+
+The resolver must support TLS 1.3, X25519MLKEM768 and ALPN `dot`. It sees
+the private DNS name. Armor checks its certificate and requires its DNSSEC
+authenticated data indication on every answer. The client delegates DNSSEC
+validation to that resolver. A response without the AD bit, a CNAME answer,
+an expired binding or missing ECH settings stops the operation. See the
+[lookup limits](../architecture/crypto.md#acquiring-ech-settings-over-dns-over-tls).
+
+Origin controls such as `-groups`, `-require-mldsa`, `-require-mldsa-issuers`,
+`-dc` and the CT options apply to the service. They do not configure the
+resolver's signing identity. An authenticated ECH rejection with usable
+replacement settings permits one retry to the same address and port.
+The JSON result describes only the verified origin session. A failure
+produces no success JSON. Each invocation starts with a fresh lookup.
 
 ## Hybrid key exchange and ML-DSA
 
