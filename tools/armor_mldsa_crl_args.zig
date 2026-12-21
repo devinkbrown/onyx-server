@@ -20,9 +20,19 @@ const x509 = onyx_server.crypto.x509;
 pub const Source = struct {
     path: []const u8,
     min_number: u160,
+    /// Set on a per-acquisition copy by the supervised Linux signer only.
+    read_deadline_ms: ?u64 = null,
+
+    fn read(self: Source, allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+        if (self.read_deadline_ms) |deadline| {
+            if (comptime builtin.os.tag != .linux) return error.UnsupportedPlatform;
+            return @import("armor_custody_source.zig").readUntil(allocator, self.path, x509.MaxDerLen, deadline);
+        }
+        return readBounded(allocator, io, self.path);
+    }
 
     pub fn install(self: Source, registry: anytype, allocator: std.mem.Allocator, io: std.Io, now: i64) !void {
-        const der = readBounded(allocator, io, self.path) catch |err| {
+        const der = self.read(allocator, io) catch |err| {
             registry.rejectCrl(self.min_number);
             return err;
         };
@@ -114,7 +124,7 @@ pub const DurableState = struct {
         if (!reuse) try self.persist(io, begun);
         self._floor = begun;
 
-        const der = try readBounded(allocator, io, source.path);
+        const der = try source.read(allocator, io);
         defer allocator.free(der);
         const candidate_now = std.Io.Timestamp.now(io, .real).toSeconds();
 

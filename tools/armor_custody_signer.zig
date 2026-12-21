@@ -54,7 +54,13 @@ fn refreshMain(context: *WorkerContext) void {
         return;
     }) {
         context.unlock();
-        const installation = context.crl_options.installRefreshWithState(
+        // Never reuse a deadline across updates. Include the time spent
+        // persisting the pending issuer decision in this read budget.
+        var options = context.crl_options;
+        if (context.refresh_timeout_ms) |budget| {
+            options.refresh.?.read_deadline_ms = wire.nowMs() +| budget;
+        }
+        const installation = options.installRefreshWithState(
             RefreshRegistry{ .context = context },
             context.gpa,
             context.io,
@@ -104,6 +110,7 @@ const WorkerContext = struct {
     leaf_copy: []u8,
     mutex: std.Io.Mutex = .init,
     refresh: Refresh,
+    refresh_timeout_ms: ?u32 = null,
 
     const Sample = struct { wall: i64, monotonic: u64 };
 
@@ -177,6 +184,12 @@ fn run(init: std.process.Init) !void {
         scheme_text = args.next() orelse return error.InvalidArguments;
         break :blk interval;
     } else null;
+    const refresh_timeout_ms = if (std.mem.eql(u8, scheme_text, "--refresh-timeout-ms")) blk: {
+        if (!supervised) return error.InvalidArguments;
+        const timeout = try parseRefreshTimeout(args.next() orelse return error.InvalidArguments);
+        scheme_text = args.next() orelse return error.InvalidArguments;
+        break :blk timeout;
+    } else null;
     const issuer_path = args.next() orelse return error.InvalidArguments;
     const leaf_path = args.next() orelse return error.InvalidArguments;
     const scheme = try wire.parseScheme(scheme_text);
@@ -184,7 +197,7 @@ fn run(init: std.process.Init) !void {
 
     const crl_options = try crl_args.Options.parse(&args);
     if (crl_options.initial == null or crl_options.state == null or
-        (interval_ms != null and crl_options.refresh == null))
+        ((interval_ms != null or refresh_timeout_ms != null) and crl_options.refresh == null))
         return error.InvalidCrlOptions;
 
     for (descriptors.values[0..descriptors.len], 0..) |fd, index| {
@@ -248,6 +261,7 @@ fn run(init: std.process.Init) !void {
         .leaf_der = leaf_der,
         .leaf_copy = leaf_copy,
         .refresh = try Refresh.init(interval_ms, wire.nowMs()),
+        .refresh_timeout_ms = refresh_timeout_ms,
     };
 
     // Start before advertising readiness. Wake an unused worker on exit
@@ -257,12 +271,18 @@ fn run(init: std.process.Init) !void {
     else
         null;
     const serving = serve(&context, channels[0..initialized_channels], admission_count, process_deadline_ms);
-    // Do not make any TLS or control peer wait on the storage join.
+    // All signing handlers are joined. Retire this process's only credential
+    // before closing control, even if the public issuer transaction is stuck.
+    // An earlier CRL may already have withdrawn the generation.
+    context.lock();
+    context.refresh.stop(io);
+    registry.withdraw(generation) catch |err| switch (err) {
+        error.UnknownGeneration => {},
+    };
+    context.unlock();
+    // Public issuer state stays owned until the storage thread drains.
     for (channels[0..initialized_channels]) |*channel| channel.close();
     if (refresh_thread) |thread| {
-        context.lock();
-        context.refresh.stop(io);
-        context.unlock();
         thread.join();
         // An idle refresh can fail independently of any worker result.
         if (context.refresh.failed()) return error.CrlRefreshFailed;
@@ -491,6 +511,20 @@ fn parseRefreshInterval(text: []const u8) !u32 {
     if (text.len == 0 or text[0] == '0' or text.len > 10) return error.InvalidRefreshInterval;
     for (text) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidRefreshInterval;
     return std.fmt.parseUnsigned(u32, text, 10) catch return error.InvalidRefreshInterval;
+}
+
+fn parseRefreshTimeout(text: []const u8) !u32 {
+    const value = parseRefreshInterval(text) catch return error.InvalidRefreshTimeout;
+    if (value > process_timeout_ms) return error.InvalidRefreshTimeout;
+    return value;
+}
+
+test "supervised refresh timeout is a bounded canonical duration in milliseconds" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 1), try parseRefreshTimeout("1"));
+    try t.expectEqual(@as(u32, 30_000), try parseRefreshTimeout("30000"));
+    for ([_][]const u8{ "", "0", "01", "+1", "1_0", " 1", "30001", "4294967296" }) |text|
+        try t.expectError(error.InvalidRefreshTimeout, parseRefreshTimeout(text));
 }
 
 fn validateDistinctEndpoints(fds: []const i32) !void {
