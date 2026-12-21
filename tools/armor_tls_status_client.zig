@@ -7,6 +7,7 @@ const cli = @import("cli");
 const transport = cli.tls_transport;
 const tls_client = onyx.crypto.tls_client;
 const tls12_client = onyx.crypto.tls12_client;
+const http_fetch = onyx.daemon.http_fetch;
 const Group = onyx.proto.supported_groups.NamedGroup;
 
 const groups = [_]Group{.x25519mlkem768};
@@ -14,7 +15,7 @@ const deadline_ms: i64 = 10_000;
 const want_prefix = "HTTP/1.0 200";
 const max_input_file_len: usize = 1024 * 1024;
 
-const Done = struct { is13: bool, issuer: u16 };
+const Done = struct { is13: bool, issuer: u16, http_fetch: bool = false };
 
 pub fn main(init: std.process.Init) void {
     var refused: ?[]const u8 = null;
@@ -26,12 +27,17 @@ pub fn main(init: std.process.Init) void {
         std.debug.print("ERROR {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
-    std.debug.print("OK {s} {d}\n", .{ if (done.is13) "13" else "12", done.issuer });
+    if (done.http_fetch) {
+        std.debug.print("HTTP OK 200\n", .{});
+    } else {
+        std.debug.print("OK {s} {d}\n", .{ if (done.is13) "13" else "12", done.issuer });
+    }
 }
 
 /// Only certificate policy failures during the handshake count as refusals.
 fn mark(err: anyerror, refused: *?[]const u8) anyerror {
-    if (err == error.BadCertificate or err == error.CertificateRevoked) refused.* = @errorName(err);
+    if (err == error.BadCertificate or err == error.CertificateRevoked or
+        err == error.BadSct or err == error.InsufficientScts) refused.* = @errorName(err);
     return err;
 }
 
@@ -56,7 +62,33 @@ fn run(init: std.process.Init, refused: *?[]const u8) !Done {
     const status_path = args.next() orelse return error.InvalidArguments;
     const now_s = args.next() orelse return error.InvalidArguments;
     const issuer_s = args.next() orelse return error.InvalidArguments;
-    const crl_path = args.next();
+    const suffix = args.next();
+    const ct = if (suffix) |value| std.mem.eql(u8, value, "--ct-v2") else false;
+    const ct_http = if (suffix) |value| std.mem.eql(u8, value, "--ct-v2-http") else false;
+    const v2 = onyx.crypto.sct_v2;
+    var logs: [3]v2.Log = undefined;
+    var loaded: usize = 0;
+    defer for (logs[0..loaded]) |log| gpa.free(log.key_spki_der);
+    const ct_policy: ?v2.Policy = if (ct or ct_http) blk: {
+        if (!std.mem.eql(u8, version, "13")) return error.InvalidArguments;
+        const threshold = try std.fmt.parseInt(u8, args.next() orelse return error.InvalidArguments, 10);
+        const oids = [_][]const u8{
+            "\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x03",
+            "\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x04",
+            "\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x05",
+        };
+        for (&logs, oids, 0..) |*log, oid, i| {
+            const path = args.next() orelse return error.InvalidArguments;
+            log.* = .{
+                .log_id = oid,
+                .scheme = if (i == 0) .ecdsa_secp256r1_sha256 else .ed25519,
+                .key_spki_der = try readFile(gpa, io, path),
+            };
+            loaded += 1;
+        }
+        break :blk .{ .logs = &logs, .min_distinct_logs = threshold };
+    } else null;
+    const crl_path = if (ct or ct_http) null else suffix;
     const crl_policy = if (crl_path != null) args.next() orelse return error.InvalidArguments else null;
     if (args.next() != null) return error.InvalidArguments;
     const require_crl = if (crl_policy) |policy| blk: {
@@ -67,6 +99,7 @@ fn run(init: std.process.Init, refused: *?[]const u8) !Done {
 
     const is13 = std.mem.eql(u8, version, "13");
     if (!is13 and !std.mem.eql(u8, version, "12")) return error.InvalidArguments;
+    if (ct_http and !is13) return error.InvalidArguments;
     const port = std.fmt.parseInt(u16, port_s, 10) catch return error.InvalidArguments;
     if (port == 0) return error.InvalidArguments;
     const now = std.fmt.parseInt(i64, now_s, 10) catch return error.InvalidArguments;
@@ -87,6 +120,22 @@ fn run(init: std.process.Init, refused: *?[]const u8) !Done {
     defer if (crl) |bytes| gpa.free(bytes);
     const trust = [_][]const u8{ca_der};
 
+    if (ct_http) {
+        var request: [128]u8 = undefined;
+        const request_bytes = try std.fmt.bufPrint(&request, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", .{});
+        const addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = port } };
+        const response = http_fetch.getAtAddress(gpa, "localhost", port, true, request_bytes, addr, .{
+            .trust_anchors = &trust,
+            .require_tls13 = true,
+            .require_hybrid_kex = true,
+            .require_mldsa = true,
+            .ct_v2_policy = ct_policy orelse return error.InvalidArguments,
+        }) catch |err| return mark(err, refused);
+        defer gpa.free(response);
+        if (!std.mem.startsWith(u8, response, want_prefix)) return error.BadResponse;
+        return .{ .is13 = true, .issuer = issuer, .http_fetch = true };
+    }
+
     var stream = try transport.connect(io, "127.0.0.1", port);
     defer stream.close(io);
     var rr: transport.RecordReader = .{};
@@ -97,6 +146,7 @@ fn run(init: std.process.Init, refused: *?[]const u8) !Done {
         var client = try tls_client.Client.init(gpa, .{
             .server_name = "localhost",
             .require_mldsa = true,
+            .ct_v2_policy = ct_policy,
             .grease = false,
             .trust_anchors = &trust,
             .groups = &groups,

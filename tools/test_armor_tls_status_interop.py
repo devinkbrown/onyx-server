@@ -39,12 +39,21 @@ def status_ext(staple):
     return ext(5, b"\x01" + vector(3, staple))
 
 
-def client_hello(version):
+def client_hello(version, http_fetch=False, ct_v2=False):
     if version == "13":
-        exts = (ext(43, b"\x02\x03\x04") + ext(10, vector(2, b"\x11\xec"))
+        groups = b"\x11\xec"
+        shares = b"\x11\xec" + vector(2, b"k" * 1216)
+        fetch_ext = b""
+        if http_fetch:
+            grease = b"\x1a\x1a"
+            groups = grease + groups
+            shares = grease + vector(2, b"\x00") + shares
+            fetch_ext = ext(16, vector(2, vector(1, grease) + vector(1, b"http/1.1")))
+        exts = (ext(43, b"\x02\x03\x04") + ext(10, vector(2, groups))
                 + ext(13, vector(2, b"\x09\x05"))
-                + ext(51, vector(2, b"\x11\xec" + vector(2, b"k" * 1216)))
-                + ext(5, b"\x01\x00\x00\x00\x00"))
+                + ext(51, vector(2, shares))
+                + ext(5, b"\x01\x00\x00\x00\x00") + fetch_ext
+                + (ext(52, b"") if ct_v2 else b""))
         suites = b"\x13\x01"
     else:
         exts = (ext(23, b"") + ext(5, b"\x01\x00\x00\x00\x00")
@@ -79,10 +88,10 @@ def status12(staple):
     return hs(22, b"\x01" + vector(3, staple))
 
 
-def steps(version, leaf=LEAF, staple=STAPLE, accepted=True):
+def steps(version, leaf=LEAF, staple=STAPLE, accepted=True, http_fetch=False, ct_v2=False):
     """Return [(direction, kind, message)] for a server-side OpenSSL trace."""
     out, srv, cli = [], ">>>", "<<<"
-    out.append((cli, "hs", client_hello(version)))
+    out.append((cli, "hs", client_hello(version, http_fetch=http_fetch, ct_v2=ct_v2)))
     out.append((srv, "hs", server_hello(version, version == "12" and staple is not None)))
     if version == "13":
         out.append((srv, "hs", hs(8, vector(2, b""))))
@@ -156,6 +165,23 @@ class TraceTests(unittest.TestCase):
             with self.subTest(version=v):
                 self.ok(v, steps(v, staple=None, accepted=False),
                         staple=None, accepted=False)
+
+    def test_http_fetch_alpn_grease_and_hybrid_offer(self):
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                trace = render("13", steps("13", accepted=accepted, http_fetch=True, ct_v2=True))
+                tls.verify_trace(trace, "13", LEAF, STAPLE, accepted,
+                                 ct_v2=True, http_fetch=True)
+        with self.assertRaises(vec.HarnessFailure):
+            tls.verify_trace(render("13", steps("13", http_fetch=True, ct_v2=True)),
+                             "13", LEAF, STAPLE, True, ct_v2=True)
+
+    def test_http_fetch_success_output_is_distinct_and_exact(self):
+        tls.verify_result(0, b"HTTP OK 200\n", "13", 0x0807, "accepted",
+                          (("accepted", "current.der", None, 10),), http_fetch=True)
+        with self.assertRaises(vec.HarnessFailure):
+            tls.verify_result(0, b"HTTP OK 200 issuer=0807\n", "13", 0x0807, "accepted",
+                              (("accepted", "current.der", None, 10),), http_fetch=True)
 
     def test_tls12_refusal_without_alert(self):
         st = steps("12", accepted=False)[:-1]

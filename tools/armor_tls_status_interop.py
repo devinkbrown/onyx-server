@@ -383,7 +383,22 @@ def key_share_groups(data):
     return groups
 
 
-def verify_trace(trace, version, leaf, staple, accepted):
+def is_grease_group(value):
+    return (value & 0x0F0F) == 0x0A0A and (value >> 8) == (value & 0xFF)
+
+
+def alpn_names(data):
+    raw, end = take(data, 0, 2)
+    vec.require(end == len(data), "trace: ALPN list length")
+    names, pos = [], 0
+    while pos < len(raw):
+        name, pos = take(raw, pos, 1)
+        vec.require(name, "trace: empty ALPN name")
+        names.append(name)
+    return names
+
+
+def verify_trace(trace, version, leaf, staple, accepted, *, ct_v2=False, ct_info=None, http_fetch=False):
     vec.require(version in ("12", "13"), "trace: bad version")
     label = "TLS 1.3" if version == "13" else "TLS 1.2"
     inb, outb, alerts = [], [], []
@@ -422,8 +437,19 @@ def verify_trace(trace, version, leaf, staple, accepted):
     sver, sciphers, sext = parse_hello(out[2], True)
     vec.require(cver == b"\x03\x03", "trace: ClientHello legacy version")
     vec.require(need_ext(cext, 0) == b"\x00\x0c\x00\x00\x09localhost", "trace: ClientHello SNI")
-    vec.require(16 not in cext and 41 not in cext and 41 not in sext, "trace: ALPN or PSK present")
+    vec.require(41 not in cext and 41 not in sext, "trace: PSK present")
+    if http_fetch:
+        vec.require(version == "13", "trace: daemon HTTP fetch requires TLS 1.3")
+        names = alpn_names(need_ext(cext, 16))
+        vec.require(len(names) in (1, 2) and names.count(b"http/1.1") == 1 and
+                    all(name == b"http/1.1" or
+                        (len(name) == 2 and is_grease_group(u(name, 0, 2))) for name in names),
+                    "trace: HTTP fetch ALPN offer")
+    else:
+        vec.require(16 not in cext, "trace: ALPN present outside daemon HTTP fetch")
     vec.require(need_ext(cext, 5) == b"\x01\x00\x00\x00\x00", "trace: ClientHello status_request")
+    vec.require(cext.get(52) == (b"" if ct_v2 else None), "trace: wrong transparency_info offer")
+    vec.require(52 not in sext, "trace: unexpected ServerHello transparency_info")
     payload = b"\x01" + len(staple or b"").to_bytes(3, "big") + (staple or b"")
     if version == "13":
         vec.require(ciphers.count(b"\x13\x01") == 1 and sciphers == [b"\x13\x01"], "trace: cipher suite")
@@ -432,8 +458,16 @@ def verify_trace(trace, version, leaf, staple, accepted):
         vec.require(end == len(versions) and len(offered) % 2 == 0 and
                     any(u(offered, i, 2) == 0x0304 for i in range(0, len(offered), 2)),
                     "trace: ClientHello supported_versions")
-        vec.require(key_share_groups(need_ext(cext, 51)) == [0x11EC], "trace: ClientHello key_share")
-        vec.require(id_list(need_ext(cext, 10)) == [0x11EC], "trace: ClientHello groups")
+        shares = key_share_groups(need_ext(cext, 51))
+        groups = id_list(need_ext(cext, 10))
+        if http_fetch:
+            for label, offered in (("key_share", shares), ("groups", groups)):
+                vec.require(len(offered) in (1, 2) and offered.count(0x11EC) == 1 and
+                            all(group == 0x11EC or is_grease_group(group) for group in offered),
+                            f"trace: HTTP fetch ClientHello {label}")
+        else:
+            vec.require(shares == [0x11EC], "trace: ClientHello key_share")
+            vec.require(groups == [0x11EC], "trace: ClientHello groups")
         vec.require(5 not in sext, "trace: TLS 1.3 ServerHello status_request")
         vec.require(sver == b"\x03\x03" and need_ext(sext, 43) == b"\x03\x04", "trace: ServerHello version")
         ks = need_ext(sext, 51)
@@ -445,11 +479,17 @@ def verify_trace(trace, version, leaf, staple, accepted):
         cert, o = take(lst, 0, 3)
         exts, o2 = take(lst, o, 2)
         vec.require(o2 == len(lst) and cert == leaf, "trace: delivered leaf mismatch")
-        if staple is None:
-            vec.require(exts == b"", "trace: unexpected certificate extension")
-        else:
-            data, e = take(exts, 2, 2)
-            vec.require(u(exts, 0, 2) == 5 and e == len(exts) and data == payload, "trace: delivered status mismatch")
+        expected = {5: payload} if staple is not None else {}
+        if ct_info is not None:
+            expected[52] = ct_info
+        actual = {}
+        pos = 0
+        while pos < len(exts):
+            kind = u(exts, pos, 2)
+            data, pos = take(exts, pos + 2, 2)
+            vec.require(kind not in actual, "trace: repeated certificate extension")
+            actual[kind] = data
+        vec.require(actual == expected, "trace: delivered certificate extensions differ from fixture")
         vec.require(out[15][:2] == b"\x09\x05", "trace: CertificateVerify algorithm")
     else:
         vec.require(ciphers.count(b"\xc0\x2b") == 1 and sciphers == [b"\xc0\x2b"], "trace: cipher suite")
@@ -469,12 +509,16 @@ def verify_trace(trace, version, leaf, staple, accepted):
         vec.require(ske[4 + ske[3]:6 + ske[3]] == b"\x04\x03", "trace: ServerKeyExchange algorithm")
 
 
-def verify_result(code, output, version, issuer_id, label, cases=CASES):
+def verify_result(code, output, version, issuer_id, label, cases=CASES, *, http_fetch=False):
     vec.require(version in ("12", "13"), "bad version")
     errors = {name: err for name, _, err, _ in cases}
     vec.require(label in errors, "unknown case label")
     err = errors[label]
-    want = (0, f"OK {version} {issuer_id}\n") if err is None else (2, f"REFUSED {err}\n")
+    if err is None:
+        expected = "HTTP OK 200\n" if http_fetch else f"OK {version} {issuer_id}\n"
+        want = (0, expected)
+    else:
+        want = (2, f"REFUSED {err}\n")
     detail = output.decode("ascii").strip() if re.fullmatch(rb"(?:ERROR|REFUSED) [A-Za-z0-9_]+\n", output) else "unmatched output"
     vec.require((code, output) == (want[0], want[1].encode()), f"{label}: unexpected client result (exit {code}, {detail})")
 
@@ -517,7 +561,8 @@ def run_client(cmd, cwd, env):
     return proc.returncode, out
 
 
-def run_case(ctx, private, case, now, version, issuer_id, label, resp, err, delta):
+def run_case(ctx, private, case, now, version, issuer_id, label, resp, err, delta,
+             *, ct_args=None, ct_info=None, ct_http=False):
     accepted = err is None
     leaf = (case / "leaf.der").read_bytes()
     staple = (case / resp).read_bytes() if resp else None
@@ -531,6 +576,8 @@ def run_case(ctx, private, case, now, version, issuer_id, label, resp, err, delt
         cmd += ["-tls1_2", "-cipher", "ECDHE-ECDSA-AES128-GCM-SHA256", "-groups", "P-256"]
     if resp:
         cmd += ["-status_file", str(case / resp)]
+    if ct_info is not None:
+        cmd += ["-serverinfo", str(private / "serverinfo.pem")]
     with open(log, "wb") as logf:
         server = subprocess.Popen(cmd, cwd=private, env=ctx.env, stdin=subprocess.PIPE, stdout=logf,
                                   stderr=subprocess.STDOUT, start_new_session=True)
@@ -545,6 +592,8 @@ def run_case(ctx, private, case, now, version, issuer_id, label, resp, err, delt
         if ctx.cases is CRL_CASES:
             crl, policy = CRL_INPUTS[label]
             client += [str(case / crl) if crl else "-", policy]
+        if ct_args is not None:
+            client += ["--ct-v2-http" if ct_http else "--ct-v2", *ct_args]
         code, output = run_client(client, private, ctx.env)
         server.stdin.close()
         try:
@@ -554,12 +603,13 @@ def run_case(ctx, private, case, now, version, issuer_id, label, resp, err, delt
             raise vec.HarnessFailure("server did not exit after client") from None
     finally:
         kill(server)
-    verify_result(code, output, version, issuer_id, label, ctx.cases)
+    verify_result(code, output, version, issuer_id, label, ctx.cases, http_fetch=ct_http)
     vec.require(trace.is_file() and trace.stat().st_size <= MAX_TRACE, "server trace missing or oversized")
     # Some s_server versions filter a response for a different CertID before
     # sending it. Select that expectation explicitly, never on a trace failure.
     expected_staple = None if ctx.expect_serial_filter and label == "other-serial" else staple
-    verify_trace(trace.read_bytes(), version, leaf, expected_staple, accepted)
+    verify_trace(trace.read_bytes(), version, leaf, expected_staple, accepted,
+                 ct_v2=ct_args is not None, ct_info=ct_info, http_fetch=ct_http)
     return accepted
 
 
