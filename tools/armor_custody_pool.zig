@@ -36,6 +36,7 @@ fn PoolState(comptime Context: type, comptime handler: anytype) type {
 
         io: std.Io,
         control: *const Channel,
+        reserved_fd: ?i32 = null,
         context: Context,
         count: u32,
         next_ordinal: u32 = 1,
@@ -71,6 +72,10 @@ fn PoolState(comptime Context: type, comptime handler: anytype) type {
             const receive_deadline_ms = channel_mod.nowMs() +| admission_timeout_ms;
             var channel = try admission.receiveEndpoint(self.control, ordinal, receive_deadline_ms);
             errdefer channel.close();
+            // The issuer witness is owned for the whole signer lifetime.
+            if (self.reserved_fd) |fd| {
+                if (try admission.sameEndpoint(channel.fd, fd)) return error.ReservedEndpoint;
+            }
 
             const admitted_ms = channel_mod.nowMs();
             if (self.control_failed.load(.acquire)) return error.AdmissionAborted;
@@ -130,7 +135,7 @@ fn PoolState(comptime Context: type, comptime handler: anytype) type {
 /// its received endpoint into this pool, which closes it before reporting the
 /// handler outcome. Handler errors become `.failed`; all admitted work is
 /// drained before this function returns.
-pub fn run(io: std.Io, control: *const Channel, count: u32, context: anytype, comptime handler: anytype) !void {
+pub fn run(io: std.Io, control: *const Channel, count: u32, reserved_fd: ?i32, context: anytype, comptime handler: anytype) !void {
     if (comptime builtin.os.tag != .linux) return error.UnsupportedPlatform;
     if (count == 0 or count > max_admissions) return error.InvalidCount;
     if (control.fd < 0) return error.InvalidDescriptor;
@@ -139,6 +144,7 @@ pub fn run(io: std.Io, control: *const Channel, count: u32, context: anytype, co
     var state: State = .{
         .io = io,
         .control = control,
+        .reserved_fd = reserved_fd,
         .context = context,
         .count = count,
     };
@@ -189,8 +195,8 @@ pub fn run(io: std.Io, control: *const Channel, count: u32, context: anytype, co
 
 test "custody pool validates count before announcing" {
     if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
-    try std.testing.expectError(error.InvalidCount, run(std.testing.io, &Channel{}, 0, {}, no_op));
-    try std.testing.expectError(error.InvalidCount, run(std.testing.io, &Channel{}, max_admissions + 1, {}, no_op));
+    try std.testing.expectError(error.InvalidCount, run(std.testing.io, &Channel{}, 0, null, {}, no_op));
+    try std.testing.expectError(error.InvalidCount, run(std.testing.io, &Channel{}, max_admissions + 1, null, {}, no_op));
 }
 
 fn no_op(_: void, _: *Channel, _: u32, _: u64) !Outcome {
@@ -297,7 +303,7 @@ test "custody pool admits in order, closes endpoints, and reports every handler 
     const sender_thread = try std.Thread.spawn(.{}, SupervisorTest.run, .{&sender});
 
     var context: PoolTestContext = .{};
-    const run_result = run(std.testing.io, &control, pool_test_count, &context, poolTestHandler);
+    const run_result = run(std.testing.io, &control, pool_test_count, null, &context, poolTestHandler);
     sender_thread.join();
     try std.testing.expectError(error.WorkerFailed, run_result);
     try std.testing.expect(!sender_failed.load(.acquire));
@@ -360,6 +366,37 @@ test "custody pool rejects a concurrent endpoint alias and keeps the first live 
     var output: [8]u8 = undefined;
     const packet = try first.channel.receive(&output, channel_mod.nowMs() + 1000);
     try std.testing.expectEqualStrings("live", packet);
+}
+
+test "custody admission cannot turn the issuer witness into a TLS worker" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const fds = try admission.socketPair(posix.SOCK.SEQPACKET);
+    var control = try Channel.init(fds[0]);
+    defer control.close();
+    var supervisor = try Channel.init(fds[1]);
+    defer supervisor.close();
+    const pair = try admission.socketPair(posix.SOCK.SEQPACKET);
+    var reserved = try Channel.init(pair[0]);
+    defer reserved.close();
+    var peer = try Channel.init(pair[1]);
+    defer peer.close();
+    var state: PoolState(void, no_op) = .{
+        .io = std.testing.io,
+        .control = &control,
+        .reserved_fd = reserved.fd,
+        .count = 1,
+        .context = {},
+    };
+    try sendTestEndpoint(supervisor.fd, 1, reserved.fd);
+    const before = countOpenDescriptors();
+    try std.testing.expectError(error.ReservedEndpoint, state.admit(0));
+    try std.testing.expectEqual(before, countOpenDescriptors());
+    try std.testing.expect(state.control_failed.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), state.next_ordinal);
+    try std.testing.expectEqual(@as(i32, -1), state.active_fds[0]);
+    try peer.send("retained", channel_mod.nowMs() + 1000);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("retained", try reserved.receive(&buf, channel_mod.nowMs() + 1000));
 }
 
 fn sendTestEndpoint(control_fd: i32, ordinal: u32, endpoint_fd: i32) !void {

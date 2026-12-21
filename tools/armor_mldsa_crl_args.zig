@@ -62,6 +62,64 @@ pub const StateOptions = struct {
     checkpoint: ?[floor_mod.encoded_len]u8 = null,
 };
 
+/// Optional supervisor-owned durable retention for issuer state. The callback
+/// commits each transition before the local private store publishes it.
+pub const Retention = struct {
+    initial: [floor_mod.encoded_len]u8,
+    context: *anyopaque,
+    commit: *const fn (*anyopaque, *const [floor_mod.encoded_len]u8, ?u64) anyerror!void,
+};
+
+fn reconcileHistories(
+    local: floor_mod.State,
+    checkpoint: ?floor_mod.State,
+    retained: ?floor_mod.State,
+) !floor_mod.State {
+    // Check the original histories pairwise first. Reducing through a newer
+    // third snapshot could otherwise hide an older conflict.
+    if (checkpoint) |checkpoint_state| _ = try local.reconcile(checkpoint_state);
+    if (retained) |retained_state| _ = try local.reconcile(retained_state);
+    if (checkpoint) |checkpoint_state| {
+        if (retained) |retained_state| _ = try checkpoint_state.reconcile(retained_state);
+    }
+
+    var merged = local;
+    if (checkpoint) |checkpoint_state| merged = try merged.reconcile(checkpoint_state);
+    if (retained) |retained_state| merged = try merged.reconcile(retained_state);
+    return merged;
+}
+
+fn openDurableState(
+    io: std.Io,
+    path: []const u8,
+    bootstrap: bool,
+    issuer_der: []const u8,
+    checkpoint_bytes: ?[floor_mod.encoded_len]u8,
+    retention: ?Retention,
+) !DurableState {
+    if (comptime builtin.os.tag == .linux) {
+        const issuer_sha256 = sha256(issuer_der);
+        var store = try store_mod.Store.open(io, path, bootstrap);
+        errdefer store.close(io);
+
+        const local = if (bootstrap) floor_mod.State.init(issuer_sha256) else blk: {
+            var bytes: [floor_mod.encoded_len]u8 = undefined;
+            try store.read(io, &bytes);
+            break :blk try floor_mod.State.decode(&bytes, issuer_sha256);
+        };
+        const checkpoint = if (checkpoint_bytes) |bytes|
+            try floor_mod.State.decode(&bytes, issuer_sha256)
+        else
+            null;
+        const retained = if (retention) |value|
+            try floor_mod.State.decode(&value.initial, issuer_sha256)
+        else
+            null;
+        const reconciled = try reconcileHistories(local, checkpoint, retained);
+        return .{ ._store = store, ._floor = reconciled, ._retention = retention };
+    } else return error.UnsupportedCrlState;
+}
+
 /// One stable store handle and its decoded state for the full peer lifetime.
 /// Initial and retry installs mutate this same object and persist each state
 /// transition before touching the candidate CRL.
@@ -69,6 +127,8 @@ pub const DurableState = struct {
     _store: Store,
     _floor: floor_mod.State,
     _initial_persisted: bool = false,
+    _retention: ?Retention = null,
+    _poisoned: bool = false,
 
     pub fn open(
         io: std.Io,
@@ -77,22 +137,7 @@ pub const DurableState = struct {
         issuer_der: []const u8,
         checkpoint_bytes: ?[floor_mod.encoded_len]u8,
     ) !DurableState {
-        if (comptime builtin.os.tag == .linux) {
-            const issuer_sha256 = sha256(issuer_der);
-            var store = try store_mod.Store.open(io, path, bootstrap);
-            errdefer store.close(io);
-
-            const state = if (bootstrap) floor_mod.State.init(issuer_sha256) else blk: {
-                var bytes: [floor_mod.encoded_len]u8 = undefined;
-                try store.read(io, &bytes);
-                break :blk try floor_mod.State.decode(&bytes, issuer_sha256);
-            };
-            const reconciled = if (checkpoint_bytes) |bytes| blk: {
-                const checkpoint = try floor_mod.State.decode(&bytes, issuer_sha256);
-                break :blk try state.reconcile(checkpoint);
-            } else state;
-            return .{ ._store = store, ._floor = reconciled };
-        } else return error.UnsupportedCrlState;
+        return openDurableState(io, path, bootstrap, issuer_der, checkpoint_bytes, null);
     }
 
     pub fn close(self: *DurableState, io: std.Io) void {
@@ -108,6 +153,10 @@ pub const DurableState = struct {
         io: std.Io,
         refresh: bool,
     ) !void {
+        if (self._poisoned) {
+            registry.rejectCrl(source.min_number);
+            return error.CrlStatePoisoned;
+        }
         var max_floor = @max(self._floor.minimum, source.min_number);
         errdefer registry.rejectCrl(max_floor);
 
@@ -121,7 +170,7 @@ pub const DurableState = struct {
         // that fact once. A refresh or a higher minimum always needs a write.
         const reuse = self._initial_persisted and !refresh and begun.minimum == self._floor.minimum;
         self._initial_persisted = false;
-        if (!reuse) try self.persist(io, begun);
+        if (!reuse) try self.persist(io, begun, source.read_deadline_ms);
         self._floor = begun;
 
         const der = try source.read(allocator, io);
@@ -145,17 +194,27 @@ pub const DurableState = struct {
         };
         const accepted = try self._floor.accept(candidate);
         max_floor = accepted.minimum;
-        try self.persist(io, accepted);
+        try self.persist(io, accepted, null);
         self._floor = accepted;
 
         const install_now = std.Io.Timestamp.now(io, .real).toSeconds();
         try registry.installCrl(der, self._floor.minimum, install_now);
     }
 
-    fn persist(self: *DurableState, io: std.Io, next: floor_mod.State) !void {
+    fn persist(self: *DurableState, io: std.Io, next: floor_mod.State, deadline_ms: ?u64) !void {
+        if (self._poisoned) return error.CrlStatePoisoned;
         if (comptime builtin.os.tag == .linux) {
             const encoded = next.encode();
-            try self._store.persist(io, &encoded);
+            if (self._retention) |retention| {
+                retention.commit(retention.context, &encoded, deadline_ms) catch |err| {
+                    self._poisoned = true;
+                    return err;
+                };
+            }
+            self._store.persist(io, &encoded) catch |err| {
+                if (self._retention != null) self._poisoned = true;
+                return err;
+            };
         } else return error.UnsupportedCrlState;
     }
 
@@ -171,9 +230,9 @@ pub const DurableState = struct {
     ) !void {
         const pq_floor = try pq._floor.begin(pq_minimum, false);
         const ed_floor = try ed._floor.begin(ed_minimum, false);
-        try pq.persist(io, pq_floor);
+        try pq.persist(io, pq_floor, null);
         pq._floor = pq_floor;
-        try ed.persist(io, ed_floor);
+        try ed.persist(io, ed_floor, null);
         ed._floor = ed_floor;
         pq._initial_persisted = true;
         ed._initial_persisted = true;
@@ -223,14 +282,25 @@ pub const Options = struct {
     }
 
     pub fn openState(self: Options, registry: anytype, io: std.Io) !?DurableState {
-        const state_options = self.state orelse return null;
+        return self.openRetainedState(registry, io, null);
+    }
+
+    pub fn openRetainedState(self: Options, registry: anytype, io: std.Io, retention: ?Retention) !?DurableState {
+        const state_options = self.state orelse {
+            if (retention != null) {
+                if (self.initial) |source| registry.rejectCrl(source.min_number);
+                return error.CrlStateRequired;
+            }
+            return null;
+        };
         const source = self.initial orelse return error.InvalidArguments;
-        return DurableState.open(
+        return openDurableState(
             io,
             state_options.path,
             state_options.bootstrap,
             registry.issuerDer(),
             state_options.checkpoint,
+            retention,
         ) catch |err| {
             registry.rejectCrl(source.min_number);
             return err;
@@ -322,6 +392,323 @@ const TestArgs = struct {
         return self.values[self.index];
     }
 };
+
+const TestRegistry = struct {
+    issuer: []const u8,
+    rejected: usize = 0,
+
+    fn issuerDer(self: *const TestRegistry) []const u8 {
+        return self.issuer;
+    }
+
+    fn rejectCrl(self: *TestRegistry, _: u160) void {
+        self.rejected += 1;
+    }
+};
+
+const RetentionProbe = struct {
+    io: std.Io,
+    record_path: []const u8,
+    calls: usize = 0,
+    fail: bool = false,
+    present_before: [4]bool = @splat(false),
+    deadlines: [4]?u64 = @splat(null),
+    encoded: [4][floor_mod.encoded_len]u8 = undefined,
+
+    fn commit(context: *anyopaque, bytes: *const [floor_mod.encoded_len]u8, deadline_ms: ?u64) anyerror!void {
+        const self: *RetentionProbe = @ptrCast(@alignCast(context));
+        if (self.calls == self.present_before.len) return error.TooManyRetentionCalls;
+        const index = self.calls;
+        const present = blk: {
+            var file = std.Io.Dir.cwd().openFile(self.io, self.record_path, .{}) catch |err| {
+                if (err == error.FileNotFound) break :blk false;
+                return err;
+            };
+            file.close(self.io);
+            break :blk true;
+        };
+        self.present_before[index] = present;
+        self.deadlines[index] = deadline_ms;
+        self.encoded[index] = bytes.*;
+        self.calls += 1;
+        if (self.fail) return error.RetentionFailed;
+    }
+
+    fn retention(self: *RetentionProbe, initial: [floor_mod.encoded_len]u8) Retention {
+        return .{ .initial = initial, .context = @ptrCast(self), .commit = commit };
+    }
+};
+
+fn makeTestStorePath(temporary: anytype, allocator: std.mem.Allocator) ![:0]u8 {
+    try temporary.dir.createDir(std.testing.io, "store", .fromMode(0o700));
+    return temporary.dir.realPathFileAlloc(std.testing.io, "store", allocator);
+}
+
+fn makeTestRecordPath(root: []const u8, allocator: std.mem.Allocator) ![]u8 {
+    return std.fs.path.join(allocator, &.{ root, "issuer-crl-state" });
+}
+
+fn expectNoTestRecord(io: std.Io, path: []const u8) !void {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        if (err == error.FileNotFound) return;
+        return err;
+    };
+    file.close(io);
+    return error.RecordUnexpectedlyCreated;
+}
+
+test "retention cannot silently degrade to memory-only verification" {
+    const issuer = "retention-requires-storage";
+    var registry = TestRegistry{ .issuer = issuer };
+    var probe = RetentionProbe{ .io = std.testing.io, .record_path = "unused" };
+    const options = Options{ .initial = .{ .path = "unused.der", .min_number = 1 } };
+    try std.testing.expect((try options.openState(&registry, std.testing.io)) == null);
+    try std.testing.expectError(error.CrlStateRequired, options.openRetainedState(
+        &registry,
+        std.testing.io,
+        probe.retention(floor_mod.State.init(sha256(issuer)).encode()),
+    ));
+    try std.testing.expectEqual(@as(usize, 1), registry.rejected);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+}
+
+test "retained state checks all original histories before reducing three snapshots" {
+    const issuer: [32]u8 = @splat(0x31);
+    const same_number_a = try floor_mod.State.init(issuer).accept(.{
+        .number = 4,
+        .this_update = 20,
+        .next_update = 30,
+        .tbs_sha256 = @as([32]u8, @splat(0xa1)),
+    });
+    const same_number_b = try floor_mod.State.init(issuer).accept(.{
+        .number = 4,
+        .this_update = 20,
+        .next_update = 30,
+        .tbs_sha256 = @as([32]u8, @splat(0xa2)),
+    });
+    const same_number_newer = try floor_mod.State.init(issuer).accept(.{
+        .number = 5,
+        .this_update = 21,
+        .next_update = 31,
+        .tbs_sha256 = @as([32]u8, @splat(0xa3)),
+    });
+    const same_number_permutations = [_][3]floor_mod.State{
+        .{ same_number_a, same_number_b, same_number_newer },
+        .{ same_number_a, same_number_newer, same_number_b },
+        .{ same_number_b, same_number_a, same_number_newer },
+        .{ same_number_b, same_number_newer, same_number_a },
+        .{ same_number_newer, same_number_a, same_number_b },
+        .{ same_number_newer, same_number_b, same_number_a },
+    };
+    for (same_number_permutations) |states| {
+        try std.testing.expectError(error.CrlNumberConflict, reconcileHistories(states[0], states[1], states[2]));
+    }
+
+    const time_a = try floor_mod.State.init(issuer).accept(.{
+        .number = 4,
+        .this_update = 20,
+        .next_update = 30,
+        .tbs_sha256 = @as([32]u8, @splat(0xb1)),
+    });
+    const time_b = try floor_mod.State.init(issuer).accept(.{
+        .number = 5,
+        .this_update = 19,
+        .next_update = 31,
+        .tbs_sha256 = @as([32]u8, @splat(0xb2)),
+    });
+    const time_newer = try floor_mod.State.init(issuer).accept(.{
+        .number = 6,
+        .this_update = 21,
+        .next_update = 32,
+        .tbs_sha256 = @as([32]u8, @splat(0xb3)),
+    });
+    const time_permutations = [_][3]floor_mod.State{
+        .{ time_a, time_b, time_newer },
+        .{ time_a, time_newer, time_b },
+        .{ time_b, time_a, time_newer },
+        .{ time_b, time_newer, time_a },
+        .{ time_newer, time_a, time_b },
+        .{ time_newer, time_b, time_a },
+    };
+    for (time_permutations) |states| {
+        try std.testing.expectError(error.CrlUpdateRollback, reconcileHistories(states[0], states[1], states[2]));
+    }
+}
+
+test "retained state preserves compatible pending refresh and greatest floor" {
+    const issuer: [32]u8 = @splat(0x42);
+    const base = try floor_mod.State.init(issuer).accept(.{
+        .number = 5,
+        .this_update = 50,
+        .next_update = 60,
+        .tbs_sha256 = @as([32]u8, @splat(0xc1)),
+    });
+    const pending = try base.begin(12, true);
+    const higher_floor = try base.begin(15, false);
+    const lower_floor = try base.begin(9, false);
+    const merged_pending = try reconcileHistories(pending, higher_floor, lower_floor);
+    try std.testing.expectEqual(@as(u160, 15), merged_pending.minimum);
+    try std.testing.expect(merged_pending.refresh_pending);
+    try std.testing.expectEqual(@as(u160, 5), merged_pending.last_verified.?.number);
+
+    const newer = try floor_mod.State.init(issuer).accept(.{
+        .number = 6,
+        .this_update = 51,
+        .next_update = 61,
+        .tbs_sha256 = @as([32]u8, @splat(0xc2)),
+    });
+    const merged_resolved = try reconcileHistories(pending, higher_floor, newer);
+    try std.testing.expectEqual(@as(u160, 15), merged_resolved.minimum);
+    try std.testing.expect(!merged_resolved.refresh_pending);
+    try std.testing.expectEqual(@as(u160, 6), merged_resolved.last_verified.?.number);
+}
+
+test "retention callback runs before each local publication and receives transition deadlines" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try makeTestStorePath(&temporary, allocator);
+    defer allocator.free(root);
+    const record_path = try makeTestRecordPath(root, allocator);
+    defer allocator.free(record_path);
+
+    const issuer_der = "retention-order-issuer";
+    const issuer_sha256 = sha256(issuer_der);
+    var registry = TestRegistry{ .issuer = issuer_der };
+    var probe = RetentionProbe{ .io = std.testing.io, .record_path = record_path };
+    const options = Options{
+        .initial = .{ .path = "unused.der", .min_number = 5 },
+        .state = .{ .path = root, .bootstrap = true },
+    };
+    var durable = (try options.openRetainedState(&registry, std.testing.io, probe.retention(floor_mod.State.init(issuer_sha256).encode()))).?;
+    defer durable.close(std.testing.io);
+
+    const begun = try durable._floor.begin(5, false);
+    try durable.persist(std.testing.io, begun, 77);
+    const accepted = try begun.accept(.{
+        .number = 5,
+        .this_update = 50,
+        .next_update = 60,
+        .tbs_sha256 = @as([32]u8, @splat(0xd1)),
+    });
+    try durable.persist(std.testing.io, accepted, null);
+
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    try std.testing.expect(!probe.present_before[0]);
+    try std.testing.expect(probe.present_before[1]);
+    try std.testing.expectEqual(@as(?u64, 77), probe.deadlines[0]);
+    try std.testing.expectEqual(@as(?u64, null), probe.deadlines[1]);
+    try std.testing.expectEqualSlices(u8, &begun.encode(), &probe.encoded[0]);
+    try std.testing.expectEqualSlices(u8, &accepted.encode(), &probe.encoded[1]);
+}
+
+test "retention failures poison the session and prevent callback retry" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try makeTestStorePath(&temporary, allocator);
+    defer allocator.free(root);
+    const record_path = try makeTestRecordPath(root, allocator);
+    defer allocator.free(record_path);
+
+    const issuer_der = "retention-failure-issuer";
+    var registry = TestRegistry{ .issuer = issuer_der };
+    var probe = RetentionProbe{ .io = std.testing.io, .record_path = record_path, .fail = true };
+    const options = Options{
+        .initial = .{ .path = "unused.der", .min_number = 3 },
+        .state = .{ .path = root, .bootstrap = true },
+    };
+    var durable = (try options.openRetainedState(
+        &registry,
+        std.testing.io,
+        probe.retention(floor_mod.State.init(sha256(issuer_der)).encode()),
+    )).?;
+    defer durable.close(std.testing.io);
+
+    const next = try durable._floor.begin(3, false);
+    try std.testing.expectError(error.RetentionFailed, durable.persist(std.testing.io, next, 91));
+    try std.testing.expectError(error.CrlStatePoisoned, durable.persist(std.testing.io, next, 91));
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try expectNoTestRecord(std.testing.io, record_path);
+}
+
+test "local publication failure poisons retained state after one callback" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try makeTestStorePath(&temporary, allocator);
+    defer allocator.free(root);
+    const record_path = try makeTestRecordPath(root, allocator);
+    defer allocator.free(record_path);
+
+    const issuer_der = "retention-local-failure-issuer";
+    var registry = TestRegistry{ .issuer = issuer_der };
+    var probe = RetentionProbe{ .io = std.testing.io, .record_path = record_path };
+    const options = Options{
+        .initial = .{ .path = "unused.der", .min_number = 2 },
+        .state = .{ .path = root, .bootstrap = true },
+    };
+    var durable = (try options.openRetainedState(
+        &registry,
+        std.testing.io,
+        probe.retention(floor_mod.State.init(sha256(issuer_der)).encode()),
+    )).?;
+    defer durable.close(std.testing.io);
+
+    var external = try std.Io.Dir.cwd().createFile(std.testing.io, record_path, .{
+        .exclusive = true,
+        .permissions = .fromMode(0o600),
+    });
+    defer external.close(std.testing.io);
+    try external.writeStreamingAll(std.testing.io, "occupied");
+    const next = try durable._floor.begin(2, false);
+    try std.testing.expectError(error.PublishFailed, durable.persist(std.testing.io, next, 88));
+    try std.testing.expectError(error.CrlStatePoisoned, durable.persist(std.testing.io, next, 88));
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expect(probe.present_before[0]);
+}
+
+test "retained conflict during bootstrap does not publish a fresh local record" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const allocator = std.testing.allocator;
+    const root = try makeTestStorePath(&temporary, allocator);
+    defer allocator.free(root);
+    const record_path = try makeTestRecordPath(root, allocator);
+    defer allocator.free(record_path);
+
+    const issuer_der = "retention-conflict-issuer";
+    const issuer_sha256 = sha256(issuer_der);
+    const checkpoint_state = try floor_mod.State.init(issuer_sha256).accept(.{
+        .number = 4,
+        .this_update = 20,
+        .next_update = 30,
+        .tbs_sha256 = @as([32]u8, @splat(0xe1)),
+    });
+    const retained_state = try floor_mod.State.init(issuer_sha256).accept(.{
+        .number = 4,
+        .this_update = 20,
+        .next_update = 30,
+        .tbs_sha256 = @as([32]u8, @splat(0xe2)),
+    });
+    var registry = TestRegistry{ .issuer = issuer_der };
+    var probe = RetentionProbe{ .io = std.testing.io, .record_path = record_path };
+    const options = Options{
+        .initial = .{ .path = "unused.der", .min_number = 4 },
+        .state = .{ .path = root, .bootstrap = true, .checkpoint = checkpoint_state.encode() },
+    };
+    try std.testing.expectError(
+        error.CrlNumberConflict,
+        options.openRetainedState(&registry, std.testing.io, probe.retention(retained_state.encode())),
+    );
+    try std.testing.expectEqual(@as(usize, 1), registry.rejected);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    try expectNoTestRecord(std.testing.io, record_path);
+}
 
 test "CRL trailing options accept exactly one persistent state mode" {
     if (builtin.os.tag != .linux) {

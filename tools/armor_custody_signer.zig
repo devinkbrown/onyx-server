@@ -18,6 +18,8 @@ const wire = @import("armor_custody_protocol.zig");
 const admission = @import("armor_custody_admission.zig");
 const pool = @import("armor_custody_pool.zig");
 const Refresh = @import("armor_custody_refresh.zig").Refresh;
+const Witness = @import("armor_custody_witness.zig").Client;
+const Floor = @import("armor_mldsa_crl_floor.zig");
 
 const linux = std.os.linux;
 const SignatureScheme = onyx_server.proto.tls_signature_scheme.SignatureScheme;
@@ -31,6 +33,37 @@ const pin_lease_ms: u64 = 10_000;
 const thread_stack_size: usize = 2 * 1024 * 1024;
 
 const Outcome = pool.Outcome;
+const witness_timeout_ms: u64 = 5_000;
+
+// The startup thread hands the client to the storage thread, then joins
+// storage before requesting a clean close. It never shares a request stream
+// with a TLS handler. Both channels remain owned by run().
+const RetainedIssuer = struct {
+    client: Witness,
+    startup_deadline_ms: ?u64,
+
+    fn deadline(startup: ?u64, read_deadline: ?u64) u64 {
+        const limit = std.math.maxInt(u64);
+        return @min(wire.nowMs() +| witness_timeout_ms, startup orelse limit, read_deadline orelse limit);
+    }
+
+    fn commit(ptr: *anyopaque, encoded: *const [Floor.encoded_len]u8, read_deadline_ms: ?u64) anyerror!void {
+        const self: *RetainedIssuer = @ptrCast(@alignCast(ptr));
+        try self.client.commit(encoded, deadline(self.startup_deadline_ms, read_deadline_ms));
+    }
+};
+
+// Never consume an acknowledgement from a TLS thread. A nonblocking poll
+// detects a disconnected witness even between updates. This is an observed
+// hangup check, not a guarantee that the other process will stay alive.
+fn checkWitness(fd: ?i32) !void {
+    const descriptor = fd orelse return;
+    const poll_rdhup = 0x2000; // Linux POLLRDHUP
+    var entry = linux.pollfd{ .fd = descriptor, .events = poll_rdhup, .revents = 0 };
+    const rc = linux.poll(@ptrCast(&entry), 1, 0);
+    if (linux.errno(rc) != .SUCCESS or rc != 0) return error.WitnessUnavailable;
+}
+
 comptime {
     if (pool.max_workers > registry_mod.max_pins)
         @compileError("admission pool exceeds the registry's selection capacity");
@@ -111,6 +144,7 @@ const WorkerContext = struct {
     mutex: std.Io.Mutex = .init,
     refresh: Refresh,
     refresh_timeout_ms: ?u32 = null,
+    witness_fd: ?i32 = null,
 
     const Sample = struct { wall: i64, monotonic: u64 };
 
@@ -119,6 +153,7 @@ const WorkerContext = struct {
     // unlock. Every wakeup must recheck the list, schedule and original lease.
     fn beforeUse(self: *WorkerContext, proof: bool, deadline_ms: u64) !Sample {
         while (true) {
+            try checkWitness(self.witness_fd);
             const wall = wallNow(self.io);
             const now = wire.nowMs();
             if (now >= deadline_ms) return error.DeadlineExpired;
@@ -190,6 +225,16 @@ fn run(init: std.process.Init) !void {
         scheme_text = args.next() orelse return error.InvalidArguments;
         break :blk timeout;
     } else null;
+    var witness_channel: wire.Channel = .{};
+    defer witness_channel.close();
+    const witness_fd: ?i32 = if (std.mem.eql(u8, scheme_text, "--witness-fd")) blk: {
+        if (!supervised) return error.InvalidArguments;
+        const fd = try wire.parseFd(args.next() orelse return error.InvalidArguments);
+        if (try admission.sameEndpoint(fd, descriptors.values[0])) return error.DuplicateSocketDescriptor;
+        witness_channel = try wire.Channel.init(fd);
+        scheme_text = args.next() orelse return error.InvalidArguments;
+        break :blk fd;
+    } else null;
     const issuer_path = args.next() orelse return error.InvalidArguments;
     const leaf_path = args.next() orelse return error.InvalidArguments;
     const scheme = try wire.parseScheme(scheme_text);
@@ -212,6 +257,21 @@ fn run(init: std.process.Init) !void {
     defer gpa.free(leaf_der);
     try requireBefore(process_deadline_ms);
 
+    var retained: RetainedIssuer = undefined;
+    const retention: ?crl_args.Retention = if (witness_fd != null) blk: {
+        var issuer_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(issuer_der, &issuer_hash, .{});
+        retained = .{
+            .client = try Witness.init(&witness_channel, issuer_hash, RetainedIssuer.deadline(process_deadline_ms, null)),
+            .startup_deadline_ms = process_deadline_ms,
+        };
+        break :blk .{
+            .initial = retained.client.initial(),
+            .context = &retained,
+            .commit = RetainedIssuer.commit,
+        };
+    } else null;
+
     var key_input: [max_private_input_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &key_input);
     const input_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, process_deadline_ms);
@@ -228,7 +288,7 @@ fn run(init: std.process.Init) !void {
     );
     defer registry.deinit();
 
-    var durable_state = try crl_options.openState(&registry, io);
+    var durable_state = try crl_options.openRetainedState(&registry, io, retention);
     defer if (durable_state) |*state| state.close(io);
     const durable = if (durable_state) |*state| state else return error.CrlStateRequired;
     try crl_options.installInitialWithState(&registry, gpa, io, wallNow(io), durable);
@@ -249,6 +309,7 @@ fn run(init: std.process.Init) !void {
 
     const leaf_copy = try gpa.alloc(u8, leaf_der.len);
     defer gpa.free(leaf_copy);
+    if (witness_fd != null) retained.startup_deadline_ms = null;
     var context = WorkerContext{
         .gpa = gpa,
         .io = io,
@@ -262,6 +323,7 @@ fn run(init: std.process.Init) !void {
         .leaf_copy = leaf_copy,
         .refresh = try Refresh.init(interval_ms, wire.nowMs()),
         .refresh_timeout_ms = refresh_timeout_ms,
+        .witness_fd = witness_fd,
     };
 
     // Start before advertising readiness. Wake an unused worker on exit
@@ -287,7 +349,8 @@ fn run(init: std.process.Init) !void {
         // An idle refresh can fail independently of any worker result.
         if (context.refresh.failed()) return error.CrlRefreshFailed;
     }
-    return serving;
+    try serving;
+    if (witness_fd != null) try retained.client.finish(RetainedIssuer.deadline(null, null));
 }
 
 fn serve(context: *WorkerContext, channels: []wire.Channel, admission_count: ?u32, process_deadline_ms: u64) !void {
@@ -298,7 +361,8 @@ fn serve(context: *WorkerContext, channels: []wire.Channel, admission_count: ?u3
         // have independent deadlines. The registry and refresh latch live
         // for the entire run, including when a worker slot becomes free.
         try requireBefore(process_deadline_ms);
-        return pool.run(io, &channels[0], count, context, processConnection);
+        try checkWitness(context.witness_fd);
+        return pool.run(io, &channels[0], count, context.witness_fd, context, processConnection);
     }
 
     if (channels.len == 1) {
@@ -402,6 +466,7 @@ fn processConnection(context: *WorkerContext, channel: *const wire.Channel, ordi
         }, clock.wall, clock.monotonic, &signature);
     };
     pin_live = false;
+    try checkWitness(context.witness_fd);
     return deliverProof(channel, context.scheme, signed, lease_deadline_ms);
 }
 
@@ -569,6 +634,23 @@ fn writeBatchOutcome(io: std.Io, index: usize, outcome: Outcome, scheme: Signatu
         .failed => try std.fmt.bufPrint(&line, "SLOT {d} FAILED\n", .{index}),
     };
     try std.Io.File.stdout().writeStreamingAll(io, formatted);
+}
+
+test "witness status detects disconnection without consuming a storage result" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const pair = try admission.socketPair(std.posix.SOCK.SEQPACKET);
+    var local = try wire.Channel.init(pair[0]);
+    defer local.close();
+    var remote = try wire.Channel.init(pair[1]);
+    defer remote.close();
+    try checkWitness(null);
+    try checkWitness(local.fd);
+    try remote.send("WA01", wire.nowMs() + 1000);
+    try checkWitness(local.fd);
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("WA01", try local.receive(&buf, wire.nowMs() + 1000));
+    remote.close();
+    try std.testing.expectError(error.WitnessUnavailable, checkWitness(local.fd));
 }
 
 test "completed proof is withheld after its lease expires" {
