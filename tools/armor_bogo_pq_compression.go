@@ -94,11 +94,13 @@ type algorithm struct {
 }
 
 type certificateReport struct {
-	PresentedCount     uint8    `json:"presented_count"`
-	LeafNotAfterUnix   int64    `json:"leaf_not_after_unix"`
-	OCSPStapled        bool     `json:"ocsp_stapled"`
-	Backend            string   `json:"backend"`
-	IssuerSignatureIDs []uint16 `json:"issuer_signature_ids"`
+	PresentedCount     uint8     `json:"presented_count"`
+	LeafNotAfterUnix   int64     `json:"leaf_not_after_unix"`
+	OCSPStapled        bool      `json:"ocsp_stapled"`
+	Backend            string    `json:"backend"`
+	IssuerSignatureIDs []uint16  `json:"issuer_signature_ids"`
+	PathEntryIndices   []*uint16 `json:"path_entry_indices"`
+	TrustAnchorIndex   *uint     `json:"trust_anchor_index"`
 }
 
 type sessionReport struct {
@@ -510,6 +512,16 @@ func checkReport(output []byte, wantVariant variant, wantSuite cipherSuite, want
 	if cert == nil || cert.PresentedCount != 2 || cert.LeafNotAfterUnix <= 0 || cert.OCSPStapled ||
 		cert.Backend != "native" || !equalIDs(cert.IssuerSignatureIDs, []uint16{0x0904, 0x0905}) {
 		return errors.New("wrong certificate or issuer-signature report")
+	}
+	// Both the leaf position and anchor slot are zero. Distinguish them
+	// from null or absent JSON fields.
+	if cert.TrustAnchorIndex == nil || *cert.TrustAnchorIndex != 0 || len(cert.PathEntryIndices) != 2 {
+		return errors.New("wrong or missing trust anchor or path length")
+	}
+	for i, entry := range cert.PathEntryIndices {
+		if entry == nil || int(*entry) != i {
+			return errors.New("wrong or missing certificate position")
+		}
 	}
 	if report.ALPN != "irc" || report.Resumed == nil || *report.Resumed ||
 		report.HelloRetryRequest == nil || *report.HelloRetryRequest != wantHRR ||

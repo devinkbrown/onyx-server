@@ -462,6 +462,14 @@ pub const ValidatedPath = struct {
     path: TrustedPath,
     signatures: [max_path_certs]CertificateSignature = undefined,
     signature_count: usize = 0,
+    /// Original zero-based wire-chain indices for the non-anchor certificates
+    /// described by `signatures[0..signature_count]`, in the same leaf-first
+    /// order. Byte-identical repeated input certificates resolve to their
+    /// first wire occurrence. Entries after `signature_count` are unused.
+    path_entry_indices: [max_path_certs]usize = @splat(0),
+    /// Original zero-based slot in the caller's configured `anchors` slice
+    /// that terminated this path.
+    trust_anchor_index: usize = 0,
     leaf_signature: CertificateSignature,
 
     pub fn signatureSlice(self: *const ValidatedPath) []const CertificateSignature {
@@ -610,18 +618,21 @@ pub fn buildServerPathWithIssuerPolicy(
     // before any signature work. Each input is compared against at most
     // `max_presented_certs` kept entries, so this pass is linear.
     var distinct: [max_presented_certs][]const u8 = undefined;
+    var distinct_original_indices: [max_presented_certs]usize = undefined;
     var distinct_len: usize = 0;
-    next: for (chain) |der| {
+    next: for (chain, 0..) |der, original_index| {
         for (distinct[0..distinct_len]) |kept| {
             if (std.mem.eql(u8, kept, der)) continue :next;
         }
         if (distinct_len == max_presented_certs) return error.BadCertificate;
         distinct[distinct_len] = der;
+        distinct_original_indices[distinct_len] = original_index;
         distinct_len += 1;
     }
     if (anchors.len == 0) return error.UnknownCa;
     var search: PathSearch = .{
         .chain = distinct[0..distinct_len],
+        .original_indices = distinct_original_indices[0..distinct_len],
         .anchors = anchors,
         .server_name = server_name,
         .now = now,
@@ -635,6 +646,7 @@ pub fn buildServerPathWithIssuerPolicy(
     }
     search.used[0] = true;
     search.path.certs[0] = chain[0];
+    search.path_entry_indices[0] = distinct_original_indices[0];
     search.path.len = 1;
     if (search.visit(0)) return search.result.?;
     return search.first_err orelse error.UnknownCa;
@@ -793,6 +805,8 @@ const PreparedAscii = struct {
 
 const PathSearch = struct {
     chain: []const []const u8,
+    /// Maps each deduplicated chain slot back to its first original wire slot.
+    original_indices: []const usize,
     anchors: []const []const u8,
     server_name: ?[]const u8,
     now: ?i64,
@@ -800,6 +814,7 @@ const PathSearch = struct {
     infos: [max_presented_certs]?LinkInfo = @splat(null),
     used: [max_presented_certs]bool = @splat(false),
     path: TrustedPath = .{},
+    path_entry_indices: [max_path_certs]usize = @splat(0),
     result: ?ValidatedPath = null,
     work: usize = max_path_work,
     first_err: ?PathError = null,
@@ -818,7 +833,7 @@ const PathSearch = struct {
         return true;
     }
 
-    fn accept(self: *PathSearch, anchor_der: []const u8) bool {
+    fn accept(self: *PathSearch, anchor_der: []const u8, anchor_index: usize) bool {
         validateServerPath(self.path.slice(), anchor_der, self.server_name, self.now) catch |err| {
             // Report the most specific failure: a concrete policy violation
             // on some candidate outranks "this anchor does not apply".
@@ -827,7 +842,7 @@ const PathSearch = struct {
         };
         var candidate = self.path;
         candidate.anchor = anchor_der;
-        const metadata = validatedPathMetadata(candidate) catch |err| {
+        var metadata = validatedPathMetadata(candidate) catch |err| {
             if (self.first_err == null) self.first_err = err;
             return false;
         };
@@ -847,6 +862,11 @@ const PathSearch = struct {
                 }
             }
         }
+        @memcpy(
+            metadata.path_entry_indices[0..metadata.signature_count],
+            self.path_entry_indices[0..metadata.signature_count],
+        );
+        metadata.trust_anchor_index = anchor_index;
         self.path = candidate;
         self.result = metadata;
         return true;
@@ -863,7 +883,7 @@ const PathSearch = struct {
         if (!self.spend()) return false;
         const cur_info = self.infos[cur].?;
         const tip = self.path.len - 1;
-        for (self.anchors) |anchor_der| {
+        for (self.anchors, 0..) |anchor_der, anchor_index| {
             const anchor_info = linkInfo(anchor_der) catch continue;
             // A presented CA that IS a configured anchor (byte-identical, or a
             // re-issue / cross-sign carrying the anchor's subject and key).
@@ -877,11 +897,11 @@ const PathSearch = struct {
                     std.mem.eql(u8, cur_info.spki_der, anchor_info.spki_der)));
             if (same_identity) {
                 self.path.certs[tip] = anchor_der;
-                if (self.accept(anchor_der)) return true;
+                if (self.accept(anchor_der, anchor_index)) return true;
                 self.path.certs[tip] = self.chain[cur];
                 continue;
             }
-            if (self.issues(cur_info, anchor_info) and self.accept(anchor_der)) return true;
+            if (self.issues(cur_info, anchor_info) and self.accept(anchor_der, anchor_index)) return true;
         }
         if (self.path.len == max_path_certs) return false;
         var j: usize = 1;
@@ -891,6 +911,7 @@ const PathSearch = struct {
             if (!self.issues(cur_info, cand)) continue;
             self.used[j] = true;
             self.path.certs[self.path.len] = self.chain[j];
+            self.path_entry_indices[self.path.len] = self.original_indices[j];
             self.path.len += 1;
             if (self.visit(j)) return true;
             self.path.len -= 1;
@@ -2845,6 +2866,14 @@ fn expectPath(got: TrustedPath, want: []const []const u8, anchor: []const u8) !v
     try std.testing.expectEqualSlices(u8, anchor, got.anchor);
 }
 
+fn expectPathEntryIndices(got: ValidatedPath, want: []const usize, anchor_index: usize) !void {
+    try std.testing.expectEqual(want.len, got.signature_count);
+    for (want, got.path_entry_indices[0..got.signature_count]) |w, g| {
+        try std.testing.expectEqual(w, g);
+    }
+    try std.testing.expectEqual(anchor_index, got.trust_anchor_index);
+}
+
 test "path building: trailing cross-signed root does not break anchoring at the inner root" {
     var f: PbFixture = .{};
     try f.init();
@@ -2854,10 +2883,14 @@ test "path building: trailing cross-signed root does not break anchoring at the 
     const chain = [_][]const u8{ f.leaf, f.inter, f.r_by_x };
     const path = try buildServerPath(&chain, &.{f.root_r}, "path.test", pb_now);
     try expectPath(path, &.{ f.leaf, f.inter }, f.root_r);
+    const anchored_at_r = try buildServerPathWithIssuerPolicy(&chain, &.{f.root_r}, "path.test", pb_now, null);
+    try expectPathEntryIndices(anchored_at_r, &.{ 0, 1 }, 0);
     try std.testing.expectEqualSlices(u8, f.inter, path.leafIssuer());
     // A legacy store trusting only X uses the cross-sign.
     const legacy = try buildServerPath(&chain, &.{f.root_x}, "path.test", pb_now);
     try expectPath(legacy, &.{ f.leaf, f.inter, f.r_by_x }, f.root_x);
+    const anchored_at_x = try buildServerPathWithIssuerPolicy(&chain, &.{f.root_x}, "path.test", pb_now, null);
+    try expectPathEntryIndices(anchored_at_x, &.{ 0, 1, 2 }, 0);
     // Trailing self-signed X after the cross-sign is extraneous too.
     const long_chain = [_][]const u8{ f.leaf, f.inter, f.r_by_x, f.root_x };
     try expectPath(try buildServerPath(&long_chain, &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
@@ -2892,6 +2925,15 @@ test "path building: intermediate-only and out-of-order chains" {
     const shuffled = [_][]const u8{ f.leaf, f.r_by_x, f.root_x, f.inter };
     try expectPath(try buildServerPath(&shuffled, &.{f.root_r}, "path.test", pb_now), &.{ f.leaf, f.inter }, f.root_r);
     try expectPath(try buildServerPath(&shuffled, &.{f.root_x}, "path.test", pb_now), &.{ f.leaf, f.inter, f.r_by_x }, f.root_x);
+    const shuffled_x = try buildServerPathWithIssuerPolicy(&shuffled, &.{f.root_x}, "path.test", pb_now, null);
+    try expectPathEntryIndices(shuffled_x, &.{ 0, 3, 1 }, 0);
+
+    // A repeated intermediate resolves to its first wire occurrence even when
+    // the bag is out of order and includes an unrelated presented anchor.
+    const duplicate_shuffled = [_][]const u8{ f.leaf, f.root_x, f.inter, f.inter, f.r_by_x };
+    const duplicate_result = try buildServerPathWithIssuerPolicy(&duplicate_shuffled, &.{f.root_x}, "path.test", pb_now, null);
+    try expectPath(duplicate_result.path, &.{ f.leaf, f.inter, f.r_by_x }, f.root_x);
+    try expectPathEntryIndices(duplicate_result, &.{ 0, 2, 4 }, 0);
 
     // Two intermediates presented in reverse order.
     var b: [3][1024]u8 = undefined;
@@ -2906,6 +2948,7 @@ test "validated path metadata preserves exact leaf algorithm and skips policy-in
     try f.init();
     const ordinary = try buildServerPathWithIssuerPolicy(&.{ f.leaf, f.inter }, &.{f.root_r}, "path.test", pb_now, null);
     try expectPath(ordinary.path, &.{ f.leaf, f.inter }, f.root_r);
+    try expectPathEntryIndices(ordinary, &.{ 0, 1 }, 0);
     try std.testing.expectEqual(@as(usize, 2), ordinary.signature_count);
     try std.testing.expectEqual(@as(?u16, cert_sig_scheme.ed25519), ordinary.leaf_signature.scheme);
     try std.testing.expectEqualSlices(u8, &SigOid.ed25519, ordinary.leaf_signature.algorithm_oid);
@@ -2935,6 +2978,7 @@ test "validated path metadata preserves exact leaf algorithm and skips policy-in
     const allowed = [_]u16{cert_sig_scheme.ed25519};
     const alternate = try buildServerPathWithIssuerPolicy(&chain, &anchors, "path.test", pb_now, &allowed);
     try expectPath(alternate.path, &.{ f.leaf, f.inter, f.r_by_x }, f.root_x);
+    try expectPathEntryIndices(alternate, &.{ 0, 1, 3 }, 1);
     try std.testing.expectEqual(@as(usize, 3), alternate.signature_count);
     try std.testing.expectEqual(@as(?u16, cert_sig_scheme.ed25519), alternate.signatures[0].scheme);
     try std.testing.expectEqual(@as(?u16, cert_sig_scheme.ed25519), alternate.signatures[1].scheme);
@@ -3005,6 +3049,16 @@ test "path building: untrusted root, loops and oversized chains fail closed" {
     const other = try pbCert(&b[0], "PB Other", "PB Other", 0xd0, 0xd0, pb_na, .{ .is_ca = true });
     try std.testing.expectError(error.UnknownCa, buildServerPath(&.{ f.leaf, f.inter, f.root_r }, &.{other}, "path.test", pb_now));
     try std.testing.expectError(error.UnknownCa, buildServerPath(&.{ f.leaf, f.inter, f.root_r }, &.{}, "path.test", pb_now));
+    const ignored_entry_chain = [_][]const u8{ f.leaf, other, f.inter, f.root_r };
+    const second_anchor_path = try buildServerPathWithIssuerPolicy(
+        &ignored_entry_chain,
+        &.{ other, f.root_r },
+        "path.test",
+        pb_now,
+        null,
+    );
+    try expectPath(second_anchor_path.path, &.{ f.leaf, f.inter }, f.root_r);
+    try expectPathEntryIndices(second_anchor_path, &.{ 0, 2 }, 1);
 
     // Two CAs that certify each other (A <-> B), leaf under A, nothing trusted.
     const ca_a = try pbCert(&b[1], "PB Loop B", "PB Loop A", 0xd1, 0xd2, pb_na, .{ .is_ca = true });

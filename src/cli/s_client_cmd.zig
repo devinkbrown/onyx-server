@@ -1035,6 +1035,9 @@ test "armorcli s_client reports only a verified session and preserves opaque ALP
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buf: [1024]u8 = undefined;
+    var unrelated_buf: [1024]u8 = undefined;
+    var unrelated = try writeFixture(gpa, &tmp, &unrelated_buf, 0x67);
+    defer unrelated.deinit(gpa);
     var fx = try writeFixture(gpa, &tmp, &buf, 0x66);
     defer fx.deinit(gpa);
     for ([_][]const u8{ "ir\"c\n", "\xff\x00" }, 0..) |alpn, i| {
@@ -1047,7 +1050,7 @@ test "armorcli s_client reports only a verified session and preserves opaque ALP
         defer server.deinit();
         var client = try tls_client.Client.init(gpa, .{
             .server_name = "localhost",
-            .trust_anchors = &.{fx.der},
+            .trust_anchors = &.{ unrelated.der, fx.der },
             .alpn_protocols = &.{alpn},
         });
         defer client.deinit();
@@ -1065,8 +1068,11 @@ test "armorcli s_client reports only a verified session and preserves opaque ALP
         try testing.expectEqualStrings("X25519", obj.get("group").?.object.get("name").?.string);
         try testing.expectEqualStrings("ed25519", obj.get("peer_signature").?.object.get("name").?.string);
         const certificate = obj.get("certificate").?.object;
-        try testing.expect(certificate.get("issuer_signature_ids").? == .array);
-        try testing.expect(certificate.get("issuer_signature_ids").?.array.items.len <= 10);
+        // The second configured anchor is the leaf itself. It has no
+        // separately verified issuer or corresponding peer path entry.
+        try testing.expectEqual(@as(usize, 0), certificate.get("issuer_signature_ids").?.array.items.len);
+        try testing.expectEqual(@as(usize, 0), certificate.get("path_entry_indices").?.array.items.len);
+        try testing.expectEqual(@as(i64, 1), certificate.get("trust_anchor_index").?.integer);
         try testing.expect(obj.get("ech_accepted").? == .null);
         try testing.expect(!obj.get("resumed").?.bool);
         if (i == 0) {

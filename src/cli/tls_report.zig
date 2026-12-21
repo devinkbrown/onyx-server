@@ -20,6 +20,8 @@ const CertificateReport = struct {
     ocsp_stapled: bool,
     backend: @TypeOf(@as(Client.VerifiedCertificate, undefined).backend),
     issuer_signature_ids: []const ?u16,
+    path_entry_indices: []const u16,
+    trust_anchor_index: usize,
 };
 
 fn suites(comptime version: tls.ProtocolVersion) []const Algorithm {
@@ -83,14 +85,25 @@ pub fn checkedSession(client: *const Client) !Client.SessionInfo {
 pub fn writeSession(client: *const Client, out: *Writer) !void {
     const s = try checkedSession(client);
     var certificate: ?CertificateReport = null;
-    if (s.certificate) |cert| {
-        if (cert.issuer_signature_count > cert.issuer_signature_ids.len) return error.BadCertificate;
+    // Zig serializes byte slices as strings. Widen the bounded path indices
+    // here so even a path consisting of entry zero is a JSON number array.
+    var indices: [onyx.crypto.x509_verify.max_path_certs]u16 = undefined;
+    if (s.certificate) |*cert| {
+        const count = cert.issuer_signature_count;
+        if (count > cert.issuer_signature_ids.len or cert.trust_anchor_index >= client.trust_anchors.len)
+            return error.BadCertificate;
+        for (cert.path_entry_indices[0..count], 0..) |entry, i| {
+            if (entry >= cert.presented_count) return error.BadCertificate;
+            indices[i] = entry;
+        }
         certificate = .{
             .presented_count = cert.presented_count,
             .leaf_not_after_unix = cert.leaf_not_after_unix,
             .ocsp_stapled = cert.ocsp_stapled,
             .backend = cert.backend,
-            .issuer_signature_ids = cert.issuer_signature_ids[0..cert.issuer_signature_count],
+            .issuer_signature_ids = cert.issuer_signature_ids[0..count],
+            .path_entry_indices = indices[0..count],
+            .trust_anchor_index = cert.trust_anchor_index,
         };
     }
     // ALPN names are opaque bytes. Preserve non-UTF-8 selections losslessly.

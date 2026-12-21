@@ -1169,6 +1169,14 @@ pub const Client = struct {
         /// escapes the Certificate handshake message.
         issuer_signature_count: usize = 0,
         issuer_signature_ids: [x509_verify.max_path_certs]?u16 = @splat(null),
+        /// Zero-based positions in the peer's original Certificate list for
+        /// each non-anchor signature, in leaf-to-anchor order. Only the first
+        /// `issuer_signature_count` entries are meaningful. Repeated DER
+        /// resolves to the first occurrence, even in a reordered list.
+        path_entry_indices: [x509_verify.max_path_certs]u8 = @splat(0),
+        /// Zero-based position of the selected trust anchor in the caller's
+        /// `Options.trust_anchors` slice.
+        trust_anchor_index: usize = 0,
     };
 
     /// Observations for this connection only. A resumed PSK carries no fresh
@@ -3293,7 +3301,9 @@ pub const Client = struct {
         var leaf_issuer_der: []const u8 = if (chain.len > 1) chain[1] else chain[0];
         const verify_path = !self.skip_cert_verify_for_test or self.windows_chain_policy;
         var issuer_ids: [x509_verify.max_path_certs]?u16 = @splat(null);
+        var path_entry_indices: [x509_verify.max_path_certs]u8 = @splat(0);
         var issuer_count: usize = 0;
+        var trust_anchor_index: usize = 0;
         if (verify_path) {
             var allowed: [128]u16 = undefined;
             const policy: ?[]const u16 = if (self.enforce_cert_signature_schemes) blk: {
@@ -3305,6 +3315,12 @@ pub const Client = struct {
             const validated = try verifyChainWithIssuerPolicy(chain, self.trust_anchors, self.effectiveVerifyName(), self.verify_time, policy);
             const path = validated.path;
             issuer_count = validated.signature_count;
+            if (issuer_count > path_entry_indices.len or validated.trust_anchor_index >= self.trust_anchors.len) return error.BadCertificate;
+            trust_anchor_index = validated.trust_anchor_index;
+            for (validated.path_entry_indices[0..issuer_count], 0..) |entry_index, i| {
+                if (entry_index >= chain.len or entry_index > std.math.maxInt(u8)) return error.BadCertificate;
+                path_entry_indices[i] = @intCast(entry_index);
+            }
             for (validated.signatures[0..issuer_count], 0..) |signature, i| issuer_ids[i] = signature.scheme;
             leaf_issuer_der = path.leafIssuer();
             if (self.windows_chain_policy) {
@@ -3373,6 +3389,8 @@ pub const Client = struct {
             .backend = if (self.windows_chain_policy) .native_and_windows else .native,
             .issuer_signature_count = issuer_count,
             .issuer_signature_ids = issuer_ids,
+            .path_entry_indices = path_entry_indices,
+            .trust_anchor_index = trust_anchor_index,
         };
     }
 
@@ -11462,6 +11480,74 @@ const TrustFixture13 = struct {
     }
 };
 
+/// Complete a fresh TLS handshake a record at a time so the test can observe
+/// the certificate path after Certificate but before the server Finished.
+fn finishTrustHandshake(
+    allocator: Allocator,
+    chain: []const []const u8,
+    anchors: []const []const u8,
+    signing_key: std.crypto.sign.Ed25519.KeyPair,
+    compressed: bool,
+) !Client.VerifiedCertificate {
+    const tls_server = @import("tls_server.zig");
+    var server = try tls_server.Server.init(allocator, .{
+        .cert_chain = chain,
+        .signing_key = signing_key,
+        .enable_cert_compression = compressed,
+    });
+    defer server.deinit();
+    var client = try Client.init(allocator, .{
+        .server_name = "trust.test",
+        .trust_anchors = anchors,
+        .now_unix_seconds = 1_800_000_000,
+        .receive_record_size_limit = 64,
+    });
+    defer client.deinit();
+    client.offer_cert_compression = compressed;
+
+    const hello = try client.start();
+    defer allocator.free(hello);
+    const flight = switch (try server.feed(hello)) {
+        .bytes_to_send => |bytes| bytes,
+        .need_more => return error.TestUnexpectedResult,
+    };
+    defer allocator.free(flight);
+
+    var offset: usize = 0;
+    var client_finished: ?[]u8 = null;
+    defer if (client_finished) |bytes| allocator.free(bytes);
+    var saw_pending_certificate = false;
+    while (offset < flight.len) {
+        if (flight.len - offset < 5) return error.TestUnexpectedResult;
+        const record_len = 5 + @as(usize, std.mem.readInt(u16, flight[offset + 3 ..][0..2], .big));
+        if (record_len > flight.len - offset) return error.TestUnexpectedResult;
+        const reply = try client.feed(flight[offset..][0..record_len]);
+        offset += record_len;
+        switch (reply) {
+            .need_more => {},
+            .bytes_to_send => |bytes| {
+                if (client_finished != null) {
+                    allocator.free(bytes);
+                    return error.TestUnexpectedResult;
+                }
+                client_finished = bytes;
+            },
+        }
+        if (!client.handshakeDone()) {
+            if (client.verified_certificate != null) saw_pending_certificate = true;
+            try std.testing.expect(client.sessionInfo() == null);
+        }
+    }
+    try std.testing.expect(saw_pending_certificate);
+    const finished = client_finished orelse return error.TestUnexpectedResult;
+    try std.testing.expect(client.handshakeDone());
+    _ = try server.feed(finished);
+    try std.testing.expect(server.handshakeDone());
+    const info = client.sessionInfo() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(compressed, info.certificate_compressed);
+    return info.certificate orelse error.TestUnexpectedResult;
+}
+
 test "TLS 1.3 client builds a path past a trailing cross-signed root (RFC 8446 §4.4.2)" {
     var f: TrustFixture13 = .{};
     try f.init();
@@ -11696,6 +11782,7 @@ test "issuer signature enforcement reports only the accepted path through Finish
         if (!allowed) {
             try std.testing.expectError(error.IssuerSignaturePolicy, client.feed(flight));
             try std.testing.expect(client.sessionInfo() == null);
+            try std.testing.expect(client.verified_certificate == null);
             continue;
         }
         const fin = (try client.feed(flight)).bytes_to_send;
@@ -11707,5 +11794,65 @@ test "issuer signature enforcement reports only the accepted path through Finish
         const cert = info.certificate orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(3, cert.presented_count);
         try std.testing.expectEqualSlices(?u16, &.{ 0x0807, 0x0807 }, cert.issuer_signature_ids[0..cert.issuer_signature_count]);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 1 }, cert.path_entry_indices[0..cert.issuer_signature_count]);
+        try std.testing.expectEqual(@as(usize, 0), cert.trust_anchor_index);
     }
+}
+
+test "TLS 1.3 client reports reordered duplicate compressed path entries and selected anchor only after Finished" {
+    const a = std.testing.allocator;
+    var f: TrustFixture13 = .{};
+    try f.init();
+
+    const unused_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0xe5)));
+    var unused_anchor_buf: [1024]u8 = undefined;
+    const unused_anchor = try x509_verify.mintEd25519CertExt(
+        &unused_anchor_buf,
+        "Unused Root",
+        "Unused Root",
+        unused_key.public_key.toBytes(),
+        unused_key,
+        1_704_067_200,
+        1_924_991_999,
+        .{ .is_ca = true },
+    );
+
+    // The valid alternate path is leaf -> inter (wire index 2) -> cross-sign
+    // (wire index 1) -> root_x (trust-anchor index 1). The repeated inter at
+    // index 3 must resolve to its first original wire occurrence at index 2.
+    const chain = [_][]const u8{ f.leaf, f.r_by_x, f.inter, f.inter };
+    const anchors = [_][]const u8{ unused_anchor, f.root_x };
+    const leaf_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0xe4)));
+    const certificate = try finishTrustHandshake(a, &chain, &anchors, leaf_key, true);
+
+    try std.testing.expectEqual(@as(u8, 4), certificate.presented_count);
+    try std.testing.expectEqual(@as(usize, 3), certificate.issuer_signature_count);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 2, 1 }, certificate.path_entry_indices[0..certificate.issuer_signature_count]);
+    try std.testing.expectEqual(@as(usize, 1), certificate.trust_anchor_index);
+}
+
+test "TLS 1.3 client records a directly trusted leaf as its selected anchor" {
+    const a = std.testing.allocator;
+    var f: TrustFixture13 = .{};
+    try f.init();
+
+    const leaf_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0xe6)));
+    var leaf_buf: [1024]u8 = undefined;
+    const leaf = try x509_verify.mintEd25519CertExt(
+        &leaf_buf,
+        "trust.test",
+        "trust.test",
+        leaf_key.public_key.toBytes(),
+        leaf_key,
+        1_704_067_200,
+        1_924_991_999,
+        .{ .dns_names = &.{"trust.test"} },
+    );
+    const chain = [_][]const u8{leaf};
+    const anchors = [_][]const u8{ f.root_r, leaf };
+    const certificate = try finishTrustHandshake(a, &chain, &anchors, leaf_key, false);
+
+    try std.testing.expectEqual(@as(u8, 1), certificate.presented_count);
+    try std.testing.expectEqual(@as(usize, 0), certificate.issuer_signature_count);
+    try std.testing.expectEqual(@as(usize, 1), certificate.trust_anchor_index);
 }

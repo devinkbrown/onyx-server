@@ -173,6 +173,46 @@ def client_args(
     return tuple(args)
 
 
+def check_path(certificate, expected_indices, expected_anchor):
+    entries = certificate.get("path_entry_indices")
+    anchor = certificate.get("trust_anchor_index")
+    check(type(entries) is list and all(type(i) is int for i in entries) and
+          entries == expected_indices and type(anchor) is int and anchor == expected_anchor,
+          "wrong selected certificate path or trust anchor")
+
+
+def test_selected_path(armor, ssl, work, root, issuing_ca, identity, unrelated):
+    """Count all wire entries. Select the first usable copy at index 3."""
+    chain = work / "extras.pem"
+    chain.write_bytes(b"".join(cert.read_bytes() for cert in (
+        unrelated, unrelated, issuing_ca[0], issuing_ca[0], root[0],
+    )))
+    address_text = address()
+    log = work / "openssl-extra-certificates.log"
+    suite = SUITES[0]
+    with process(log, *server_args(ssl, address_text, identity, (chain,), suite, "-cert_comp")) as server:
+        until(server, log, b"ACCEPT")
+        for slot, roots in enumerate(((root[0], unrelated), (unrelated, root[0]))):
+            bundle = work / f"roots-{slot}.pem"
+            bundle.write_bytes(b"".join(cert.read_bytes() for cert in roots))
+            for shares in (1, 0):
+                for compressed in (False, True):
+                    value = run_json(*client_args(
+                        armor, address_text, bundle, shares, compressed, require_mldsa=False,
+                    ))
+                    check_session_json(value, "ed25519", suite, alpn="irc",
+                                       hello_retry_request=shares == 0, presented_count=6)
+                    cert = value["certificate"]
+                    check_path(cert, [0, 3], slot)
+                    check(cert.get("issuer_signature_ids") == [INTERMEDIATE_SIGNATURE_ID, ROOT_SIGNATURE_ID],
+                          "issuer IDs include unused or duplicate entries")
+                    check(value.get("certificate_compressed") is compressed,
+                          "wrong compression result for reordered path")
+        # A copy of the root in the server's chain cannot grant local trust.
+        run_json(*client_args(armor, address_text, unrelated, 0, True, require_mldsa=False),
+                 reject=True, expected=("verification", "trust"))
+
+
 def assert_session(value, scheme, suite, compressed, hrr):
     check_session_json(
         value,
@@ -183,6 +223,7 @@ def assert_session(value, scheme, suite, compressed, hrr):
         presented_count=2,
     )
     certificate = value["certificate"]
+    check_path(certificate, [0, 1], 0)
     check(
         certificate.get("issuer_signature_ids") == [INTERMEDIATE_SIGNATURE_ID, ROOT_SIGNATURE_ID],
         "wrong leaf-first issuer signature ids",
@@ -401,6 +442,7 @@ def main():
                 identity = identities[scheme]
                 for suite in SUITES:
                     test_matrix(armor, ssl, work, root, issuing_ca, identity, scheme, suite, wrong_root)
+            test_selected_path(armor, ssl, work, root, issuing_ca, identities["ed25519"], wrong_root)
             test_peer_disabled_fallback(
                 armor,
                 ssl,
@@ -416,6 +458,7 @@ def main():
     finally:
         os.umask(old_umask)
 
+    print("PASS 8 selected-path sessions with extra and duplicate certificates, two anchor orders and 1 trust refusal")
     print("PASS 36 ML-DSA-leaf matrix sessions: 3 schemes x 3 suites x direct/HRR x offered/not offered")
     print("PASS 12 Ed25519-leaf matrix sessions: 3 suites x direct/HRR x offered/not offered; compression checked")
     print("PASS 1 offered-but-disabled fallback session; 4 expected rejects (wrong CA/name for ML-DSA and Ed25519)")

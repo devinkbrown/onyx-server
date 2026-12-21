@@ -161,10 +161,18 @@ The following fields are an excerpt from a successful check, formatted for reada
 | `proof_source` | `x509` means the leaf key signed the handshake. `delegated_credential` means the peer used a validated delegated key. |
 | `certificate` | `presented_count` counts peer entries. `leaf_not_after_unix` is the leaf expiry in Unix seconds. `ocsp_stapled` records a verified response for the leaf. `backend` identifies the path verifier. |
 | `certificate.issuer_signature_ids` | TLS scheme IDs for the validated path, leaf first. The anchor's own signature is excluded. An empty array indicates direct trust of the leaf. A `null` entry means the signature has no recognized TLS mapping. |
+| `certificate.path_entry_indices` | Zero-based positions in the peer's list for the selected path. Each position matches the corresponding entry of `issuer_signature_ids`. Duplicate certificates use their first position. Direct leaf trust returns `[]`. |
+| `certificate.trust_anchor_index` | Zero-based position in the decoded `-CAfile` bundle, including for direct leaf trust. Counts only certificate blocks the [loader](../../src/daemon/ca_bundle.zig) successfully decoded, in file order. |
 | `alpn`, `alpn_hex` | A UTF-8 protocol name appears in `alpn`. A binary name that fails UTF-8 validation appears as lowercase hex in `alpn_hex`. Both are `null` when the peer selected no protocol. |
 | `certificate_compressed`, `hello_retry_request` | Whether the connection used certificate compression or a retry, respectively. |
 | `ech_accepted` | `true` for accepted ECH, `null` when ECH was absent. A rejected offer never yields a session. In `-ech-dot` mode, an authenticated rejection can permit one retry. |
 | `resumed`, `early_data_accepted` | This command performs a fresh authenticated handshake. These values are `false` and `null`. [Library callers](../architecture/crypto.md#tls-client-session-information) can also observe resumed sessions. |
+
+For example, if `path_entry_indices` is `[0, 3]`, the verifier used the
+first and fourth entries the server sent. If `trust_anchor_index` is
+`1`, the path ended at the second decoded local anchor. Keep the
+corresponding bundle and server configuration when comparing runs.
+Positions can change after rotation. Do not use them for key pinning.
 
 `armor ciphers -json` lists `tls13_suites`, `tls12_suites`, `tls13_groups`, `default_signature_schemes` and `mldsa_verification_schemes`. Each entry has the same `id` and `name` fields as the session. The default signature offer includes schemes for certificate issuers. The ML-DSA list describes opt-in verification. Neither list identifies the server's signing key.
 
