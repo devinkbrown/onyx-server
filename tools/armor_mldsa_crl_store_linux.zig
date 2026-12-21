@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Linux-only private storage for an experimental issuer CRL state record.
+//! Linux-only private storage for fixed Armor trust-state records.
 //! The record format is owned by the caller; this module only guards bytes.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
 pub const record_name = "issuer-crl-state";
+pub const ct_log_list_record_name = "ct-log-list-state";
+
+pub const Record = enum { issuer_crl, ct_log_list };
+
+fn recordName(record: Record) [:0]const u8 {
+    return switch (record) {
+        .issuer_crl => record_name,
+        .ct_log_list => ct_log_list_record_name,
+    };
+}
 
 const Fd = linux.fd_t;
 const metadata_mask: linux.STATX = .{
@@ -144,9 +154,9 @@ fn lockDirectory(fd: Fd) error{ DirectoryBusy, StorageUnavailable }!void {
     };
 }
 
-fn recordExists(fd: Fd) error{StorageUnavailable}!bool {
+fn recordExists(fd: Fd, record: Record) error{StorageUnavailable}!bool {
     var info: linux.Statx = std.mem.zeroes(linux.Statx);
-    while (true) switch (linux.errno(linux.statx(fd, record_name, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &info))) {
+    while (true) switch (linux.errno(linux.statx(fd, recordName(record), linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &info))) {
         .SUCCESS => return true,
         .INTR => continue,
         .NOENT => return false,
@@ -166,9 +176,9 @@ fn sameRecord(a: linux.Statx, b: linux.Statx) bool {
         a.ctime.sec == b.ctime.sec and a.ctime.nsec == b.ctime.nsec;
 }
 
-fn openRecord(dir_fd: Fd) error{ RecordMissing, InsecureRecord, StorageUnavailable }!Fd {
+fn openRecord(dir_fd: Fd, record: Record) error{ RecordMissing, InsecureRecord, StorageUnavailable }!Fd {
     while (true) {
-        const result = linux.openat(dir_fd, record_name, .{
+        const result = linux.openat(dir_fd, recordName(record), .{
             .ACCMODE = .RDONLY,
             .CLOEXEC = true,
             .NOFOLLOW = true,
@@ -201,11 +211,18 @@ fn syncDirectory(fd: Fd) error{DirectorySyncFailed}!void {
 pub const Store = struct {
     directory_fd: Fd,
     bootstrap_pending: bool,
+    record: Record,
     poisoned: bool = false,
 
     /// `bootstrap` requires the state record to be absent. Open never creates a
     /// directory or record; callers provision the private directory first.
     pub fn open(io: std.Io, dir_path: []const u8, bootstrap: bool) !Store {
+        return openFor(io, dir_path, bootstrap, .issuer_crl);
+    }
+
+    /// Opens one of the fixed private record names in an already provisioned
+    /// directory. All record kinds share the directory's process lock.
+    pub fn openFor(io: std.Io, dir_path: []const u8, bootstrap: bool, record: Record) !Store {
         _ = io;
         if (comptime builtin.os.tag != .linux) return error.Unsupported;
         const directory_fd = try openPrivateDirectory(dir_path);
@@ -214,14 +231,14 @@ pub const Store = struct {
         try requirePrivateDirectory(directory_fd, linux.geteuid());
 
         if (bootstrap) {
-            if (try recordExists(directory_fd)) return error.RecordExists;
+            if (try recordExists(directory_fd, record)) return error.RecordExists;
         } else {
-            const record_fd = try openRecord(directory_fd);
+            const record_fd = try openRecord(directory_fd, record);
             defer closeFd(record_fd);
             _ = try validateRecordFd(record_fd);
         }
 
-        return .{ .directory_fd = directory_fd, .bootstrap_pending = bootstrap };
+        return .{ .directory_fd = directory_fd, .bootstrap_pending = bootstrap, .record = record };
     }
 
     pub fn close(self: *Store, io: std.Io) void {
@@ -237,7 +254,7 @@ pub const Store = struct {
         if (comptime builtin.os.tag != .linux) return error.Unsupported;
         if (self.poisoned) return error.StoreFailed;
         try requirePrivateDirectory(self.directory_fd, linux.geteuid());
-        const fd = try openRecord(self.directory_fd);
+        const fd = try openRecord(self.directory_fd, self.record);
         defer closeFd(fd);
         const before = try validateRecordFd(fd);
         if (before.size != buf.len) return error.WrongRecordSize;
@@ -267,7 +284,7 @@ pub const Store = struct {
         if (bytes.len == 0) return error.InvalidRecordSize;
         try requirePrivateDirectory(self.directory_fd, linux.geteuid());
         if (!self.bootstrap_pending) {
-            const fd = try openRecord(self.directory_fd);
+            const fd = try openRecord(self.directory_fd, self.record);
             defer closeFd(fd);
             _ = try validateRecordFd(fd);
         }
@@ -276,7 +293,7 @@ pub const Store = struct {
         // close and reopen the store before trying another write.
         self.poisoned = true;
         const dir: std.Io.Dir = .{ .handle = self.directory_fd };
-        var atomic = dir.createFileAtomic(io, record_name, .{
+        var atomic = dir.createFileAtomic(io, recordName(self.record), .{
             .replace = !self.bootstrap_pending,
             .permissions = .fromMode(0o600),
         }) catch return error.WriteFailed;
@@ -435,4 +452,63 @@ test "relative private paths are walked from cwd without following symlinks" {
     var store = try Store.open(std.testing.io, relative, true);
     defer store.close(std.testing.io);
     try store.persist(std.testing.io, "relative");
+}
+
+test "issuer and CT records keep independent filenames without bootstrap fallback" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    try temporary.dir.createDir(std.testing.io, "store", .fromMode(0o700));
+    const allocator = std.testing.allocator;
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, "store", allocator);
+    defer allocator.free(root);
+
+    {
+        var issuer = try Store.open(std.testing.io, root, true);
+        defer issuer.close(std.testing.io);
+        try issuer.persist(std.testing.io, "issuer state");
+    }
+    try std.testing.expectError(error.RecordMissing, Store.openFor(std.testing.io, root, false, .ct_log_list));
+
+    {
+        var ct = try Store.openFor(std.testing.io, root, true, .ct_log_list);
+        defer ct.close(std.testing.io);
+        try ct.persist(std.testing.io, "ct state");
+    }
+
+    {
+        var issuer = try Store.open(std.testing.io, root, false);
+        defer issuer.close(std.testing.io);
+        var bytes: [12]u8 = undefined;
+        try issuer.read(std.testing.io, &bytes);
+        try std.testing.expectEqualStrings("issuer state", &bytes);
+    }
+    {
+        var ct = try Store.openFor(std.testing.io, root, false, .ct_log_list);
+        defer ct.close(std.testing.io);
+        var bytes: [8]u8 = undefined;
+        try ct.read(std.testing.io, &bytes);
+        try std.testing.expectEqualStrings("ct state", &bytes);
+    }
+
+    var directory = try temporary.dir.openDir(std.testing.io, "store", .{ .iterate = true });
+    defer directory.close(std.testing.io);
+    const issuer_file = try directory.openFile(std.testing.io, record_name, .{});
+    defer issuer_file.close(std.testing.io);
+    const ct_file = try directory.openFile(std.testing.io, ct_log_list_record_name, .{});
+    defer ct_file.close(std.testing.io);
+}
+
+test "issuer and CT record stores contend on the same private directory" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    try temporary.dir.createDir(std.testing.io, "store", .fromMode(0o700));
+    const allocator = std.testing.allocator;
+    const root = try temporary.dir.realPathFileAlloc(std.testing.io, "store", allocator);
+    defer allocator.free(root);
+
+    var issuer = try Store.open(std.testing.io, root, true);
+    defer issuer.close(std.testing.io);
+    try std.testing.expectError(error.DirectoryBusy, Store.openFor(std.testing.io, root, true, .ct_log_list));
 }
