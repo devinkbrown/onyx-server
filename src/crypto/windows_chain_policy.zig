@@ -49,6 +49,14 @@ pub fn policyCerts(path: *const x509_verify.TrustedPath, out: [][]const u8) []co
 /// the Zig verifier built (`x509_verify.buildServerPath`), not the raw
 /// presented chain. It does not fetch issuers, roots, or CTLs over the network.
 pub fn verify(path: *const x509_verify.TrustedPath, server_name: []const u8) error{BadCertificate}!void {
+    return verifyWithEngine(path, server_name, .CURRENT_USER, null);
+}
+
+// Only native tests use a separate in-memory engine and inspect refusal
+// stages. The public entry point always applies the current user's policy.
+const Diag = struct { trust_errors: u32 = 0, policy_error: u32 = 0 };
+
+fn verifyWithEngine(path: *const x509_verify.TrustedPath, server_name: []const u8, engine: crypt32.HCERTCHAINENGINE, diag: ?*Diag) error{BadCertificate}!void {
     if (builtin.os.tag != .windows) return error.BadCertificate;
     var chain_buf: [max_chain_certs][]const u8 = undefined;
     const chain = policyCerts(path, &chain_buf);
@@ -102,7 +110,7 @@ pub fn verify(path: *const x509_verify.TrustedPath, server_name: []const u8) err
     // presented chain already supplies issuers, so disable AIA (0x2000) too.
     const offline_flags: crypt32.CERT_CHAIN = @bitCast(@as(u32, 0x00002104));
     if (!crypt32.CertGetCertificateChain(
-        .CURRENT_USER,
+        engine,
         leaf.?,
         null,
         store,
@@ -114,8 +122,9 @@ pub fn verify(path: *const x509_verify.TrustedPath, server_name: []const u8) err
     defer crypt32.CertFreeCertificateChain(native_chain);
 
     const native_status: *const ChainContextPrefix = @ptrCast(@alignCast(native_chain));
-    if (native_status.cbSize < @sizeOf(ChainContextPrefix) or native_status.cChain == 0 or
-        native_status.TrustStatus.dwErrorStatus != 0) return error.BadCertificate;
+    if (native_status.cbSize < @sizeOf(ChainContextPrefix) or native_status.cChain == 0) return error.BadCertificate;
+    if (diag) |d| d.trust_errors = native_status.TrustStatus.dwErrorStatus;
+    if (native_status.TrustStatus.dwErrorStatus != 0) return error.BadCertificate;
 
     var ssl_policy: crypt32.HTTPSPolicyCallbackData = .{
         .dwAuthType = .SERVER,
@@ -133,8 +142,9 @@ pub fn verify(path: *const x509_verify.TrustedPath, server_name: []const u8) err
         .lElementIndex = -1,
         .pvExtraPolicyStatus = null,
     };
-    if (!crypt32.CertVerifyCertificateChainPolicy(.SSL, native_chain, &policy_para, &policy_status).toBool() or
-        policy_status.dwError != .SUCCESS) return error.BadCertificate;
+    if (!crypt32.CertVerifyCertificateChainPolicy(.SSL, native_chain, &policy_para, &policy_status).toBool()) return error.BadCertificate;
+    if (diag) |d| d.policy_error = @backingInt(policy_status.dwError);
+    if (policy_status.dwError != .SUCCESS) return error.BadCertificate;
 }
 
 fn isIpLiteral(server_name: []const u8) bool {
@@ -204,4 +214,184 @@ test "Windows chain policy distinguishes IP literals from DNS names" {
     try testing.expect(!isIpLiteral("example.com"));
     try testing.expect(!isIpLiteral("192.0.2.999"));
     try testing.expect(!isIpLiteral("example.com:443"));
+}
+
+// Test-only WinCrypt bindings for CERT_CHAIN_ENGINE_CONFIG. Supplying an
+// exclusive in-memory root lets the guest exercise a trusted path without
+// installing any root in the current user or machine store.
+const TestChainEngineConfig = extern struct {
+    cbSize: u32,
+    hRestrictedRoot: ?crypt32.HCERTSTORE = null,
+    hRestrictedTrust: ?crypt32.HCERTSTORE = null,
+    hRestrictedOther: ?crypt32.HCERTSTORE = null,
+    cAdditionalStore: u32 = 0,
+    rghAdditionalStore: ?*const crypt32.HCERTSTORE = null,
+    dwFlags: u32 = 0,
+    dwUrlRetrievalTimeout: u32 = 0,
+    MaximumCachedCertificates: u32 = 0,
+    CycleDetectionModulus: u32 = 0,
+    hExclusiveRoot: ?crypt32.HCERTSTORE = null,
+    hExclusiveTrustedPeople: ?crypt32.HCERTSTORE = null,
+    dwExclusiveFlags: u32 = 0,
+};
+
+const test_native = struct {
+    extern "crypt32" fn CertCreateCertificateChainEngine(
+        pConfig: *const TestChainEngineConfig,
+        phChainEngine: *crypt32.HCERTCHAINENGINE,
+    ) callconv(.winapi) windows.BOOL;
+
+    extern "crypt32" fn CertFreeCertificateChainEngine(
+        hChainEngine: crypt32.HCERTCHAINENGINE,
+    ) callconv(.winapi) void;
+};
+
+const test_host = "armor-test.invalid";
+
+const TestFixture = struct {
+    root_buf: [2048]u8 = undefined,
+    leaf_buf: [2048]u8 = undefined,
+    other_buf: [2048]u8 = undefined,
+    root: []const u8 = &.{},
+    leaf: []const u8 = &.{},
+    other: []const u8 = &.{},
+    path: x509_verify.TrustedPath = undefined,
+
+    fn build(self: *TestFixture) !void {
+        const ec = @import("ecdsa_p256.zig");
+        const builder = @import("../proto/x509_selfsign.zig");
+        const now = std.Io.Timestamp.now(std.testing.io, .real).toSeconds();
+        const not_before: i64 = now - 86400;
+        const not_after: i64 = now + 30 * 86400;
+
+        var root_kp = ec.generate(std.testing.io);
+        defer ec.wipeKeyPair(&root_kp);
+        var leaf_kp = ec.generate(std.testing.io);
+        defer ec.wipeKeyPair(&leaf_kp);
+        var other_kp = ec.generate(std.testing.io);
+        defer ec.wipeKeyPair(&other_kp);
+
+        self.root = try builder.buildSelfSignedEcdsaP256(&self.root_buf, .{
+            .common_name = "Armor Test Root",
+            .not_before = not_before,
+            .not_after = not_after,
+            .serial = &.{0x01},
+            .key_pair = root_kp,
+            .is_ca = true,
+        });
+        self.leaf = try builder.buildEcdsaP256IssuedByName(&self.leaf_buf, .{
+            .common_name = test_host,
+            .not_before = not_before,
+            .not_after = not_after,
+            .serial = &.{0x02},
+            .key_pair = leaf_kp,
+            .dns_names = &.{test_host},
+            .key_usage_digital_signature = true,
+        }, "Armor Test Root", root_kp);
+        self.other = try builder.buildSelfSignedEcdsaP256(&self.other_buf, .{
+            .common_name = "Armor Unrelated Root",
+            .not_before = not_before,
+            .not_after = not_after,
+            .serial = &.{0x03},
+            .key_pair = other_kp,
+            .is_ca = true,
+        });
+
+        self.path = try x509_verify.buildServerPath(
+            &.{ self.leaf, self.root },
+            &.{self.root},
+            test_host,
+            now,
+        );
+    }
+};
+
+const TestEngine = struct {
+    store: crypt32.HCERTSTORE,
+    engine: crypt32.HCERTCHAINENGINE,
+
+    fn init(exclusive_root_der: []const u8) !TestEngine {
+        const store = crypt32.CertOpenStore(.MEMORY, .{ .CERT = .ASN, .CMSG = .ASN }, .NULL, .{}, null) orelse return error.TestUnexpectedResult;
+        errdefer _ = crypt32.CertCloseStore(store, .{});
+
+        var context: ?*const crypt32.CERT_CONTEXT = null;
+        if (!crypt32.CertAddEncodedCertificateToStore(
+            store,
+            .{ .CERT = .ASN, .CMSG = .ASN },
+            exclusive_root_der.ptr,
+            @intCast(exclusive_root_der.len),
+            .ALWAYS,
+            &context,
+        ).toBool()) return error.TestUnexpectedResult;
+        if (context) |added| _ = crypt32.CertFreeCertificateContext(added);
+
+        const config: TestChainEngineConfig = .{
+            .cbSize = @sizeOf(TestChainEngineConfig),
+            .hExclusiveRoot = store,
+        };
+        var engine: crypt32.HCERTCHAINENGINE = .CURRENT_USER;
+        if (!test_native.CertCreateCertificateChainEngine(&config, &engine).toBool()) return error.TestUnexpectedResult;
+        return .{ .store = store, .engine = engine };
+    }
+
+    fn deinit(self: *TestEngine) void {
+        test_native.CertFreeCertificateChainEngine(self.engine);
+        _ = crypt32.CertCloseStore(self.store, .{});
+    }
+};
+
+test "Windows chain policy fixture builds a distinct root-signed leaf with a DNS SAN" {
+    if (@bitSizeOf(usize) != 64) return error.SkipZigTest;
+    var f: TestFixture = .{};
+    try f.build();
+    var certs: [2][]const u8 = undefined;
+    const chain = policyCerts(&f.path, &certs);
+    try std.testing.expectEqual(@as(usize, 2), chain.len);
+    try std.testing.expectEqualSlices(u8, f.leaf, chain[0]);
+    try std.testing.expectEqualSlices(u8, f.root, chain[1]);
+}
+
+test "Windows chain policy: exclusive engine accepts fresh root and matching name" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    var f: TestFixture = .{};
+    try f.build();
+    var te = try TestEngine.init(f.root);
+    defer te.deinit();
+
+    var diag: Diag = .{};
+    try verifyWithEngine(&f.path, test_host, te.engine, &diag);
+    try std.testing.expectEqual(@as(u32, 0), diag.trust_errors);
+    try std.testing.expectEqual(@as(u32, 0), diag.policy_error);
+}
+
+test "Windows chain policy: DNS mismatch is refused by SSL policy" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    var f: TestFixture = .{};
+    try f.build();
+    var te = try TestEngine.init(f.root);
+    defer te.deinit();
+
+    var diag: Diag = .{};
+    try std.testing.expectError(error.BadCertificate, verifyWithEngine(&f.path, "other.invalid", te.engine, &diag));
+    try std.testing.expectEqual(@as(u32, 0), diag.trust_errors);
+    try std.testing.expectEqual(@as(u32, 0x800B010F), diag.policy_error);
+}
+
+test "Windows chain policy: missing anchor is untrusted root" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    var f: TestFixture = .{};
+    try f.build();
+    var te = try TestEngine.init(f.other);
+    defer te.deinit();
+
+    var diag: Diag = .{};
+    try std.testing.expectError(error.BadCertificate, verifyWithEngine(&f.path, test_host, te.engine, &diag));
+    try std.testing.expectEqual(@as(u32, 0x20), diag.trust_errors);
+}
+
+test "Windows chain policy: production CURRENT_USER refuses fresh test root" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    var f: TestFixture = .{};
+    try f.build();
+    try std.testing.expectError(error.BadCertificate, verify(&f.path, test_host));
 }

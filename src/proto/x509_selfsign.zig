@@ -279,12 +279,19 @@ pub fn buildSelfSignedEcdsaP384(out: []u8, params: EcdsaP384Params) ![]const u8 
 /// read `params.common_name`; delegation authorization checks the issuer's
 /// SIGNATURE over this cert (not a Name chain), so that is sufficient here.
 pub fn buildEcdsaP256IssuedBy(out: []u8, params: EcdsaP256Params, issuer_key: ecdsa_p256.KeyPair) ![]const u8 {
+    return buildEcdsaP256IssuedByName(out, params, params.common_name, issuer_key);
+}
+
+/// Build a certificate with a distinct issuer DN. A self-issued leaf with
+/// different keys can be treated as its own root by native path builders.
+pub fn buildEcdsaP256IssuedByName(out: []u8, params: EcdsaP256Params, issuer_common_name: []const u8, issuer_key: ecdsa_p256.KeyPair) ![]const u8 {
     if (@bitSizeOf(usize) != 64) return error.UnsupportedArchitecture;
     try validateParams(params);
+    try validateCommonName(issuer_common_name);
 
     var tbs_buf: [1400]u8 = undefined;
     const public_sec1 = params.key_pair.public_key.toUncompressedSec1();
-    const tbs = try buildTbs(&tbs_buf, params, .ecdsa_p256_sha256, .{ .ecdsa_p256_sec1 = public_sec1 });
+    const tbs = try buildTbsWithIssuer(&tbs_buf, params, .ecdsa_p256_sha256, .{ .ecdsa_p256_sec1 = public_sec1 }, issuer_common_name);
     const sig = try ecdsa_p256.sign(tbs, issuer_key);
     var sig_der_buf: [ecdsa_p256.Signature.der_encoded_length_max]u8 = undefined;
     const sig_der = try ecdsa_p256.signatureToDer(sig, &sig_der_buf);
@@ -347,12 +354,16 @@ pub fn buildSelfSignedRsa(out: []u8, params: RsaParams) ![]const u8 {
     return cert.bytes();
 }
 
-fn validateParams(params: anytype) Error!void {
-    if (params.common_name.len == 0) return error.InvalidCommonName;
-    if (params.common_name.len > max_common_name_len) return error.CommonNameTooLong;
-    for (params.common_name) |b| {
+fn validateCommonName(name: []const u8) Error!void {
+    if (name.len == 0) return error.InvalidCommonName;
+    if (name.len > max_common_name_len) return error.CommonNameTooLong;
+    for (name) |b| {
         if (b < 0x20 or b == 0x7f) return error.InvalidCommonName;
     }
+}
+
+fn validateParams(params: anytype) Error!void {
+    try validateCommonName(params.common_name);
     if (params.serial.len == 0) return error.InvalidSerial;
     if (params.not_after < params.not_before) return error.InvalidValidity;
     for (params.dns_names) |name| {
@@ -365,12 +376,16 @@ fn validateParams(params: anytype) Error!void {
 }
 
 fn buildTbs(out: []u8, params: anytype, signature_algorithm: SignatureAlgorithm, public_key: SubjectPublicKey) ![]const u8 {
+    return buildTbsWithIssuer(out, params, signature_algorithm, public_key, params.common_name);
+}
+
+fn buildTbsWithIssuer(out: []u8, params: anytype, signature_algorithm: SignatureAlgorithm, public_key: SubjectPublicKey, issuer_common_name: []const u8) ![]const u8 {
     var body_buf: [2048]u8 = undefined;
     var body = DerWriter.init(&body_buf);
     try writeVersion(&body);
     try writeSerial(&body, params.serial);
     try writeSignatureAlgorithmIdentifier(&body, signature_algorithm);
-    try writeName(&body, params.common_name);
+    try writeName(&body, issuer_common_name);
     try writeValidity(&body, params.not_before, params.not_after);
     try writeName(&body, params.common_name);
     try writeSubjectPublicKeyInfo(&body, public_key);
