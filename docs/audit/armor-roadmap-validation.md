@@ -679,6 +679,106 @@ python3 -B tools/armor_mldsa_server_interop.py \
   --go /path/to/go --openssl /path/to/openssl
 ```
 
+### Process-separated ML-DSA server signing
+
+The [worker contract](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
+uses separate Linux executables for TLS and signing. A fresh pair serves
+one connection. The supervisor generates disposable keys and removes the
+private files before starting either worker. It passes the private input
+only to the signer. The supervisor and both workers run as the same user.
+
+Four builds used Zig 0.17.0 in Debug and ReleaseSafe on Linux x86-64 and
+emulated Linux ARM64. The two ARM64 workers ran under QEMU. All peer
+clients ran natively on x86-64. Each build ran against OpenSSL 3.5.9 and
+4.1.1. Each of the first two exercises ran eight times. The
+lifecycle script ran once per build with OpenSSL 4.1.1.
+
+| Exercise | Observed across the builds |
+| --- | --- |
+| [Ed25519 issuer](../../tools/armor_custody_interop.py) | 144 OpenSSL echoes, 48 Armor JSON sessions and 16 other successful connections for revocation controls. Four runs also completed 12 Go 1.27.5 echoes in total. All 32 required refusals and eight cancellations matched the expected outcomes. |
+| [ML-DSA issuers](../../tools/armor_custody_strict.py) | 288 direct and retried connections, 120 successful connections during recovery checks and 120 required refusals. |
+| [Process interruptions](../../tools/armor_custody_lifecycle.py) | All 12 paired checks passed, covering signer loss after selection, delayed end of key input and delayed listener acceptance. |
+
+**Peer observations.** The Ed25519 issuer runs used all three ML-DSA
+server schemes, all three TLS 1.3 suites and both handshake paths with
+OpenSSL. Each trace checked the exact presented leaf, the server proof
+scheme, the expected hello counts and one incoming `close_notify`.
+The Armor client required an ML-DSA proof and reported an Ed25519 issuer.
+Go verified the chain, the name, X25519MLKEM768 and application traffic.
+Its client signature field describes the local credential only.
+
+For ML-DSA issuers, each run covered the nine issuer and proof combinations
+with OpenSSL and Armor, directly and with HelloRetryRequest. OpenSSL
+checked the exact leaf and wire proof. Armor independently required both
+ML-DSA policies and checked the issuer signature identifier. Both clients
+required X25519MLKEM768 and negotiated ALPN `irc`.
+
+**Revocation at signing.** A current replacement CRL allowed a pending
+handshake to finish. A CRL withdrawing the pinned credential stopped
+the next handshake after the second ClientHello. The peer received no
+Certificate, CertificateVerify or Finished. The persisted decision matched
+a separate load using a different eligible credential. A restart with
+the old list and another with the revoked leaf both failed before the
+server announced a listener. The replacement leaf succeeded.
+
+A separate missing-file case left the minimum number unchanged.
+Reopening the old signed list then failed because a refresh was still
+pending. Supplying the next valid list recovered the exact expected
+issuer record. An external service would still need to retain this
+decision independently of the local filesystem.
+
+**Process ownership.** A relay waited for a genuine HelloRetryRequest,
+then released it unchanged with either a live signer or a terminated one.
+Only the live control completed the echo and authenticated shutdown. A
+new pair could reopen the unchanged state and negotiate again in both
+cases. In two other comparisons the test paused a worker, queued EOF or a
+loopback connection, and resumed it after 50 ms or 10.6 seconds. The
+late input never established a CRL record. The late connection ended
+with `AcceptTimeout`. The [receipt tests](../../tools/test_armor_custody_interop.py)
+reject crashes and incomplete output as evidence of policy enforcement.
+All five passed.
+
+Build and run from the repository root on Linux. For Debug, substitute
+`-Odebug` for `-Osafe`. For cross builds add `-target aarch64-linux-musl`
+before each module declaration and pass `--qemu /path/to/qemu-aarch64` to
+each driver. The regular Armor client stays native. Provide `--go` only
+to the first driver for the optional Go checks.
+
+```sh
+umask 077
+ulimit -s unlimited
+out=.zig-cache/armor-custody
+mkdir -p "$out"
+zig build install
+zig build-exe -Osafe --dep onyx_server \
+  -Mroot=tools/armor_custody_signer.zig -Osafe -Monyx_server=src/root.zig \
+  -femit-bin="$out/signer"
+zig build-exe -Osafe --dep onyx_server --dep tls_transport \
+  -Mroot=tools/armor_custody_server.zig -Osafe -Monyx_server=src/root.zig \
+  -Osafe --dep onyx_server -Mtls_transport=src/cli/tls_transport.zig \
+  -femit-bin="$out/server"
+python3 -B tools/test_armor_custody_interop.py
+for driver in interop strict lifecycle
+do
+  OPENSSL_CONF=/dev/null python3 -B "tools/armor_custody_$driver.py" \
+    --signer "$out/signer" --server "$out/server" \
+    --armor zig-out/bin/armor --openssl /path/to/openssl-4.1.1 || exit 1
+done
+```
+
+Each build also passed 29 cases rooted at `tools/armor_custody_server.zig`
+and 17 rooted at `tools/armor_mldsa_crl_args.zig`. Run `zig test` with
+the server module arguments above for the first selection. For the
+second, use the signer module arguments with
+`-Mroot=tools/armor_mldsa_crl_args.zig`. Omit `-femit-bin` for native tests.
+A cross build needs `--test-no-exec`, an output path and an explicit run
+of the resulting binary under the emulator.
+
+These tools do not change the deployed daemon or the ordinary Armor 1.x
+signing API. The tests exercise synchronous signing with one local owner.
+They do not establish independent operating-system identities, managed key
+storage, concurrent signing throughput or production handoff.
+
 ### Mixed server credentials
 
 The [mixed driver](../../tools/armor_mixed_interop.py) gives the same loopback listener an ML-DSA server credential and an Ed25519 server credential for `localhost`. Each registry holds its leaf and direct issuer. The experimental server accepts `--mixed POLICY ED_CA.der ED_LEAF.der COUNT` after its normal positional arguments. Supply the ML-DSA seed-only PrivateKeyInfo on stdin, then the renewal key if requested, then the 48-byte Ed25519 PrivateKeyInfo. The server validates both identities before opening its socket, including the unused identity under a strict policy.

@@ -727,6 +727,62 @@ structures. Examples:
 | `tls_key_update.zig` | KeyUpdate codec plus `"traffic upd"` application-secret ratchet helper. | `src/proto/tls_key_update.zig` |
 | `tls_session_ticket.zig` / `tls_psk.zig` | NewSessionTicket and PSK extension codecs. Resumption and 0-RTT ARE now wired into daemon policy — the sealed-ticket format and the freshness/replay checks live in `tls_resumption.zig` and `tls_server.zig`, gated by `[tls] early_data_max_size` (see the "0-RTT early data" row above). | `src/proto/tls_session_ticket.zig`, `src/proto/tls_psk.zig`, `src/crypto/tls_resumption.zig` |
 
+### Experimental ML-DSA signing in a separate process
+
+The [Linux acceptance peer](../../tools/armor_custody_server.zig) opts
+into the next-major TLS server hook. The normal Armor 1.x API and Onyx
+listener retain their existing signing profiles. Only the test peer binds
+a loopback port for this exercise. It accepts one TLS 1.3 connection with
+SNI `localhost`, X25519MLKEM768 and ALPN `irc`. It issues no tickets and
+allows no early data.
+
+A trusted launcher creates an unnamed Linux
+[`SOCK_SEQPACKET` socketpair](https://man7.org/linux/man-pages/man7/unix.7.html)
+and gives each worker one end. The [channel](../../tools/armor_custody_channel.zig)
+checks the socket family, type, local and peer addresses, and sets
+close-on-exec. It rejects control messages, truncated data and empty
+packets. The two workers authenticate the intended public credential by
+comparing the scheme and SHA-256 fingerprints of the leaf and direct
+issuer against their own inputs. Possession of the inherited endpoint
+authorizes the local exchange. The fingerprints alone cannot authenticate
+a process.
+
+1. The [signer](../../tools/armor_custody_signer.zig) loads its own key,
+   checks a signed CRL against the issuer's durable state, and validates
+   the credential in the [registry](../../tools/armor_mldsa_registry.zig).
+   Only then can the TLS process match the public identity and listen.
+2. On ClientHello the TLS process requests one selection for the chosen
+   transcript hash. The signer pins the local server role, name, scheme,
+   generation and hash type. A HelloRetryRequest keeps that selection.
+3. The [local protocol](../../tools/armor_custody_protocol.zig) conveys a
+   SHA-256 or SHA-384 transcript hash. If the operator supplied a refresh,
+   the signer must install that newer CRL before using the pin. The signer
+   builds the [TLS server CertificateVerify input](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.5.2)
+   internally. The separate ML-DSA context is empty under the
+   [tested TLS profile](https://www.ietf.org/archive/id/draft-ietf-tls-mldsa-06.html).
+4. The TLS engine verifies the returned signature against the selected
+   leaf and its own transcript before sending the flight. Losing the
+   signer ends the attempt. The worker cannot request a second signature
+   or substitute a different key.
+
+The input, listener wait and TLS handshake have separate ten-second
+budgets. The signer also limits its pin to ten seconds within a 30-second
+process budget. These are monotonic checks on the local exchange and
+handshake. They cannot interrupt a stalled filesystem or preempt a
+synchronous cryptographic operation. Certificate validity and revocation
+use wall time.
+
+The [acceptance results](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing)
+cover disposable credentials. The launcher generates temporary key files,
+unlinks them before starting workers and sends seed-only
+[RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html#section-6)
+PrivateKeyInfo only to signer stdin. The launcher retains key material in
+memory. The signer trusts the TLS worker to supply the actual transcript
+hash. A production boundary needs an approved source of key material,
+separate access controls and an independently retained issuer decision.
+These tests provide no hardware isolation or assurance of complete memory
+erasure across processes.
+
 ## MeshPass admission and capability envelope
 
 Two similarly named surfaces share the MeshPass name:

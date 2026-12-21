@@ -31,7 +31,7 @@ Costs are estimates for planning. **S** is a bounded configuration, fixture, tes
 | 3 | Large-flight and resumption interoperability | First flights measured at a simulated rate, ticket checks in both roles | M | [OpenSSL full and resumed connections](../audit/armor-roadmap-validation.md#full-and-resumed-traffic), [compression under delay](../audit/armor-roadmap-validation.md#measuring-the-first-two-flights) and [624 verified client/server pairs per build mode](../audit/armor-roadmap-validation.md#concurrent-handshake-memory). The [QUIC loss test](../audit/armor-roadmap-validation.md#quic-server-authentication-and-recovery) verifies long chains and application data. [Independent QUIC peers](../audit/armor-roadmap-validation.md#independent-quic-peers-on-loopback) recovered after the first server datagram carrying a Handshake packet was lost. The [IRC loss measurements](../audit/armor-roadmap-validation.md#first-irc-response-under-controlled-loss) use two chain profiles in isolated Linux guests. Routed and mobile network measurements remain open. |
 | 4 | ECH, delegated credentials, CT, revocation and issuance lifecycle | Local peer and renewal tests | M–L | [ECH acceptance and rejection](../audit/armor-roadmap-validation.md#encrypted-client-hello), [live local reload](../audit/armor-roadmap-validation.md#ech-reload-on-a-running-daemon), [signed CT updates](../audit/armor-roadmap-validation.md#signed-ct-log-updates), [offline tree checks](../audit/armor-roadmap-validation.md#offline-ct-tree-checks) and [local CA recovery](../audit/armor-roadmap-validation.md#local-ca-rehearsal). Staging issuer, revocation and publication checks remain. |
 | 5 | Conditional adoption of additional hybrid groups | Group 4587 landed for TCP, 4589 on watch | M | [Both TCP roles with OpenSSL and SunJSSE](../audit/armor-roadmap-validation.md#p-256-hybrid-interoperability) and [first-flight costs](../audit/armor-roadmap-validation.md#first-flight-over-loopback). Keep the default offer unchanged. |
-| 6 | PQ signing for TLS endpoints | Experimental signing in both roles and mixed credential selection on one listener | L | [Nine NIST examples](../audit/armor-roadmap-validation.md#isolated-ml-dsa-provider), [direct ML-DSA issuers](../audit/armor-roadmap-validation.md#direct-ml-dsa-issuers), [rotation](../audit/armor-roadmap-validation.md#credential-rotation-with-outstanding-handshakes), [server selection](../audit/armor-roadmap-validation.md#mixed-server-credentials), [client proofs](../audit/armor-roadmap-validation.md#experimental-ml-dsa-client-handshakes), [Linux recovery](../audit/armor-roadmap-validation.md#local-crl-state-across-restarts) and [listener handoff](../audit/armor-roadmap-validation.md#linux-listener-handoff). [Restoration](../audit/armor-roadmap-validation.md#restoring-an-issuer-checkpoint) requires an independently retained checkpoint. Managed custody, coordination across hosts and production handoff remain open. |
+| 6 | PQ signing for TLS endpoints | Experimental signing in both roles, mixed credential selection and a [separate server signer](#311-server-keys-in-a-separate-process) | L | [Nine NIST examples](../audit/armor-roadmap-validation.md#isolated-ml-dsa-provider), [direct ML-DSA issuers](../audit/armor-roadmap-validation.md#direct-ml-dsa-issuers), [rotation](../audit/armor-roadmap-validation.md#credential-rotation-with-outstanding-handshakes), [server selection](../audit/armor-roadmap-validation.md#mixed-server-credentials), [client proofs](../audit/armor-roadmap-validation.md#experimental-ml-dsa-client-handshakes), [Linux recovery](../audit/armor-roadmap-validation.md#local-crl-state-across-restarts) and [listener handoff](../audit/armor-roadmap-validation.md#linux-listener-handoff). [Restoration](../audit/armor-roadmap-validation.md#restoring-an-issuer-checkpoint) requires an independently retained checkpoint. Managed custody, coordination across hosts and production handoff remain open. |
 | 7 | Managed Onyx rollout and verification of all dependent services | Local integration tested, fleet work open | M–L | [Local handoff](../audit/armor-roadmap-validation.md#applications-and-handoff) and [mesh delivery](../audit/armor-roadmap-validation.md#local-mesh-delivery). Canary measurements, rollback and live two-node acceptance remain. |
 
 ### What still needs evidence
@@ -315,6 +315,30 @@ Keep the pending handshake in the original process. For the Linux experiment a t
 
 The [six handoff cases](../audit/armor-roadmap-validation.md#linux-listener-handoff) serialize access to the signing registries. The supervisor must supply the intended descriptor, port, issuer configuration and trusted state locations. Socket shape and port checks alone cannot authenticate the supervisor. Acceptance for a running Onyx service still requires the daemon's own handoff rules, connection continuity checks and an operator recovery procedure.
 
+### 3.11 Server keys in a separate process
+
+The [next-major loopback peer](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
+now completes one connection with a dedicated signer. Only the signer
+receives the private input from the launcher. A failed refresh, lost
+signer or expired permission stops that connection. The [paired checks](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing)
+cover an interruption after selection, recovery with a new worker and a
+missing refresh at an unchanged minimum.
+
+Before adopting this design for a service, establish the following.
+
+1. Bind each worker to the intended service, issuer and supervisor
+   identity under the deployment's access controls. Define how the
+   supervisor obtains, replaces and retires private input.
+2. Decide whether the signer can trust the TLS process to supply a
+   transcript hash. If independent transcript verification is required,
+   the current interface is insufficient.
+3. Provide bounded admission and cancellation for concurrent handshakes.
+   Keep live authorizations out of checkpoints. Verify a slow signing or
+   storage operation cannot stall unrelated connections.
+4. Exercise issuer rollover, revocation and recovery across hosts with
+   independently retained minima. Repeat on the service's target
+   platforms before considering an Onyx listener integration.
+
 ## 4. Certificate operations, privacy and trust signals
 
 ### 4.1 Automated issuance and continuity
@@ -434,6 +458,7 @@ Use the existing [QUIC harness](../../tools/quic_interop.sh) and [browser harnes
 | CLI behavior | `zig build test-cli` | Stable command help, invalid combinations, DNS checks, trust roots, JSON and text output, exit status and clean shutdown. |
 | Post-quantum peer | [OpenSSL](../../tools/armor_pq_interop.py), [Go](../../tools/armor_go_pq_interop.py) and [two-certificate chains](../../tools/armor_pq_compression_interop.py) | Both TCP roles now have [a second TLS peer](../audit/armor-roadmap-validation.md#go-tls-peer). Keep the [record-version regression](../audit/armor-roadmap-validation.md#record-version-on-a-retry) and distinguish offered compression from actual transmission. |
 | Experimental ML-DSA signing | [Credential rotation](../../tools/armor_mldsa_rotation_interop.py), [server handshakes](../../tools/armor_mldsa_server_interop.py), [mixed identities](../../tools/armor_mixed_interop.py), [mutual TLS](../../tools/armor_mldsa_client_interop.py), [P-256 issuers](../../tools/armor_mldsa_issuer_interop.py), [ML-DSA issuers and lists](../../tools/armor_pq_issuer_interop.py), [issuer revocation](../../tools/armor_mldsa_crl_interop.py), [local recovery](../../tools/armor_mldsa_state_restart.py), [checkpoint recovery](../../tools/armor_mldsa_recovery_interop.py) and [Linux listener handoff](../../tools/armor_mixed_handoff.py) | Repeat with a managed issuer and a production supervisor that retains the latest issuer decisions across hosts. |
+| Separate signing process | [Linux custody exercises](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing) | Verify one selection across HRR, proof-time revocation, cancellation, deadline expiry and restart with the retained issuer history. |
 | QUIC client proof policy | [Six endpoint schemes and two issuer families](../../tools/armor_quic_proof_interop.py) | Require the configured group and proof on the wire, verify the actual path and check stream delivery and both refusal reasons. |
 | OCSP requests and responses | [OpenSSL vectors](../../tools/armor_quic_status_interop.py) and [Armor verification](../../tools/armor_quic_status.zig) | Match the complete request against the reference encoder. Check the issuer name in the leaf, the selected key, the signer identity and authorization, status and expiry. |
 | Long chains with asymmetric limits | [Record and allocator measurements](../audit/armor-roadmap-validation.md#asymmetric-tls-record-limits) | Verify both directions across 18 combinations of limit and handshake mode. |
