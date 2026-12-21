@@ -3173,19 +3173,51 @@ pub const Conn = struct {
         // Initial first, then Handshake — the RFC 9000 §12.2 ordering for
         // coalescing. The client Initial is padded inside `appendLongPacket` so
         // the whole datagram reaches 1200 bytes (RFC 9000 §14.1).
-        inline for (.{ EncryptionLevel.initial, EncryptionLevel.handshake }) |lvl| {
-            if (self.keysFor(lvl) != null) {
-                _ = try self.appendLongPacket(&datagram, lvl, now, recovery_checkpoint);
+        if (self.keysFor(.initial) != null) {
+            _ = try self.appendLongPacket(&datagram, .initial, now, recovery_checkpoint);
+        }
+        var handshake_written = false;
+        if (self.keysFor(.handshake) != null) {
+            handshake_written = try self.appendLongPacket(&datagram, .handshake, now, recovery_checkpoint);
+        }
+
+        if (datagram.items.len > 0) {
+            const owned = try datagram.toOwnedSlice(self.allocator);
+            var owns_owned = true;
+            errdefer if (owns_owned) self.allocator.free(owned);
+            try out.append(self.allocator, .{ .bytes = owned });
+            owns_owned = false;
+        }
+
+        // A padded Initial (or a large Initial ACK) can leave too little room
+        // for the Handshake ACK/probe. Send pending client Handshake work as a
+        // second datagram now so an ACK or PTO probe is not stranded waiting
+        // for an unrelated future event.
+        if (!handshake_written and self.role == .client and self.app_keys == null and
+            self.handshake_keys != null and (self.pto_probe_pending or
+            self.engine.space(.handshake).ackPending() or self.send.crypto_handshake.pending() > 0))
+        {
+            var handshake_datagram: std.ArrayList(u8) = .empty;
+            defer handshake_datagram.deinit(self.allocator);
+            if (try self.appendLongPacket(&handshake_datagram, .handshake, now, recovery_checkpoint)) {
+                const owned = try handshake_datagram.toOwnedSlice(self.allocator);
+                var owns_owned = true;
+                errdefer if (owns_owned) self.allocator.free(owned);
+                try out.append(self.allocator, .{ .bytes = owned });
+                owns_owned = false;
             }
         }
+    }
 
-        if (datagram.items.len == 0) {
-            datagram.deinit(self.allocator);
-            return;
-        }
-
-        const owned = try datagram.toOwnedSlice(self.allocator);
-        try out.append(self.allocator, .{ .bytes = owned });
+    /// Before the client has application keys, a PTO probe belongs to the
+    /// highest available handshake packet-number space. Initial CRYPTO may
+    /// still be sent in the same coalesced datagram, but it must not consume a
+    /// probe that can be sent at Handshake level.
+    fn clientPreAppPtoProbeLevel(self: *const Conn) ?EncryptionLevel {
+        if (self.role != .client or self.app_keys != null or !self.pto_probe_pending) return null;
+        if (self.handshake_keys != null) return .handshake;
+        if (self.initial_keys != null) return .initial;
+        return null;
     }
 
     /// Append one long-header (Initial/Handshake) packet to `datagram`. Returns
@@ -3209,9 +3241,28 @@ pub const Conn = struct {
 
         var ack_eliciting = false;
         var frames = quic_recovery.FrameList{};
-        try self.appendAckFrame(&payload, level);
-
         const send_buf = self.send.cryptoBuf(level).?;
+        const crypto_send_offset = send_buf.send_offset;
+        var packet_committed = false;
+        defer if (!packet_committed) {
+            send_buf.send_offset = crypto_send_offset;
+        };
+        const client_pto_level = self.clientPreAppPtoProbeLevel();
+        const header_and_tag = self.longHeaderLen(level) + quic_protect.aead_tag_len;
+        const packet_budget = if (datagram.items.len + header_and_tag < max_datagram)
+            max_datagram - datagram.items.len - header_and_tag
+        else
+            0;
+        const probe_reserve: usize = if (client_pto_level == level) 1 else 0;
+        const ack_budget = packet_budget -| probe_reserve;
+        const ack_included = try self.appendAckFrame(&payload, level, ack_budget);
+        if (client_pto_level == level and self.engine.space(level).ackPending() and !ack_included and datagram.items.len > 0) {
+            // Do not send a bare PING (or CRYPTO) in the coalesced Handshake
+            // slot when the owed ACK cannot fit beside it. Defer the whole
+            // packet so the standalone Handshake datagram can carry both.
+            return false;
+        }
+
         const header_budget = self.longHeaderBudget(level);
         while (send_buf.pending() > 0) {
             const used = datagram.items.len + header_budget + payload.items.len + quic_protect.aead_tag_len;
@@ -3221,6 +3272,19 @@ pub const Conn = struct {
             try quic_frame.encodeFrame(&payload, self.allocator, .{ .CRYPTO = cf });
             frames.append(.{ .crypto = .{ .offset = cf.offset, .len = cf.len } });
             ack_eliciting = true;
+        }
+
+        if (client_pto_level == level and !ack_eliciting) {
+            // PING is the bounded fallback when there is no ack-eliciting
+            // CRYPTO at the target level. Keep the probe pending if a previous
+            // coalesced packet (usually a padded client Initial) leaves too
+            // little room for this Handshake packet.
+            const ping_packet_len = self.longHeaderLen(level) + payload.items.len + 1 + quic_protect.aead_tag_len;
+            if (datagram.items.len + ping_packet_len <= max_datagram) {
+                try quic_frame.encodeFrame(&payload, self.allocator, .{ .PING = {} });
+                frames.append(.ping);
+                ack_eliciting = true;
+            }
         }
 
         if (payload.items.len == 0) return false; // nothing owed
@@ -3242,13 +3306,29 @@ pub const Conn = struct {
             try payload.append(self.allocator, 0x00); // PADDING frame
         }
 
+        // Coalescing must stay under this driver's datagram ceiling. In
+        // particular, a 1200-byte padded Initial ACK may leave no room for a
+        // Handshake ACK/PING. Leave that work pending for the next send call;
+        // if CRYPTO was tentatively selected above, make it retryable too.
+        const packet_len = self.longHeaderLen(level) + payload.items.len + quic_protect.aead_tag_len;
+        if (datagram.items.len + packet_len > max_datagram) {
+            send_buf.send_offset = crypto_send_offset;
+            return false;
+        }
+
         const sealed = try self.sealLong(datagram, level, keys.write, payload.items);
 
         // Record the sent packet for RFC 9002 loss recovery. A CRYPTO-bearing
         // packet is ack-eliciting and in flight; an ACK-only one is neither.
         try self.recordSent(level, sealed.pn, sealed.len, ack_eliciting, frames, now, recovery_checkpoint);
-        if (ack_eliciting) self.pto_probe_pending = false;
-        self.engine.space(level).onAckSent();
+        if (ack_eliciting) {
+            // Preserve the old consume-on-ack-eliciting-send behavior for the
+            // server and for 1-RTT PTOs. A pre-app client probe is consumed only
+            // by CRYPTO or PING at its selected packet-number space.
+            if (client_pto_level == null or client_pto_level == level) self.pto_probe_pending = false;
+        }
+        if (ack_included) self.engine.space(level).onAckSent();
+        packet_committed = true;
         return true;
     }
 
@@ -3330,7 +3410,7 @@ pub const Conn = struct {
 
         var ack_eliciting = false;
         var frames = quic_recovery.FrameList{};
-        try self.appendAckFrame(&payload, .application);
+        _ = try self.appendAckFrame(&payload, .application, null);
 
         // HANDSHAKE_DONE (RFC 9000 §19.20): the server confirms the handshake to
         // the client. We emit it on every app datagram while it is owed (a
@@ -3844,12 +3924,31 @@ pub const Conn = struct {
 
     /// Append an ACK frame for `level` if one is owed, encoding the engine's
     /// received-range set.
-    fn appendAckFrame(self: *Conn, payload: *std.ArrayList(u8), level: EncryptionLevel) Error!void {
+    fn appendAckFrame(self: *Conn, payload: *std.ArrayList(u8), level: EncryptionLevel, max_frame_len: ?usize) Error!bool {
         const sp = self.engine.space(level);
-        if (!sp.ackPending()) return;
-        var built = (sp.buildAck(self.allocator, 0) catch return) orelse return;
+        if (!sp.ackPending()) return false;
+        var built = (try sp.buildAck(self.allocator, 0)) orelse return false;
         defer built.deinit(self.allocator);
+        const base_len = payload.items.len;
+        errdefer payload.items.len = base_len;
+        var range_count = built.ranges.len;
+        if (max_frame_len) |budget| {
+            var encoded_len = 1 + varIntLen(built.frame.largest) + varIntLen(built.frame.delay) +
+                varIntLen(0) + varIntLen(built.frame.first_range);
+            if (encoded_len > budget) return false;
+            range_count = 0;
+            for (built.ranges) |range| {
+                const next_count = range_count + 1;
+                const count_delta = varIntLen(@intCast(next_count)) - varIntLen(@intCast(range_count));
+                const next_len = encoded_len + count_delta + varIntLen(range.gap) + varIntLen(range.len);
+                if (next_len > budget) break;
+                encoded_len = next_len;
+                range_count = next_count;
+            }
+        }
+        built.frame.ranges = built.ranges[0..range_count];
         try quic_frame.encodeFrame(payload, self.allocator, .{ .ACK = built.frame });
+        return true;
     }
 
     // -----------------------------------------------------------------------
@@ -4183,7 +4282,7 @@ pub const Conn = struct {
 
     /// Recompute the next loss-detection / PTO timer from the recovery state.
     fn refreshTimer(self: *Conn, now: u64) void {
-        const t = self.recovery.nextTimer(now, self.largestAckedBySpace());
+        const t = self.recovery.nextTimerForEndpoint(now, self.largestAckedBySpace(), self.role == .client);
         self.timer_kind = t.kind;
         self.timer_deadline_ns = switch (t.kind) {
             .none => null,
@@ -4203,6 +4302,7 @@ pub const Conn = struct {
     /// sample RTT, detect loss, update the congestion window, and re-queue any
     /// lost frames for retransmission. `level` selects the packet-number space.
     fn onAckProcessed(self: *Conn, level: EncryptionLevel, largest_acked: u64, now: u64) Error!void {
+        const pto_count_before = self.recovery.pto_count;
         const outcome = try self.recovery.onAckReceived(
             level,
             self.newly_acked.items,
@@ -4210,6 +4310,14 @@ pub const Conn = struct {
             0, // ack_delay: our peer encodes 0 (we send delay=0); decoded ns = 0.
             now,
         );
+        // RFC 9002 §6.2.1: a client does not reset PTO backoff on an ACK of an
+        // Initial packet. The shared recovery method resets on any RTT sample,
+        // so restore the count here for this client-only case.
+        if (self.role == .client and level == .initial and outcome.rtt_updated and
+            self.engine.space(.handshake).largest_acked == null and !self.recovery.handshake_confirmed)
+        {
+            self.recovery.pto_count = pto_count_before;
+        }
         // Reclaim acknowledged STREAM send-buffer bytes BEFORE re-queuing losses,
         // so a range that is both acked (in this ACK) and previously lost ends up
         // correctly reclaimed rather than re-sent.
@@ -5607,6 +5715,259 @@ test "quic conn refuses an adopted outstanding DATAGRAM PTO probe until it is fl
     try testing.expect(!lb.server.pto_probe_pending);
 }
 
+test "quic conn client pre-app PTO sends a tracked Initial PING with no in-flight data" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+
+    var client_initial = try collectAt(alloc, &lb.client, 1);
+    defer freeOut(alloc, &client_initial);
+    try testing.expectEqual(@as(usize, 1), client_initial.items.len);
+    try lb.server.recvDatagramAt(client_initial.items[0].bytes, 1);
+
+    // An authenticated Initial ACK retires the only client packet. The client
+    // keeps its PTO backoff across this Initial RTT sample (RFC 9002 §6.2.1).
+    lb.client.recovery.pto_count = 2;
+    const initial_ack = try sealAckOnlyForTest(alloc, &lb.server, .initial);
+    defer alloc.free(initial_ack);
+    try lb.client.recvDatagramAt(initial_ack, 2);
+    try testing.expectEqual(@as(u32, 2), lb.client.recovery.pto_count);
+    try testing.expect(!lb.client.recovery.sent[0].hasInFlightAckEliciting());
+
+    // Model the expired timer after the ACK left no ack-eliciting packet in
+    // flight. The recovery layer still arms one PING probe.
+    lb.client.timer_kind = .pto;
+    lb.client.timer_deadline_ns = 3;
+    try testing.expect(try lb.client.onTimeout(3));
+    try testing.expectEqual(@as(u32, 3), lb.client.recovery.pto_count);
+    try testing.expect(lb.client.pto_probe_pending);
+
+    var probe = try collectAt(alloc, &lb.client, 4);
+    defer freeOut(alloc, &probe);
+    try testing.expectEqual(@as(usize, 1), probe.items.len);
+    try testing.expect(probe.items[0].bytes.len >= min_initial_datagram);
+    try testing.expect(probe.items[0].bytes.len <= max_datagram);
+    _ = try expectLongPingPacket(alloc, &lb.client, probe.items[0].bytes, .initial);
+    try testing.expect(!lb.client.pto_probe_pending);
+
+    var ping_records: usize = 0;
+    for (lb.client.recovery.sent[0].packets.items) |packet| {
+        for (packet.frames.slice()) |frame| {
+            if (std.meta.activeTag(frame) == .ping) {
+                ping_records += 1;
+                try testing.expect(packet.ack_eliciting and packet.in_flight);
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), ping_records);
+
+    var no_duplicate = try collectAt(alloc, &lb.client, 5);
+    defer freeOut(alloc, &no_duplicate);
+    try testing.expectEqual(@as(usize, 0), no_duplicate.items.len);
+}
+
+test "quic conn client Handshake PTO survives padded Initial and prefers CRYPTO" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+
+    var client_hello = try collectAt(alloc, &lb.client, 1);
+    defer freeOut(alloc, &client_hello);
+    try testing.expectEqual(@as(usize, 1), client_hello.items.len);
+
+    // Expire the Initial PTO before the server's Initial ACK arrives, so the
+    // retransmitted ClientHello is pending when the client learns Handshake
+    // keys. It must not consume the selected Handshake probe.
+    const deadline = lb.client.timer_deadline_ns orelse return error.TestUnexpectedResult;
+    try testing.expect(try lb.client.onTimeout(deadline));
+    try testing.expectEqual(@as(u32, 1), lb.client.recovery.pto_count);
+    try testing.expect(lb.client.pto_probe_pending);
+    try testing.expect(lb.client.send.crypto_initial.pending() > 0);
+    for (client_hello.items) |datagram| try lb.server.recvDatagramAt(datagram.bytes, deadline + 1);
+
+    var server_flight = try collectAt(alloc, &lb.server, deadline + 2);
+    defer freeOut(alloc, &server_flight);
+    try testing.expectEqual(@as(usize, 1), server_flight.items.len);
+    const server_datagram = server_flight.items[0].bytes;
+    const initial_end = try splitFirstLongPacket(server_datagram);
+    try testing.expect(initial_end < server_datagram.len);
+    // Process only ServerHello: Handshake keys exist, but application keys do
+    // not. This client queues Finished only after the full server Handshake.
+    try lb.client.recvDatagramAt(server_datagram[0..initial_end], deadline + 3);
+    try testing.expect(lb.client.handshake_keys != null);
+    try testing.expect(lb.client.app_keys == null);
+    try testing.expectEqual(@as(u64, 0), lb.client.send.crypto_handshake.pending());
+    try testing.expectEqual(@as(u32, 1), lb.client.recovery.pto_count);
+
+    // Owe a Handshake ACK as well as the Initial ACK. With the middle-sized
+    // CIDs below, ACK+PING is 53 bytes while only 52 bytes remain after a
+    // 1200-byte Initial; PING alone would fit and must not suppress the ACK.
+    var server_ping_payload: std.ArrayList(u8) = .empty;
+    defer server_ping_payload.deinit(alloc);
+    try quic_frame.encodeFrame(&server_ping_payload, alloc, .{ .PING = {} });
+    const server_handshake_keys = lb.server.keysFor(.handshake) orelse return error.TestUnexpectedResult;
+    var server_ping: std.ArrayList(u8) = .empty;
+    defer server_ping.deinit(alloc);
+    _ = try lb.server.sealLong(&server_ping, .handshake, server_handshake_keys.write, server_ping_payload.items);
+    try lb.client.recvDatagramAt(server_ping.items, deadline + 4);
+    try testing.expect(lb.client.engine.space(.handshake).ackPending());
+
+    // An 8-byte SCID + 10-byte DCID leaves five payload bytes after a padded
+    // Initial. Defer the Handshake packet whole so its five-byte ACK and one-
+    // byte PING are sent together in a second datagram.
+    const mid_dcid: [10]u8 = @splat(0x5a);
+    const mid_scid: [8]u8 = @splat(0xa5);
+    lb.client.dcid = try ConnectionId.init(&mid_dcid);
+    lb.client.scid = try ConnectionId.init(&mid_scid);
+
+    var retry_flight: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &retry_flight);
+    const original_allocator = lb.client.allocator;
+    var success_count: ?usize = null;
+    for (0..64) |fail_index| {
+        var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        lb.client.allocator = failing.allocator();
+        const attempt = lb.client.sendDatagramsAt(&retry_flight, deadline + 5);
+        lb.client.allocator = original_allocator;
+        if (failing.has_induced_failure) {
+            try testing.expectError(error.OutOfMemory, attempt);
+            try testing.expectEqual(@as(usize, 0), retry_flight.items.len);
+            try testing.expect(lb.client.pto_probe_pending);
+            try testing.expect(lb.client.engine.space(.initial).ackPending());
+            try testing.expect(lb.client.send.crypto_initial.pending() > 0);
+            continue;
+        }
+        success_count = try attempt;
+        break;
+    }
+    try testing.expectEqual(@as(?usize, 2), success_count);
+    try testing.expectEqual(@as(usize, 2), retry_flight.items.len);
+    try testing.expectEqual(min_initial_datagram, retry_flight.items[0].bytes.len);
+    try testing.expect(retry_flight.items[0].bytes.len <= max_datagram);
+    try testing.expect(retry_flight.items[1].bytes.len <= max_datagram);
+    const carried_ack_ranges = try expectLongPingPacket(alloc, &lb.client, retry_flight.items[1].bytes, .handshake);
+    try testing.expectEqual(@as(usize, 1), carried_ack_ranges);
+    try testing.expect(!lb.client.pto_probe_pending);
+    try testing.expectEqual(@as(u64, 0), lb.client.send.crypto_initial.pending());
+    try testing.expectEqual(@as(u32, 1), lb.client.recovery.pto_count);
+
+    var ping_records: usize = 0;
+    for (lb.client.recovery.sent[1].packets.items) |packet| {
+        for (packet.frames.slice()) |frame| {
+            if (std.meta.activeTag(frame) == .ping) {
+                ping_records += 1;
+                try testing.expect(packet.ack_eliciting and packet.in_flight);
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), ping_records);
+
+    // Queued Handshake CRYPTO takes priority over another bare PING and is
+    // tracked under the Handshake packet-number space.
+    try lb.client.send.crypto_handshake.write(alloc, "priority-crypto");
+    lb.client.pto_probe_pending = true;
+    var crypto_probe = try collectAt(alloc, &lb.client, deadline + 5);
+    defer freeOut(alloc, &crypto_probe);
+    try testing.expectEqual(@as(usize, 1), crypto_probe.items.len);
+    try testing.expectEqual(quic_packet.LongPacketType.handshake, (try quic_packet.decodeLongHeader(crypto_probe.items[0].bytes)).header.packet_type);
+    try testing.expect(!lb.client.pto_probe_pending);
+    const crypto_packet = lb.client.recovery.sent[1].packets.items[lb.client.recovery.sent[1].packets.items.len - 1];
+    try testing.expect(crypto_packet.ack_eliciting and crypto_packet.in_flight);
+    try testing.expectEqual(@as(usize, 1), crypto_packet.frames.len);
+    try testing.expectEqual(std.meta.Tag(quic_recovery.LostFrame).crypto, std.meta.activeTag(crypto_packet.frames.slice()[0]));
+
+    var no_duplicate = try collectAt(alloc, &lb.client, deadline + 6);
+    defer freeOut(alloc, &no_duplicate);
+    try testing.expectEqual(@as(usize, 0), no_duplicate.items.len);
+}
+
+test "quic conn long-packet OOM restores a consumed CRYPTO PTO cursor" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+
+    var first = try collectAt(alloc, &lb.client, 1);
+    defer freeOut(alloc, &first);
+    try testing.expectEqual(@as(usize, 1), first.items.len);
+
+    const initial = &lb.client.send.crypto_initial;
+    initial.send_offset = initial.base_offset;
+    lb.client.pto_probe_pending = true;
+    var failed_out: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &failed_out);
+    const original_allocator = lb.client.allocator;
+    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    lb.client.allocator = failing.allocator();
+    const failed = lb.client.sendDatagramsAt(&failed_out, 2);
+    lb.client.allocator = original_allocator;
+
+    try testing.expectError(error.OutOfMemory, failed);
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(@as(usize, 0), failed_out.items.len);
+    try testing.expectEqual(initial.base_offset, initial.send_offset);
+    try testing.expect(lb.client.pto_probe_pending);
+
+    try testing.expectEqual(@as(usize, 1), try lb.client.sendDatagramsAt(&failed_out, 3));
+    try testing.expect(!lb.client.pto_probe_pending);
+    try testing.expect(initial.send_offset > initial.base_offset);
+    const packet = lb.client.recovery.sent[0].packets.items[lb.client.recovery.sent[0].packets.items.len - 1];
+    try testing.expect(packet.ack_eliciting and packet.in_flight);
+    try testing.expectEqual(std.meta.Tag(quic_recovery.LostFrame).crypto, std.meta.activeTag(packet.frames.slice()[0]));
+}
+
+test "quic conn Initial PTO truncates sparse ACK ranges and propagates ACK OOM" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+
+    var client_initial = try collectAt(alloc, &lb.client, 1);
+    defer freeOut(alloc, &client_initial);
+    for (client_initial.items) |datagram| try lb.server.recvDatagramAt(datagram.bytes, 1);
+
+    var ping_payload: std.ArrayList(u8) = .empty;
+    defer ping_payload.deinit(alloc);
+    try quic_frame.encodeFrame(&ping_payload, alloc, .{ .PING = {} });
+    const server_initial_keys = lb.server.keysFor(.initial) orelse return error.TestUnexpectedResult;
+    const range_count: usize = 130;
+    for (0..range_count) |i| {
+        if (i > 0) _ = lb.server.engine.space(.initial).nextPacketNumber();
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(alloc);
+        _ = try lb.server.sealLong(&wire, .initial, server_initial_keys.write, ping_payload.items);
+        try lb.client.recvDatagramAt(wire.items, 2 + i);
+    }
+    try testing.expectEqual(range_count, lb.client.engine.space(.initial).received.ranges.items.len);
+
+    // A maximum-size Retry token leaves a small Initial payload budget. The
+    // ACK encoder must retain newest ranges that fit and reserve one byte for
+    // the PING probe rather than producing an oversized packet.
+    lb.client.retry_token = try alloc.alloc(u8, quic_retry.max_peer_token_len);
+    @memset(lb.client.retry_token.?, 0x6c);
+    lb.client.pto_probe_pending = true;
+
+    var failed_out: std.ArrayList(OutDatagram) = .empty;
+    defer freeOut(alloc, &failed_out);
+    const original_allocator = lb.client.allocator;
+    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    lb.client.allocator = failing.allocator();
+    const failed = lb.client.sendDatagramsAt(&failed_out, 200);
+    lb.client.allocator = original_allocator;
+    try testing.expectError(error.OutOfMemory, failed);
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(@as(usize, 0), failed_out.items.len);
+    try testing.expect(lb.client.engine.space(.initial).ackPending());
+    try testing.expect(lb.client.pto_probe_pending);
+
+    try testing.expectEqual(@as(usize, 1), try lb.client.sendDatagramsAt(&failed_out, 201));
+    try testing.expect(failed_out.items[0].bytes.len <= max_datagram);
+    try testing.expect(failed_out.items[0].bytes.len >= min_initial_datagram);
+    const encoded_ack_ranges = try expectLongPingPacket(alloc, &lb.client, failed_out.items[0].bytes, .initial);
+    try testing.expect(encoded_ack_ranges > 0);
+    try testing.expect(encoded_ack_ranges < range_count);
+    try testing.expect(!lb.client.engine.space(.initial).ackPending());
+    try testing.expect(!lb.client.pto_probe_pending);
+}
+
 test "quic conn legacy-shaped full retry snapshot is refused transactionally" {
     const alloc = testing.allocator;
     const lb = try Loopback.init(alloc);
@@ -6749,6 +7110,73 @@ fn splitFirstLongPacket(dg: []const u8) !usize {
     const length_vi = decodeVarIntAt(dg, cursor) catch return error.MalformedPacket;
     cursor += length_vi.len + @as(usize, @intCast(length_vi.value));
     return cursor;
+}
+
+/// Decrypt one outbound long-header datagram and assert that it contains one
+/// PING frame at `level`. The sender's write keys decode its own test packet.
+fn expectLongPingPacket(alloc: Allocator, sender: *Conn, datagram: []const u8, level: EncryptionLevel) !usize {
+    const dec = try quic_packet.decodeLongHeader(datagram);
+    const expected_type: quic_packet.LongPacketType = switch (level) {
+        .initial => .initial,
+        .handshake => .handshake,
+        .application => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(expected_type, dec.header.packet_type);
+    try testing.expectEqual(datagram.len, try splitFirstLongPacket(datagram));
+
+    var cursor = dec.consumed;
+    if (level == .initial) {
+        const token_len = try decodeVarIntAt(datagram, cursor);
+        cursor += token_len.len + @as(usize, @intCast(token_len.value));
+    }
+    const packet_length = try decodeVarIntAt(datagram, cursor);
+    cursor += packet_length.len;
+    const pn_offset = cursor;
+    const body_len = std.math.cast(usize, packet_length.value) orelse return error.TestUnexpectedResult;
+    if (body_len > datagram.len - pn_offset) return error.TestUnexpectedResult;
+    const packet_end = pn_offset + body_len;
+    const protected = try alloc.dupe(u8, datagram[0..packet_end]);
+    defer alloc.free(protected);
+    const plaintext = try alloc.alloc(u8, body_len);
+    defer alloc.free(plaintext);
+    const keys = sender.keysFor(level) orelse return error.TestUnexpectedResult;
+    PnDecodeCtx.current = .{ .largest = null };
+    const opened = try quic_protect.openPacketSuite(
+        plaintext,
+        protected,
+        pn_offset,
+        keys.write,
+        PnDecodeCtx.decode,
+    );
+    var frames = try quic_frame.decodeFrames(alloc, plaintext[0..opened.plaintext_len]);
+    defer frames.deinit();
+    var ping_count: usize = 0;
+    var ack_range_count: usize = 0;
+    for (frames.frames) |frame| {
+        switch (frame) {
+            .PING => ping_count += 1,
+            .ACK => |ack| ack_range_count = ack.ranges.len + 1,
+            else => {},
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), ping_count);
+    return ack_range_count;
+}
+
+/// Build an authenticated ACK-only packet for a loopback test without flushing
+/// the peer's other queued flight. It is deliberately not added to recovery:
+/// ACK-only packets are not ack-eliciting.
+fn sealAckOnlyForTest(alloc: Allocator, sender: *Conn, level: EncryptionLevel) ![]u8 {
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(alloc);
+    _ = try sender.appendAckFrame(&payload, level, null);
+    if (payload.items.len == 0) return error.TestUnexpectedResult;
+    var datagram: std.ArrayList(u8) = .empty;
+    errdefer datagram.deinit(alloc);
+    const keys = sender.keysFor(level) orelse return error.TestUnexpectedResult;
+    _ = try sender.sealLong(&datagram, level, keys.write, payload.items);
+    sender.engine.space(level).onAckSent();
+    return try datagram.toOwnedSlice(alloc);
 }
 
 // ---------------------------------------------------------------------------

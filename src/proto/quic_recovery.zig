@@ -866,10 +866,23 @@ pub const Recovery = struct {
     /// Before the first RTT sample the RFC uses an initial RTT of 333 ms; we use
     /// `granularity`-floored defaults so the timer is still well-defined.
     pub fn ptoDuration(self: *const Recovery) u64 {
+        return self.ptoDurationWithAckDelay(self.handshake_confirmed);
+    }
+
+    /// Compute a PTO duration with the application-space acknowledgment delay
+    /// rule applied only to Application Data (§6.2.1).
+    fn ptoDurationForSpace(self: *const Recovery, space: SpaceIndex) u64 {
+        return self.ptoDurationWithAckDelay(space == .application and self.handshake_confirmed);
+    }
+
+    fn ptoDurationWithAckDelay(self: *const Recovery, include_max_ack_delay: bool) u64 {
         const smoothed = if (self.rtt.has_sample) self.rtt.smoothed_rtt else default_initial_rtt_ns;
         const rttvar = if (self.rtt.has_sample) self.rtt.rttvar else default_initial_rtt_ns / 2;
-        var pto = smoothed + @max(4 * rttvar, granularity_ns);
-        if (self.handshake_confirmed) pto += self.max_ack_delay_ns;
+        const variance = std.math.mul(u64, rttvar, 4) catch std.math.maxInt(u64);
+        var pto = std.math.add(u64, smoothed, @max(variance, granularity_ns)) catch std.math.maxInt(u64);
+        if (include_max_ack_delay) {
+            pto = std.math.add(u64, pto, self.max_ack_delay_ns) catch std.math.maxInt(u64);
+        }
         // × 2^pto_count, saturating.
         const shift: u6 = @intCast(@min(self.pto_count, 32));
         const factor = @as(u64, 1) << shift;
@@ -880,6 +893,13 @@ pub const Recovery = struct {
     /// an acknowledged higher packet in the same packet-number space; without
     /// that gap, in-flight packets are watched by PTO only.
     pub fn nextTimer(self: *Recovery, now_ns: u64, largest_acked_by_space: [3]?u64) Timer {
+        return self.nextTimerForEndpoint(now_ns, largest_acked_by_space, true);
+    }
+
+    /// Servers implicitly trust the client's validation of their address.
+    /// Clients need a no-flight probe until a Handshake ACK or confirmation
+    /// establishes that the server has validated them (RFC 9002, App. A.8).
+    pub fn nextTimerForEndpoint(self: *Recovery, now_ns: u64, largest_acked_by_space: [3]?u64, is_client: bool) Timer {
         var earliest_loss: ?u64 = null;
         for (&self.sent, 0..) |*reg, i| {
             const largest_acked = largest_acked_by_space[i] orelse continue;
@@ -895,15 +915,18 @@ pub const Recovery = struct {
             }
         }
 
-        // PTO timer (§6.2.1): armed when ack-eliciting data is in flight, or
-        // unconditionally before the handshake is confirmed (so a lost initial
-        // flight is still probed).
+        // PTO timer (§6.2.1): only spaces with ack-eliciting data in flight are
+        // eligible. Application Data is skipped until handshake confirmation.
         const ack_eliciting_in_flight = self.anyAckElicitingInFlight();
-        if (!ack_eliciting_in_flight and self.handshake_confirmed) {
-            return .{ .kind = .none };
+        if (!ack_eliciting_in_flight) {
+            // Preserve the client's anti-deadlock PTO while no packets are in
+            // flight and address validation is still incomplete.
+            if (!is_client or self.handshake_confirmed or largest_acked_by_space[@backingInt(SpaceIndex.handshake)] != null)
+                return .{ .kind = .none };
+            return .{ .kind = .pto, .deadline_ns = now_ns +| self.ptoDuration() };
         }
-        const base = self.earliestAckElicitingSent() orelse now_ns;
-        return .{ .kind = .pto, .deadline_ns = base + self.ptoDuration() };
+        const deadline = self.earliestPtoDeadline() orelse return .{ .kind = .none };
+        return .{ .kind = .pto, .deadline_ns = deadline };
     }
 
     fn anyAckElicitingInFlight(self: *Recovery) bool {
@@ -923,16 +946,15 @@ pub const Recovery = struct {
         return false;
     }
 
-    fn earliestAckElicitingSent(self: *Recovery) ?u64 {
+    fn earliestPtoDeadline(self: *const Recovery) ?u64 {
         var earliest: ?u64 = null;
-        for (&self.sent) |*reg| {
-            if (reg.last_ack_eliciting_sent_ns) |_| {
-                // Use the earliest still-in-flight ack-eliciting send time.
-                for (reg.packets.items) |p| {
-                    if (p.retired or !p.ack_eliciting or !p.in_flight) continue;
-                    if (earliest == null or p.time_sent_ns < earliest.?) earliest = p.time_sent_ns;
-                }
-            }
+        for (&self.sent, 0..) |*reg, i| {
+            if (!reg.hasInFlightAckEliciting()) continue;
+            const space: SpaceIndex = @fromBackingInt(@intCast(i));
+            if (space == .application and !self.handshake_confirmed) continue;
+            const last_sent = reg.last_ack_eliciting_sent_ns orelse continue;
+            const deadline = last_sent +| self.ptoDurationForSpace(space);
+            if (earliest == null or deadline < earliest.?) earliest = deadline;
         }
         return earliest;
     }
@@ -1441,7 +1463,7 @@ test "recovery timers — no ACK arms PTO; an actual ACK gap arms loss detection
     var rec = Recovery.init(alloc, .{ .max_datagram = 1252 });
     defer rec.deinit();
     rec.rtt.update(100 * ms, 0, default_max_ack_delay_ns, false);
-    try rec.onPacketSent(.application, .{
+    try rec.onPacketSent(.handshake, .{
         .packet_number = 0,
         .time_sent_ns = 10 * ms,
         .in_flight = true,
@@ -1451,9 +1473,156 @@ test "recovery timers — no ACK arms PTO; an actual ACK gap arms loss detection
 
     const no_ack = rec.nextTimer(20 * ms, .{ null, null, null });
     try testing.expectEqual(TimerKind.pto, no_ack.kind);
-    const with_gap = rec.nextTimer(20 * ms, .{ null, null, 1 });
+    const with_gap = rec.nextTimer(20 * ms, .{ null, 1, null });
     try testing.expectEqual(TimerKind.loss, with_gap.kind);
     try testing.expectEqual(10 * ms + rec.rtt.lossDelay(), with_gap.deadline_ns);
+}
+
+test "recovery PTO — latest send per space wins and preconfirmation app data is skipped" {
+    const alloc = testing.allocator;
+    var rec = Recovery.init(alloc, .{ .max_datagram = 1252 });
+    defer rec.deinit();
+    rec.rtt.update(100 * ms, 0, default_max_ack_delay_ns, false);
+
+    try rec.onPacketSent(.initial, .{
+        .packet_number = 0,
+        .time_sent_ns = 10 * ms,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 1200,
+    });
+    try rec.onPacketSent(.initial, .{
+        .packet_number = 1,
+        .time_sent_ns = 100 * ms,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 1200,
+    });
+    try rec.onPacketSent(.handshake, .{
+        .packet_number = 0,
+        .time_sent_ns = 150 * ms,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 1200,
+    });
+    try rec.onPacketSent(.application, .{
+        .packet_number = 0,
+        .time_sent_ns = 190 * ms,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 1200,
+    });
+
+    // Initial's latest packet is at 100ms, so its 300ms PTO is earlier than
+    // Handshake's 150ms + 300ms. The unconfirmed Application Data packet is
+    // not a valid PTO anchor.
+    const timer = rec.nextTimer(200 * ms, .{ null, null, null });
+    try testing.expectEqual(TimerKind.pto, timer.kind);
+    try testing.expectEqual(400 * ms, timer.deadline_ns);
+}
+
+test "recovery PTO stops probing a validated address with no packets in flight" {
+    var rec = Recovery.init(testing.allocator, .{ .max_datagram = 1252 });
+    defer rec.deinit();
+    const initial_ack = [3]?u64{ 0, null, null };
+    const handshake_ack = [3]?u64{ 0, 0, null };
+    try testing.expectEqual(TimerKind.pto, rec.nextTimerForEndpoint(0, initial_ack, true).kind);
+    try testing.expectEqual(TimerKind.none, rec.nextTimerForEndpoint(0, initial_ack, false).kind);
+    try testing.expectEqual(TimerKind.none, rec.nextTimerForEndpoint(0, handshake_ack, true).kind);
+    // A later, genuinely outstanding Handshake packet still needs recovery.
+    try rec.onPacketSent(.handshake, .{
+        .packet_number = 1,
+        .time_sent_ns = 1,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 100,
+    });
+    for ([_]bool{ false, true }) |client| {
+        try testing.expectEqual(TimerKind.pto, rec.nextTimerForEndpoint(2, handshake_ack, client).kind);
+    }
+}
+
+test "recovery PTO — no-flight client probe and confirmed application delay" {
+    const alloc = testing.allocator;
+    var rec = Recovery.init(alloc, .{ .max_datagram = 1252 });
+    defer rec.deinit();
+    rec.rtt.update(100 * ms, 0, default_max_ack_delay_ns, false);
+
+    const no_flight = rec.nextTimer(20 * ms, .{ null, null, null });
+    try testing.expectEqual(TimerKind.pto, no_flight.kind);
+    try testing.expectEqual(320 * ms, no_flight.deadline_ns);
+
+    try rec.onPacketSent(.application, .{
+        .packet_number = 0,
+        .time_sent_ns = 10 * ms,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 1200,
+    });
+    try testing.expectEqual(TimerKind.none, rec.nextTimer(20 * ms, .{ null, null, null }).kind);
+
+    rec.setHandshakeConfirmed();
+    const confirmed = rec.nextTimer(20 * ms, .{ null, null, null });
+    try testing.expectEqual(TimerKind.pto, confirmed.kind);
+    try testing.expectEqual(335 * ms, confirmed.deadline_ns);
+}
+
+test "recovery PTO — repeated unacknowledged probes advance from latest send" {
+    const alloc = testing.allocator;
+    var rec = Recovery.init(alloc, .{ .max_datagram = 1252 });
+    defer rec.deinit();
+    rec.rtt.update(100 * ms, 0, default_max_ack_delay_ns, false);
+    rec.setHandshakeConfirmed();
+
+    try rec.onPacketSent(.application, .{
+        .packet_number = 0,
+        .time_sent_ns = 10 * ms,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 1200,
+    });
+    const first = rec.nextTimer(20 * ms, .{ null, null, null });
+    try testing.expectEqual(335 * ms, first.deadline_ns);
+
+    _ = try rec.onPtoExpired();
+    try rec.onPacketSent(.application, .{
+        .packet_number = 1,
+        .time_sent_ns = first.deadline_ns,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 1200,
+    });
+    const second = rec.nextTimer(first.deadline_ns, .{ null, null, null });
+    try testing.expectEqual(985 * ms, second.deadline_ns);
+
+    _ = try rec.onPtoExpired();
+    try rec.onPacketSent(.application, .{
+        .packet_number = 2,
+        .time_sent_ns = second.deadline_ns,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 1200,
+    });
+    const third = rec.nextTimer(second.deadline_ns, .{ null, null, null });
+    try testing.expectEqual(2285 * ms, third.deadline_ns);
+}
+
+test "recovery PTO — deadline addition saturates at clock maximum" {
+    const alloc = testing.allocator;
+    var rec = Recovery.init(alloc, .{ .max_datagram = 1252 });
+    defer rec.deinit();
+    rec.rtt.update(100 * ms, 0, default_max_ack_delay_ns, false);
+    try rec.onPacketSent(.initial, .{
+        .packet_number = 0,
+        .time_sent_ns = std.math.maxInt(u64) - 50,
+        .in_flight = true,
+        .ack_eliciting = true,
+        .sent_bytes = 1200,
+    });
+
+    const timer = rec.nextTimer(0, .{ null, null, null });
+    try testing.expectEqual(TimerKind.pto, timer.kind);
+    try testing.expectEqual(std.math.maxInt(u64), timer.deadline_ns);
 }
 
 test "recovery loss timeout compares with engine ACK frontier, not largest sent" {
