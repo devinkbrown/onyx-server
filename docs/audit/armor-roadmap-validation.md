@@ -1064,6 +1064,31 @@ The client also checks the source address before accepting a Retry. An ignored p
 
 The proof identifiers and context follow the [TLS ML-DSA specification](https://www.ietf.org/archive/id/draft-ietf-tls-mldsa-06.html). The [trust adapter](../../src/proto/quic_server_trust.zig) requires absent ML-DSA parameters under [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html) and explicit NULL parameters for `rsaEncryption` under [RFC 4055 §1.2](https://www.rfc-editor.org/rfc/rfc4055.html#section-1.2). This test exercises peer verification in Armor. The Go process owns the signing keys.
 
+#### Delayed QUIC handshake recovery
+
+The [UDP relay](../../tools/armor_quic_shaped_interop.py) measured a hybrid exchange with ML-DSA-65 proof, an ML-DSA-65 issuer, a delegated OCSP staple and verified stream delivery. Each direction added 45 ms of propagation. The relay serialized UDP payloads at 512 kbit/s toward the server and 1 Mbit/s toward the client. The loss cases dropped the first server datagram containing Handshake data, including its coalesced Initial. The separate loss relay recorded later Handshake packets from the same connection. All queues drained.
+
+Before the fix the direct, delayed loss case reached its 20-second timeout in three runs. Once the server acknowledged the client Initial, the client could have no outstanding CRYPTO data and still need to send more bytes to let the server finish address validation. A probe timeout now sends available CRYPTO or an ack-eliciting PING. It uses Handshake keys when possible, otherwise a padded Initial. If the Handshake ACK and probe do not fit after the Initial, a second datagram carries them together. A Handshake ACK or handshake confirmation ends the client's need to probe with no packets in flight. The [timer](../../src/proto/quic_recovery.zig) uses the latest ack-eliciting send in each eligible space and chooses the earliest resulting deadline, as in [RFC 9002 §6.2](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2).
+
+These are single observations in milliseconds from the first client Initial to the verified client command returning. They include local scheduling and process overhead. The ARM64 row used Linux user-mode emulation. Each build also passed the 32 independent peer cases above.
+
+| Client | Direct | With delay | With delay and loss | Retry | Retry with delay | Retry with delay and loss |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| x86-64 Debug | 73 | 468 | 879 | 74 | 531 | 931 |
+| x86-64 ReleaseSafe | 7 | 407 | 813 | 7 | 469 | 831 |
+| x86-64 ReleaseFast | 6 | 406 | 809 | 6 | 469 | 831 |
+| ARM64 ReleaseSafe | 89 | 472 | 930 | 95 | 543 | 925 |
+
+Use the client built above with the same pinned Go peer dependencies.
+
+```sh
+python3 -B tools/test_armor_quic_shaped_interop.py
+python3 -B tools/armor_quic_shaped_interop.py \
+  --client .zig-cache/armor-quic-proof-client --go "$(command -v go)"
+```
+
+The QUIC, HTTP/3, WebTransport and listener selection passed 381 tests in each of Debug and ReleaseSafe, with three skips in each. Local regression tests include the five-byte ACK boundary, sparse ACK ranges, allocation failures, repeated timeouts and both endpoints' address-validation states. Variable latency, reordering on live links and native ARM performance still require separate measurements.
+
 ### OCSP for verified QUIC clients
 
 A client can [request or require a leaf staple](../architecture/crypto.md#verified-quic-connections). `.disabled` preserves the original ClientHello. `.request` permits absence on an ordinary leaf. `.require` needs a current authenticated response on every leaf. All modes enforce Must-Staple. A solicited response must occur exactly once on the leaf when present. The [Certificate parser](../../src/proto/quic_server_trust.zig) checks the framing of every entry, including certificates outside the selected path.
