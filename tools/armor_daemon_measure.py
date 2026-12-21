@@ -8,6 +8,11 @@ Run with the local daemon and OpenSSL executables:
       --binary zig-out/bin/onyx-server \
       --openssl /usr/bin/openssl
 
+    PYTHONDONTWRITEBYTECODE=1 python3 -B tools/armor_daemon_measure.py \
+      --binary zig-out/bin/onyx-server \
+      --openssl /usr/bin/openssl \
+      --chain long-mldsa65
+
 The report is one compact JSON object on stdout. Each warm-up and each measured
 cohort starts a fresh disposable daemon. All daemon and client sockets target
 127.0.0.1; credentials and logs live below the private scratch directory and
@@ -32,9 +37,10 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import armor_ech_reload as ech
+import armor_handshake_memory_pq as memory_pq
 import armor_pq_interop as pq
 
 
@@ -56,6 +62,9 @@ IRC_TIMEOUT_S = 20.0
 GATE_TIMEOUT_S = 30.0
 BATCH_TIMEOUT_S = 45.0
 MAX_IRC_BUFFER = 1 << 20
+CHAIN_SHORT = "short"
+CHAIN_LONG_MLDSA65 = "long-mldsa65"
+CHAIN_CHOICES = (CHAIN_SHORT, CHAIN_LONG_MLDSA65)
 
 
 def require(condition: bool, message: str) -> None:
@@ -69,6 +78,185 @@ def sha256(path: Path) -> str:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def pem_der(path: Path) -> bytes:
+    return ssl.PEM_cert_to_DER_cert(path.read_text(encoding="ascii"))
+
+
+def der_manifest_entry(label: str, der: bytes) -> dict[str, Any]:
+    return {
+        "label": label,
+        "sha256": hashlib.sha256(der).hexdigest(),
+        "der_size_bytes": len(der),
+    }
+
+
+def build_chain_manifest(
+    chain_label: str,
+    presented: Sequence[tuple[str, bytes]],
+    trust_anchor: tuple[str, bytes],
+) -> dict[str, Any]:
+    presented_entries = [der_manifest_entry(label, der) for label, der in presented]
+    trust_entry = der_manifest_entry(*trust_anchor)
+    verified_entries = [*presented_entries, trust_entry]
+    return {
+        "chain": chain_label,
+        "presented_certificate_count": len(presented_entries),
+        "verified_certificate_count": len(verified_entries),
+        "presented_der_bytes": sum(entry["der_size_bytes"] for entry in presented_entries),
+        "verified_der_bytes": sum(entry["der_size_bytes"] for entry in verified_entries),
+        "presented": presented_entries,
+        "verified": verified_entries,
+        "trust_anchor": trust_entry,
+    }
+
+
+def openssl_verify_args(openssl: str, root_cert: Path, intermediates: Path,
+                        leaf_cert: Path) -> tuple[str, ...]:
+    return (
+        openssl,
+        "verify",
+        "-trusted",
+        str(root_cert),
+        "-untrusted",
+        str(intermediates),
+        "-verify_hostname",
+        TLS_NAME,
+        "-purpose",
+        "sslserver",
+        str(leaf_cert),
+    )
+
+
+def preflight_long_chain(openssl: str, work: Path, root_cert: Path, leaf_cert: Path,
+                         intermediate_files: Sequence[Path]) -> dict[str, Any]:
+    intermediates = work / "long-mldsa65-intermediates.pem"
+    intermediates.write_bytes(b"".join(path.read_bytes() for path in intermediate_files))
+    missing_leaf_issuer = work / "long-mldsa65-intermediates-missing-leaf-issuer.pem"
+    missing_leaf_issuer.write_bytes(b"".join(path.read_bytes() for path in intermediate_files[1:]))
+    missing_root_child = work / "long-mldsa65-intermediates-missing-root-child.pem"
+    missing_root_child.write_bytes(b"".join(path.read_bytes() for path in intermediate_files[:-1]))
+
+    complete = subprocess.run(
+        openssl_verify_args(openssl, root_cert, intermediates, leaf_cert),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        text=True,
+    )
+    require(
+        complete.returncode == 0 and not complete.stderr
+        and complete.stdout.strip().endswith(": OK"),
+        "OpenSSL did not verify the complete long ML-DSA issuer chain",
+    )
+
+    missing_leaf = subprocess.run(
+        openssl_verify_args(openssl, root_cert, missing_leaf_issuer, leaf_cert),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        text=True,
+    )
+    leaf_refusal = (missing_leaf.stdout + missing_leaf.stderr).lower()
+    require(
+        missing_leaf.returncode != 0
+        and "error 20 at 0 depth lookup: unable to get local issuer certificate" in leaf_refusal
+        and "usage:" not in leaf_refusal,
+        "OpenSSL did not refuse the long chain with its leaf issuer missing at depth 0",
+    )
+
+    missing_root = subprocess.run(
+        openssl_verify_args(openssl, root_cert, missing_root_child, leaf_cert),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=30,
+        text=True,
+    )
+    root_refusal = (missing_root.stdout + missing_root.stderr).lower()
+    require(
+        missing_root.returncode != 0
+        and "error 20 at 3 depth lookup: unable to get local issuer certificate" in root_refusal
+        and "usage:" not in root_refusal,
+        "OpenSSL did not refuse the long chain with its root-child intermediate missing at depth 3",
+    )
+    return {
+        "complete_chain": "verified",
+        "missing_leaf_issuer": "refused",
+        "missing_leaf_issuer_depth": 0,
+        "missing_root_child_intermediate": "refused",
+        "missing_root_child_depth": 3,
+    }
+
+
+def prepare_identity(openssl: str, work: Path, chain_label: str) -> tuple[
+    tuple[Path, Path], Path, tuple[bytes, ...], tuple[bytes, ...], dict[str, Any],
+]:
+    if chain_label == CHAIN_SHORT:
+        root_cert, root_key = pq.authority(openssl, work, "ED25519")
+        leaf_cert, leaf_key = pq.leaf(openssl, work, "ED25519", (root_cert, root_key))
+        presented_specs = [("leaf", leaf_cert)]
+        identity_cert = leaf_cert
+        private_keys = [root_key, leaf_key]
+        all_certificates = [root_cert, leaf_cert]
+        preflight = None
+    elif chain_label == CHAIN_LONG_MLDSA65:
+        root_cert, root_key = pq.authority(openssl, work, "ML-DSA-65")
+        ca65_1 = memory_pq.create_intermediate(
+            openssl, work, (root_cert, root_key), "ML-DSA-65", 3, "armor-daemon-ca65-1",
+        )
+        ca65_2 = memory_pq.create_intermediate(
+            openssl, work, ca65_1, "ML-DSA-65", 2, "armor-daemon-ca65-2",
+        )
+        ca65_3 = memory_pq.create_intermediate(
+            openssl, work, ca65_2, "ML-DSA-65", 1, "armor-daemon-ca65-3",
+        )
+        ca44 = memory_pq.create_intermediate(
+            openssl, work, ca65_3, "ML-DSA-44", 0, "armor-daemon-ca44",
+        )
+        leaf_cert, leaf_key = pq.leaf(openssl, work, "ED25519", ca44)
+
+        memory_pq.verify_ca(openssl, ca65_1[0], ca65_1[1], "ML-DSA-65", "ML-DSA-65", 3)
+        memory_pq.verify_ca(openssl, ca65_2[0], ca65_2[1], "ML-DSA-65", "ML-DSA-65", 2)
+        memory_pq.verify_ca(openssl, ca65_3[0], ca65_3[1], "ML-DSA-65", "ML-DSA-65", 1)
+        memory_pq.verify_ca(openssl, ca44[0], ca44[1], "ML-DSA-44", "ML-DSA-65", 0)
+
+        ordered_intermediates = (ca44[0], ca65_3[0], ca65_2[0], ca65_1[0])
+        identity_cert = work / "long-mldsa65-server-chain.pem"
+        identity_cert.write_bytes(b"".join(path.read_bytes() for path in (leaf_cert, *ordered_intermediates)))
+        preflight = preflight_long_chain(openssl, work, root_cert, leaf_cert, ordered_intermediates)
+        presented_specs = [
+            ("leaf", leaf_cert),
+            ("ca44-pathlen0", ca44[0]),
+            ("ca65-3-pathlen1", ca65_3[0]),
+            ("ca65-2-pathlen2", ca65_2[0]),
+            ("ca65-1-pathlen3", ca65_1[0]),
+        ]
+        private_keys = [root_key, ca65_1[1], ca65_2[1], ca65_3[1], ca44[1], leaf_key]
+        all_certificates = [root_cert, leaf_cert, ca65_1[0], ca65_2[0], ca65_3[0], ca44[0], identity_cert]
+    else:
+        raise ValueError("unsupported certificate chain")
+
+    for path in (*all_certificates, *private_keys):
+        os.chmod(path, 0o600)
+
+    presented = tuple((label, pem_der(path)) for label, path in presented_specs)
+    root_der = pem_der(root_cert)
+    expected_presented = tuple(der for _, der in presented)
+    expected_verified = (*expected_presented, root_der)
+    manifest = build_chain_manifest(chain_label, presented, ("root", root_der))
+    if preflight is not None:
+        manifest["openssl_preflight"] = preflight
+        require(
+            manifest["presented_certificate_count"] == 5
+            and manifest["verified_certificate_count"] == 6
+            and manifest["presented_der_bytes"] > 16384,
+            "long ML-DSA certificate chain did not exceed the expected 16 KiB boundary",
+        )
+    return (identity_cert, leaf_key), root_cert, expected_presented, expected_verified, manifest
 
 
 def resolve_openssl(value: str) -> str:
@@ -332,14 +520,15 @@ def parse_client_hello(data: bytes) -> dict[str, Any]:
     }
 
 
-def parse_server_hello(data: bytes) -> dict[str, int]:
+def parse_server_hello(data: bytes) -> dict[str, Any]:
     body = parse_handshake_message(data, 2, "ServerHello")
     require(len(body) >= 38, "truncated TLS ServerHello fixed fields")
     random = body[2:34]
     hrr_random = bytes.fromhex(
         "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
     )
-    require(random != hrr_random, "unexpected TLS HelloRetryRequest")
+    if random == hrr_random:
+        return {"hello_retry_request": True}
     pos = 34
     _, pos = vector8(body, pos, "ServerHello session id")
     require(pos + 3 <= len(body), "truncated TLS ServerHello cipher fields")
@@ -355,7 +544,19 @@ def parse_server_hello(data: bytes) -> dict[str, int]:
     key_length = int.from_bytes(key_share[2:4], "big")
     require(key_length > 0 and key_length == len(key_share) - 4,
             "ServerHello key_share declared length mismatch")
-    return {"selected_group_id": group_id, "server_share_length": key_length}
+    return {
+        "hello_retry_request": False,
+        "selected_group_id": group_id,
+        "server_share_length": key_length,
+    }
+
+
+def parse_certificate_verify(data: bytes) -> dict[str, int]:
+    body = parse_handshake_message(data, 15, "CertificateVerify")
+    scheme, pos = read_u16(body, 0, "CertificateVerify signature scheme")
+    signature, pos = vector16(body, pos, "CertificateVerify signature")
+    require(pos == len(body), "trailing TLS CertificateVerify bytes")
+    return {"signature_scheme_id": scheme, "signature_length": len(signature)}
 
 
 class HandshakeTrace:
@@ -363,7 +564,9 @@ class HandshakeTrace:
         self.finish_gate = finish_gate
         self.abort_workers = abort_workers
         self.client_hellos: list[dict[str, Any]] = []
-        self.server_hellos: list[dict[str, int]] = []
+        self.server_hellos: list[dict[str, Any]] = []
+        self.hello_retry_request_count = 0
+        self.server_certificate_verifies: list[dict[str, int]] = []
         self.server_finished_count = 0
         self.errors: list[str] = []
         self.lock = threading.Lock()
@@ -382,7 +585,13 @@ class HandshakeTrace:
             if direction == "write" and kind == 1:
                 self.client_hellos.append(parse_client_hello(bytes(data)))
             elif direction == "read" and kind == 2:
-                self.server_hellos.append(parse_server_hello(bytes(data)))
+                hello = parse_server_hello(bytes(data))
+                if hello["hello_retry_request"]:
+                    self.hello_retry_request_count += 1
+                else:
+                    self.server_hellos.append(hello)
+            elif direction == "read" and kind == 15:
+                self.server_certificate_verifies.append(parse_certificate_verify(bytes(data)))
             elif direction == "read" and kind == 20:
                 self.server_finished_count += 1
                 if self.finish_gate is not None:
@@ -406,14 +615,28 @@ def make_context(ca_file: Path, trace: HandshakeTrace) -> ssl.SSLContext:
 
 
 def verify_tls(client: ssl.SSLSocket, trace: HandshakeTrace, group: dict[str, Any],
-               expected_leaf_der: bytes) -> dict[str, Any]:
+               expected_leaf_der: bytes, expected_presented_chain: tuple[bytes, ...],
+               expected_verified_chain: tuple[bytes, ...], chain_label: str) -> dict[str, Any]:
     require(client.version() == "TLSv1.3", "client did not verify TLS 1.3")
     require(client.selected_alpn_protocol() == ALPN, "client did not negotiate ALPN irc")
     require(client.session_reused is False, "unexpected resumed TLS session")
     require(client.getpeercert(binary_form=True) == expected_leaf_der,
             "verified TLS peer DER differed from the generated leaf")
+    require(hasattr(client, "get_unverified_chain") and hasattr(client, "get_verified_chain"),
+            "CPython does not expose presented and verified TLS peer chains")
+    presented_chain = tuple(bytes(cert) for cert in client.get_unverified_chain())
+    verified_chain = tuple(bytes(cert) for cert in client.get_verified_chain())
+    require(
+        presented_chain == expected_presented_chain,
+        "TLS peer presented certificate DER differed in count, bytes, or order",
+    )
+    require(
+        verified_chain == expected_verified_chain,
+        "TLS verified certificate DER differed in count, bytes, or order",
+    )
     require(len(trace.client_hellos) == 1 and len(trace.server_hellos) == 1,
             "TLS callback did not retain exactly one ClientHello and ServerHello")
+    require(trace.hello_retry_request_count == 0, "TLS callback observed a HelloRetryRequest")
     hello = trace.client_hellos[0]
     server_hello = trace.server_hellos[0]
     require(CLIENT_GROUPS <= set(hello["supported_group_ids"]),
@@ -423,6 +646,12 @@ def verify_tls(client: ssl.SSLSocket, trace: HandshakeTrace, group: dict[str, An
             "default ClientHello did not send direct shares for both required groups")
     require(server_hello["selected_group_id"] == group["id"],
             "ServerHello selected a group different from the single configured group")
+    require(
+        len(trace.server_certificate_verifies) == 1
+        and trace.server_certificate_verifies[0]["signature_scheme_id"] == 0x0807
+        and trace.server_certificate_verifies[0]["signature_length"] == 64,
+        "TLS callback did not observe one 64-byte Ed25519 CertificateVerify",
+    )
     require(trace.server_finished_count == 1, "TLS callback did not observe exactly one server Finished")
     require(not trace.errors, "TLS callback failed: " + (trace.errors[0] if trace.errors else "unknown error"))
     return {
@@ -430,12 +659,22 @@ def verify_tls(client: ssl.SSLSocket, trace: HandshakeTrace, group: dict[str, An
         "alpn": ALPN,
         "session_reused": False,
         "peer_der_verified": True,
+        "certificate_chain": chain_label,
+        "presented_certificate_count": len(presented_chain),
+        "verified_certificate_count": len(verified_chain),
+        "presented_der_bytes": sum(map(len, presented_chain)),
+        "verified_der_bytes": sum(map(len, verified_chain)),
         "client_supported_group_ids": hello["supported_group_ids"],
         "client_direct_share_lengths": hello["direct_share_lengths"],
         "selected_group_id": server_hello["selected_group_id"],
         "server_share_length": server_hello["server_share_length"],
         "client_hello_count": len(trace.client_hellos),
         "server_hello_count": len(trace.server_hellos),
+        "hello_retry_request_count": trace.hello_retry_request_count,
+        "certificate_verify_count": len(trace.server_certificate_verifies),
+        "certificate_verify_scheme_id": trace.server_certificate_verifies[0]["signature_scheme_id"],
+        "certificate_verify_signature_bytes": trace.server_certificate_verifies[0]["signature_length"],
+        "server_finished_count": trace.server_finished_count,
     }
 
 
@@ -509,6 +748,9 @@ class Worker:
         self.abort_event = abort_event
         self.abort_workers = abort_workers
         self.expected_leaf_der = expected_leaf_der
+        self.expected_presented_chain: tuple[bytes, ...] = ()
+        self.expected_verified_chain: tuple[bytes, ...] = ()
+        self.chain_label = CHAIN_SHORT
         self.cohort = cohort
         self.thread: threading.Thread | None = None
         self.error: str | None = None
@@ -542,7 +784,15 @@ class Worker:
         handshake_start_ns = time.monotonic_ns()
         self.tls.do_handshake()
         tls_verified_ns = time.monotonic_ns()
-        observation = verify_tls(self.tls, self.trace, self.group, self.expected_leaf_der)
+        observation = verify_tls(
+            self.tls,
+            self.trace,
+            self.group,
+            self.expected_leaf_der,
+            self.expected_presented_chain,
+            self.expected_verified_chain,
+            self.chain_label,
+        )
         return {
             "index": self.index,
             "nick": f"adm{self.count}{self.index}",
@@ -624,7 +874,15 @@ class Worker:
             self.raw = None
             self.tls.settimeout(HANDSHAKE_TIMEOUT_S)
             self.tls.do_handshake()
-            observation = verify_tls(self.tls, self.trace, self.group, self.expected_leaf_der)
+            observation = verify_tls(
+                self.tls,
+                self.trace,
+                self.group,
+                self.expected_leaf_der,
+                self.expected_presented_chain,
+                self.expected_verified_chain,
+                self.chain_label,
+            )
             result: dict[str, Any] = {
                 "index": self.index,
                 "nick": f"adm{self.count}{self.index}",
@@ -661,8 +919,9 @@ class BatchControl:
 
 
 def make_workers(count: int, group: dict[str, Any], daemon: Daemon, ca_file: Path,
-                 expected_leaf_der: bytes, cohort: str, control: BatchControl,
-                 gates: list[StageGate]) -> list[Worker]:
+                 expected_leaf_der: bytes, expected_presented_chain: tuple[bytes, ...],
+                 expected_verified_chain: tuple[bytes, ...], chain_label: str,
+                 cohort: str, control: BatchControl, gates: list[StageGate]) -> list[Worker]:
     workers: list[Worker] = []
     for index in range(count):
         trace = HandshakeTrace(gates[1] if cohort == "memory" else None, control.abort)
@@ -670,6 +929,9 @@ def make_workers(count: int, group: dict[str, Any], daemon: Daemon, ca_file: Pat
         raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         worker = Worker(index, count, group, daemon, context, trace, raw, gates,
                         control.abort_event, control.abort, expected_leaf_der, cohort)
+        worker.expected_presented_chain = expected_presented_chain
+        worker.expected_verified_chain = expected_verified_chain
+        worker.chain_label = chain_label
         workers.append(worker)
     return workers
 
@@ -709,8 +971,9 @@ def cleanup_workers(workers: list[Worker], control: BatchControl) -> None:
 
 
 def run_timing_cohort(binary: Path, work: Path, group: dict[str, Any], count: int,
-                      identity: tuple[Path, Path], ca_file: Path,
-                      expected_leaf_der: bytes) -> dict[str, Any]:
+                      identity: tuple[Path, Path], ca_file: Path, expected_leaf_der: bytes,
+                      expected_presented_chain: tuple[bytes, ...],
+                      expected_verified_chain: tuple[bytes, ...], chain_label: str) -> dict[str, Any]:
     daemon: Daemon | None = None
     workers: list[Worker] = []
     control = BatchControl()
@@ -718,8 +981,10 @@ def run_timing_cohort(binary: Path, work: Path, group: dict[str, Any], count: in
     control.add_gate(start_barrier)
     try:
         daemon = launch_daemon(binary, work, group, identity)
-        workers = make_workers(count, group, daemon, ca_file, expected_leaf_der,
-                               "timing", control, [])
+        workers = make_workers(
+            count, group, daemon, ca_file, expected_leaf_der, expected_presented_chain,
+            expected_verified_chain, chain_label, "timing", control, [],
+        )
         for worker in workers:
             thread = threading.Thread(target=worker.run_timing, args=(start_barrier,),
                                       name=f"armor-daemon-timing-{worker.index}", daemon=False)
@@ -732,6 +997,7 @@ def run_timing_cohort(binary: Path, work: Path, group: dict[str, Any], count: in
         return {
             "cohort": "timing",
             "group": group["name"],
+            "chain": chain_label,
             "configured_group_id": group["id"],
             "client_count": count,
             "clients": clients,
@@ -748,8 +1014,9 @@ def run_timing_cohort(binary: Path, work: Path, group: dict[str, Any], count: in
 
 
 def run_memory_cohort(binary: Path, work: Path, group: dict[str, Any], count: int,
-                      identity: tuple[Path, Path], ca_file: Path,
-                      expected_leaf_der: bytes) -> dict[str, Any]:
+                      identity: tuple[Path, Path], ca_file: Path, expected_leaf_der: bytes,
+                      expected_presented_chain: tuple[bytes, ...],
+                      expected_verified_chain: tuple[bytes, ...], chain_label: str) -> dict[str, Any]:
     daemon: Daemon | None = None
     workers: list[Worker] = []
     control = BatchControl()
@@ -760,8 +1027,10 @@ def run_memory_cohort(binary: Path, work: Path, group: dict[str, Any], count: in
         daemon = launch_daemon(binary, work, group, identity)
         idle = memory_snapshot(daemon, "daemon_idle_before_clients", None)
         baseline = {"vmrss_kib": idle["vmrss_kib"], "vmhwm_kib": idle["vmhwm_kib"]}
-        workers = make_workers(count, group, daemon, ca_file, expected_leaf_der,
-                               "memory", control, gates)
+        workers = make_workers(
+            count, group, daemon, ca_file, expected_leaf_der, expected_presented_chain,
+            expected_verified_chain, chain_label, "memory", control, gates,
+        )
         for worker in workers:
             thread = threading.Thread(target=worker.run_memory,
                                       name=f"armor-daemon-memory-{worker.index}", daemon=False)
@@ -782,6 +1051,7 @@ def run_memory_cohort(binary: Path, work: Path, group: dict[str, Any], count: in
         return {
             "cohort": "memory",
             "group": group["name"],
+            "chain": chain_label,
             "configured_group_id": group["id"],
             "client_count": count,
             "memory_unit": "KiB",
@@ -801,13 +1071,20 @@ def run_memory_cohort(binary: Path, work: Path, group: dict[str, Any], count: in
 
 
 def run_cohort(binary: Path, root: Path, group: dict[str, Any], count: int,
-               cohort: str, identity: tuple[Path, Path], ca_file: Path,
-               expected_leaf_der: bytes) -> dict[str, Any]:
+               cohort: str, identity: tuple[Path, Path], ca_file: Path, expected_leaf_der: bytes,
+               expected_presented_chain: tuple[bytes, ...],
+               expected_verified_chain: tuple[bytes, ...], chain_label: str) -> dict[str, Any]:
     work = root / f"{cohort}-{group['name']}-{count}-{time.monotonic_ns()}"
     work.mkdir(mode=0o700)
     if cohort == "timing":
-        return run_timing_cohort(binary, work, group, count, identity, ca_file, expected_leaf_der)
-    return run_memory_cohort(binary, work, group, count, identity, ca_file, expected_leaf_der)
+        return run_timing_cohort(
+            binary, work, group, count, identity, ca_file, expected_leaf_der,
+            expected_presented_chain, expected_verified_chain, chain_label,
+        )
+    return run_memory_cohort(
+        binary, work, group, count, identity, ca_file, expected_leaf_der,
+        expected_presented_chain, expected_verified_chain, chain_label,
+    )
 
 
 def version_text(binary: Path) -> str:
@@ -819,18 +1096,31 @@ def version_text(binary: Path) -> str:
     return (result.stdout or result.stderr).strip()
 
 
-def main() -> int:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path,
                         default=ROOT / "zig-out/bin/onyx-server")
     parser.add_argument("--openssl", default="/usr/bin/openssl")
     parser.add_argument("--scratch-dir", type=Path,
                         default=ROOT / ".zig-cache")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--chain",
+        choices=CHAIN_CHOICES,
+        default=CHAIN_SHORT,
+        help="certificate profile (default: short Ed25519 CA and leaf)",
+    )
+    return parser.parse_args(argv)
+
+
+def main() -> int:
+    args = parse_args()
     require(sys.platform.startswith("linux") and Path("/proc/self/status").is_file(),
             "Linux /proc is required for daemon RSS measurements")
     require(hasattr(ssl.SSLContext, "_msg_callback"),
             "CPython SSLContext._msg_callback is required for wire group verification")
+    require(hasattr(ssl.SSLSocket, "get_unverified_chain")
+            and hasattr(ssl.SSLSocket, "get_verified_chain"),
+            "CPython presented and verified TLS chain accessors are required")
     binary = args.binary.resolve(strict=True)
     require(binary.is_file() and os.access(binary, os.X_OK), "daemon binary is not executable")
     openssl = resolve_openssl(args.openssl)
@@ -870,6 +1160,7 @@ def main() -> int:
             "host": HOST,
             "tls_server_name": TLS_NAME,
             "irc_server_name": SERVER_NAME,
+            "chain": args.chain,
             "tls_version": "TLSv1.3",
             "alpn": ALPN,
             "client_group_policy": f"CPython {ssl.OPENSSL_VERSION} defaults; no explicit client group restriction",
@@ -880,37 +1171,80 @@ def main() -> int:
             ],
             "client_counts": list(CLIENT_COUNTS),
             "rounds_per_group_and_client_count": ROUNDS,
+            "fresh_daemons_per_profile": 40,
+            "warmup_daemon_count": 4,
+            "measured_cohort_count": 36,
+            "timing_client_count": 78,
+            "gated_client_count": 78,
+            "rss_observation_count": 90,
             "memory_cohort_pause": "each client pauses in the incoming server Finished callback at an N+1 barrier, then holds verified TLS and exact 001/PONG sessions open",
             "daemon_restart": "one fresh daemon for every warm-up or timing/memory cohort",
-            "tls_verification": "CA-only trust, hostname localhost, exact generated leaf DER, TLS 1.3, ALPN irc, session_reused false",
+            "tls_verification": "CA-only trust, hostname localhost, exact presented and verified DER chains, TLS 1.3, ALPN irc, Ed25519 CertificateVerify, one Finished, session_reused false",
         },
         "warmups": [],
         "samples": [],
     }
     with tempfile.TemporaryDirectory(prefix="armor-daemon-measure-", dir=scratch_parent) as temporary:
         root = Path(temporary)
-        ca = pq.authority(openssl, root, "ED25519")
-        identity = pq.leaf(openssl, root, "ED25519", ca)
-        for path in (*ca, *identity):
-            os.chmod(path, 0o600)
-        ca_file = ca[0]
-        expected_leaf_der = ssl.PEM_cert_to_DER_cert(identity[0].read_text(encoding="ascii"))
+        identity, ca_file, expected_presented_chain, expected_verified_chain, chain_manifest = (
+            prepare_identity(openssl, root, args.chain)
+        )
+        expected_leaf_der = expected_presented_chain[0]
+        report["certificate_chain_manifest"] = chain_manifest
         for group in GROUPS:
             for cohort in ("timing", "memory"):
                 print(f"warm-up {cohort} {group['name']} clients=1", file=sys.stderr, flush=True)
-                run_cohort(binary, root, group, 1, cohort, identity, ca_file, expected_leaf_der)
-                report["warmups"].append({"group": group["name"], "client_count": 1,
-                                          "cohort": cohort, "measured": False, "status": "passed"})
+                run_cohort(
+                    binary, root, group, 1, cohort, identity, ca_file, expected_leaf_der,
+                    expected_presented_chain, expected_verified_chain, args.chain,
+                )
+                report["warmups"].append({
+                    "group": group["name"],
+                    "chain": args.chain,
+                    "client_count": 1,
+                    "cohort": cohort,
+                    "measured": False,
+                    "status": "passed",
+                })
         for group in GROUPS:
             for count in CLIENT_COUNTS:
                 for round_index in range(1, ROUNDS + 1):
                     for cohort in ("timing", "memory"):
                         print(f"measure {cohort} {group['name']} clients={count} round={round_index}",
                               file=sys.stderr, flush=True)
-                        sample = run_cohort(binary, root, group, count, cohort,
-                                            identity, ca_file, expected_leaf_der)
+                        sample = run_cohort(
+                            binary, root, group, count, cohort, identity, ca_file,
+                            expected_leaf_der, expected_presented_chain, expected_verified_chain,
+                            args.chain,
+                        )
                         sample["round"] = round_index
                         report["samples"].append(sample)
+    measured_clients = {
+        cohort: sum(
+            sample["client_count"]
+            for sample in report["samples"]
+            if sample["cohort"] == cohort
+        )
+        for cohort in ("timing", "memory")
+    }
+    rss_observations = sum(
+        len(sample["snapshots"])
+        for sample in report["samples"]
+        if sample["cohort"] == "memory"
+    )
+    require(len(report["warmups"]) == 4, "certificate profile did not complete four excluded warm-ups")
+    require(len(report["samples"]) == 36, "certificate profile did not complete 36 measured cohorts")
+    require(measured_clients == {"timing": 78, "memory": 78},
+            "certificate profile did not complete 78 timing and 78 gated clients")
+    require(rss_observations == 90, "certificate profile did not collect 90 RSS observations")
+    report["matrix"] = {
+        "warmup_cohorts_excluded": len(report["warmups"]),
+        "measured_cohorts": len(report["samples"]),
+        "timing_clients": measured_clients["timing"],
+        "gated_clients": measured_clients["memory"],
+        "rss_observations": rss_observations,
+        "fresh_daemons": len(report["warmups"]) + len(report["samples"]),
+    }
     require(sha256(binary) == artifact_hash, "daemon binary changed during measurement")
     require(sha256(Path(openssl)) == openssl_hash, "OpenSSL executable changed during measurement")
     print(json.dumps(report, separators=(",", ":"), sort_keys=True))
