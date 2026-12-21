@@ -272,7 +272,7 @@ Use a complete, directly signed [X.509 certificate revocation list (CRL)](https:
 | First load or restart | Verify the issuer name, signing permission, key identifier, signature, scope, validity window and minimum number before making a credential available. Fail if a required list is missing. |
 | Normal refresh | Require a strictly higher number. This profile also requires that neither `thisUpdate` nor `nextUpdate` move backwards. Keep unaffected credentials and their existing borrowers. Remove every revoked generation, including staged and draining entries, and cancel its permissions. |
 | Invalid refresh | Block signing, cancel outstanding permissions and preserve the last accepted version and any higher trusted minimum. Require a valid update before resuming. |
-| Status expires during a handshake | Refuse a proof at or after `nextUpdate`, even when the credential and the selection deadline remain valid. |
+| Status expires during a handshake | Never authorize a proof from the expired list. The [periodic signer](../audit/armor-roadmap-validation.md#periodic-issuer-updates) can obtain a newer signed list before use. Keep the original selection deadline. |
 | Process handoff | Require the successor to establish the same or a newer issuer decision before taking ownership. Do not transfer a signing seed or a live permission in the checkpoint. |
 
 For a managed deployment, the issuer must publish an updated list and the service owner must retain the minimum in a trusted store across process and host changes. Advance it before allowing the successor to serve. Test loss of access to that store, restoration of an older filesystem snapshot and an issuer key change. An operator withdrawing a local fingerprint must separately arrange for a CA revocation if the decision needs to survive restart. Revocation of one serial does not retire every certificate ever issued for the same key.
@@ -338,6 +338,14 @@ also restore the signer into a new directory and over an older backup.
 Both require a trusted supervisor to retain the latest issuer decision
 outside the restored storage.
 
+The [periodic update checks](../audit/armor-roadmap-validation.md#periodic-issuer-updates)
+cover list replacement while the signer is idle, withdrawal between
+ClientHellos and recovery after an interrupted update. The supervisor
+must arrange publication of a strictly newer list before each read.
+A failed acquisition stops signing until restart. Select an interval
+the issuer can sustain and account for an earlier read on first use
+or expiry.
+
 Before adopting this design for a service, establish the following.
 
 1. Bind each worker to the intended service, issuer and supervisor
@@ -364,7 +372,7 @@ use disposable keys, loopback workers and local issuer records.
 | --- | --- | --- |
 | One slow connection | Hold one retry while nine other handshakes finish. Measure two fresh clients after eight simultaneous selections. | Measure queueing and latency under sustained traffic on target machines. |
 | Cancellation or timeout | Close each endpoint, reuse all eight pin slots repeatedly and complete fresh handshakes after expiry. | Verify scheduling and overload decisions in the production supervisor. |
-| Issuer update during traffic | Refuse both waiting and new clients after revocation or failed acquisition. Reopen the latest issuer history on restart. | Exercise periodic updates, issuer rollover and independent checkpoint recovery across hosts. |
+| Issuer update during traffic | Refresh on the timer and before using expired status. Refuse waiting and new clients after revocation or failed acquisition. Recover the latest issuer history on restart. | Exercise issuer rollover and independent checkpoint recovery across hosts. Verify the managed publication schedule. |
 | Storage delay | Keep the refresh off the registry lock. A pending decision prevents proof delivery while other slots can cancel or expire. | Bound recovery and shutdown when the storage worker cannot finish. |
 | Supervisor or signer loss | Drain accepted retries after closing admission. On signer loss, fail unfinished handshakes and recover with fresh connections. | Verify continuity and crash recovery with the actual supervisor and live listener. |
 
@@ -490,7 +498,7 @@ Use the existing [QUIC harness](../../tools/quic_interop.sh) and [browser harnes
 | CLI behavior | `zig build test-cli` | Stable command help, invalid combinations, DNS checks, trust roots, JSON and text output, exit status and clean shutdown. |
 | Post-quantum peer | [OpenSSL](../../tools/armor_pq_interop.py), [Go](../../tools/armor_go_pq_interop.py) and [two-certificate chains](../../tools/armor_pq_compression_interop.py) | Both TCP roles now have [a second TLS peer](../audit/armor-roadmap-validation.md#go-tls-peer). Keep the [record-version regression](../audit/armor-roadmap-validation.md#record-version-on-a-retry) and distinguish offered compression from actual transmission. |
 | Experimental ML-DSA signing | [Credential rotation](../../tools/armor_mldsa_rotation_interop.py), [server handshakes](../../tools/armor_mldsa_server_interop.py), [mixed identities](../../tools/armor_mixed_interop.py), [mutual TLS](../../tools/armor_mldsa_client_interop.py), [P-256 issuers](../../tools/armor_mldsa_issuer_interop.py), [ML-DSA issuers and lists](../../tools/armor_pq_issuer_interop.py), [issuer revocation](../../tools/armor_mldsa_crl_interop.py), [local recovery](../../tools/armor_mldsa_state_restart.py), [checkpoint recovery](../../tools/armor_mldsa_recovery_interop.py) and [Linux listener handoff](../../tools/armor_mixed_handoff.py) | Repeat with a managed issuer and a production supervisor that retains the latest issuer decisions across hosts. |
-| Separate signing process | [Linux custody exercises](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing) and [supervised admission](../audit/armor-roadmap-validation.md#supervised-signer-admission) | Verify one selection across HRR, proof-time revocation, cancellation, deadline expiry and restart with the retained issuer history. Repeat under a managed supervisor with storage and signing delays. |
+| Separate signing process | [Linux custody exercises](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing) and [supervised admission](../audit/armor-roadmap-validation.md#supervised-signer-admission) | Verify one selection across HRR, [periodic issuer updates](../audit/armor-roadmap-validation.md#periodic-issuer-updates), cancellation, deadline expiry and restart with the retained issuer history. Repeat under a managed supervisor with storage and signing delays. |
 | QUIC client proof policy | [Six endpoint schemes and two issuer families](../../tools/armor_quic_proof_interop.py) | Require the configured group and proof on the wire, verify the actual path and check stream delivery and both refusal reasons. |
 | OCSP requests and responses | [OpenSSL vectors](../../tools/armor_quic_status_interop.py) and [Armor verification](../../tools/armor_quic_status.zig) | Match the complete request against the reference encoder. Check the issuer name in the leaf, the selected key, the signer identity and authorization, status and expiry. |
 | Long chains with asymmetric limits | [Record and allocator measurements](../audit/armor-roadmap-validation.md#asymmetric-tls-record-limits) | Verify both directions across 18 combinations of limit and handshake mode. |

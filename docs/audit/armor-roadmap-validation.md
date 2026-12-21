@@ -853,7 +853,7 @@ run_custody_check() {
     --armor zig-out/bin/armor --openssl /path/to/openssl-4.1.1 "$@"
 }
 for driver in interop strict recovery lifecycle batch service \
-    service_lifecycle service_storage
+    service_lifecycle service_storage service_periodic service_schedule service_cadence
 do
   run_custody_check "$driver" || exit 1
 done
@@ -877,7 +877,7 @@ managed key storage, concurrent signing throughput or production handoff.
 The [batch driver](../../tools/armor_custody_batch.py) uses the same
 binaries and arguments as the single-connection checks. Each run covers
 three ML-DSA issuers. The four Linux builds each ran against OpenSSL
-3.5.9 and 4.1.1. Each build also passed the 43 cases rooted at
+3.5.9 and 4.1.1. Each build also passed the 51 cases rooted at
 `tools/armor_custody_signer.zig` with the signer module arguments above.
 
 | Check | Evidence across eight runs |
@@ -894,9 +894,10 @@ wait for that decision within their own leases.
 
 ### Supervised signer admission
 
-The nine drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
-completed 56 runs across four builds. Five drivers used both OpenSSL
-versions. The two lifecycle drivers, restart and storage used 4.1.1.
+The twelve drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
+completed 68 runs across four builds. Five drivers used both OpenSSL
+versions. The two lifecycle drivers, restart, storage and the three
+periodic update drivers used 4.1.1.
 Checksums matched for the input sources and binaries before and after
 the recorded runs.
 
@@ -926,8 +927,8 @@ slot reuse. They cannot predict service latency.
 
 | Linux target | Debug | ReleaseSafe |
 | --- | --- | --- |
-| Native x86-64 | 66–121 ms | 14–21 ms |
-| Emulated ARM64 | 692–1,046 ms | 129–194 ms |
+| Native x86-64 | 71–123 ms | 15–24 ms |
+| Emulated ARM64 | 703–1,106 ms | 146–185 ms |
 
 The [lifecycle](../../tools/armor_custody_service_lifecycle.py) and
 [restart](../../tools/armor_custody_service_restart.py) drivers ran with
@@ -978,7 +979,38 @@ could observe the signer closing its side at expiry, independently of the
 TLS process timeout. The signer stayed alive until the list arrived and
 saved the accepted decision despite the failed connection. A permanently
 blocked read can still delay process exit and release of the issuer lock.
-The experiment covers one configured refresh per activation.
+
+### Periodic issuer updates
+
+The [supervised signer](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
+accepts `--admit FD COUNT --refresh-interval-ms N` before the usual
+scheme and certificate arguments. Supply an initial CRL, an issuer
+state directory and `--refresh-crl PATH MIN`. Without the interval
+the first proof still triggers just one update. With the interval,
+**each read requires a newer complete list**, even when the last
+accepted list has time left.
+
+Each of the four Linux builds ran three checks with OpenSSL 4.1.1.
+
+| Driver | Observed behavior |
+| --- | --- |
+| [Periodic publication](../../tools/armor_custody_service_periodic.py) | With each of the three ML-DSA issuer types, the first proof committed a new list before the three-second timer. An idle update then withdrew a leaf pinned across HelloRetryRequest. Both that retry and a fresh connection failed. An eligible replacement recovered. |
+| [Scheduling and shutdown](../../tools/armor_custody_service_schedule.py) | Seven invalid configurations failed before key input. Cancelling before the first update left state unchanged. A first proof reused a completed idle update. Two pairs of held retries completed across two separate reads of a private FIFO. |
+| [Wall-clock expiry](../../tools/armor_custody_service_cadence.py) | Three signers still held the second list when it expired before the 60-second timer. A held retry and a fresh selection each installed the third list and succeeded. A higher-numbered replacement with the same expired deadline failed. The pending record survived and a current list restored service. |
+
+A second publication test let the timer read an unchanged file. That
+signer refused a worker and stayed failed after a newer file had been
+available for another full interval. Restart rejected the older list
+and accepted the newer one. The interruption check stopped a signer
+during its second idle read. Its pending decision survived restart
+even with an older checkpoint.
+
+When the last worker cancelled during a read, the control socket closed
+before storage resumed. A complete list committed successfully. An
+empty read kept the pending decision and caused the process to fail
+despite the clean cancellation. Each saved record matched a separately
+prepared reference. The tests used disposable credentials and a local
+publisher. They do not measure managed CA publication latency.
 
 ### Mixed server credentials
 

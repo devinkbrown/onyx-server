@@ -837,16 +837,39 @@ permits later admissions but makes the final exit unsuccessful. Control
 failure stops admission and allows accepted work to finish. A supervisor
 that loses contact must account for missing results as unresolved.
 
-**Issuer updates.** With a configured refresh the first digest wakes a
-single storage worker. It persists the pending decision, reads and checks
-the list and persists the accepted decision before updating the registry.
-Pin and cancellation operations can proceed during storage waits. All
-proofs wait for the same decision, each with its original deadline.
-Expiry of the initiating pin does not undo the issuer transaction.
-A failed update prevents signing for the remainder of the run. A valid
-revocation can withdraw an already pinned leaf. Registry updates and
-signing still share a lock. Shutdown joins the storage worker before
-closing the issuer store, so stalled storage can delay process exit.
+**Issuer updates.** By default, `--refresh-crl PATH MIN` requests one
+update on the first proof. A supervisor can also schedule recurring
+updates by placing `--refresh-interval-ms N` immediately after
+`--admit CONTROL_FD COUNT`. This requires a refresh path and minimum.
+The interval is a decimal integer from 1 through 4,294,967,295 without
+a sign or leading zero. It does not extend the admission timeout.
+
+The [scheduler](../../tools/armor_custody_refresh.zig) starts its first
+interval after validating the initial credential. The first proof or
+the timer can trigger the first update. If an idle update already
+succeeded, the first proof uses that decision. Each successful update
+starts a new monotonic interval. In periodic mode, a selection or proof
+at or beyond the installed list's [nextUpdate](https://www.rfc-editor.org/rfc/rfc5280.html#section-5.1.2.5)
+also requires a new list, even if the interval has time left.
+
+The supervisor must publish a complete signed list at the same path
+before each acquisition. Use atomic replacement. Each new list must
+advance the CRL number, meet the trusted minimum and preserve or advance
+both update times. An unchanged file fails this profile. The signer
+does not fetch lists from the network.
+
+One storage thread persists the pending decision, reads and checks the
+list and persists the accepted decision before updating the registry.
+Cancellations and selections with current status can proceed during
+storage waits. All proofs wait for the same decision within their
+original deadlines. A failed update blocks further signing until restart.
+A valid revocation can withdraw an already pinned leaf. Registry updates
+and signing share a lock. A proof already issued cannot be recalled.
+
+An expired pin does not cancel an issuer transaction. Shutdown closes
+the channels and joins the storage thread before closing the issuer
+store. An unsuccessful update makes the process fail even if the final
+worker cancelled cleanly. Stalled storage can delay exit.
 
 The signer requires an issuer state directory and a signed CRL. On
 restart use `--crl-state DIR`. For a new private store the supervisor can
