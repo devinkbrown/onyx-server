@@ -16,6 +16,7 @@ import contextlib
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -108,10 +109,36 @@ def send_keys(process: subprocess.Popen, pq_identity: mixed.Identity,
     process.stdin.close()
 
 
-def wait_same_listener(process: subprocess.Popen, log: Path, port: int) -> None:
-    observed = server.wait_listening(process, log)
-    check(observed == f"127.0.0.1:{port}", "server did not adopt the supervisor listener",
-          observed)
+def _status(code: int | None) -> str:
+    if code is None:
+        return "still running"
+    if code < 0:
+        try:
+            return f"signal {signal.Signals(-code).name}"
+        except ValueError:
+            return f"signal {-code}"
+    return f"exit {code}"
+
+
+def wait_same_listener(process: subprocess.Popen, log: Path, port: int, *, case: str, role: str) -> None:
+    where = f"case={case} role={role}"
+    try:
+        observed = server.wait_listening(process, log)
+    except RuntimeError:
+        code = process.poll()
+        timeout = "timeout, " if code is None else ""
+        failure = f"{where}: listener not ready ({timeout}{_status(code)})"
+    except OSError:
+        code = process.poll()
+        failure = f"{where}: listener log I/O failure ({_status(code)})"
+    else:
+        code = process.poll()
+        check(code is None, f"{where}: peer exited after reporting listener ({_status(code)})")
+        check(observed == f"127.0.0.1:{port}", f"{where}: server did not adopt the supervisor listener")
+        return
+    # Leave the handler before raising. The helper's exception may contain
+    # a log excerpt or a local path, even when chaining is suppressed.
+    raise RuntimeError(failure) from None
 
 
 def inherited_startup_failure(
@@ -280,7 +307,7 @@ def case(
             checkpoints=snapshots() if refresh is not None else None,
         ) as a_server:
             send_keys(a_server, pq_a, ed_a)
-            wait_same_listener(a_server, a_log, port)
+            wait_same_listener(a_server, a_log, port, case=label, role="A")
 
             a_client_log = work / f"{label}-client-a.log"
             with hrr_gate.HRRGate(("127.0.0.1", port), timeout=20.0) as gate:
@@ -356,7 +383,7 @@ def case(
                             # queued TCP connection.
                             backlog_readable(supervisor, True, f"{label} before B keys")
                             send_keys(b_server, pq_b, ed_b)
-                            wait_same_listener(b_server, b_log, port)
+                            wait_same_listener(b_server, b_log, port, case=label, role="B")
                             complete_echo(
                                 b_client, b_client_log, selected_b, suite_b,
                                 retry=False, label=f"{label} B",
@@ -475,7 +502,7 @@ def restore_listener(
                     (current_lists[0], 0), (current_lists[1], 0), *states, checkpoints=checkpoints,
                 ) as process:
                     send_keys(process, *identities)
-                    wait_same_listener(process, log, port)
+                    wait_same_listener(process, log, port, case=policy, role="restore")
                     complete_echo(client, client_log, selected, suite, retry=False, label=policy)
                     expected = server.pass_line(selected.scheme, False, "A", len(server.ECHO))
                     server.server_result(process, log, (expected,))
