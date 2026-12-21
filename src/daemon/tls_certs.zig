@@ -35,6 +35,7 @@ const ec_pkcs = @import("../proto/ec_pkcs.zig");
 const x509_selfsign = @import("../proto/x509_selfsign.zig");
 const ecdsa_p256 = @import("../crypto/ecdsa_p256.zig");
 const rsa_sign = @import("../crypto/rsa_sign.zig");
+const tls_mldsa_sign = @import("../crypto/tls_mldsa_sign.zig");
 const x509 = @import("../crypto/x509.zig");
 const random = @import("../crypto/random.zig");
 
@@ -97,6 +98,7 @@ pub const KeyKind = enum {
     ed25519,
     ecdsa_p256,
     rsa,
+    mldsa,
 };
 
 /// Resolved TLS material. `cert_chain` is a leaf-first list of DER
@@ -109,6 +111,7 @@ pub const Loaded = struct {
     signing_key: ?Ed25519.KeyPair = null,
     ecdsa_p256_signing_key: ?ecdsa_p256.KeyPair = null,
     rsa_signing_key: ?rsa_sign.PrivateKey = null,
+    mldsa_signing_key: ?tls_mldsa_sign.SigningKey = null,
     rsa_key_storage: ?[]u8 = null,
 
     pub fn deinit(self: *Loaded, allocator: std.mem.Allocator) void {
@@ -120,6 +123,7 @@ pub const Loaded = struct {
         if (self.ecdsa_p256_signing_key) |*kp| {
             std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
         }
+        if (self.mldsa_signing_key) |*kp| kp.wipe();
         if (self.rsa_key_storage) |storage| {
             std.crypto.secureZero(u8, storage);
             allocator.free(storage);
@@ -166,12 +170,19 @@ fn loadFromDisk(allocator: std.mem.Allocator, io: std.Io, cert_path: []const u8,
     var key = try loadPrivateKey(allocator, io, key_path);
     errdefer key.deinit(allocator);
 
+    if (key.key_kind == .mldsa) {
+        const cert = x509.Certificate.parse(chain[0]) catch return error.KeyMismatch;
+        const mldsa_key = key.mldsa_signing_key orelse return error.KeyMismatch;
+        if (!mldsa_key.matchesLeafSpki(cert.spki_der)) return error.KeyMismatch;
+    }
+
     return .{
         .cert_chain = chain,
         .key_kind = key.key_kind,
         .signing_key = key.signing_key,
         .ecdsa_p256_signing_key = key.ecdsa_p256_signing_key,
         .rsa_signing_key = key.rsa_signing_key,
+        .mldsa_signing_key = key.mldsa_signing_key,
         .rsa_key_storage = key.takeRsaStorage(),
     };
 }
@@ -233,6 +244,7 @@ const LoadedKey = struct {
     signing_key: ?Ed25519.KeyPair = null,
     ecdsa_p256_signing_key: ?ecdsa_p256.KeyPair = null,
     rsa_signing_key: ?rsa_sign.PrivateKey = null,
+    mldsa_signing_key: ?tls_mldsa_sign.SigningKey = null,
     rsa_key_storage: ?[]u8 = null,
 
     fn deinit(self: *LoadedKey, allocator: std.mem.Allocator) void {
@@ -242,6 +254,7 @@ const LoadedKey = struct {
         if (self.ecdsa_p256_signing_key) |*kp| {
             std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
         }
+        if (self.mldsa_signing_key) |*kp| kp.wipe();
         if (self.rsa_key_storage) |storage| {
             std.crypto.secureZero(u8, storage);
             allocator.free(storage);
@@ -292,7 +305,15 @@ fn loadPrivateKey(allocator: std.mem.Allocator, io: std.Io, path: []const u8) Er
 
     if (is_sec1_ec) return loadEc(der);
 
-    // PKCS#8 / DER: probe Ed25519, then EC P-256, then RSA.
+    // PKCS#8 / DER: probe ML-DSA (RFC 9881 seed-only), Ed25519, EC P-256, then RSA.
+    if (tls_mldsa_sign.isSeedOnlyPkcs8Der(der)) {
+        const mldsa_key = tls_mldsa_sign.SigningKey.fromPkcs8Der(der) catch return error.UnsupportedAlgorithm;
+        return .{
+            .key_kind = .mldsa,
+            .mldsa_signing_key = mldsa_key,
+        };
+    }
+
     if (ed25519_pkcs8.parse(der)) |seed| {
         var seed_copy = seed;
         defer std.crypto.secureZero(u8, &seed_copy);

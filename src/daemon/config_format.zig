@@ -844,6 +844,14 @@ pub const Config = struct {
         cert_path: ?[]const u8 = null,
         /// PEM/DER private key path; paired with `cert_path`.
         key_path: ?[]const u8 = null,
+        /// Optional secondary post-quantum ML-DSA certificate chain + key path.
+        /// Both must be set together; when loaded, TLS 1.3 chooses between this
+        /// chain and the classical default per ClientHello `signature_algorithms`.
+        pq_cert_file: ?[]const u8 = null,
+        pq_key_file: ?[]const u8 = null,
+        /// Prefer the secondary ML-DSA chain when a client offers both ML-DSA
+        /// and the classical default's signature scheme.
+        prefer_pq_cert: bool = true,
         /// CN/SAN used for the self-signed bootstrap leaf when no files are set.
         dns_name: []const u8 = "localhost",
         /// Request (but do not require) a client certificate so SASL EXTERNAL
@@ -1279,6 +1287,8 @@ pub const Config = struct {
         allocator.free(self.tls.dns_name);
         if (self.tls.cert_path) |value| allocator.free(value);
         if (self.tls.key_path) |value| allocator.free(value);
+        if (self.tls.pq_cert_file) |value| allocator.free(value);
+        if (self.tls.pq_key_file) |value| allocator.free(value);
         for (self.tls.sni) |s| {
             freeStringList(allocator, s.server_names);
             allocator.free(s.cert_path);
@@ -1352,6 +1362,9 @@ pub const TomlError = toml.ParseError || error{
     @"tls.groups",
     @"tls.require_hybrid_kex",
     @"tls.allow_mldsa_client_cert",
+    @"tls.pq_cert_file",
+    @"tls.pq_key_file",
+    @"tls.prefer_pq_cert",
     @"tls.delegated_credentials",
     @"tls.delegated_credentials.key_out_dir is not supported: the delegated private key never leaves process memory",
     /// `[webtransport]` QUIC policy keys: wrong type, out of range, or an
@@ -1373,6 +1386,9 @@ pub fn tlsPolicyHint(err: anyerror) ?[]const u8 {
         error.@"tls.require_hybrid_kex" => "Set require_hybrid_kex to true or false. When true, use enable_tls12 = false, early_data_max_size = 0 and webtransport.early_data = false. Omit groups or list only hybrid groups (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024).",
         error.@"tls.groups" => "Choose 1 to 8 distinct groups from X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM512, MLKEM768, MLKEM1024, x25519 and secp256r1 (P-256 or P256). WebTransport requires at least one QUIC-supported group.",
         error.@"tls.allow_mldsa_client_cert" => "Set allow_mldsa_client_cert to true or false. When true, also set request_client_cert to true. Clients may still decline the certificate request.",
+        error.@"tls.pq_cert_file" => "Set both pq_cert_file and pq_key_file together to a matching ML-DSA certificate chain and RFC 9881 seed-only private key.",
+        error.@"tls.pq_key_file" => "Set both pq_cert_file and pq_key_file together to a matching ML-DSA certificate chain and RFC 9881 seed-only private key.",
+        error.@"tls.prefer_pq_cert" => "Set prefer_pq_cert to true or false.",
         error.@"tls.strict_alpn" => "Set strict_alpn to true or false. The default rejects unmatched ALPN offers. Clients that omit ALPN can still connect.",
         error.@"tls.alpn" => std.fmt.comptimePrint("List up to {d} distinct protocol names of 1 to 255 bytes each. Use alpn = [] to disable ALPN.", .{Config.max_tls_alpn_protocols}),
         error.@"webtransport.early_data" => "Set early_data to true or false. Enabling it requires resumption = true. Leave it off with require_hybrid_kex.",
@@ -1956,6 +1972,15 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     cfg.tls.port = try portField(doc, "tls.port", cfg.tls.port);
     try setOpt(allocator, resolver, doc.getString("tls.cert_path"), &cfg.tls.cert_path);
     try setOpt(allocator, resolver, doc.getString("tls.key_path"), &cfg.tls.key_path);
+    try setOpt(allocator, resolver, doc.getString("tls.pq_cert_file"), &cfg.tls.pq_cert_file);
+    try setOpt(allocator, resolver, doc.getString("tls.pq_key_file"), &cfg.tls.pq_key_file);
+    if ((cfg.tls.pq_cert_file != null) != (cfg.tls.pq_key_file != null)) {
+        return if (cfg.tls.pq_cert_file == null) error.@"tls.pq_cert_file" else error.@"tls.pq_key_file";
+    }
+    if (doc.get("tls.prefer_pq_cert")) |value| switch (value.*) {
+        .boolean => |b| cfg.tls.prefer_pq_cert = b,
+        else => return error.@"tls.prefer_pq_cert",
+    };
     try setStr(allocator, resolver, doc.getString("tls.dns_name"), &cfg.tls.dns_name);
     if (try optBool(&doc, "tls.request_client_cert")) |b| cfg.tls.request_client_cert = b;
     if (try optBool(&doc, "tls.enable_tls12")) |b| cfg.tls.enable_tls12 = b;
@@ -3218,6 +3243,9 @@ const restart_required_config_fields = [_][]const u8{
 const startup_only_config_fields = [_][]const u8{
     // Group and proof settings are projected when the listeners start.
     "tls.require_hybrid_kex",
+    "tls.pq_cert_file",
+    "tls.pq_key_file",
+    "tls.prefer_pq_cert",
     "tls.alpn",
     "tls.strict_alpn",
     "tls.groups",
@@ -5611,6 +5639,18 @@ test "parseToml: a [[tls.sni]] entry missing required keys is rejected" {
         base ++ "[[tls.sni]]\nserver_names=[]\ncert_path=\"a.pem\"\nkey_path=\"a.key\"\n",
         .{},
     ));
+}
+
+test "parseToml: pq_cert_file and pq_key_file must be paired and prefer_pq_cert is boolean" {
+    const base = "[node]\nid=1\n[listen]\nirc=6680\n[tls]\n";
+    try testing.expectError(error.@"tls.pq_key_file", parseToml(testing.allocator, base ++ "pq_cert_file='pq.pem'\n", .{}));
+    try testing.expectError(error.@"tls.pq_cert_file", parseToml(testing.allocator, base ++ "pq_key_file='pq.key'\n", .{}));
+    try testing.expectError(error.@"tls.prefer_pq_cert", parseToml(testing.allocator, base ++ "prefer_pq_cert='yes'\n", .{}));
+    var cfg = try parseToml(testing.allocator, base ++ "pq_cert_file='pq.pem'\npq_key_file='pq.key'\nprefer_pq_cert=false\n", .{});
+    defer cfg.deinit(testing.allocator);
+    try testing.expectEqualStrings("pq.pem", cfg.tls.pq_cert_file.?);
+    try testing.expectEqualStrings("pq.key", cfg.tls.pq_key_file.?);
+    try testing.expect(!cfg.tls.prefer_pq_cert);
 }
 
 test "parseToml: hybrid-only TLS excludes TLS 1.2, alternative groups and early data" {

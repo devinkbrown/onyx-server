@@ -1091,6 +1091,11 @@ fn snapshotConfigDigest(allocator: Allocator, config: quic_handshake.Config) Sna
             hashSizedBytes(&hash, key.n);
             hashSizedBytes(&hash, key.e);
         },
+        .mldsa => |key| {
+            hash.update(&.{4});
+            hashSizedInt(&hash, key.scheme.toInt());
+            hashSizedBytes(&hash, config.cert_chain[0]);
+        },
     }
     hashSizedInt(&hash, config.alpn_protocols.len);
     for (config.alpn_protocols) |alpn| hashSizedBytes(&hash, alpn);

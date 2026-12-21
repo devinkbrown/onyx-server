@@ -277,6 +277,16 @@ pub const Config = struct {
     /// client's signature_algorithms offers (RFC 8446 §4.4.3). When set, this
     /// takes precedence over the Ed25519 and ECDSA signing keys.
     rsa_signing_key: ?rsa_sign.PrivateKey = null,
+    /// ML-DSA-44/65/87 seed-only signing key whose public key is the leaf
+    /// certificate's RFC 9881 SPKI.
+    mldsa_signing_key: ?tls_mldsa_sign.SigningKey = null,
+    /// Optional secondary post-quantum ML-DSA certificate chain and signing key
+    /// paired with a classical default credential. Selected per ClientHello1
+    /// according to `signature_algorithms` and `prefer_pq_cert`, and pinned
+    /// across HRR.
+    pq_cert_chain: []const []const u8 = &.{},
+    pq_signing_key: ?tls_mldsa_sign.SigningKey = null,
+    prefer_pq_cert: bool = true,
     /// ALPN protocols the server is willing to select, in preference order.
     /// Empty disables ALPN negotiation.
     alpn_protocols: []const []const u8 = &.{},
@@ -426,6 +436,7 @@ pub const Config = struct {
 
 // Keep the existing server API for config loaders and embedders.
 const tls_mldsa = @import("tls_mldsa.zig");
+const tls_mldsa_sign = @import("tls_mldsa_sign.zig");
 const tls_policy = @import("tls.zig");
 const armor_tls_v2_enabled = @hasDecl(@import("root"), "ArmorTlsV2ServerIdentity");
 const ArmorTlsV2ServerIdentity = if (armor_tls_v2_enabled)
@@ -514,6 +525,7 @@ pub const SniCert = struct {
     signing_key: ?Ed25519.KeyPair = null,
     ecdsa_p256_signing_key: ?ecdsa_p256.KeyPair = null,
     rsa_signing_key: ?rsa_sign.PrivateKey = null,
+    mldsa_signing_key: ?tls_mldsa_sign.SigningKey = null,
     /// Optional DER OCSPResponse to staple for this cert (like `Config.ocsp_staple`).
     ocsp_staple: []const u8 = &.{},
     /// Optional RFC 9345 delegated credential bound to THIS entry's
@@ -529,6 +541,7 @@ pub const SigningKey = union(enum) {
     ed25519: Ed25519.KeyPair,
     ecdsa_p256: ecdsa_p256.KeyPair,
     rsa: rsa_sign.PrivateKey,
+    mldsa: tls_mldsa_sign.SigningKey,
 };
 
 pub const FeedResult = union(enum) {
@@ -909,6 +922,9 @@ pub const Server = struct {
     /// or null for the default top-level cert. Pinned on ClientHello1 and NOT
     /// re-derived on ClientHello2 (a HelloRetryRequest must not change the cert).
     sni_cert: ?usize = null,
+    /// True when the dual PQ/classical credential selected `config.pq_cert_chain`
+    /// on ClientHello1. Pinned across HRR.
+    use_pq_cert: bool = false,
     /// SHA-256 of the SNI host_name advertised in ClientHello1 (null ⇒ no
     /// server_name was present). RFC 8446 §4.1.2 excludes SNI from the fields a
     /// client may change across a HelloRetryRequest, so ClientHello2 must carry
@@ -988,6 +1004,9 @@ pub const Server = struct {
                 config.signing_key != null or
                 config.ecdsa_p256_signing_key != null or
                 config.rsa_signing_key != null or
+                config.mldsa_signing_key != null or
+                config.pq_cert_chain.len != 0 or
+                config.pq_signing_key != null or
                 config.sni_certs.len != 0 or
                 config.delegated_credential != null or
                 config.enable_raw_public_key or
@@ -1019,6 +1038,11 @@ pub const Server = struct {
             // the client rejects (mismatched key vs presented leaf). A boot-time error
             // is far clearer than a silent per-handshake failure.
             if (!leafKeyKindMatches(config.cert_chain[0], default_key)) return error.LeafKeyMismatch;
+            if (config.pq_cert_chain.len != 0 or config.pq_signing_key != null) {
+                if (config.pq_cert_chain.len == 0) return error.NoCertificate;
+                const pq_key = config.pq_signing_key orelse return error.NoSigningKey;
+                if (!leafKeyKindMatches(config.pq_cert_chain[0], .{ .mldsa = pq_key })) return error.LeafKeyMismatch;
+            }
             // Every SNI cert must be independently presentable (chain + a signing key
             // whose type matches its leaf's public key).
             for (config.sni_certs) |entry| {
@@ -2859,6 +2883,7 @@ pub const Server = struct {
         } else {
             self.ch1_sni_digest = sniDigest(sni_name);
             self.sni_cert = self.selectSniCert(sni_name);
+            self.use_pq_cert = self.selectPqCert();
         }
         if (comptime armor_tls_v2_enabled) {
             if (self.v2_identity != null)
@@ -3592,12 +3617,47 @@ pub const Server = struct {
         return null;
     }
 
-    /// The cert chain to present for this handshake (SNI-selected or default).
+    /// Select the optional secondary ML-DSA credential when no SNI cert
+    /// matched. Pinned on ClientHello1 so HRR never swaps leaf credentials.
+    fn selectPqCert(self: *const Server) bool {
+        if (self.sni_cert != null) return false;
+        if (self.config.pq_cert_chain.len == 0) return false;
+        const pq_key = self.config.pq_signing_key orelse return false;
+        const offered = checkedClientSignatureAlgorithms(self.client_sig_algs) catch return false;
+        const effective = self.client_sig_algs_cert orelse self.client_sig_algs;
+        const pq_sig_ok = tls_signature_scheme.offers(offered, pq_key.scheme);
+        const pq_chain_ok = !self.config.enforce_cert_signature_algorithms or
+            effective == null or
+            certChainConformsToSchemes(self.config.pq_cert_chain, effective.?);
+        const pq_ok = pq_sig_ok and pq_chain_ok;
+        if (!pq_ok) return false;
+        if (self.config.prefer_pq_cert) return true;
+        const classical_key = activeSigningKey(self.config) orelse return true;
+        const classical_sig_ok = keySatisfiesOffers(classical_key, offered);
+        const classical_chain_ok = !self.config.enforce_cert_signature_algorithms or
+            effective == null or
+            certChainConformsToSchemes(self.config.cert_chain, effective.?);
+        return !(classical_sig_ok and classical_chain_ok);
+    }
+
+    fn keySatisfiesOffers(key: SigningKey, offered: []const u8) bool {
+        return switch (key) {
+            .ed25519 => tls_signature_scheme.offers(offered, .ed25519),
+            .ecdsa_p256 => tls_signature_scheme.offers(offered, .ecdsa_secp256r1_sha256),
+            .rsa => |rsa| for ([_]u16{ scheme_rsa_pss_rsae_sha256, scheme_rsa_pss_rsae_sha384, scheme_rsa_pss_rsae_sha512 }) |want| {
+                if (tls_signature_scheme.offers(offered, tls_signature_scheme.SignatureScheme.fromInt(want)) and rsaPssFits(rsa, rsaPssHash(want).?)) break true;
+            } else false,
+            .mldsa => |mldsa| tls_signature_scheme.offers(offered, mldsa.scheme),
+        };
+    }
+
+    /// The cert chain to present for this handshake (SNI-selected, PQ, or default).
     fn activeCertChain(self: *const Server) []const []const u8 {
         if (comptime armor_tls_v2_enabled) {
             if (self.v2_identity) |provider| return provider.chain();
         }
         if (self.sni_cert) |i| return self.config.sni_certs[i].cert_chain;
+        if (self.use_pq_cert and self.config.pq_cert_chain.len != 0) return self.config.pq_cert_chain;
         return self.config.cert_chain;
     }
 
@@ -3716,15 +3776,13 @@ pub const Server = struct {
         return self.config.ocsp_staple;
     }
 
-    /// The signing key matching the presented leaf (SNI-selected or default),
-    /// with the same rsa › ecdsa › ed25519 precedence as `activeSigningKey`.
+    /// The signing key matching the presented leaf (SNI-selected, PQ, or default).
     fn activeSigningKeyResolved(self: *const Server) ?SigningKey {
-        const i = self.sni_cert orelse return activeSigningKey(self.config);
-        const entry = self.config.sni_certs[i];
-        if (entry.rsa_signing_key) |key| return .{ .rsa = key };
-        if (entry.ecdsa_p256_signing_key) |key| return .{ .ecdsa_p256 = key };
-        if (entry.signing_key) |key| return .{ .ed25519 = key };
-        return null;
+        if (self.sni_cert) |i| return sniEntrySigningKey(self.config.sni_certs[i]);
+        if (self.use_pq_cert) {
+            if (self.config.pq_signing_key) |key| return .{ .mldsa = key };
+        }
+        return activeSigningKey(self.config);
     }
 
     /// RFC 9345: the DC configured for the selected certificate — the SNI entry's
@@ -3980,6 +4038,13 @@ pub const Server = struct {
                 try appendU16(self.allocator, &body, @intCast(sig.len));
                 try body.appendSlice(self.allocator, sig);
             },
+            .mldsa => |key| {
+                var sig_buf: [tls_mldsa_sign.max_signature_len]u8 = undefined;
+                const sig_len = key.signCertificateVerify(input, &sig_buf) catch return error.InternalError;
+                try appendU16(self.allocator, &body, key.scheme.toInt());
+                try appendU16(self.allocator, &body, @intCast(sig_len));
+                try body.appendSlice(self.allocator, sig_buf[0..sig_len]);
+            },
         }
         try self.emit(out, .certificate_verify, body.items);
     }
@@ -4002,10 +4067,12 @@ pub const Server = struct {
         const offered = try checkedClientSignatureAlgorithms(self.client_sig_algs);
         if (self.activeDelegatedCredential() != null) return;
         const key = self.activeSigningKeyResolved() orelse return error.NoSigningKey;
+        const mldsa_candidate: [1]u16 = if (key == .mldsa) .{key.mldsa.scheme.toInt()} else .{0};
         const candidates: []const u16 = switch (key) {
             .ed25519 => &.{scheme_ed25519},
             .ecdsa_p256 => &.{scheme_ecdsa_secp256r1_sha256},
             .rsa => &.{ scheme_rsa_pss_rsae_sha256, scheme_rsa_pss_rsae_sha384, scheme_rsa_pss_rsae_sha512 },
+            .mldsa => &mldsa_candidate,
         };
         for (candidates) |want| {
             if (!tls_signature_scheme.offers(offered, tls_signature_scheme.SignatureScheme.fromInt(want))) continue;
@@ -4579,6 +4646,7 @@ pub fn validateServerNameExtension(data: []const u8) error{BadHandshake}!void {
 }
 
 fn activeSigningKey(config: Config) ?SigningKey {
+    if (config.mldsa_signing_key) |key| return .{ .mldsa = key };
     if (config.rsa_signing_key) |key| return .{ .rsa = key };
     if (config.ecdsa_p256_signing_key) |key| return .{ .ecdsa_p256 = key };
     if (config.signing_key) |key| return .{ .ed25519 = key };
@@ -4605,6 +4673,7 @@ fn validateDelegatedCredential(dc: DelegatedCredential, leaf_key: SigningKey) Er
 /// The signing key an `SniCert` entry would present, with the same
 /// rsa › ecdsa › ed25519 precedence as `activeSigningKeyResolved`.
 fn sniEntrySigningKey(entry: SniCert) ?SigningKey {
+    if (entry.mldsa_signing_key) |key| return .{ .mldsa = key };
     if (entry.rsa_signing_key) |key| return .{ .rsa = key };
     if (entry.ecdsa_p256_signing_key) |key| return .{ .ecdsa_p256 = key };
     if (entry.signing_key) |key| return .{ .ed25519 = key };
@@ -4612,17 +4681,23 @@ fn sniEntrySigningKey(entry: SniCert) ?SigningKey {
 }
 
 /// Whether `leaf_der`'s subjectPublicKey algorithm matches the type of `key`
-/// (the key that will produce this leaf's CertificateVerify). Conservative: if
-/// the leaf can't be parsed or its key type isn't recognized, returns true so a
-/// parser gap never blocks boot on an otherwise-valid cert — the point is only to
-/// catch a DEFINITE rsa/ecdsa/ed25519 mismatch early.
+/// (the key that will produce this leaf's CertificateVerify). For ML-DSA keys
+/// the check is strict and verifies exact SPKI binding.
 fn leafKeyKindMatches(leaf_der: []const u8, key: SigningKey) bool {
+    switch (key) {
+        .mldsa => |mldsa| {
+            const cert = x509.Certificate.parse(leaf_der) catch return false;
+            return mldsa.matchesLeafSpki(cert.spki_der);
+        },
+        else => {},
+    }
     const cert = x509.Certificate.parse(leaf_der) catch return true;
     const pk = x509.extractPublicKey(cert.spki_der) catch return true;
     const want: std.meta.Tag(x509.SubjectPublicKey) = switch (key) {
         .rsa => .rsa,
         .ecdsa_p256 => .ecdsa_p256,
         .ed25519 => .ed25519,
+        .mldsa => unreachable,
     };
     return std.meta.activeTag(pk) == want;
 }
@@ -4637,6 +4712,7 @@ fn signingKeyMatchesScheme(key: SigningKey, scheme: u16) bool {
         .ed25519 => .ed25519,
         .ecdsa_p256 => .ecdsa_secp256r1_sha256,
         .rsa => .rsa_pss_rsae_sha256,
+        .mldsa => |mldsa| mldsa.scheme,
     };
     return want.toInt() == scheme;
 }

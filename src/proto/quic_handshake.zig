@@ -79,6 +79,8 @@ const ecdh_p256 = @import("../crypto/ecdh_p256.zig");
 const ecdh_p384 = @import("../crypto/ecdh_p384.zig");
 const ecdsa_p256 = @import("../crypto/ecdsa_p256.zig");
 const rsa_sign = @import("../crypto/rsa_sign.zig");
+const tls_mldsa_sign = @import("../crypto/tls_mldsa_sign.zig");
+const x509 = @import("../crypto/x509.zig");
 
 const tls_keyshare = @import("tls_keyshare.zig");
 const tls_extension = @import("tls_extension.zig");
@@ -438,6 +440,7 @@ pub const SigningKey = union(enum) {
     ed25519: Ed25519.KeyPair,
     ecdsa_p256: ecdsa_p256.KeyPair,
     rsa: rsa_sign.PrivateKey,
+    mldsa: tls_mldsa_sign.SigningKey,
 };
 
 /// The TLS SignatureScheme that `SigningKey` emits in CertificateVerify.
@@ -446,6 +449,7 @@ fn signingKeyScheme(key: *const SigningKey) tls_signature_scheme.SignatureScheme
         .ed25519 => .ed25519,
         .ecdsa_p256 => .ecdsa_secp256r1_sha256,
         .rsa => .rsa_pss_rsae_sha256,
+        .mldsa => |m| m.scheme,
     };
 }
 
@@ -615,6 +619,10 @@ pub const Server = struct {
 
     pub fn init(allocator: Allocator, config: Config) Error!Server {
         if (config.cert_chain.len == 0) return error.NoCertificate;
+        if (config.signing_key == .mldsa) {
+            const cert = x509.Certificate.parse(config.cert_chain[0]) catch return error.BadConfig;
+            if (!config.signing_key.mldsa.matchesLeafSpki(cert.spki_der)) return error.BadConfig;
+        }
         try validateGroupOrder(config.group_order);
         var seed: [kx.X25519Kx.seed_len]u8 = undefined;
         if (config.x25519_seed) |s| {
@@ -1529,6 +1537,12 @@ pub const Server = struct {
                 const sig = rsa_sign.signPss(key, .sha256, &digest, &salt, &sig_buf) catch return error.SignatureFailed;
                 try appendU16(self.allocator, &body, @intCast(sig.len));
                 try body.appendSlice(self.allocator, sig);
+            },
+            .mldsa => |key| {
+                var sig_buf: [tls_mldsa_sign.max_signature_len]u8 = undefined;
+                const sig_len = key.signCertificateVerify(input, &sig_buf) catch return error.SignatureFailed;
+                try appendU16(self.allocator, &body, @intCast(sig_len));
+                try body.appendSlice(self.allocator, sig_buf[0..sig_len]);
             },
         }
         try self.emit(out, .certificate_verify, body.items);
@@ -3419,7 +3433,6 @@ fn rmsT(comptime KS: type, handshake_secret: *const [max_hash_len]u8, transcript
 /// Extract the Ed25519 public key from a leaf certificate's DER SPKI (test-only;
 /// the server's certs are Ed25519 self-signed). Reuses the x509 DER reader.
 fn ed25519KeyFromCert(der: []const u8) !Ed25519.PublicKey {
-    const x509 = @import("../crypto/x509.zig");
     const cert = x509.parse(der) catch return error.BadHandshake;
     var spki = x509.DerReader.init(cert.spki_value);
     _ = spki.readExpected(x509.Tag.sequence) catch return error.BadHandshake; // AlgorithmIdentifier
@@ -4385,7 +4398,6 @@ fn replaceCertificateSpkiAndSign(
     new_spki: []const u8,
     signer: Ed25519.KeyPair,
 ) ![]u8 {
-    const x509 = @import("../crypto/x509.zig");
     const link = try x509_verify.linkInfo(certificate);
     var top = x509.DerReader.init(certificate);
     const cert_seq = try top.readExpected(x509.Tag.sequence);

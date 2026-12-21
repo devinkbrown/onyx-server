@@ -120,6 +120,7 @@ pub fn buildSniCerts(
             .signing_key = sni_material.signing_key,
             .ecdsa_p256_signing_key = sni_material.ecdsa_p256_signing_key,
             .rsa_signing_key = sni_material.rsa_signing_key,
+            .mldsa_signing_key = sni_material.mldsa_signing_key,
         };
     }
 

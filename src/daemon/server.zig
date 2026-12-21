@@ -2582,6 +2582,13 @@ pub const Config = struct {
     /// CertificateVerify with ecdsa_secp256r1_sha256 (and the 1.2 leg natively).
     /// This is the common Let's Encrypt / ACME leaf type.
     tls_ecdsa_signing_key: ?ecdsa_p256.KeyPair = null,
+    /// ML-DSA-44/65/87 seed-only key matching the primary leaf cert's RFC 9881 SPKI.
+    tls_mldsa_signing_key: ?@import("../crypto/tls_mldsa_sign.zig").SigningKey = null,
+    /// Optional secondary ML-DSA certificate chain and key paired with the
+    /// classical default credential (TLS 1.3 only; TLS 1.2 stays classical).
+    tls_pq_cert_chain: []const []const u8 = &.{},
+    tls_pq_signing_key: ?@import("../crypto/tls_mldsa_sign.zig").SigningKey = null,
+    tls_prefer_pq_cert: bool = true,
     /// Additional SNI-selectable certificates (`[[tls.sni]]`, loaded by main.zig).
     /// When a ClientHello's server_name matches an entry, the TLS listener presents
     /// that entry's chain+key instead of the default leaf. Borrowed for the server's
@@ -6681,7 +6688,7 @@ pub const LinuxServer = struct {
     /// key. Shared by the implicit-TLS and wss listener gates.
     fn certReady(config: Config) bool {
         return config.tls_cert_chain.len != 0 and
-            (config.tls_signing_key != null or config.tls_rsa_signing_key != null or config.tls_ecdsa_signing_key != null);
+            (config.tls_signing_key != null or config.tls_rsa_signing_key != null or config.tls_ecdsa_signing_key != null or config.tls_mldsa_signing_key != null);
     }
 
     /// Validate a reloaded leaf chain before it goes live on REHASH. Mirrors the
@@ -9457,6 +9464,10 @@ pub const LinuxServer = struct {
             .signing_key = self.config.tls_signing_key,
             .ecdsa_p256_signing_key = self.config.tls_ecdsa_signing_key,
             .rsa_signing_key = self.config.tls_rsa_signing_key,
+            .mldsa_signing_key = self.config.tls_mldsa_signing_key,
+            .pq_cert_chain = self.config.tls_pq_cert_chain,
+            .pq_signing_key = self.config.tls_pq_signing_key,
+            .prefer_pq_cert = self.config.tls_prefer_pq_cert,
             .request_client_cert = request_client_cert,
             .allow_mldsa_client_cert = request_client_cert and self.config.tls_allow_mldsa_client_cert,
             .sni_certs = self.config.tls_sni_certs,
@@ -50338,7 +50349,7 @@ pub const LinuxServer = struct {
                     tls12_chain = loaded.cert_chain;
                     // 1.2 RSA leg signs with the shared tls_rsa_signing_key (set below).
                 },
-                .ed25519 => {
+                .ed25519, .mldsa => {
                     new_tls12 = try tls_certs.bootstrapTls12(self.allocator, io, tls.dns_name);
                     tls12_chain = new_tls12.?.cert_chain;
                     tls12_key = new_tls12.?.key;

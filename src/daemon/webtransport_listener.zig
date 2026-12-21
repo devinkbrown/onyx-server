@@ -1939,6 +1939,11 @@ fn deriveResetKeyFromSigningKey(key: quic_handshake.SigningKey) [32]u8 {
             @memcpy(buf[1 .. 1 + n], k.d[0..n]);
             break :blk buf[0 .. 1 + n];
         },
+        .mldsa => |k| blk: {
+            buf[0] = 4;
+            @memcpy(buf[1..33], &k.seed);
+            break :blk buf[0..33];
+        },
     };
     return quic_retry.deriveStaticResetKey(ikm);
 }
@@ -4183,9 +4188,19 @@ fn validateTls(tls: TlsConfig) !void {
     if (tls.cert_chain.len == 0) return error.InvalidConfig;
     for (tls.cert_chain) |der| _ = try x509.parse(der);
     const certificate = try x509.parse(tls.cert_chain[0]);
-    const public = try x509.extractPublicKey(certificate.spki_der);
     const challenge = "onyx/webtransport/configured-key-possession/1";
+    if (tls.signing_key == .mldsa) {
+        const mldsa_key = tls.signing_key.mldsa;
+        if (!mldsa_key.matchesLeafSpki(certificate.spki_der)) return error.ConfigMismatch;
+        var sig_buf: [@import("../crypto/tls_mldsa_sign.zig").max_signature_len]u8 = undefined;
+        const sig_len = try mldsa_key.signCertificateVerify(challenge, &sig_buf);
+        const leaf = try @import("../crypto/tls_mldsa.zig").parseSpki(certificate.spki_der);
+        try leaf.verify(mldsa_key.scheme, challenge, sig_buf[0..sig_len]);
+        return;
+    }
+    const public = try x509.extractPublicKey(certificate.spki_der);
     switch (tls.signing_key) {
+        .mldsa => unreachable,
         .ed25519 => |key| {
             if (public != .ed25519 or !std.mem.eql(u8, public.ed25519, &key.public_key.bytes)) return error.ConfigMismatch;
             const sig = try key.sign(challenge, null);

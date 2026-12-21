@@ -94,6 +94,7 @@ pub const Controller = struct {
             .ed25519 => .{ .ed25519 = loaded.signing_key orelse return error.InvalidRuntime },
             .ecdsa_p256 => .{ .ecdsa_p256 = loaded.ecdsa_p256_signing_key orelse return error.InvalidRuntime },
             .rsa => .{ .rsa = loaded.rsa_signing_key orelse return error.InvalidRuntime },
+            .mldsa => .{ .mldsa = loaded.mldsa_signing_key orelse return error.InvalidRuntime },
         };
         return .{ .cert_chain = loaded.cert_chain, .signing_key = key };
     }
@@ -104,6 +105,7 @@ pub const Controller = struct {
             .ed25519 => |*key| material.signing_key = key,
             .ecdsa_p256 => |*key| material.ecdsa_p256_signing_key = key,
             .rsa => |*key| material.rsa_signing_key = key,
+            .mldsa => return error.InvalidRuntime,
         }
         return native_windows_tls_material.encodeSnapshot(allocator, .{ .default = material, .tls12_mode = .disabled });
     }

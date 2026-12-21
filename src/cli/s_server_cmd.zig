@@ -184,6 +184,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
         .signing_key = m.loaded.signing_key,
         .ecdsa_p256_signing_key = m.loaded.ecdsa_p256_signing_key,
         .rsa_signing_key = m.loaded.rsa_signing_key,
+        .mldsa_signing_key = m.loaded.mldsa_signing_key,
         .alpn_protocols = alpn,
         .request_client_cert = opts.request_client_cert,
         .allow_mldsa_client_cert = opts.allow_mldsa_client_cert,
@@ -227,11 +228,14 @@ fn wipeConfigKeys(cfg: *tls_server.Config) void {
     if (cfg.ecdsa_p256_signing_key) |*kp| {
         std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key));
     }
+    if (cfg.mldsa_signing_key) |*kp| kp.wipe();
+    if (cfg.pq_signing_key) |*kp| kp.wipe();
     if (cfg.delegated_credential) |*dc| {
         switch (dc.private_key) {
             .ed25519 => |*kp| std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key)),
             .ecdsa_p256 => |*kp| std.crypto.secureZero(u8, std.mem.asBytes(&kp.secret_key)),
             .rsa => {},
+            .mldsa => |*kp| kp.wipe(),
         }
     }
 }
@@ -240,6 +244,12 @@ fn wipeConfigKeys(cfg: *tls_server.Config) void {
 /// SPKI and of the delegated credential's SPKI (same comparison `dc mint`
 /// uses), not merely keys of the right type.
 fn checkKeys(m: *const Material) !void {
+    if (m.loaded.mldsa_signing_key) |mldsa_key| {
+        const cert = @import("onyx_server").crypto.x509.Certificate.parse(m.loaded.cert_chain[0]) catch return error.InvalidCertificate;
+        if (!mldsa_key.matchesLeafSpki(cert.spki_der)) return error.KeyMismatch;
+        if (m.dc_key != null) return error.UnsupportedAlgorithm;
+        return;
+    }
     var leaf_key: dc_mint.LeafKey = if (m.loaded.ecdsa_p256_signing_key) |kp|
         .{ .ecdsa_p256 = kp }
     else if (m.loaded.signing_key) |kp|

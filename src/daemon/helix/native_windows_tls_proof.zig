@@ -55,6 +55,7 @@ pub fn digestLoaded(loaded: *const tls_certs.Loaded) Error!Digest {
         .ed25519 => if (loaded.signing_key == null) return error.InvalidMaterial,
         .ecdsa_p256 => if (loaded.ecdsa_p256_signing_key == null) return error.InvalidMaterial,
         .rsa => if (loaded.rsa_signing_key == null) return error.InvalidMaterial,
+        .mldsa => return error.InvalidMaterial,
     }
     return digest(fromLoaded(loaded));
 }

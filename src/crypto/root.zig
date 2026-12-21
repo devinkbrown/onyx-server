@@ -69,6 +69,7 @@ pub const tls_engine_fuzz = @import("tls_engine_fuzz.zig");
 pub const tls_fuzz = @import("tls_fuzz.zig");
 pub const tls_handshake_reassembly = @import("tls_handshake_reassembly.zig");
 pub const tls_kat = @import("tls_kat.zig");
+pub const tls_mldsa_sign = @import("tls_mldsa_sign.zig");
 pub const tls_mldsa = @import("tls_mldsa.zig");
 pub const tls_props = @import("tls_props.zig");
 pub const tls_record = @import("tls_record.zig");
@@ -160,6 +161,7 @@ test {
     _ = tls_fuzz;
     _ = tls_handshake_reassembly;
     _ = tls_kat;
+    _ = tls_mldsa_sign;
     _ = tls_mldsa;
     _ = tls_props;
     _ = tls_record;

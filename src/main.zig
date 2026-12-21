@@ -413,6 +413,7 @@ fn recordWindowsTlsMaterial(proof: *windows_config_proof.EffectiveBuilder, loade
             try proof.record(.tls, "p256-private", &secret);
         },
         .rsa => try proof.record(.tls, "rsa-private-der", loaded.rsa_key_storage orelse return error.InvalidWindowsTlsMaterial),
+        .mldsa => return error.InvalidWindowsTlsMaterial,
     }
 }
 
@@ -2607,6 +2608,8 @@ pub fn main(init: std.process.Init) !void {
     // (server.Config borrows them). No STARTTLS — this is a separate TLS port.
     var tls_loaded: ?onyx_server.daemon.tls_certs.Loaded = null;
     defer if (tls_loaded) |*t| t.deinit(allocator);
+    var tls_pq_loaded: ?onyx_server.daemon.tls_certs.Loaded = null;
+    defer if (tls_pq_loaded) |*t| t.deinit(allocator);
     var tls12_loaded: ?onyx_server.daemon.tls_certs.Tls12 = null;
     defer if (tls12_loaded) |*t| t.deinit(allocator);
     // [[tls.sni]] additional certs: each entry's on-disk cert+key is loaded with
@@ -2716,6 +2719,33 @@ pub fn main(init: std.process.Init) !void {
                 srv_cfg.tls_signing_key = tls_loaded.?.signing_key;
                 srv_cfg.tls_rsa_signing_key = tls_loaded.?.rsa_signing_key;
                 srv_cfg.tls_ecdsa_signing_key = tls_loaded.?.ecdsa_p256_signing_key;
+                srv_cfg.tls_mldsa_signing_key = tls_loaded.?.mldsa_signing_key;
+                srv_cfg.tls_prefer_pq_cert = h.tls.prefer_pq_cert;
+                if (h.tls.pq_cert_file != null and h.tls.pq_key_file != null) {
+                    var loaded_pq = onyx_server.daemon.tls_certs.loadOrBootstrap(allocator, init.io, .{
+                        .enabled = false,
+                        .cert_path = h.tls.pq_cert_file,
+                        .key_path = h.tls.pq_key_file,
+                        .dns_name = h.tls.dns_name,
+                    }) catch |err| {
+                        if (builtin.os.tag == .windows or managed_prelude != null or native_incoming != null) return err;
+                        std.debug.print("onyx-server: [tls].pq_cert_file/pq_key_file load failed ({s}); TLS disabled\n", .{@errorName(err)});
+                        break :tls_material;
+                    };
+                    if (loaded_pq.key_kind != .mldsa) {
+                        loaded_pq.deinit(allocator);
+                        return error.UnsupportedAlgorithm;
+                    }
+                    validateTlsChain(loaded_pq.cert_chain) catch |err| {
+                        loaded_pq.deinit(allocator);
+                        if (builtin.os.tag == .windows or managed_prelude != null or native_incoming != null) return err;
+                        std.debug.print("onyx-server: [tls].pq_cert_file validation failed ({s}); TLS disabled\n", .{@errorName(err)});
+                        break :tls_material;
+                    };
+                    tls_pq_loaded = loaded_pq;
+                    srv_cfg.tls_pq_cert_chain = tls_pq_loaded.?.cert_chain;
+                    srv_cfg.tls_pq_signing_key = tls_pq_loaded.?.mldsa_signing_key;
+                }
                 srv_cfg.tls_sni_certs = tls_sni_certs;
                 if (tls_ech_loaded) |e| {
                     srv_cfg.tls_ech_keys = e.keys;
@@ -4503,7 +4533,7 @@ pub fn main(init: std.process.Init) !void {
             break :wt;
         }
         const signing_key: onyx_server.proto.quic_handshake.SigningKey =
-            if (srv_cfg.tls_ecdsa_signing_key) |k| .{ .ecdsa_p256 = k } else if (srv_cfg.tls_signing_key) |k| .{ .ed25519 = k } else if (srv_cfg.tls_rsa_signing_key) |k| .{ .rsa = k } else {
+            if (srv_cfg.tls_ecdsa_signing_key) |k| .{ .ecdsa_p256 = k } else if (srv_cfg.tls_signing_key) |k| .{ .ed25519 = k } else if (srv_cfg.tls_rsa_signing_key) |k| .{ .rsa = k } else if (srv_cfg.tls_mldsa_signing_key) |k| .{ .mldsa = k } else {
                 if (comptime builtin.os.tag == .windows) return error.WebTransportSigningKeyRequired;
                 std.debug.print("onyx-server: [listen] webtransport={d} ignored — no usable TLS signing key\n", .{srv_cfg.webtransport_port});
                 break :wt;
