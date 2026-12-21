@@ -47,6 +47,7 @@ TOOL_INPUTS = (
     "tools/armor_resume_client.zig",
     "tools/armor_ech_interop.py",
     "tools/armor_ech_dot_interop.py",
+    "tools/armor_ech_dot_ct_interop.py",
     "tools/armor_ech_provision_interop.py",
     "tools/armor_mldsa_client_interop.py",
     "tools/armor_mldsa_sign_interop.py",
@@ -94,6 +95,17 @@ DOT_CASES = (
     "PASS optional authenticated DoT HTTPS/SVCB profile with h2",
     "PASS authenticated SVCB/address TTL expiry during a delayed origin handshake",
     "PASS fail-closed DoT authentication, AD, owner, alias, TTL, SVCB and address refusals",
+)
+
+DOT_CT_CASES = (
+    "PASS signed localhost CT list, two SCTs, trusted DoT and direct ECH",
+    "PASS two signed SCTs delivered on both ECH attempts",
+    "PASS second ECH attempt with one SCT is refused by the two-log quorum",
+    "PASS matched second ECH attempt with two SCTs is accepted",
+    "PASS expired, wrong-audience, rollback and withdrawal CT inputs fail before DoT",
+    "PASS missing CertificateEntry SCT is refused without a client Finished",
+    "PASS long-lived signed CT policy accepts the same 6.5s delayed handshake",
+    "PASS signed CT expiry during delayed ECH handshake is verification/trust",
 )
 
 
@@ -395,7 +407,8 @@ def expected_rows() -> list[dict[str, Any]]:
         {"id": "quic.pq.peers.release_safe", "expected": {"strict_cases": 8,
             "loss_cases": 4, "peers": 2, "transports": 2}},
         {"id": "tls.pq_compression.openssl4", "expected": {"mldsa_sessions": 36,
-            "ed25519_sessions": 12, "disabled_fallback_sessions": 1, "expected_rejects": 4}},
+            "ed25519_sessions": 12, "disabled_fallback_sessions": 1, "expected_rejects": 5,
+            "selected_path_sessions": 8, "anchor_orders": 2}},
         {"id": "tls.ct_v2.openssl35", "expected": {"cases": 11, "accepted": 5,
             "refused": 6, "mode": "direct"}},
         {"id": "tls.ct_v2.openssl4.http_fetch", "expected": {"cases": 11, "accepted": 5,
@@ -404,6 +417,8 @@ def expected_rows() -> list[dict[str, Any]]:
             "refused": 6, "authorities": 3}},
         {"id": "tls.ech.dot.openssl4", "expected": {"pass_lines": 6,
             "confirmed_successes": 5, "confirmed_refusal_summaries": 1}},
+        {"id": "tls.ech.dot.ct.openssl4", "expected": {"cases": 8, "required_logs": 2,
+            "retry_quorum_checked": True, "delayed_expiry_checked": True}},
     ]
 
 
@@ -485,6 +500,12 @@ def driver_specs(
             (py, "-B", str(tools / "armor_ech_dot_interop.py"), "--armor", str(armor),
              "--openssl", str(openssl4)),
             expected_rows()[11]["expected"], "ech_dot", 900,
+        ),
+        RowSpec(
+            "tls.ech.dot.ct.openssl4",
+            (py, "-B", str(tools / "armor_ech_dot_ct_interop.py"), "--armor", str(armor),
+             "--openssl", str(openssl4)),
+            expected_rows()[12]["expected"], "ech_dot_ct", 900,
         ),
     ])
     return specs
@@ -578,6 +599,15 @@ def validate_ech_dot(output: bytes, version: str) -> dict[str, Any]:
     return {"pass_lines": 6, "confirmed_successes": 5, "confirmed_refusal_summaries": 1}
 
 
+def validate_ech_dot_ct(output: bytes, version: str) -> dict[str, Any]:
+    summary = (rf"PASS {re.escape(version)} (?:0?[1-9]|[12][0-9]|3[01]) (?:{CT_MONTHS}) [0-9]{{4}} "
+               r"signed CT over authenticated DoT/ECH")
+    lines = output.decode("ascii", "replace").splitlines()
+    if tuple(lines[:-1]) != DOT_CT_CASES or not re.fullmatch(summary, lines[-1]):
+        raise SuiteFailure("summary_mismatch")
+    return {"cases": 8, "required_logs": 2, "retry_quorum_checked": True, "delayed_expiry_checked": True}
+
+
 def validate_quic(output: bytes, version: str) -> dict[str, Any]:
     lines = nonempty_lines(output)
     test_summaries = [line for line in lines if re.fullmatch(r"All 2 tests? passed\.?", line)]
@@ -614,15 +644,16 @@ def validate_compression(output: bytes, version: str) -> dict[str, Any]:
     lines = nonempty_lines(output)
     validate_openssl_banner(lines, version)
     expected = (
+        "PASS 8 selected-path sessions with extra and duplicate certificates, two anchor orders and 1 trust refusal",
         "PASS 36 ML-DSA-leaf matrix sessions: 3 schemes x 3 suites x direct/HRR x offered/not offered",
         "PASS 12 Ed25519-leaf matrix sessions: 3 suites x direct/HRR x offered/not offered; compression checked",
         "PASS 1 offered-but-disabled fallback session; 4 expected rejects (wrong CA/name for ML-DSA and Ed25519)",
     )
-    passes = [line for line in lines if line.startswith("PASS ")]
-    if len(passes) != len(expected) or tuple(passes) != expected:
+    if tuple(lines[1:]) != expected:
         raise SuiteFailure("summary_mismatch")
     return {"mldsa_sessions": 36, "ed25519_sessions": 12,
-            "disabled_fallback_sessions": 1, "expected_rejects": 4}
+            "disabled_fallback_sessions": 1, "expected_rejects": 5,
+            "selected_path_sessions": 8, "anchor_orders": 2}
 
 
 def validate_ct(output: bytes, version: str, mode: str) -> dict[str, Any]:
@@ -671,6 +702,7 @@ VALIDATORS = {
     "ticket": validate_ticket,
     "ech": validate_ech,
     "ech_dot": validate_ech_dot,
+    "ech_dot_ct": validate_ech_dot_ct,
     "quic": validate_quic,
     "peers": validate_peers,
     "compression": validate_compression,
@@ -809,6 +841,7 @@ def run_suite(arguments: argparse.Namespace) -> dict[str, Any]:
                 "resume": versions["openssl35"]["version"],
                 "ech": versions["openssl4"]["version"],
                 "ech_dot": versions["openssl4"]["version"],
+                "ech_dot_ct": versions["openssl4"]["version"],
                 "quic": versions["openssl35"]["version"],
                 "peers": versions["openssl35"]["version"],
                 "compression": versions["openssl4"]["version"],

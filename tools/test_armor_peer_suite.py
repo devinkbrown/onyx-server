@@ -101,7 +101,11 @@ class ArmorPeerSuiteTests(unittest.TestCase):
                                    driver_root=Path("copy"))
         self.assertEqual([(s.row_id, s.expected) for s in specs],
                          [(row["id"], row["expected"]) for row in suite.expected_rows()])
-        self.assertEqual(len({s.row_id for s in specs}), 12)
+        self.assertEqual(len({s.row_id for s in specs}), 13)
+        self.assertIn("tools/armor_ech_dot_ct_interop.py", suite.TOOL_INPUTS)
+        self.assertEqual(specs[12].validator, "ech_dot_ct")
+        self.assertEqual(specs[12].command, ("python3", "-B", str(Path("copy/tools/armor_ech_dot_ct_interop.py")),
+                                             "--armor", "armor", "--openssl", "openssl4"))
         self.assertEqual(specs[10].validator, "ct_rotation")
         self.assertEqual(specs[10].command, ("python3", "-B", str(Path("copy/tools/armor_ct_list_rotation.py")),
                                              "--armor", "armor", "--openssl", "openssl4", "--zig", "zig"))
@@ -126,6 +130,39 @@ class ArmorPeerSuiteTests(unittest.TestCase):
                          "tools/armor_ech_provision_interop.py", "tools/armor_mldsa_client_interop.py",
                          "tools/armor_mldsa_sign_interop.py", "tools/armor_go_pq_interop.py",
                          "tools/armor_pq_interop.py"}.issubset(suite.TOOL_INPUTS))
+
+    def test_compression_requires_path_results_and_identity_controls(self) -> None:
+        banner = b"OpenSSL 4.1.1 1 Dec 2026 (Library: OpenSSL 4.1.1 1 Dec 2026)\n"
+        path = b"PASS 8 selected-path sessions with extra and duplicate certificates, two anchor orders and 1 trust refusal\n"
+        matrix = (
+            b"PASS 36 ML-DSA-leaf matrix sessions: 3 schemes x 3 suites x direct/HRR x offered/not offered\n"
+            b"PASS 12 Ed25519-leaf matrix sessions: 3 suites x direct/HRR x offered/not offered; compression checked\n"
+            b"PASS 1 offered-but-disabled fallback session; 4 expected rejects (wrong CA/name for ML-DSA and Ed25519)\n"
+        )
+        complete = banner + path + matrix
+        observed = suite.validate_compression(complete, "OpenSSL 4.1.1")
+        self.assertEqual(observed, suite.expected_rows()[7]["expected"])
+        self.assertEqual(observed["expected_rejects"], 5)
+        for bad in (banner + matrix, complete + path, banner + matrix + path, complete + b"extra\n",
+                    complete.replace(b"1 trust refusal", b"0 trust refusals"),
+                    complete.replace(b"4 expected rejects", b"3 expected rejects")):
+            with self.subTest(bad=bad), self.assertRaises(suite.SuiteFailure):
+                suite.validate_compression(bad, "OpenSSL 4.1.1")
+
+    def test_signed_ct_is_required_through_ech_retry_and_expiry(self) -> None:
+        summary = "PASS OpenSSL 4.1.1 1 Dec 2026 signed CT over authenticated DoT/ECH"
+        cases = list(suite.DOT_CT_CASES)
+        self.assertEqual(len(cases), 8)
+        output = "\n".join(cases + [summary]).encode()
+        self.assertEqual(suite.validate_ech_dot_ct(output, "OpenSSL 4.1.1"),
+                         suite.expected_rows()[12]["expected"])
+        for bad in (b"", output.split(b"\n", 1)[1], output + b"\nextra",
+                    output.replace(b"4.1.1", b"4.1.10"),
+                    output.replace(cases[2].encode(), cases[3].encode()),
+                    output.replace(cases[-1].encode(), b"PASS delayed"),
+                    "\n".join(cases[::-1] + [summary]).encode()):
+            with self.subTest(bad=bad), self.assertRaises(suite.SuiteFailure):
+                suite.validate_ech_dot_ct(bad, "OpenSSL 4.1.1")
 
     def test_signed_ct_checkpoint_decisions_and_handshakes_are_all_required(self) -> None:
         rows = []

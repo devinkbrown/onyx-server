@@ -328,8 +328,8 @@ The [six handoff cases](../audit/armor-roadmap-validation.md#linux-listener-hand
 
 The [next-major loopback peer](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
 now serves up to eight independent TLS workers from one dedicated signer.
-Only the signer receives the private input from the launcher. A failed refresh, lost
-signer or expired permission stops that connection. The [paired checks](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing)
+Only the signer receives the private input from the launcher. A failed
+refresh, lost signer or expired permission stops that connection. The [paired checks](../audit/armor-roadmap-validation.md#process-separated-ml-dsa-server-signing)
 cover an interruption after selection, recovery with a new worker and a
 missing refresh at an unchanged minimum. [Recovery tests](../../tools/armor_custody_recovery.py)
 also restore the signer into a new directory and over an older backup.
@@ -351,6 +351,18 @@ Before adopting this design for a service, establish the following.
 4. Exercise issuer rollover, revocation and recovery across hosts with
    independently retained minima. Repeat on the service's target
    platforms before considering an Onyx listener integration.
+
+**Acceptance for sustained service.** Keep the existing one-connection
+tests as controls. A service needs evidence beyond the first group of
+eight connections. The following cases remain open.
+
+| Event | Required observation |
+| --- | --- |
+| One slow connection | Hold one retry while more than eight other handshakes finish. Track the peak number of active selections and the wait time for the next client. |
+| Cancellation or timeout | Before assigning the freed capacity, confirm the previous worker closed its channel and released any selection. The next connection has its own identity and deadline. |
+| Issuer update during traffic | Check both waiting and newly admitted connections. A failed update stops signing until recovery. A valid revocation remains in effect across restart. |
+| Storage delay | Measure the impact on unrelated connections. Check the latency and cancellation bounds against the service budget. |
+| Supervisor restart | Stop accepting new work, account for all outstanding connections and recover the latest issuer decision. Restore no permission from an unfinished handshake. |
 
 ## 4. Certificate operations, privacy and trust signals
 
@@ -462,7 +474,7 @@ Use the existing [QUIC harness](../../tools/quic_interop.sh) and [browser harnes
 
 | Test family | Existing entry point | Next increment |
 | --- | --- | --- |
-| Combined local peers | [Fixed peer suite](../audit/armor-roadmap-validation.md#local-peer-suite) | Check the JSON status and all eleven scenarios plus source and binary stability. Keep platform and live-service checks separate. |
+| Combined local peers | [Fixed peer suite](../audit/armor-roadmap-validation.md#local-peer-suite) | Check the JSON status and all thirteen scenarios plus source and binary stability. Keep platform and live-service checks separate. |
 | Signed log policy | [List verification, restart and proof fixtures](../audit/armor-roadmap-validation.md#signed-ct-log-updates) | The [Linux authority change](../audit/armor-roadmap-validation.md#replacing-a-ct-list-authority) requires an independently retained record and preserves the last policy. Repeat recovery and pin distribution across hosts. Keep proof collection outside the handshake. |
 | Independent primitive vectors | `zig build test-tls` | Record exact provenance, parameter coverage and positive/negative counts separately for each primitive. Include verification in both optimization modes. |
 | TLS engine loopback | `zig build test-tls` | Require policy assertions at handshake completion, after HRR, resumed with a fresh group, and under failure or allocation cancellation. |

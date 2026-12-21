@@ -2183,7 +2183,7 @@ To repeat the original checks, build `zig build quic-interop-server` and run `zi
 
 ### Local peer suite
 
-The [peer runner](../../tools/armor_peer_suite.py) checks twelve fixed scenarios in order and records whether its source and executable inputs changed. Run from a Git checkout on Linux with `/dev/full` available. The local run used Zig 0.17.0, OpenSSL 3.5.9 and 4.1.1 and an HTTP/3 build of curl 8.24.0. Supply the tools explicitly. The runner does not download dependencies.
+The [peer runner](../../tools/armor_peer_suite.py) checks thirteen fixed scenarios in order and records whether its source and executable inputs changed. Run from a Git checkout on Linux with `/dev/full` available. The local run used Zig 0.17.0, OpenSSL 3.5.9 and 4.1.1 and an HTTP/3 build of curl 8.24.0. The signed CT over DoT check uses Python linked to OpenSSL 3.5.9. Supply the tools explicitly. The runner does not download dependencies.
 
 ```sh
 zig build install
@@ -2200,11 +2200,22 @@ python3 -B tools/armor_peer_suite.py \
 | ECH over DoT | Six required result lines cover IRC, authenticated retry, changed destination, HTTPS, the paired lifetime test and refusals. A missing, extra or reordered result fails the row. |
 | ECH with two groups | Separate X25519MLKEM768 and SecP256r1MLKEM768 runs with direct and retried handshakes, key overlap, withdrawal and authenticated replacement |
 | QUIC | Two native certificate-path tests, then OpenSSL and curl on loopback with and without Retry and a controlled datagram loss |
-| Certificate compression | ML-DSA and Ed25519 proof matrices, disabled compression and the expected identity refusals |
+| Certificate compression | 36 ML-DSA sessions, 12 Ed25519 sessions, one disabled-compression fallback and eight [path selections](#which-certificates-the-client-verified) across two trust bundle orders. Five trust or identity checks must fail. |
 | [CT v2](#ct-v2-timestamp-verification) | Eleven direct client cases with OpenSSL 3.5 and eleven HTTP adapter cases with OpenSSL 4. Each row requires five successes and six precise refusals. |
 | [Signed CT lists](#signed-ct-log-updates) | OpenSSL 4 signatures, 27 offline decisions and nine HTTPS handshakes after rotation, with three accepted and six refused. |
+| Signed lists with ECH over DoT | The [combined driver](../../tools/armor_ech_dot_ct_interop.py) requires both logs on the retried connection. It checks that bad policy stops before discovery and compares a delayed handshake against a control with sufficient time left. |
 
-Check the exit status and the JSON `status`. A complete success has twelve passing scenario rows and a passing `inputs.stability` row. A failing scenario stops the sequence. Later scenarios are marked as unexecuted. The runner hashes tracked files under `src/`, the selected drivers and supplied executables. Its private copy and fixtures are temporary. It reports aggregate results without copying raw peer output, transcripts, file paths or credentials into the JSON. The binary hashes let a reader compare inputs across runs. They cannot establish how a prebuilt executable was produced.
+Check the exit status and the JSON `status`. A complete success has thirteen passing scenario rows and a passing `inputs.stability` row. A failing scenario stops the sequence. Later scenarios are marked as unexecuted. The runner hashes tracked files under `src/`, the selected drivers and supplied executables. Its private copy and fixtures are temporary. It reports aggregate results without copying raw peer output, transcripts, file paths or credentials into the JSON. The binary hashes let a reader compare inputs across runs. They cannot establish how a prebuilt executable was produced.
+
+The thirteen-scenario ReleaseSafe run passed every scenario and the
+input stability check. The previous compression parser rejected the
+additional path results. Its replacement checks all four summaries in
+order, including the extra trust refusal. The new signed CT row requires
+all eight summaries and the dated OpenSSL version. All 18 runner tests
+passed. A separate comparison matched each expected result, all six
+executable hashes and the combined digest of 1,353 source and driver
+files. The [authority replacement](#replacing-a-ct-list-authority) and
+[HTTP/3 response](#http3-transfer-progress) exercises run separately.
 
 The twelve-scenario run included the [trusted-resolver exercise](#ech-discovery-over-a-trusted-resolver).
 All twelve rows and input stability passed with the ReleaseSafe client.
