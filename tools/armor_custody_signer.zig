@@ -5,8 +5,8 @@
 //!
 //! The worker accepts one seed-only RFC 9881 PrivateKeyInfo on timed stdin,
 //! validates it against the configured localhost server leaf, and serves one
-//! pinned CertificateVerify operation over a supervisor-provisioned inherited
-//! Unix seqpacket channel. It has no general signing operation.
+//! pinned CertificateVerify operation over one or more supervisor-provisioned
+//! inherited Unix seqpacket channels. It has no general signing operation.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,9 +24,49 @@ const localhost = "localhost";
 const process_timeout_ms: u64 = 30_000;
 const step_timeout_ms: u64 = 10_000;
 const pin_lease_ms: u64 = 10_000;
-const signer_owner: registry_mod.OwnerId = 1;
+const thread_stack_size: usize = 2 * 1024 * 1024;
 
 const Outcome = enum { signed, cancelled };
+const SlotOutcome = enum { pending, signed, cancelled, failed };
+
+const FdList = struct {
+    // Keep the first over-limit descriptor too, so rejection cleanup can close
+    // the accepted prefix and the descriptor that crossed the bound.
+    values: [registry_mod.max_pins + 1]i32 = undefined,
+    len: usize = 0,
+};
+
+const SocketIdentity = struct {
+    device: u64,
+    inode: u64,
+};
+
+const RefreshState = enum { ready, pending, failed };
+
+const WorkerContext = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    registry: *registry_mod.Registry,
+    crl_options: crl_args.Options,
+    durable: ?*crl_args.DurableState,
+    scheme: SignatureScheme,
+    issuer_der: []const u8,
+    leaf_der: []const u8,
+    leaf_copy: []u8,
+    process_deadline_ms: u64,
+    channels: []wire.Channel,
+    outcomes: []SlotOutcome,
+    mutex: std.Io.Mutex = .init,
+    refresh_state: RefreshState,
+
+    fn lock(self: *WorkerContext) void {
+        self.mutex.lockUncancelable(self.io);
+    }
+
+    fn unlock(self: *WorkerContext) void {
+        self.mutex.unlock(self.io);
+    }
+};
 
 pub fn main(init: std.process.Init) void {
     run(init) catch {
@@ -50,11 +90,18 @@ fn run(init: std.process.Init) !void {
     _ = args.next() orelse return error.InvalidArguments;
 
     const fd_text = args.next() orelse return error.InvalidArguments;
+    var descriptors: FdList = .{};
+    var channels: [registry_mod.max_pins]wire.Channel = undefined;
+    var initialized_channels: usize = 0;
+    defer {
+        for (channels[0..initialized_channels]) |*channel| channel.close();
+        for (descriptors.values[initialized_channels..descriptors.len]) |fd| closeFd(fd);
+    }
+    try parseFdListInto(fd_text, &descriptors);
+
     const scheme_text = args.next() orelse return error.InvalidArguments;
     const issuer_path = args.next() orelse return error.InvalidArguments;
     const leaf_path = args.next() orelse return error.InvalidArguments;
-    const fd = try wire.parseFd(fd_text);
-    if (fd < 3) return error.InvalidSocketDescriptor;
     const scheme = try wire.parseScheme(scheme_text);
     if (!isMldsaScheme(scheme)) return error.UnsupportedScheme;
 
@@ -62,11 +109,11 @@ fn run(init: std.process.Init) !void {
     if (crl_options.initial == null or crl_options.state == null)
         return error.InvalidCrlOptions;
 
-    var channel = wire.Channel.init(fd) catch |err| {
-        closeFd(fd);
-        return err;
-    };
-    defer channel.close();
+    for (descriptors.values[0..descriptors.len], 0..) |fd, index| {
+        channels[index] = try wire.Channel.init(fd);
+        initialized_channels += 1;
+    }
+    try validateDistinctEndpoints(descriptors.values[0..descriptors.len]);
 
     const issuer_der = try wire.readCertificate(gpa, io, issuer_path);
     defer gpa.free(issuer_der);
@@ -109,70 +156,169 @@ fn run(init: std.process.Init) !void {
     try registry.activate(generation, wallNow(io));
     try requireBefore(process_deadline_ms);
 
-    const ready_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, process_deadline_ms);
-    try wire.sendReady(&channel, scheme, leaf_der, issuer_der, ready_deadline_ms);
-    const pin_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, process_deadline_ms);
-    const hash_len = (try wire.receivePin(&channel, scheme, leaf_der, issuer_der, pin_deadline_ms)) orelse {
-        try writeOutcome(io, .cancelled, scheme);
-        return;
+    const leaf_copy = try gpa.alloc(u8, leaf_der.len);
+    defer gpa.free(leaf_copy);
+    var outcomes: [registry_mod.max_pins]SlotOutcome = @splat(.pending);
+    var context = WorkerContext{
+        .gpa = gpa,
+        .io = io,
+        .registry = &registry,
+        .crl_options = crl_options,
+        .durable = durable,
+        .scheme = scheme,
+        .issuer_der = issuer_der,
+        .leaf_der = leaf_der,
+        .leaf_copy = leaf_copy,
+        .process_deadline_ms = process_deadline_ms,
+        .channels = channels[0..descriptors.len],
+        .outcomes = outcomes[0..descriptors.len],
+        .refresh_state = if (crl_options.refresh == null) .ready else .pending,
     };
+
+    if (descriptors.len == 1) {
+        outcomes[0] = processSlot(&context, 0) catch .failed;
+        channels[0].close();
+        switch (outcomes[0]) {
+            .signed => try writeOutcome(io, .signed, scheme),
+            .cancelled => try writeOutcome(io, .cancelled, scheme),
+            .pending, .failed => return error.WorkerFailed,
+        }
+        return;
+    }
+
+    var threads: [registry_mod.max_pins]std.Thread = undefined;
+    var started: usize = 0;
+    var joined: usize = 0;
+    defer while (joined < started) {
+        threads[joined].join();
+        joined += 1;
+    };
+
+    var spawn_failed = false;
+    for (0..descriptors.len) |index| {
+        threads[started] = std.Thread.spawn(
+            .{ .stack_size = thread_stack_size },
+            workerMain,
+            .{ &context, index },
+        ) catch {
+            outcomes[index] = .failed;
+            spawn_failed = true;
+            break;
+        };
+        started += 1;
+    }
+    if (spawn_failed) {
+        for (started..descriptors.len) |index| outcomes[index] = .failed;
+    }
+
+    while (joined < started) {
+        threads[joined].join();
+        joined += 1;
+    }
+
+    var failed = false;
+    for (outcomes[0..descriptors.len], 0..) |outcome, index| {
+        try writeBatchOutcome(io, index + 1, outcome, scheme);
+        if (outcome == .failed or outcome == .pending) failed = true;
+    }
+    if (failed) return error.WorkerFailed;
+}
+
+fn workerMain(context: *WorkerContext, index: usize) void {
+    defer context.channels[index].close();
+    context.outcomes[index] = processSlot(context, index) catch .failed;
+}
+
+fn processSlot(context: *WorkerContext, index: usize) !SlotOutcome {
+    const channel = &context.channels[index];
+    const owner: registry_mod.OwnerId = @intCast(index + 1);
+
+    try requireBefore(context.process_deadline_ms);
+    const ready_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, context.process_deadline_ms);
+    try wire.sendReady(channel, context.scheme, context.leaf_der, context.issuer_der, ready_deadline_ms);
+
+    const pin_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, context.process_deadline_ms);
+    const hash_len = (try wire.receivePin(
+        channel,
+        context.scheme,
+        context.leaf_der,
+        context.issuer_der,
+        pin_deadline_ms,
+    )) orelse return .cancelled;
     const digest_kind: registry_mod.DigestKind = switch (hash_len) {
         32 => .sha256,
         48 => .sha384,
         else => return error.UnsupportedDigestLength,
     };
 
-    const pin_start_ms = wire.nowMs();
-    const lease_deadline_ms = try boundedDeadline(pin_start_ms, pin_lease_ms, process_deadline_ms);
-    const leaf_copy = try gpa.alloc(u8, leaf_der.len);
-    defer gpa.free(leaf_copy);
-    const pinned = try registry.pin(.{
-        .owner = signer_owner,
-        .role = .server,
-        .name = localhost,
-        .sni = localhost,
-        .scheme = scheme,
-        .digest_kind = digest_kind,
-        .monotonic_deadline = lease_deadline_ms,
-    }, wallNow(io), pin_start_ms, leaf_copy);
-    var pin_live = true;
-    defer if (pin_live) cancelPin(&registry, pinned, wire.nowMs());
-    if (pinned.leaf_len != leaf_der.len or !std.mem.eql(u8, leaf_copy, leaf_der))
-        return error.PinnedCertificateMismatch;
+    var pinned: registry_mod.Pinned = undefined;
+    var pin_live = false;
+    var lease_deadline_ms: u64 = undefined;
+    defer if (pin_live) cancelPin(context, pinned.id, owner);
+    {
+        context.lock();
+        defer context.unlock();
 
-    try wire.sendPinned(&channel, hash_len, lease_deadline_ms);
-    const digest = (try wire.receiveDigest(&channel, hash_len, lease_deadline_ms)) orelse {
-        cancelPin(&registry, pinned, wire.nowMs());
-        pin_live = false;
-        try writeOutcome(io, .cancelled, scheme);
-        return;
-    };
-    if (crl_options.refresh != null) {
-        try crl_options.installRefreshWithState(&registry, gpa, io, wallNow(io), durable);
+        const pin_start_ms = wire.nowMs();
+        lease_deadline_ms = try boundedDeadline(pin_start_ms, pin_lease_ms, context.process_deadline_ms);
+        pinned = try context.registry.pin(.{
+            .owner = owner,
+            .role = .server,
+            .name = localhost,
+            .sni = localhost,
+            .scheme = context.scheme,
+            .digest_kind = digest_kind,
+            .monotonic_deadline = lease_deadline_ms,
+        }, wallNow(context.io), pin_start_ms, context.leaf_copy);
+        pin_live = true;
+        if (pinned.leaf_len != context.leaf_der.len or
+            !std.mem.eql(u8, context.leaf_copy, context.leaf_der)) return error.PinnedCertificateMismatch;
     }
-    try requireBefore(lease_deadline_ms);
+
+    try wire.sendPinned(channel, hash_len, lease_deadline_ms);
+    const digest = (try wire.receiveDigest(channel, hash_len, lease_deadline_ms)) orelse return .cancelled;
 
     var signature: [max_signature_bytes]u8 = undefined;
-    const signed = registry.sign(.{
-        .pin_id = pinned.id,
-        .owner = signer_owner,
-        .role = .server,
-        .name = localhost,
-        .sni = localhost,
-        .scheme = scheme,
-        .digest = digest,
-    }, wallNow(io), wire.nowMs(), &signature) catch |err| {
-        cancelPin(&registry, pinned, wire.nowMs());
-        pin_live = false;
-        return err;
+    const signed = blk: {
+        context.lock();
+        defer context.unlock();
+
+        if (wire.nowMs() >= lease_deadline_ms) return error.DeadlineExpired;
+        if (context.refresh_state == .pending) {
+            // A failure latch is installed before CRL I/O can release another
+            // worker into proof generation.
+            context.refresh_state = .failed;
+            context.crl_options.installRefreshWithState(
+                context.registry,
+                context.gpa,
+                context.io,
+                wallNow(context.io),
+                context.durable,
+            ) catch return error.CrlRefreshFailed;
+            context.refresh_state = .ready;
+        }
+        if (context.refresh_state == .failed) return error.CrlRefreshFailed;
+
+        const wall_now = wallNow(context.io);
+        const monotonic_now = wire.nowMs();
+        if (monotonic_now >= lease_deadline_ms) return error.DeadlineExpired;
+        break :blk try context.registry.sign(.{
+            .pin_id = pinned.id,
+            .owner = owner,
+            .role = .server,
+            .name = localhost,
+            .sni = localhost,
+            .scheme = context.scheme,
+            .digest = digest,
+        }, wall_now, monotonic_now, &signature);
     };
     pin_live = false;
-    try requireBefore(lease_deadline_ms);
-    if (signed.scheme != scheme.toInt()) return error.SignatureSchemeMismatch;
+    if (wire.nowMs() >= lease_deadline_ms) return error.DeadlineExpired;
+    if (signed.scheme != context.scheme.toInt()) return error.SignatureSchemeMismatch;
     if (signed.signature.len > signature.len) return error.SignatureTooLarge;
 
-    try wire.sendProof(&channel, scheme, signed.signature, lease_deadline_ms);
-    try writeOutcome(io, .signed, scheme);
+    try wire.sendProof(channel, context.scheme, signed.signature, lease_deadline_ms);
+    return .signed;
 }
 
 fn readPrivateKeyInfo(destination: *[max_private_input_len]u8, deadline_ms: u64) !usize {
@@ -220,8 +366,10 @@ fn waitReadable(fd: i32, deadline_ms: u64) !void {
     }
 }
 
-fn cancelPin(registry: *registry_mod.Registry, pinned: registry_mod.Pinned, now_ms: u64) void {
-    registry.cancel(pinned.id, signer_owner, now_ms) catch {};
+fn cancelPin(context: *WorkerContext, pin_id: registry_mod.PinId, owner: registry_mod.OwnerId) void {
+    context.lock();
+    defer context.unlock();
+    context.registry.cancel(pin_id, owner, wire.nowMs()) catch {};
 }
 
 fn addDeadline(start_ms: u64, duration_ms: u64) !u64 {
@@ -236,6 +384,61 @@ fn boundedDeadline(start_ms: u64, duration_ms: u64, process_deadline_ms: u64) !u
 
 fn requireBefore(deadline_ms: u64) !void {
     if (wire.nowMs() >= deadline_ms) return error.DeadlineExpired;
+}
+
+fn parseFdListInto(text: []const u8, result: *FdList) !void {
+    result.len = 0;
+    var parts = std.mem.splitScalar(u8, text, ',');
+    while (parts.next()) |part| {
+        const fd = try wire.parseFd(part);
+        for (result.values[0..result.len]) |existing| {
+            if (existing == fd) return error.DuplicateSocketDescriptor;
+        }
+        if (result.len == registry_mod.max_pins) {
+            result.values[result.len] = fd;
+            result.len += 1;
+            return error.TooManySocketDescriptors;
+        }
+        result.values[result.len] = fd;
+        result.len += 1;
+    }
+    if (result.len == 0) return error.InvalidSocketDescriptor;
+}
+
+fn validateDistinctEndpoints(fds: []const i32) !void {
+    var identities: [registry_mod.max_pins]SocketIdentity = undefined;
+    for (fds, 0..) |fd, index| {
+        identities[index] = try socketIdentity(fd);
+        for (identities[0..index]) |identity| {
+            if (identity.device == identities[index].device and identity.inode == identities[index].inode)
+                return error.DuplicateSocketDescriptor;
+        }
+    }
+}
+
+fn socketIdentity(fd: i32) !SocketIdentity {
+    if (comptime builtin.os.tag != .linux) return error.UnsupportedPlatform;
+
+    var stat: linux.Statx = std.mem.zeroes(linux.Statx);
+    while (true) {
+        switch (linux.errno(linux.statx(
+            @intCast(fd),
+            "",
+            linux.AT.EMPTY_PATH,
+            .{ .TYPE = true, .INO = true },
+            &stat,
+        ))) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.SocketIdentityUnavailable,
+        }
+    }
+    if (!stat.mask.TYPE or !stat.mask.INO or (stat.mode & std.posix.S.IFMT) != std.posix.S.IFSOCK or stat.ino == 0)
+        return error.SocketIdentityUnavailable;
+    return .{
+        .device = (@as(u64, stat.dev_major) << 32) | stat.dev_minor,
+        .inode = stat.ino,
+    };
 }
 
 fn isMldsaScheme(scheme: SignatureScheme) bool {
@@ -261,4 +464,50 @@ fn writeOutcome(io: std.Io, outcome: Outcome, scheme: SignatureScheme) !void {
         },
     };
     try std.Io.File.stdout().writeStreamingAll(io, line);
+}
+
+fn writeBatchOutcome(io: std.Io, index: usize, outcome: SlotOutcome, scheme: SignatureScheme) !void {
+    var line: [64]u8 = undefined;
+    const formatted = switch (outcome) {
+        .signed => try std.fmt.bufPrint(&line, "SLOT {d} SIGNED {s}\n", .{ index, @tagName(scheme) }),
+        .cancelled => try std.fmt.bufPrint(&line, "SLOT {d} CANCELLED\n", .{index}),
+        .pending, .failed => try std.fmt.bufPrint(&line, "SLOT {d} FAILED\n", .{index}),
+    };
+    try std.Io.File.stdout().writeStreamingAll(io, formatted);
+}
+
+test "custody signer fd list requires one to max distinct canonical descriptors" {
+    const t = std.testing;
+    var list: FdList = .{};
+
+    try parseFdListInto("3", &list);
+    try t.expectEqual(@as(usize, 1), list.len);
+    try t.expectEqual(@as(i32, 3), list.values[0]);
+
+    try parseFdListInto("3,4,5", &list);
+    try t.expectEqual(@as(usize, 3), list.len);
+    try t.expectEqualSlices(i32, &.{ 3, 4, 5 }, list.values[0..list.len]);
+
+    for ([_][]const u8{ "", ",3", "3,", "3,,4", "03" }) |text|
+        try t.expectError(error.InvalidDescriptor, parseFdListInto(text, &list));
+    try t.expectError(error.DuplicateSocketDescriptor, parseFdListInto("3,3", &list));
+    try t.expectError(error.TooManySocketDescriptors, parseFdListInto("3,4,5,6,7,8,9,10,11", &list));
+}
+
+test "custody signer fd validation rejects duplicated seqpacket endpoints" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &fds)) != .SUCCESS)
+        return error.SocketPairFailed;
+    defer closeFd(fds[0]);
+    defer closeFd(fds[1]);
+
+    try validateDistinctEndpoints(&fds);
+    const duplicate_rc = linux.dup(fds[0]);
+    if (linux.errno(duplicate_rc) != .SUCCESS) return error.DuplicateFailed;
+    const duplicate: i32 = @intCast(duplicate_rc);
+    defer closeFd(duplicate);
+
+    try t.expectError(error.DuplicateSocketDescriptor, validateDistinctEndpoints(&.{ fds[0], duplicate }));
 }

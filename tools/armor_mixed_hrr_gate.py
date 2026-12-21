@@ -71,6 +71,7 @@ class HRRGate:
         self.receipt: HRRReceipt | None = None
         self._ready = threading.Event()
         self._release = threading.Event()
+        self._cancel = threading.Event()
         self._done = threading.Event()
         self._lock = threading.Lock()
         self._client: socket.socket | None = None
@@ -149,6 +150,14 @@ class HRRGate:
             raise self._failure
         self._release.set()
 
+    def cancel_at_retry(self) -> None:
+        """Close both legs after a verified HRR, before relaying it."""
+        self.wait_ready()
+        if self._release.is_set():
+            raise RuntimeError("cannot cancel a released retry")
+        self._cancel.set()
+        self._release.set()
+
     def confirm_verified_close(self) -> None:
         """Both peers succeeded and OpenSSL authenticated the server's close_notify."""
         if self.receipt is None or not self._release.is_set():
@@ -188,6 +197,22 @@ class HRRGate:
                     self._ready.set()
                     if not self._release.wait(self.timeout):
                         raise RuntimeError("timed out waiting for HRR release")
+                    if self._cancel.is_set():
+                        # A compatibility ChangeCipherSpec may follow the
+                        # retry. Half-close and drain it to avoid a TCP reset
+                        # from closing a socket with unread input.
+                        backend.shutdown(socket.SHUT_WR)
+                        tail = bytearray()
+                        while True:
+                            data = backend.recv(7)
+                            if not data:
+                                break
+                            tail.extend(data)
+                            if len(tail) > 6:
+                                raise RuntimeError("more than a compatibility record after retry")
+                        if tail and tail != b"\x14\x03\x03\x00\x01\x01":
+                            raise RuntimeError("unexpected record after cancelled retry")
+                        return
                     client.sendall(record)
                     try:
                         self._relay_after_hrr(client, backend)
