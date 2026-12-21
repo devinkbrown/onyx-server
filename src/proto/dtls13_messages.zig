@@ -29,10 +29,99 @@ pub const dtls_version_12: u16 = 0xfefd;
 pub const dtls_version_13: u16 = 0xfefc;
 /// NamedGroup secp256r1 / P-256.
 pub const named_group_secp256r1: u16 = 0x0017;
+/// NamedGroup x25519.
+pub const named_group_x25519: u16 = 0x001d;
+/// NamedGroup SecP256r1MLKEM768 (RFC 10024).
+pub const named_group_secp256r1mlkem768: u16 = 0x11eb;
+/// NamedGroup X25519MLKEM768.
+pub const named_group_x25519mlkem768: u16 = 0x11ec;
 /// SignatureScheme ecdsa_secp256r1_sha256.
 pub const sig_scheme_ecdsa_secp256r1_sha256: u16 = 0x0403;
 /// SEC1 uncompressed P-256 point length (`0x04 || X32 || Y32`).
 pub const p256_point_len: usize = 65;
+/// X25519 public key length.
+pub const x25519_key_len: usize = 32;
+/// ML-KEM-768 encapsulation key and ciphertext wire lengths.
+pub const mlkem768_ek_len: usize = 1184;
+pub const mlkem768_ct_len: usize = 1088;
+/// Hybrid client/server key_share lengths.
+pub const x25519mlkem768_client_len: usize = mlkem768_ek_len + x25519_key_len;
+pub const x25519mlkem768_server_len: usize = mlkem768_ct_len + x25519_key_len;
+pub const secp256r1mlkem768_client_len: usize = p256_point_len + mlkem768_ek_len;
+pub const secp256r1mlkem768_server_len: usize = p256_point_len + mlkem768_ct_len;
+/// Maximum key_share bytes accepted/emitted for supported DTLS 1.3 groups.
+pub const max_key_share_len: usize = secp256r1mlkem768_client_len;
+
+/// Key-exchange groups supported by the DTLS 1.3 engine.
+pub const KeyGroup = enum(u8) {
+    secp256r1 = 0,
+    x25519 = 1,
+    x25519mlkem768 = 2,
+    secp256r1mlkem768 = 3,
+
+    pub const count: usize = 4;
+    pub const preference = [_]KeyGroup{ .x25519mlkem768, .secp256r1mlkem768, .x25519, .secp256r1 };
+
+    pub fn toNamedGroup(self: KeyGroup) keyshare.NamedGroup {
+        return switch (self) {
+            .secp256r1 => .secp256r1,
+            .x25519 => .x25519,
+            .x25519mlkem768 => .x25519mlkem768,
+            .secp256r1mlkem768 => .secp256r1mlkem768,
+        };
+    }
+
+    pub fn wireId(self: KeyGroup) u16 {
+        return self.toNamedGroup().toInt();
+    }
+
+    pub fn fromWireId(id: u16) ?KeyGroup {
+        return switch (id) {
+            named_group_secp256r1 => .secp256r1,
+            named_group_x25519 => .x25519,
+            named_group_x25519mlkem768 => .x25519mlkem768,
+            named_group_secp256r1mlkem768 => .secp256r1mlkem768,
+            else => null,
+        };
+    }
+
+    pub fn clientShareLen(self: KeyGroup) usize {
+        return switch (self) {
+            .secp256r1 => p256_point_len,
+            .x25519 => x25519_key_len,
+            .x25519mlkem768 => x25519mlkem768_client_len,
+            .secp256r1mlkem768 => secp256r1mlkem768_client_len,
+        };
+    }
+
+    pub fn serverShareLen(self: KeyGroup) usize {
+        return switch (self) {
+            .secp256r1 => p256_point_len,
+            .x25519 => x25519_key_len,
+            .x25519mlkem768 => x25519mlkem768_server_len,
+            .secp256r1mlkem768 => secp256r1mlkem768_server_len,
+        };
+    }
+
+    pub fn cookieFlag(self: KeyGroup) u8 {
+        return switch (self) {
+            .secp256r1 => 0x01,
+            .x25519mlkem768 => 0x02,
+            .secp256r1mlkem768 => 0x03,
+            .x25519 => 0x04,
+        };
+    }
+
+    pub fn fromCookieFlag(flag: u8) ?KeyGroup {
+        return switch (flag) {
+            0x01 => .secp256r1,
+            0x02 => .x25519mlkem768,
+            0x03 => .secp256r1mlkem768,
+            0x04 => .x25519,
+            else => null,
+        };
+    }
+};
 /// SHA-256 verify_data / transcript-hash length.
 pub const hash_len: usize = 32;
 
@@ -171,13 +260,15 @@ pub const ClientHello13Params = struct {
     /// group). When null, a single secp256r1 entry with `key_share_point`.
     key_share_override: ?keyshare.Entry = null,
     /// Whether supported_groups advertises secp256r1 (default) or x25519 (test
-    /// hook for a fully P-256-less 1.3 client that must fall through to 1.2).
+    /// hook for legacy callers). Ignored when `supported_groups_override` is set.
     advertise_secp256r1_group: bool = true,
+    /// Optional explicit supported_groups list (wire u16 values).
+    supported_groups_override: ?[]const u16 = null,
 };
 
 /// Build a DTLS 1.3 ClientHello body offering TLS_AES_128_GCM_SHA256 over
-/// secp256r1 with the extensions a WebRTC DTLS 1.3 peer needs. Used by the
-/// loopback client driver.
+/// secp256r1 (or an explicit group override) with the extensions a WebRTC
+/// DTLS 1.3 peer needs. Used by the loopback client driver.
 pub fn buildClientHello13(out: []u8, params: ClientHello13Params) Error![]const u8 {
     if (params.legacy_session_id.len > 32) return error.BadLength;
     var w = Writer{ .buf = out };
@@ -193,10 +284,14 @@ pub fn buildClientHello13(out: []u8, params: ClientHello13Params) Error![]const 
     try w.putU8(1);
     try w.putU8(0);
     // extensions
-    var ext_buf: [512]u8 = undefined;
+    var ext_buf: [1600]u8 = undefined;
     var ext = Writer{ .buf = &ext_buf };
     try writeSupportedVersions(&ext, &.{dtls_version_13});
-    try writeSupportedGroups(&ext, params.advertise_secp256r1_group);
+    if (params.supported_groups_override) |groups| {
+        try writeSupportedGroupsList(&ext, groups);
+    } else {
+        try writeSupportedGroups(&ext, params.advertise_secp256r1_group);
+    }
     try writeSignatureAlgorithms(&ext);
     if (params.key_share_override) |entry| {
         try writeKeyShareEntry(&ext, entry);
@@ -216,13 +311,15 @@ fn writeSupportedVersions(w: *Writer, versions: []const u16) Error!void {
     for (versions) |v| try w.putU16(v);
 }
 
-/// NamedGroup x25519 (used only as a non-P-256 group in test-hook ClientHellos).
-pub const named_group_x25519: u16 = 0x001d;
-
 fn writeSupportedGroups(w: *Writer, secp256r1: bool) Error!void {
-    try writeExtensionHeader(w, ext_supported_groups, 4);
-    try w.putU16(2);
-    try w.putU16(if (secp256r1) named_group_secp256r1 else named_group_x25519);
+    try writeSupportedGroupsList(w, &.{if (secp256r1) named_group_secp256r1 else named_group_x25519});
+}
+
+fn writeSupportedGroupsList(w: *Writer, groups: []const u16) Error!void {
+    if (groups.len > 64) return error.BadLength;
+    try writeExtensionHeader(w, ext_supported_groups, 2 + groups.len * 2);
+    try w.putU16(@intCast(groups.len * 2));
+    for (groups) |g| try w.putU16(g);
 }
 
 fn writeSignatureAlgorithms(w: *Writer) Error!void {
@@ -236,8 +333,8 @@ fn writeKeyShareClient(w: *Writer, point: [p256_point_len]u8) Error!void {
 }
 
 fn writeKeyShareEntry(w: *Writer, entry: keyshare.Entry) Error!void {
-    var ks_buf: [4 + 256 + 2]u8 = undefined;
-    if (entry.key_exchange.len > 256) return error.BadLength;
+    var ks_buf: [4 + max_key_share_len + 2]u8 = undefined;
+    if (entry.key_exchange.len > max_key_share_len) return error.BadLength;
     const inner = keyshare.buildClientShares(&ks_buf, &.{entry}) catch return error.BadLength;
     try writeExtensionHeader(w, ext_key_share, inner.len);
     try w.put(inner);
@@ -265,6 +362,10 @@ pub const ClientHello13View = struct {
     offers_dtls13: bool,
     /// The secp256r1 key_share point, if the client offered one.
     key_share_point: ?[p256_point_len]u8,
+    /// Validated client key_share payloads (borrowing input) for supported groups.
+    key_shares: [KeyGroup.count]?[]const u8 = @splat(null),
+    /// Supported groups offered in `supported_groups`.
+    offered_groups: [KeyGroup.count]bool = @splat(false),
     /// Whether the client listed secp256r1 in supported_groups (so we may send an
     /// HRR selecting it even when CH1's key_share led with a different group).
     offers_secp256r1_group: bool,
@@ -274,6 +375,21 @@ pub const ClientHello13View = struct {
     cookie: []const u8,
     /// Whether the client offered the `early_data` extension (rejected in CH2).
     has_early_data: bool,
+
+    pub fn keyShare(self: *const ClientHello13View, group: KeyGroup) ?[]const u8 {
+        return self.key_shares[@backingInt(group)];
+    }
+
+    pub fn offersGroup(self: *const ClientHello13View, group: KeyGroup) bool {
+        return self.offered_groups[@backingInt(group)];
+    }
+
+    pub fn selectPreferredGroup(self: *const ClientHello13View) ?KeyGroup {
+        for (KeyGroup.preference) |g| {
+            if (self.offersGroup(g)) return g;
+        }
+        return null;
+    }
 };
 
 /// Parse a DTLS 1.3 ClientHello body. Fail-closed on any structural violation.
@@ -296,8 +412,9 @@ pub fn parseClientHello13(body: []const u8) Error!ClientHello13View {
     var use_srtp_body: []const u8 = &.{};
     var cookie: []const u8 = &.{};
     var key_point: ?[p256_point_len]u8 = null;
+    var key_shares: [KeyGroup.count]?[]const u8 = @splat(null);
+    var offered_groups: [KeyGroup.count]bool = @splat(false);
     var early_data = false;
-    var group_secp256r1 = false;
     if (r.remaining() > 0) {
         const exts = try r.readVec16();
         if (try findExtension(exts, ext_supported_versions)) |sv| {
@@ -305,9 +422,14 @@ pub fn parseClientHello13(body: []const u8) Error!ClientHello13View {
         }
         use_srtp_body = try findExtension(exts, ext_use_srtp) orelse &.{};
         if (try findExtension(exts, ext_cookie)) |c| cookie = try parseCookieExt(c);
-        if (try findExtension(exts, ext_key_share)) |ks| key_point = try scanClientKeyShareP256(ks);
+        if (try findExtension(exts, ext_key_share)) |ks| {
+            key_shares = try scanClientKeyShares(ks);
+            if (key_shares[@backingInt(KeyGroup.secp256r1)]) |pt| {
+                key_point = pt[0..p256_point_len].*;
+            }
+        }
         if (try findExtension(exts, ext_supported_groups)) |sg| {
-            group_secp256r1 = scanNamedGroupHas(sg, named_group_secp256r1) catch false;
+            offered_groups = try scanSupportedGroups(sg);
         }
         early_data = (try findExtension(exts, ext_early_data)) != null;
     }
@@ -319,7 +441,9 @@ pub fn parseClientHello13(body: []const u8) Error!ClientHello13View {
         .offers_target_cipher = offers_cipher,
         .offers_dtls13 = offers_13,
         .key_share_point = key_point,
-        .offers_secp256r1_group = group_secp256r1,
+        .key_shares = key_shares,
+        .offered_groups = offered_groups,
+        .offers_secp256r1_group = offered_groups[@backingInt(KeyGroup.secp256r1)],
         .use_srtp_body = use_srtp_body,
         .cookie = cookie,
         .has_early_data = early_data,
@@ -339,31 +463,33 @@ fn scanSupportedVersionsHas(sv: []const u8, want: u16) Error!bool {
     return false;
 }
 
-/// Scan a supported_groups body (2-byte list length + u16 group list) for `want`.
-fn scanNamedGroupHas(sg: []const u8, want: u16) Error!bool {
+fn scanSupportedGroups(sg: []const u8) Error![KeyGroup.count]bool {
     var r = Reader{ .buf = sg };
     const list = try r.readVec16();
     if (list.len % 2 != 0) return error.BadLength;
+    var out: [KeyGroup.count]bool = @splat(false);
     var i: usize = 0;
     while (i + 2 <= list.len) : (i += 2) {
-        if (std.mem.readInt(u16, list[i..][0..2], .big) == want) return true;
+        const id = std.mem.readInt(u16, list[i..][0..2], .big);
+        if (KeyGroup.fromWireId(id)) |g| out[@backingInt(g)] = true;
     }
-    return false;
+    return out;
 }
 
-/// Find the client's secp256r1 key_share entry and return its point. Rejects a
-/// wrong-length point; returns null if no secp256r1 share is present.
-fn scanClientKeyShareP256(block: []const u8) Error!?[p256_point_len]u8 {
+/// Extract exact-size client key_share payloads for supported groups. Rejects
+/// wrong-length or duplicate entries for supported groups.
+fn scanClientKeyShares(block: []const u8) Error![KeyGroup.count]?[]const u8 {
+    var out: [KeyGroup.count]?[]const u8 = @splat(null);
     var it = keyshare.parseClientShares(block) catch return error.BadLength;
     while (it.next() catch return error.BadLength) |entry| {
-        if (entry.group == .secp256r1) {
-            if (entry.key_exchange.len != p256_point_len) return error.BadPoint;
-            var pt: [p256_point_len]u8 = undefined;
-            @memcpy(&pt, entry.key_exchange[0..p256_point_len]);
-            return pt;
+        if (KeyGroup.fromWireId(entry.group.toInt())) |g| {
+            if (entry.key_exchange.len != g.clientShareLen()) return error.BadPoint;
+            const idx = @backingInt(g);
+            if (out[idx] != null) return error.BadLength;
+            out[idx] = entry.key_exchange;
         }
     }
-    return null;
+    return out;
 }
 
 fn parseCookieExt(body: []const u8) Error![]const u8 {
@@ -388,21 +514,23 @@ fn writeServerHelloPrefix(w: *Writer, random: [32]u8, legacy_session_id: []const
 }
 
 /// Build a ServerHello selecting TLS_AES_128_GCM_SHA256 with supported_versions
-/// (0xfefc) + key_share (server's secp256r1 point).
-pub fn buildServerHello13(
+/// (0xfefc) + key_share for `group`.
+pub fn buildServerHello13ForGroup(
     out: []u8,
     server_random: [32]u8,
     legacy_session_id: []const u8,
-    key_share_point: [p256_point_len]u8,
+    group: KeyGroup,
+    server_share: []const u8,
 ) Error![]const u8 {
+    if (server_share.len != group.serverShareLen()) return error.BadPoint;
     var w = Writer{ .buf = out };
     try writeServerHelloPrefix(&w, server_random, legacy_session_id);
-    var ext_buf: [256]u8 = undefined;
+    var ext_buf: [1600]u8 = undefined;
     var ext = Writer{ .buf = &ext_buf };
     try writeExtensionHeader(&ext, ext_supported_versions, 2);
     try ext.putU16(dtls_version_13);
-    var ks_buf: [4 + p256_point_len]u8 = undefined;
-    const inner = keyshare.buildServerShare(&ks_buf, .{ .group = .secp256r1, .key_exchange = &key_share_point }) catch return error.BadLength;
+    var ks_buf: [4 + secp256r1mlkem768_server_len]u8 = undefined;
+    const inner = keyshare.buildServerShare(&ks_buf, .{ .group = group.toNamedGroup(), .key_exchange = server_share }) catch return error.BadLength;
     try writeExtensionHeader(&ext, ext_key_share, inner.len);
     try ext.put(inner);
     try w.putU16(@intCast(ext.pos));
@@ -410,16 +538,27 @@ pub fn buildServerHello13(
     return w.bytes();
 }
 
+/// Build a ServerHello selecting TLS_AES_128_GCM_SHA256 with supported_versions
+/// (0xfefc) + key_share (server's secp256r1 point).
+pub fn buildServerHello13(
+    out: []u8,
+    server_random: [32]u8,
+    legacy_session_id: []const u8,
+    key_share_point: [p256_point_len]u8,
+) Error![]const u8 {
+    return buildServerHello13ForGroup(out, server_random, legacy_session_id, .secp256r1, &key_share_point);
+}
+
 /// Build a HelloRetryRequest (ServerHello-form, HRR random) carrying
-/// supported_versions (0xfefc), optionally a `key_share` selecting secp256r1
-/// (RFC 8446 §4.1.4 group negotiation — when CH1's key_share led with another
-/// group), and the return-routability cookie. Extension order is fixed so the
-/// HRR is byte-reproducible when reconstructing the transcript on CH2.
-pub fn buildHelloRetryRequest(
+/// supported_versions (0xfefc), optionally a `key_share` selecting
+/// `selected_group` (RFC 8446 §4.1.4 group negotiation), and the
+/// return-routability cookie. Extension order is fixed so the HRR is
+/// byte-reproducible when reconstructing the transcript on CH2.
+pub fn buildHelloRetryRequestForGroup(
     out: []u8,
     legacy_session_id: []const u8,
     cookie: []const u8,
-    include_group_selection: bool,
+    selected_group: ?KeyGroup,
 ) Error![]const u8 {
     var w = Writer{ .buf = out };
     try writeServerHelloPrefix(&w, hello_retry_request_random, legacy_session_id);
@@ -427,10 +566,10 @@ pub fn buildHelloRetryRequest(
     var ext = Writer{ .buf = &ext_buf };
     try writeExtensionHeader(&ext, ext_supported_versions, 2);
     try ext.putU16(dtls_version_13);
-    if (include_group_selection) {
+    if (selected_group) |group| {
         // KeyShareHelloRetryRequest is a bare selected_group (RFC 8446 §4.2.8).
         try writeExtensionHeader(&ext, ext_key_share, 2);
-        try ext.putU16(named_group_secp256r1);
+        try ext.putU16(group.wireId());
     }
     try writeCookie(&ext, cookie);
     try w.putU16(@intCast(ext.pos));
@@ -438,13 +577,26 @@ pub fn buildHelloRetryRequest(
     return w.bytes();
 }
 
+/// Legacy helper emitting a secp256r1 group-selection HRR when requested.
+pub fn buildHelloRetryRequest(
+    out: []u8,
+    legacy_session_id: []const u8,
+    cookie: []const u8,
+    include_group_selection: bool,
+) Error![]const u8 {
+    return buildHelloRetryRequestForGroup(out, legacy_session_id, cookie, if (include_group_selection) .secp256r1 else null);
+}
+
 pub const ServerHello13View = struct {
     random: [32]u8,
     legacy_session_id: []const u8,
     cipher_suite: u16,
     selected_version: ?u16,
-    /// A full server key_share point (ServerHello), if present.
+    /// A full server key_share point (ServerHello), if secp256r1.
     key_share_point: ?[p256_point_len]u8,
+    /// Negotiated server key_share group and payload (borrows input).
+    key_share_group: ?KeyGroup = null,
+    key_share_bytes: []const u8 = &.{},
     /// The bare selected_group of an HRR `key_share` (RFC 8446 §4.2.8), if present.
     selected_group: ?u16,
     cookie: []const u8,
@@ -464,6 +616,8 @@ pub fn parseServerHello13(body: []const u8) Error!ServerHello13View {
 
     var selected: ?u16 = null;
     var key_point: ?[p256_point_len]u8 = null;
+    var ks_group: ?KeyGroup = null;
+    var ks_bytes: []const u8 = &.{};
     var sel_group: ?u16 = null;
     var cookie: []const u8 = &.{};
     if (r.remaining() > 0) {
@@ -477,11 +631,15 @@ pub fn parseServerHello13(body: []const u8) Error!ServerHello13View {
                 sel_group = std.mem.readInt(u16, ks[0..2], .big);
             } else {
                 const entry = keyshare.parseServerShare(ks) catch return error.BadLength;
-                if (entry.group == .secp256r1) {
-                    if (entry.key_exchange.len != p256_point_len) return error.BadPoint;
-                    var pt: [p256_point_len]u8 = undefined;
-                    @memcpy(&pt, entry.key_exchange[0..p256_point_len]);
-                    key_point = pt;
+                if (KeyGroup.fromWireId(entry.group.toInt())) |g| {
+                    if (entry.key_exchange.len != g.serverShareLen()) return error.BadPoint;
+                    ks_group = g;
+                    ks_bytes = entry.key_exchange;
+                    if (g == .secp256r1) {
+                        var pt: [p256_point_len]u8 = undefined;
+                        @memcpy(&pt, entry.key_exchange[0..p256_point_len]);
+                        key_point = pt;
+                    }
                 }
             }
         }
@@ -494,6 +652,8 @@ pub fn parseServerHello13(body: []const u8) Error!ServerHello13View {
         .cipher_suite = suite,
         .selected_version = selected,
         .key_share_point = key_point,
+        .key_share_group = ks_group,
+        .key_share_bytes = ks_bytes,
         .selected_group = sel_group,
         .cookie = cookie,
     };
@@ -846,4 +1006,50 @@ test "parsers reject truncated / malformed input" {
     try testing.expectError(error.Truncated, parseCertificate13(&.{ 0x00, 0x00 }));
     try testing.expectError(error.Truncated, parseCertificateVerify(&.{0x04}));
     try testing.expectError(error.BadLength, parseAckCount(&.{ 0x00, 0x03, 0x01, 0x02, 0x03 }));
+}
+
+test "hybrid PQ KeyGroup round-trips and rejects malformed share lengths" {
+    const x_hybrid: [x25519mlkem768_client_len]u8 = @splat(0x31);
+    const p_hybrid: [secp256r1mlkem768_client_len]u8 = @splat(0x42);
+    var buf: [2048]u8 = undefined;
+
+    const ch_x = try buildClientHello13(&buf, .{
+        .random = @splat(1),
+        .key_share_point = undefined,
+        .srtp_profiles = &.{dtls_srtp.profile_aes128_cm_sha1_80},
+        .supported_groups_override = &.{ named_group_x25519mlkem768, named_group_secp256r1 },
+        .key_share_override = .{ .group = .x25519mlkem768, .key_exchange = &x_hybrid },
+    });
+    const vx = try parseClientHello13(ch_x);
+    try testing.expectEqual(@as(?KeyGroup, .x25519mlkem768), vx.selectPreferredGroup());
+    try testing.expectEqualSlices(u8, &x_hybrid, vx.keyShare(.x25519mlkem768).?);
+
+    const ch_p = try buildClientHello13(&buf, .{
+        .random = @splat(2),
+        .key_share_point = undefined,
+        .srtp_profiles = &.{dtls_srtp.profile_aes128_cm_sha1_80},
+        .supported_groups_override = &.{ named_group_secp256r1mlkem768, named_group_secp256r1 },
+        .key_share_override = .{ .group = .secp256r1mlkem768, .key_exchange = &p_hybrid },
+    });
+    const vp = try parseClientHello13(ch_p);
+    try testing.expectEqual(@as(?KeyGroup, .secp256r1mlkem768), vp.selectPreferredGroup());
+    try testing.expectEqualSlices(u8, &p_hybrid, vp.keyShare(.secp256r1mlkem768).?);
+
+    // Truncated hybrid share fails closed with BadPoint.
+    const bad_ch = try buildClientHello13(&buf, .{
+        .random = @splat(3),
+        .key_share_point = undefined,
+        .srtp_profiles = &.{dtls_srtp.profile_aes128_cm_sha1_80},
+        .supported_groups_override = &.{named_group_x25519mlkem768},
+        .key_share_override = .{ .group = .x25519mlkem768, .key_exchange = x_hybrid[0 .. x25519mlkem768_client_len - 1] },
+    });
+    try testing.expectError(error.BadPoint, parseClientHello13(bad_ch));
+
+    // ServerHello hybrid share round-trip + malformed size rejection.
+    const sh_x: [x25519mlkem768_server_len]u8 = @splat(0x55);
+    const sh_wire = try buildServerHello13ForGroup(&buf, @splat(9), &.{}, .x25519mlkem768, &sh_x);
+    const shv = try parseServerHello13(sh_wire);
+    try testing.expectEqual(@as(?KeyGroup, .x25519mlkem768), shv.key_share_group);
+    try testing.expectEqualSlices(u8, &sh_x, shv.key_share_bytes);
+    try testing.expectError(error.BadPoint, buildServerHello13ForGroup(&buf, @splat(9), &.{}, .x25519mlkem768, sh_x[0 .. x25519mlkem768_server_len - 1]));
 }

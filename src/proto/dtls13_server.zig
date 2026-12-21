@@ -72,6 +72,8 @@ const x509 = @import("../crypto/x509.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const X25519 = std.crypto.dh.X25519;
+const MlKem768 = std.crypto.kem.ml_kem.MLKem768;
 const TransportAddress = @import("ice.zig").TransportAddress;
 const KS = hkdf_tls13.KeySchedule(.sha256);
 
@@ -80,14 +82,11 @@ const KS = hkdf_tls13.KeySchedule(.sha256);
 /// exact HRR bytes are reconstructable on CH2 for the transcript.
 pub const cookie_len: usize = 1 + 32 + 32;
 pub const hash_len: usize = 32;
-/// Cookie flag bit: the HRR that issued this cookie carried a key_share group
-/// selection (RFC 8446 §4.1.4) because CH1 didn't lead with a secp256r1 share.
-const cookie_flag_group_selection: u8 = 0x01;
 pub const cert_der_cap: usize = 1024;
-/// Reassembly / parse bound for an inbound plaintext ClientHello.
-pub const ch_reasm_cap: usize = 2048;
-/// Cached server flight (ServerHello + the four epoch-2 messages).
-pub const flight_cap: usize = 2048;
+/// Reassembly / parse bound for an inbound plaintext ClientHello (widened for PQ hybrid shares).
+pub const ch_reasm_cap: usize = 4096;
+/// Cached server flight (ServerHello + the four epoch-2 messages; widened for PQ hybrid shares).
+pub const flight_cap: usize = 4096;
 pub const ack_cap: usize = 64;
 /// Max plaintext of an epoch-2 handshake record (12-byte hdr + body + inner-type).
 const enc_scratch_cap: usize = dhs.handshake_header_len + cert_der_cap + 64 + 1;
@@ -658,13 +657,13 @@ pub const Terminator = struct {
         if (selectSrtpProfile(ch.use_srtp_body) == null) return null; // must offer our profile
 
         if (ch.cookie.len == 0) {
-            // Flight 1: stateless HelloRetryRequest carrying the cookie. If CH1
-            // didn't lead with a secp256r1 key_share, the HRR ALSO selects the
-            // secp256r1 group (RFC 8446 §4.1.4) — provided the client at least
-            // advertised it in supported_groups (else we cannot serve it).
-            const need_group_selection = ch.key_share_point == null;
-            if (need_group_selection and !ch.offers_secp256r1_group) return null;
-            return self.emitHelloRetryRequest(addr, message_seq, body, ch.legacy_session_id, need_group_selection, now_ms, out);
+            // Flight 1: stateless HelloRetryRequest carrying the cookie. Pick the
+            // server's preferred mutually supported group. If CH1 did not carry
+            // a key_share for that group, encode the selected group in the HRR
+            // and cookie flags (RFC 8446 §4.1.4).
+            const selected_group = ch.selectPreferredGroup() orelse return null;
+            const hrr_group: ?msg13.KeyGroup = if (ch.keyShare(selected_group) == null) selected_group else null;
+            return self.emitHelloRetryRequest(addr, message_seq, body, ch.legacy_session_id, hrr_group, now_ms, out);
         }
 
         // CH2 with a cookie: verify it (return-routability + transcript binding).
@@ -678,8 +677,12 @@ pub const Terminator = struct {
         const got_mac = ch.cookie[1 + hash_len .. cookie_len].*;
         if (!std.crypto.timing_safe.eql([32]u8, expected, got_mac) and
             !std.crypto.timing_safe.eql([32]u8, expected_prev, got_mac)) return null;
-        // After an HRR the client MUST present a secp256r1 key_share.
-        const key_point = ch.key_share_point orelse return null;
+        const selected_group: msg13.KeyGroup = if (flags == 0)
+            ch.selectPreferredGroup() orelse return null
+        else
+            msg13.KeyGroup.fromCookieFlag(flags) orelse return null;
+        // After an HRR the client MUST present a key_share for the selected group.
+        const client_share = ch.keyShare(selected_group) orelse return null;
 
         // Retransmitted CH2 for an in-flight session: resend the cached flight.
         // Never reset an already-established session from an unauthenticated CH.
@@ -693,7 +696,7 @@ pub const Terminator = struct {
             }
         }
 
-        return self.emitServerFlight(addr, message_seq, body, ch, key_point, ch1_hash, flags, now_ms, out);
+        return self.emitServerFlight(addr, message_seq, body, ch, selected_group, client_share, ch1_hash, flags, now_ms, out);
     }
 
     fn emitHelloRetryRequest(
@@ -702,7 +705,7 @@ pub const Terminator = struct {
         message_seq: u16,
         ch_body: []const u8,
         legacy_session_id: []const u8,
-        need_group_selection: bool,
+        hrr_group: ?msg13.KeyGroup,
         now_ms: i64,
         out: []u8,
     ) ?usize {
@@ -711,7 +714,7 @@ pub const Terminator = struct {
         feedTranscript13(&ts, .client_hello, message_seq, ch_body);
         const ch1_hash = ts.peek();
 
-        const flags: u8 = if (need_group_selection) cookie_flag_group_selection else 0;
+        const flags: u8 = if (hrr_group) |g| g.cookieFlag() else 0;
         var cookie: [cookie_len]u8 = undefined;
         cookie[0] = flags;
         @memcpy(cookie[1 .. 1 + hash_len], &ch1_hash);
@@ -719,7 +722,7 @@ pub const Terminator = struct {
         @memcpy(cookie[1 + hash_len .. cookie_len], &mac);
 
         var hrr_buf: [256]u8 = undefined;
-        const hrr = msg13.buildHelloRetryRequest(&hrr_buf, legacy_session_id, &cookie, need_group_selection) catch return null;
+        const hrr = msg13.buildHelloRetryRequestForGroup(&hrr_buf, legacy_session_id, &cookie, hrr_group) catch return null;
         // HRR is message_seq 0, epoch 0, record seq 0 (stateless).
         return framePlaintext13(out, .server_hello, 0, 0, hrr) catch return null;
     }
@@ -730,22 +733,102 @@ pub const Terminator = struct {
         ch2_message_seq: u16,
         ch2_body: []const u8,
         ch: msg13.ClientHello13View,
-        client_point: [msg13.p256_point_len]u8,
+        selected_group: msg13.KeyGroup,
+        client_share: []const u8,
         ch1_hash: [hash_len]u8,
         cookie_flags: u8,
         now_ms: i64,
         out: []u8,
     ) ?usize {
-        // Ephemeral server ECDHE + the ECDHE shared secret. The private scalar is
-        // wiped off the stack after deriving the shared secret.
+        // Ephemeral server key agreement (classical or hybrid PQ). All secrets
+        // and seeds are zeroed off the stack before returning.
         const rng = self.csprng.random();
-        var ecdhe_seed: [32]u8 = undefined;
-        rng.bytes(&ecdhe_seed);
-        defer std.crypto.secureZero(u8, &ecdhe_seed);
-        var ecdhe = kx.generateKeyPair(ecdhe_seed);
-        defer std.crypto.secureZero(u8, &ecdhe.secret);
-        var shared = kx.computeSharedSecret(ecdhe.secret, client_point) catch return null;
-        defer std.crypto.secureZero(u8, &shared);
+        var server_share_buf: [msg13.secp256r1mlkem768_server_len]u8 = undefined;
+        var server_share_len: usize = 0;
+        var shared_buf: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &shared_buf);
+        var shared_len: usize = 0;
+
+        switch (selected_group) {
+            .secp256r1 => {
+                if (client_share.len != msg13.p256_point_len) return null;
+                var ecdhe_seed: [32]u8 = undefined;
+                rng.bytes(&ecdhe_seed);
+                defer std.crypto.secureZero(u8, &ecdhe_seed);
+                var ecdhe = kx.generateKeyPair(ecdhe_seed);
+                defer std.crypto.secureZero(u8, &ecdhe.secret);
+                var shared = kx.computeSharedSecret(ecdhe.secret, client_share[0..msg13.p256_point_len].*) catch return null;
+                defer std.crypto.secureZero(u8, &shared);
+                @memcpy(server_share_buf[0..msg13.p256_point_len], &ecdhe.public);
+                server_share_len = msg13.p256_point_len;
+                @memcpy(shared_buf[0..32], &shared);
+                shared_len = 32;
+            },
+            .x25519 => {
+                if (client_share.len != msg13.x25519_key_len) return null;
+                var x_seed: [32]u8 = undefined;
+                rng.bytes(&x_seed);
+                defer std.crypto.secureZero(u8, &x_seed);
+                var x_kp = X25519.KeyPair.generateDeterministic(x_seed);
+                defer std.crypto.secureZero(u8, &x_kp.secret_key);
+                var x_ss = X25519.scalarmult(x_kp.secret_key, client_share[0..32].*) catch return null;
+                defer std.crypto.secureZero(u8, &x_ss);
+                @memcpy(server_share_buf[0..32], &x_kp.public_key);
+                server_share_len = 32;
+                @memcpy(shared_buf[0..32], &x_ss);
+                shared_len = 32;
+            },
+            .x25519mlkem768 => {
+                if (client_share.len != msg13.x25519mlkem768_client_len) return null;
+                // Client share: mlkem768_ek(1184) || x25519_pk(32).
+                var x_seed: [32]u8 = undefined;
+                rng.bytes(&x_seed);
+                defer std.crypto.secureZero(u8, &x_seed);
+                var x_kp = X25519.KeyPair.generateDeterministic(x_seed);
+                defer std.crypto.secureZero(u8, &x_kp.secret_key);
+                var x_ss = X25519.scalarmult(x_kp.secret_key, client_share[msg13.mlkem768_ek_len .. msg13.mlkem768_ek_len + 32].*) catch return null;
+                defer std.crypto.secureZero(u8, &x_ss);
+                const mlkem_pk = MlKem768.PublicKey.fromBytes(client_share[0..msg13.mlkem768_ek_len]) catch return null;
+                var kem_seed: [MlKem768.encaps_seed_length]u8 = undefined;
+                rng.bytes(&kem_seed);
+                defer std.crypto.secureZero(u8, &kem_seed);
+                var enc = mlkem_pk.encapsDeterministic(&kem_seed);
+                defer std.crypto.secureZero(u8, &enc.shared_secret);
+                // Server share: mlkem768_ct(1088) || x25519_pk(32).
+                @memcpy(server_share_buf[0..msg13.mlkem768_ct_len], &enc.ciphertext);
+                @memcpy(server_share_buf[msg13.mlkem768_ct_len..msg13.x25519mlkem768_server_len], &x_kp.public_key);
+                server_share_len = msg13.x25519mlkem768_server_len;
+                // Shared secret: mlkem768_ss(32) || x25519_ss(32).
+                @memcpy(shared_buf[0..32], &enc.shared_secret);
+                @memcpy(shared_buf[32..64], &x_ss);
+                shared_len = 64;
+            },
+            .secp256r1mlkem768 => {
+                if (client_share.len != msg13.secp256r1mlkem768_client_len) return null;
+                // RFC 10024 client share: p256_sec1(65) || mlkem768_ek(1184).
+                var ecdhe_seed: [32]u8 = undefined;
+                rng.bytes(&ecdhe_seed);
+                defer std.crypto.secureZero(u8, &ecdhe_seed);
+                var ecdhe = kx.generateKeyPair(ecdhe_seed);
+                defer std.crypto.secureZero(u8, &ecdhe.secret);
+                var ecdh_ss = kx.computeSharedSecret(ecdhe.secret, client_share[0..msg13.p256_point_len].*) catch return null;
+                defer std.crypto.secureZero(u8, &ecdh_ss);
+                const mlkem_pk = MlKem768.PublicKey.fromBytes(client_share[msg13.p256_point_len..msg13.secp256r1mlkem768_client_len]) catch return null;
+                var kem_seed: [MlKem768.encaps_seed_length]u8 = undefined;
+                rng.bytes(&kem_seed);
+                defer std.crypto.secureZero(u8, &kem_seed);
+                var enc = mlkem_pk.encapsDeterministic(&kem_seed);
+                defer std.crypto.secureZero(u8, &enc.shared_secret);
+                // Server share: p256_sec1(65) || mlkem768_ct(1088).
+                @memcpy(server_share_buf[0..msg13.p256_point_len], &ecdhe.public);
+                @memcpy(server_share_buf[msg13.p256_point_len..msg13.secp256r1mlkem768_server_len], &enc.ciphertext);
+                server_share_len = msg13.secp256r1mlkem768_server_len;
+                // Shared secret: ecdh_ss(32) || mlkem768_ss(32).
+                @memcpy(shared_buf[0..32], &ecdh_ss);
+                @memcpy(shared_buf[32..64], &enc.shared_secret);
+                shared_len = 64;
+            },
+        }
 
         var server_random: [32]u8 = undefined;
         rng.bytes(&server_random);
@@ -753,12 +836,12 @@ pub const Terminator = struct {
         // --- transcript: synthetic message_hash(CH1), HRR, CH2 ---
         // The HRR is reconstructed exactly (its group-selection form is recorded
         // in the cookie flags), so the transcript matches what the client hashed.
-        const include_group_selection = (cookie_flags & cookie_flag_group_selection) != 0;
+        const hrr_group: ?msg13.KeyGroup = if (cookie_flags == 0) null else msg13.KeyGroup.fromCookieFlag(cookie_flags) orelse return null;
         var ts = Sha256.init(.{});
         feedSynthetic(&ts, ch1_hash);
         {
             var hrr_buf: [256]u8 = undefined;
-            const hrr = msg13.buildHelloRetryRequest(&hrr_buf, ch.legacy_session_id, ch.cookie, include_group_selection) catch return null;
+            const hrr = msg13.buildHelloRetryRequestForGroup(&hrr_buf, ch.legacy_session_id, ch.cookie, hrr_group) catch return null;
             feedTranscript13(&ts, .server_hello, 0, hrr);
         }
         feedTranscript13(&ts, .client_hello, ch2_message_seq, ch2_body);
@@ -766,7 +849,7 @@ pub const Terminator = struct {
         // --- key schedule: early + handshake secrets ---
         var early = KS.earlySecret("");
         defer early.wipe();
-        var handshake = KS.handshakeSecret(&early, &shared) catch return null;
+        var handshake = KS.handshakeSecret(&early, shared_buf[0..shared_len]) catch return null;
         defer handshake.wipe();
 
         var total: usize = 0;
@@ -774,8 +857,8 @@ pub const Terminator = struct {
 
         // --- ServerHello (epoch 0, message_seq 1) ---
         {
-            var sh_buf: [256]u8 = undefined;
-            const sh = msg13.buildServerHello13(&sh_buf, server_random, ch.legacy_session_id, ecdhe.public) catch return null;
+            var sh_buf: [1600]u8 = undefined;
+            const sh = msg13.buildServerHello13ForGroup(&sh_buf, server_random, ch.legacy_session_id, selected_group, server_share_buf[0..server_share_len]) catch return null;
             feedTranscript13(&ts, .server_hello, 1, sh);
             total += framePlaintext13(out[total..], .server_hello, 1, epoch0_seq, sh) catch return null;
             epoch0_seq += 1;
@@ -1070,9 +1153,9 @@ pub fn selectSrtpProfile(use_srtp_body: []const u8) ?u16 {
 
 /// Whether a datagram is a plaintext ClientHello offering DTLS 1.3 that THIS
 /// engine can actually serve — the media plane's version-dispatch predicate.
-/// Requires DTLS 1.3 *and* secp256r1 support (a P-256-less 1.3 client must fall
-/// through to the 1.2 path rather than be black-holed here, since secp256r1 is
-/// our only key-exchange group). Fail-closed (false on any parse issue).
+/// Requires DTLS 1.3 *and* at least one mutually supported group
+/// (`x25519mlkem768`, `secp256r1mlkem768`, `x25519`, or `secp256r1`).
+/// Fail-closed (false on any parse issue).
 pub fn offersDtls13(datagram: []const u8) bool {
     if (datagram.len == 0) return false;
     if ((datagram[0] & 0b1110_0000) == 0b0010_0000) return false; // encrypted record
@@ -1086,7 +1169,7 @@ pub fn offersDtls13(datagram: []const u8) bool {
     const body = dec.fragment[dhs.handshake_header_len..][0..blen];
     const ch = msg13.parseClientHello13(body) catch return false;
     if (!ch.offers_dtls13) return false;
-    return ch.key_share_point != null or ch.offers_secp256r1_group;
+    return ch.selectPreferredGroup() != null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1993,14 +2076,15 @@ test "offersDtls13 requires secp256r1 support so a P-256-less 1.3 client falls t
         const n = try framePlaintext13(&dg, .client_hello, 0, 0, ch);
         try testing.expect(offersDtls13(dg[0..n]));
     }
-    // 1.3 CH with NO secp256r1 support at all → NOT ours (falls through to 1.2).
+    // 1.3 CH with NO supported group at all (secp384r1 only) → NOT ours (falls through to 1.2).
     {
+        const dummy_p384: [97]u8 = @splat(0x04);
         const ch = try msg13.buildClientHello13(&buf, .{
             .random = @splat(5),
             .key_share_point = undefined,
             .srtp_profiles = &.{dtls_srtp.profile_aes128_cm_sha1_80},
-            .key_share_override = .{ .group = .x25519, .key_exchange = &x25519 },
-            .advertise_secp256r1_group = false,
+            .key_share_override = .{ .group = @fromBackingInt(@as(u16, 0x0018)), .key_exchange = &dummy_p384 },
+            .supported_groups_override = &.{0x0018},
         });
         const n = try framePlaintext13(&dg, .client_hello, 0, 0, ch);
         try testing.expect(!offersDtls13(dg[0..n]));
@@ -2014,14 +2098,14 @@ test "a P-256-less-group 1.3 ClientHello is dropped by the 1.3 engine (cannot se
     var setup = try makeTerminator(0x91);
     defer setup.deinit();
     const addr = testAddr(11, 7300);
-    const x25519: [32]u8 = @splat(0x09);
+    const dummy_p384: [97]u8 = @splat(0x04);
     var buf: [1024]u8 = undefined;
     const ch = try msg13.buildClientHello13(&buf, .{
         .random = @splat(2),
         .key_share_point = undefined,
         .srtp_profiles = &.{dtls_srtp.profile_aes128_cm_sha1_80},
-        .key_share_override = .{ .group = .x25519, .key_exchange = &x25519 },
-        .advertise_secp256r1_group = false,
+        .key_share_override = .{ .group = @fromBackingInt(@as(u16, 0x0018)), .key_exchange = &dummy_p384 },
+        .supported_groups_override = &.{0x0018},
     });
     var dg: [1100]u8 = undefined;
     const n = try framePlaintext13(&dg, .client_hello, 0, 0, ch);
@@ -2350,4 +2434,198 @@ test "dtls13 security: acquire prefers evicting half-open slots over established
     const chosen = setup.term.acquire(intruder, 999) orelse return error.TestUnexpectedResult;
     try testing.expect(chosen != &setup.term.sessions[0]);
     try testing.expect(setup.term.find(a0).?.state == .established);
+}
+
+fn driveHybridHandshake(
+    term: *Terminator,
+    addr: TransportAddress,
+    group: msg13.KeyGroup,
+    force_hrr_group_select: bool,
+) !void {
+    const client_random: [32]u8 = @splat(0x71);
+    const x_kp = X25519.KeyPair.generateDeterministic(@splat(0x33));
+    const p_kp = kx.generateKeyPair(@splat(0x44));
+    const kem_kp = try MlKem768.KeyPair.generateDeterministic(@splat(0x55));
+    const kem_pk_bytes = kem_kp.public_key.toBytes();
+
+    var share_buf: [msg13.secp256r1mlkem768_client_len]u8 = undefined;
+    const client_share: []const u8 = switch (group) {
+        .x25519mlkem768 => blk: {
+            @memcpy(share_buf[0..msg13.mlkem768_ek_len], &kem_pk_bytes);
+            @memcpy(share_buf[msg13.mlkem768_ek_len..msg13.x25519mlkem768_client_len], &x_kp.public_key);
+            break :blk share_buf[0..msg13.x25519mlkem768_client_len];
+        },
+        .secp256r1mlkem768 => blk: {
+            @memcpy(share_buf[0..msg13.p256_point_len], &p_kp.public);
+            @memcpy(share_buf[msg13.p256_point_len..msg13.secp256r1mlkem768_client_len], &kem_pk_bytes);
+            break :blk share_buf[0..msg13.secp256r1mlkem768_client_len];
+        },
+        else => unreachable,
+    };
+    const offered_groups = [_]u16{ group.wireId(), msg13.named_group_secp256r1 };
+    const ch1_entry: @import("tls_keyshare.zig").Entry = if (force_hrr_group_select)
+        .{ .group = .secp256r1, .key_exchange = &p_kp.public }
+    else
+        .{ .group = group.toNamedGroup(), .key_exchange = client_share };
+
+    var ch1_body: [2048]u8 = undefined;
+    var scratch: [flight_cap]u8 = undefined;
+    var out: [flight_cap]u8 = undefined;
+    const ch1 = try msg13.buildClientHello13(&ch1_body, .{
+        .random = client_random,
+        .key_share_point = p_kp.public,
+        .srtp_profiles = &.{dtls_srtp.profile_aes128_cm_sha1_80},
+        .supported_groups_override = &offered_groups,
+        .key_share_override = ch1_entry,
+    });
+    var cookie_store: [cookie_len]u8 = undefined;
+    {
+        const dlen = try framePlaintext13(&scratch, .client_hello, 0, 0, ch1);
+        const hrr_dg = term.handleDatagram(addr, scratch[0..dlen], 100, &out) orelse return error.TestUnexpectedResult;
+        const rdec = try p_record.RecordHeader.decode(hrr_dg);
+        const hh = try dhs.Header.decode(rdec.fragment);
+        const shv = try msg13.parseServerHello13(rdec.fragment[dhs.handshake_header_len..][0..hh.hdr.length]);
+        try testing.expect(shv.isHelloRetryRequest());
+        if (force_hrr_group_select) {
+            try testing.expectEqual(@as(?u16, group.wireId()), shv.selected_group);
+        } else {
+            try testing.expectEqual(@as(?u16, null), shv.selected_group);
+        }
+        @memcpy(&cookie_store, shv.cookie[0..cookie_len]);
+    }
+
+    var ts = Sha256.init(.{});
+    feedSynthetic(&ts, blk: {
+        var t = Sha256.init(.{});
+        feedTranscript13(&t, .client_hello, 0, ch1);
+        break :blk t.peek();
+    });
+    {
+        var hrr_buf: [256]u8 = undefined;
+        const hrr = try msg13.buildHelloRetryRequestForGroup(&hrr_buf, &.{}, &cookie_store, if (force_hrr_group_select) group else null);
+        feedTranscript13(&ts, .server_hello, 0, hrr);
+    }
+
+    var ch2_body: [2048]u8 = undefined;
+    const ch2 = try msg13.buildClientHello13(&ch2_body, .{
+        .random = client_random,
+        .key_share_point = p_kp.public,
+        .srtp_profiles = &.{dtls_srtp.profile_aes128_cm_sha1_80},
+        .supported_groups_override = &offered_groups,
+        .key_share_override = .{ .group = group.toNamedGroup(), .key_exchange = client_share },
+        .cookie = &cookie_store,
+    });
+    feedTranscript13(&ts, .client_hello, 1, ch2);
+    const flight = blk: {
+        const dlen = try framePlaintext13(&scratch, .client_hello, 1, 1, ch2);
+        break :blk term.handleDatagram(addr, scratch[0..dlen], 101, &out) orelse return error.TestUnexpectedResult;
+    };
+
+    var off: usize = 0;
+    const shdec = try p_record.RecordHeader.decode(flight[off..]);
+    off += shdec.consumed;
+    const shh = try dhs.Header.decode(shdec.fragment);
+    const sh_body = shdec.fragment[dhs.handshake_header_len..][0..shh.hdr.length];
+    const shv = try msg13.parseServerHello13(sh_body);
+    try testing.expectEqual(@as(?msg13.KeyGroup, group), shv.key_share_group);
+    feedTranscript13(&ts, .server_hello, 1, sh_body);
+
+    var shared: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &shared);
+    switch (group) {
+        .x25519mlkem768 => {
+            const ct = shv.key_share_bytes[0..msg13.mlkem768_ct_len];
+            const peer_x = shv.key_share_bytes[msg13.mlkem768_ct_len..msg13.x25519mlkem768_server_len];
+            var kem_ss = try kem_kp.secret_key.decaps(ct);
+            defer std.crypto.secureZero(u8, &kem_ss);
+            var x_ss = try X25519.scalarmult(x_kp.secret_key, peer_x[0..32].*);
+            defer std.crypto.secureZero(u8, &x_ss);
+            @memcpy(shared[0..32], &kem_ss);
+            @memcpy(shared[32..64], &x_ss);
+        },
+        .secp256r1mlkem768 => {
+            const peer_p = shv.key_share_bytes[0..msg13.p256_point_len];
+            const ct = shv.key_share_bytes[msg13.p256_point_len..msg13.secp256r1mlkem768_server_len];
+            var ecdh_ss = try kx.computeSharedSecret(p_kp.secret, peer_p[0..msg13.p256_point_len].*);
+            defer std.crypto.secureZero(u8, &ecdh_ss);
+            var kem_ss = try kem_kp.secret_key.decaps(ct);
+            defer std.crypto.secureZero(u8, &kem_ss);
+            @memcpy(shared[0..32], &ecdh_ss);
+            @memcpy(shared[32..64], &kem_ss);
+        },
+        else => unreachable,
+    }
+
+    var early = KS.earlySecret("");
+    defer early.wipe();
+    var handshake = try KS.handshakeSecret(&early, &shared);
+    defer handshake.wipe();
+    const transcript_sh = ts.peek();
+    var c_hs = try KS.deriveSecret(&handshake, "c hs traffic", &transcript_sh);
+    defer c_hs.wipe();
+    var s_hs = try KS.deriveSecret(&handshake, "s hs traffic", &transcript_sh);
+    defer s_hs.wipe();
+    var server_keys = record13.deriveAes128GcmKeys(s_hs.declassify());
+    defer server_keys.wipe();
+    var client_keys = record13.deriveAes128GcmKeys(c_hs.declassify());
+    defer client_keys.wipe();
+
+    var read_top: u64 = 0;
+    var plain: [flight_cap]u8 = undefined;
+    // EE, Cert, CV, Finished
+    for (0..4) |_| {
+        const rec = try nextEncRecord(flight, &off);
+        const opened = try openEncRecord(server_keys, rec, read_top, &plain);
+        read_top = opened.seq;
+        const hh = try dhs.Header.decode(opened.content);
+        feedTranscript13(&ts, hh.hdr.msg_type, hh.hdr.message_seq, opened.content[dhs.handshake_header_len..][0..hh.hdr.length]);
+    }
+
+    const transcript_sf = ts.peek();
+    var master = try KS.masterSecret(&handshake);
+    defer master.wipe();
+    var exporter = try KS.exporterMasterSecret(&master, &transcript_sf);
+    defer exporter.wipe();
+    var c_fin_key = try KS.finishedKey(&c_hs);
+    defer c_fin_key.wipe();
+    const client_verify = try KS.finishedVerifyData(&c_fin_key, &transcript_sf);
+
+    var cf: [256]u8 = undefined;
+    const cf_len = try frameEncHandshake(&cf, client_keys, 0, .finished, 2, &client_verify);
+    const ack_dg = term.handleDatagram(addr, cf[0..cf_len], 102, &out) orelse return error.TestUnexpectedResult;
+    try testing.expect(ack_dg.len > 0);
+    try testing.expect(term.established(addr));
+    const server_srtp = term.exportedKeys(addr) orelse return error.TestUnexpectedResult;
+    const client_srtp = try dtls_srtp.exportSrtpKeysTls13(exporter.declassify());
+    try testing.expectEqualSlices(u8, &client_srtp.client, &server_srtp.client);
+    try testing.expectEqualSlices(u8, &client_srtp.server, &server_srtp.server);
+}
+
+test "DTLS 1.3 PQ hybrid loopback: X25519MLKEM768 and SecP256r1MLKEM768 direct and HRR" {
+    var setup = try makeTerminator(0xF1);
+    defer setup.deinit();
+    try driveHybridHandshake(&setup.term, testAddr(21, 9101), .x25519mlkem768, false);
+    try driveHybridHandshake(&setup.term, testAddr(22, 9102), .secp256r1mlkem768, false);
+    try driveHybridHandshake(&setup.term, testAddr(23, 9103), .x25519mlkem768, true);
+    try driveHybridHandshake(&setup.term, testAddr(24, 9104), .secp256r1mlkem768, true);
+}
+
+test "DTLS 1.3 PQ hybrid rejects malformed/truncated hybrid key_share without session allocation" {
+    var setup = try makeTerminator(0xF2);
+    defer setup.deinit();
+    const addr = testAddr(25, 9105);
+    const bad_hybrid: [msg13.x25519mlkem768_client_len - 1]u8 = @splat(0x77);
+    var ch_body: [2048]u8 = undefined;
+    const ch = try msg13.buildClientHello13(&ch_body, .{
+        .random = @splat(0x19),
+        .key_share_point = undefined,
+        .srtp_profiles = &.{dtls_srtp.profile_aes128_cm_sha1_80},
+        .supported_groups_override = &.{msg13.named_group_x25519mlkem768},
+        .key_share_override = .{ .group = .x25519mlkem768, .key_exchange = &bad_hybrid },
+    });
+    var dg: [2200]u8 = undefined;
+    const n = try framePlaintext13(&dg, .client_hello, 0, 0, ch);
+    var out: [flight_cap]u8 = undefined;
+    try testing.expect(setup.term.handleDatagram(addr, dg[0..n], 100, &out) == null);
+    try testing.expect(!setup.term.owns(addr));
 }

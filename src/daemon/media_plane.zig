@@ -2220,7 +2220,7 @@ pub const MediaPlane = struct {
         const actual = try domain.withLocked(Admit{ .owner = self, .domain = domain, .from = from, .bytes = bytes }, Admit.run);
         // The canonical operation pin retains this endpoint/session lineage;
         // neither publication nor retirement can reset it while crypto runs.
-        var out: [2048]u8 = undefined;
+        var out: [dtls13_server.flight_cap]u8 = undefined;
         const now = platform.monotonicMillis();
         if (self.dtls) |term| term.bindExpectedFingerprint(from, actual.row.expected_fp.?);
         if (self.dtls13) |term| term.bindExpectedFingerprint(from, actual.row.expected_fp.?);
@@ -3057,9 +3057,9 @@ pub const MediaPlane = struct {
 
     /// Drive one DTLS record datagram through the per-peer terminator and send
     /// any response flight back to `from`. Terminator state is touched only by
-    /// this (pump) thread. The response is a small handshake flight (< 2 KiB).
+    /// this (pump) thread. Sized for DTLS 1.3 PQ hybrid handshake flights.
     fn handleDtls(self: *MediaPlane, sock: *MediaSocket, from: TransportAddress, data: []const u8) void {
-        var out: [2048]u8 = undefined;
+        var out: [dtls13_server.flight_cap]u8 = undefined;
         const now = platform.monotonicMillis();
         // RFC 8122: bind this peer's signaled fingerprint (if any) into the
         // terminator before the handshake can complete, so an unverified
