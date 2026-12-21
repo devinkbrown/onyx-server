@@ -315,8 +315,15 @@ before replacing any local data. A missing or damaged source must
 stop ordinary capture. Recover separately using the newest trusted
 record and signed list.
 
-A second directory cannot protect uncollected changes or survive a
-rollback of both directories. Verify independent storage, authenticated
+With [live issuer retention](../audit/armor-roadmap-validation.md#live-issuer-retention),
+the experimental Linux signer waits for a second process to save each
+decision before updating the primary store. This covers the interval
+before offline capture. A lost acknowledgement can leave the second
+store ahead. Reconcile all available trusted records on restart, even
+after a failed activation. Keep pending and revoking decisions in force
+until a verified list permits service.
+
+Both local copies can still roll back together. Verify independent storage, authenticated
 distribution and coordination between hosts before using this model
 with managed credentials. The local trial serializes ownership.
 
@@ -412,6 +419,7 @@ use disposable keys, loopback workers and local issuer records.
 | One slow connection | Hold one retry while nine other handshakes finish. Measure two fresh clients after eight simultaneous selections. Release eight retries together twice on one listener. | Measure queueing and latency under sustained traffic on target machines. |
 | Cancellation or timeout | Close each endpoint, reuse all eight pin slots repeatedly and complete fresh handshakes after expiry. | Verify scheduling and overload decisions in the production supervisor. |
 | Issuer update during traffic | Refresh on the timer and before using expired status. Refuse waiting and new clients after revocation or failed acquisition. Recover the latest issuer history on restart. | Exercise issuer rollover and independent checkpoint recovery across hosts. Verify the managed publication schedule. |
+| Loss of the primary issuer record | Retain the pending refresh in a separate process before opening the list. Reopen with an older checkpoint and require a current list. Confirm that a revoked leaf stays withdrawn. | Rehearse independent storage loss, recovery and owner replacement on the target systems. |
 | Issuer key change | [Keep one listener](../audit/armor-roadmap-validation.md#one-listening-socket-across-signer-changes) while B serves a queued client and A completes or refuses a pinned retry. Keep established connections active through the return to an eligible A credential. | Verify distribution and retirement of managed anchors. Repeat changeover with the service supervisor and independent checkpoint recovery across hosts. |
 | Storage delay | Keep refresh off the registry lock. Cancel or expire other slots during a pending update. [Limit a read and force shutdown](../audit/armor-roadmap-validation.md#refresh-read-and-shutdown-deadlines) without losing the pending decision. | Measure blocking storage and recovery on target hosts. Escalate unconfirmed exit without starting a replacement. |
 | Supervisor or signer loss | Drain retries after closing admission. Preserve a queued connection when a signer exits before accept. A lost worker cannot return its accepted stream to the queue. | Verify continuity and crash recovery with the actual supervisor and live listener. Define how to retire established connections after a credential withdrawal. |

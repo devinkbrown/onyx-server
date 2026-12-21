@@ -871,10 +871,10 @@ read deadline for each update. The signer accepts the following order
 before the scheme and certificate arguments.
 
 ```text
---admit CONTROL_FD COUNT [--refresh-interval-ms N] [--refresh-timeout-ms MS]
+--admit CONTROL_FD COUNT [--refresh-interval-ms N] [--refresh-timeout-ms MS] [--witness-fd FD]
 ```
 
-Both optional settings require `--refresh-crl PATH MIN`. The timeout
+Both refresh settings require `--refresh-crl PATH MIN`. The timeout
 accepts decimal milliseconds from 1 through 30,000 without a sign or
 leading zero. It applies to one-shot and recurring updates. It leaves
 the initial list load and the existing signing deadlines unchanged.
@@ -962,6 +962,59 @@ come from trusted storage. A checksum cannot establish that a record
 is the latest one. Changes since the last completed copy can be lost
 if the signer storage disappears before capture. Restoring both stores
 from the same old backup also loses that protection.
+
+**Retaining a decision while the signer runs.** The Linux
+[witness](../../tools/armor_custody_witness.zig) can save each public
+issuer decision before the signer updates its own directory. Use this
+mode when losing the primary store before the next offline capture
+would also lose a required refresh or revocation.
+
+The supervisor creates a private, unnamed Unix `SOCK_SEQPACKET` pair.
+Launch `witness FD ISSUER_DER [--bootstrap] RETAINED_DIR` with one end.
+Pass the other to the signer as `--witness-fd FD` after any refresh
+options and before the scheme. Close the supervisor's copies. Use a
+separate control socket for admission. The witness needs only the
+public DER issuer and its own trusted directory. Bootstrap each store
+explicitly, only once. An empty retained directory receives its first
+record on the first successful write.
+
+Each packet contains a four-byte tag, a big-endian 64-bit sequence
+number and the full 158-byte issuer record. The witness opens and locks
+its store and sends `WH01` with sequence zero. Before writing, the signer
+checks each pair of original histories from the local store, witness
+and optional checkpoint. A more recent third record cannot hide a
+conflict between the other two. It then reconciles the compatible
+histories and applies the requested minimum.
+
+For every transition, starting at sequence one, the signer sends
+`WP01`. The witness checks that reconciliation would preserve the
+proposed record, saves it, syncs the file and directory, then returns
+`WA01` with the same sequence and bytes. The signer requires that reply
+before writing locally. This applies both before reading a list and
+after verifying it, even when the list withdraws the signing credential.
+A failed save or uncertain reply stops further publication in that
+session. The two writes are separate. The witness may already be ahead.
+
+Each signer exchange has a five-second limit. Startup and the pending
+refresh step also respect any earlier applicable deadline. The read
+budget ends before verification. The accepted record has its own
+acknowledgement deadline. The signer checks for socket hangup before
+activation, selection, signing and proof delivery. A connected idle
+socket cannot establish that the other process is making progress.
+
+On a clean stop, after the workers and storage thread finish, the
+signer sends `WF01` with the next sequence and last committed record.
+Require an exact `WD01` reply and successful exits from both processes.
+A lost final reply cannot recall a proof already delivered. Confirm
+both exits and reopen the trusted records before restarting. Keep the
+witness configured through recovery. Never retry an uncertain stop with
+only an older backup.
+
+The [local tests](../audit/armor-roadmap-validation.md#live-issuer-retention)
+use one user account. The witness checks continuity of public state.
+It relies on the signer for CRL verification and the supervisor for
+endpoint ownership. Independent storage, cross-host coordination and
+recovery after loss of both stores remain separate requirements.
 
 **Changing the issuing key.** In the [local rollover exercise](../audit/armor-roadmap-validation.md#issuer-rollover-and-client-trust),
 the supervisor gives a new signer its own credentials and issuer store.

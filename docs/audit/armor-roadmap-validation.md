@@ -851,6 +851,9 @@ python3 -B tools/test_armor_custody_drain.py
 python3 -B tools/test_armor_custody_checkpoint.py
 zig test -Osafe tools/armor_custody_source.zig
 zig test -Osafe tools/armor_custody_checkpoint.zig
+zig test -Osafe tools/armor_custody_pool.zig
+zig test -Osafe tools/armor_custody_witness.zig
+zig build-exe -Osafe tools/armor_custody_witness.zig -femit-bin="$out/witness"
 zig build-exe -Osafe tools/armor_custody_checkpoint.zig -femit-bin="$out/checkpoint"
 run_custody_check() {
   driver=$1
@@ -868,10 +871,13 @@ do
 done
 run_custody_check service_restart --at-limit
 run_custody_check service_checkpoint --checkpoint "$out/checkpoint"
+run_custody_check service_witness --witness "$out/witness"
+run_custody_check service_witness_faults --witness "$out/witness"
 ```
 
 Each build passed 11 cases rooted at `tools/armor_custody_source.zig`,
-37 at `tools/armor_custody_server.zig` and 17 at
+37 at `tools/armor_custody_server.zig`, 17 at `tools/armor_custody_pool.zig`,
+31 at `tools/armor_custody_witness.zig` and 32 at
 `tools/armor_mldsa_crl_args.zig`. Run `zig test` with the server module
 arguments above for the server cases. For CRL handling, use the
 signer module arguments with
@@ -888,7 +894,7 @@ managed key storage, concurrent signing throughput or production handoff.
 The [batch driver](../../tools/armor_custody_batch.py) uses the same
 binaries and arguments as the single-connection checks. Each run covers
 three ML-DSA issuers. The four Linux builds each ran against OpenSSL
-3.5.9 and 4.1.1. Each build also passed the 52 cases rooted at
+3.5.9 and 4.1.1. Each build also passed the 54 cases rooted at
 `tools/armor_custody_signer.zig` with the signer module arguments above.
 
 | Check | Evidence across eight runs |
@@ -905,14 +911,19 @@ wait for that decision within their own leases.
 
 ### Supervised signer admission
 
-The 21 drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
-completed 140 runs across four builds. Fourteen drivers used both
+The 23 drivers in the [signing exercise](#process-separated-ml-dsa-server-signing)
+completed 156 runs across four builds. Sixteen drivers used both
 OpenSSL versions, including the refresh, shutdown and checkpoint checks.
 The two lifecycle drivers, restart, storage and three periodic update
 drivers used 4.1.1. Direct issuer, mixed handoff and listener mode checks
 contributed eight runs each. Four [rotation runs](#credential-rotation-with-outstanding-handshakes)
-brought the total to 168. Checksums matched for the input sources and
-binaries before and after the recorded runs.
+brought the total to 184. Checksums matched for the input sources and
+binaries before and after the recorded runs. Two earlier ARM64 Debug
+admission runs stopped after the first issuer with a harness failure
+under concurrent load. Both passed with the same binaries and time
+limits when repeated under lighter load. The initial failures did not
+identify a specific failed assertion. The table below uses the completed
+runs.
 
 The [supervisor](../../tools/armor_custody_service.py) starts the
 [experimental Linux signer](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
@@ -940,8 +951,8 @@ slot reuse. They cannot predict service latency.
 
 | Linux target | Debug | ReleaseSafe |
 | --- | --- | --- |
-| Native x86-64 | 92–128 ms | 16–39 ms |
-| Emulated ARM64 | 688–1,348 ms | 149–234 ms |
+| Native x86-64 | 90–225 ms | 30–46 ms |
+| Emulated ARM64 | 645–1,084 ms | 236–324 ms |
 
 The [lifecycle](../../tools/armor_custody_service_lifecycle.py) and
 [restart](../../tools/armor_custody_service_restart.py) drivers ran with
@@ -993,6 +1004,40 @@ TLS process timeout. The signer stayed alive until the list arrived and
 saved the accepted decision despite the failed connection. A permanently
 blocked read can still delay process exit and release of the issuer lock.
 
+### Live issuer retention
+
+The [witness](../../tools/armor_custody_witness.zig) saved public issuer
+records while the signer was running. The [recovery driver](../../tools/armor_custody_service_witness.py)
+and [interruption driver](../../tools/armor_custody_service_witness_faults.py)
+each ran eight times with OpenSSL 3.5.9 and 4.1.1 on native Linux
+x86-64 and emulated Linux ARM64, in Debug and ReleaseSafe.
+
+Across 24 issuer trials, the driver checked that both directories were
+locked and both held the exact pending record while a periodic refresh
+waited for a signed list. It killed the signer, required the witness
+to report an unsuccessful stop and moved the primary directory offline.
+With only an older checkpoint and list, the replacement refused to start.
+A newer signed list allowed a verified echo. A later revocation survived
+a refused activation and another restore from an older backup. All 24
+eligible replacements served the original queued client.
+
+The second driver relayed the public witness packets for an ML-DSA-65
+issuer. Each build and peer combination checked ten outcomes.
+
+| Event | Observed outcome across eight runs |
+| --- | --- |
+| Duplicate startup receipt | The two records had identical bytes and different sequence numbers. Reusing the first receipt for the second write prevented activation in every run. |
+| Normal exchange | All eight held TLS retries completed. The signer and witness confirmed the same final record and exited successfully. |
+| Disconnected witness, missing or stale receipt, write failure or timeout | Seven cases per run stopped all 56 retries before server authentication. The driver checked the exact record in each directory, including the cases where only the witness advanced. All replacements completed a verified TLS exchange with the current list. |
+| Lost final receipt | All eight workers returned a signed result and completed TLS. The witness exited successfully. Dropping its final reply caused the signer to exit unsuccessfully. Both records survived and each replacement completed a verified exchange. |
+
+The write failures used a temporary change to the test directory mode.
+The timeout case withheld a pending receipt under a 1,500 ms read budget.
+These checks exercise [local supervision](../architecture/crypto.md#experimental-ml-dsa-signing-in-a-separate-process)
+on a functioning filesystem. They leave power loss, remote storage,
+independent operating-system identities and simultaneous rollback of
+both copies untested.
+
 ### Supervisor checkpoint retention
 
 The [checkpoint tool](../../tools/armor_custody_checkpoint.zig) and
@@ -1011,9 +1056,10 @@ record after each change. All signing keys were disposable.
 | Higher minimum without a list | Failed first startup retained the required number without claiming a verified snapshot. The supervisor combined it with an older verified record. An intermediate signed list failed. All 24 connections using the required list and an eligible credential succeeded. |
 | Invalid input | A different issuer, damaged source record, absent source directory and absent retained directory each caused a controlled failure. Valid records stayed unchanged. |
 
-Each build passed 24 Zig cases rooted at the checkpoint tool. Five
+Each build passed 24 Zig cases rooted at the checkpoint tool. Seven
 [supervisor checks](../../tools/test_armor_custody_checkpoint.py)
-cover argument framing and distinguish controlled refusals from crashes,
+cover argument framing, witness descriptor ownership and cleanup.
+They distinguish controlled refusals from crashes,
 wrong diagnostics and unexpected activation. In a separate local check,
 redirecting the tool's stdout to `/dev/full` made initial capture and
 replacement exit unsuccessfully on each build. Reopening recovered
@@ -1036,9 +1082,9 @@ whole milliseconds.
 
 | Input | Result across eight runs |
 | --- | --- |
-| FIFO without a writer | The waiting TLS retry failed after 1,468–1,493 ms. |
-| Full signed list in two parts around 750 ms, writer still open | The retry failed after 1,466–1,492 ms. Receiving bytes did not renew the deadline. |
-| Idle periodic read with a stalled writer | The last worker cancelled in 0–3 ms. The signer reported a failed update after 1,484–1,525 ms despite the clean cancellation. |
+| FIFO without a writer | The waiting TLS retry failed after 1,465–1,493 ms. |
+| Full signed list in two parts around 750 ms, writer still open | The retry failed after 1,460–1,492 ms. Receiving bytes did not renew the deadline. |
+| Idle periodic read with a stalled writer | The last worker cancelled in 0–7 ms. The signer reported a failed update after 1,449–1,527 ms despite the clean cancellation. |
 | Timely FIFO delivery with EOF or a regular file | All 16 retries completed with a verified echo and the expected accepted issuer record. |
 
 None of the 16 failed retries sent the server authentication messages.
@@ -1052,7 +1098,7 @@ list supplied 50 ms after closure committed in each run. An empty
 update produced an ordinary failed exit and preserved the pending record.
 
 With a 500 ms grace period and no delivery, the supervisor confirmed
-termination by SIGKILL and reaped the signer 501–503 ms after observed
+termination by SIGKILL and reaped the signer 501–502 ms after observed
 control closure in all eight runs. The issuer lock was held before
 termination and free afterward. A late write failed with `EPIPE`.
 The exact pending record survived. All 16 attempts to restart on the
@@ -1188,10 +1234,10 @@ initialized reference.
 
 | Linux target | Build | Samples | Minimum | Median | Maximum |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Native x86-64 | Debug | 32 | 68.6 ms | 164.2 ms | 287.9 ms |
-| Native x86-64 | ReleaseSafe | 32 | 30.1 ms | 73.2 ms | 118.1 ms |
-| Emulated ARM64 | Debug | 32 | 442.0 ms | 1,084.0 ms | 1,826.2 ms |
-| Emulated ARM64 | ReleaseSafe | 32 | 69.6 ms | 164.4 ms | 255.7 ms |
+| Native x86-64 | Debug | 32 | 78.7 ms | 231.9 ms | 414.1 ms |
+| Native x86-64 | ReleaseSafe | 32 | 39.2 ms | 73.8 ms | 137.7 ms |
+| Emulated ARM64 | Debug | 32 | 903.4 ms | 2,061.9 ms | 4,248.1 ms |
+| Emulated ARM64 | ReleaseSafe | 32 | 126.3 ms | 285.8 ms | 441.7 ms |
 
 These timings include the local relay, concurrent test load, TLS
 processing, serialized signing and the supervisor's observation time.
