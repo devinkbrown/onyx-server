@@ -403,7 +403,7 @@ def expected_rows() -> list[dict[str, Any]]:
         {"id": "tls.ech.openssl4.secp256r1mlkem768", "expected": {"pass_lines": 19,
             "rotation_summary": True, "fresh_retry_only": True}},
         {"id": "quic.pq.native.release_safe", "expected": {"tests_passed": 2,
-            "terminal_summary": True}},
+            "terminal_summary": True, "preset_exchanges": 2, "custom_exchanges": 2}},
         {"id": "quic.pq.peers.release_safe", "expected": {"strict_cases": 8,
             "loss_cases": 4, "peers": 2, "transports": 2}},
         {"id": "tls.pq_compression.openssl4", "expected": {"mldsa_sessions": 36,
@@ -611,14 +611,31 @@ def validate_ech_dot_ct(output: bytes, version: str) -> dict[str, Any]:
 def validate_quic(output: bytes, version: str) -> dict[str, Any]:
     lines = nonempty_lines(output)
     test_summaries = [line for line in lines if re.fullmatch(r"All 2 tests? passed\.?", line)]
-    version_number = version.split()[-1]
     terminal = [line for line in lines if re.fullmatch(
         rf"PASS {re.escape(version)} .*: ReleaseSafe native fixture; "
         r"ML-DSA-65 root, ML-DSA-44 intermediate, deterministic Ed25519 leaf", line,
     )]
-    if len(test_summaries) != 1 or len(terminal) != 1 or "ReleaseSafe native fixture" not in terminal[0]:
+    # The Zig runner can put the first receipt on the same line as a test name.
+    receipts = []
+    for line in lines:
+        if "verified QUIC certificates=" not in line:
+            continue
+        receipt = re.search(
+            r"verified QUIC certificates=(\d+) DER=[1-9]\d* bytes, "
+            r"before validation tx=([1-9]\d*) rx=([1-9]\d*), dropped=([1-9]\d*) bytes, "
+            r"request and response FIN policy=(\w+)$", line,
+        )
+        if receipt is None or line.count("verified QUIC certificates=") != 1:
+            raise SuiteFailure("summary_mismatch")
+        certificates, tx, rx, dropped, policy = receipt.groups()
+        if not int(dropped) <= int(tx) <= 3 * int(rx):
+            raise SuiteFailure("summary_mismatch")
+        receipts.append((certificates, policy))
+    if len(test_summaries) != 1 or len(terminal) != 1 or sorted(receipts) != [
+        ("2", "custom"), ("2", "mldsa_only"), ("9", "custom"), ("9", "ed25519_only"),
+    ]:
         raise SuiteFailure("summary_mismatch")
-    return {"tests_passed": 2, "terminal_summary": True}
+    return {"tests_passed": 2, "terminal_summary": True, "preset_exchanges": 2, "custom_exchanges": 2}
 
 
 def validate_peers(output: bytes, version: str) -> dict[str, Any]:

@@ -250,12 +250,37 @@ class ArmorPeerSuiteTests(unittest.TestCase):
         with self.assertRaises(suite.SuiteFailure):
             suite.validate_peers(duplicate, "OpenSSL 3.5.9")
 
+    def quic_output(self) -> bytes:
+        def receipt(count, policy):
+            return (f"verified QUIC certificates={count} DER=7708 bytes, before validation "
+                    f"tx=10682 rx=3700, dropped=1215 bytes, request and response FIN policy={policy}\n")
+
+        return (
+            "1/2 armor_quic_pq.test.one ..." + receipt(2, "mldsa_only") + receipt(2, "custom") +
+            "OK\n2/2 armor_quic_chain.test.two ..." + receipt(9, "ed25519_only") + receipt(9, "custom") +
+            "OK\nAll 2 tests passed.\n"
+            "PASS OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026): "
+            "ReleaseSafe native fixture; ML-DSA-65 root, ML-DSA-44 intermediate, deterministic Ed25519 leaf\n"
+        ).encode("ascii")
+
     def test_quic_parser_accepts_full_dated_openssl_version(self) -> None:
-        output = (b"1/2 armor_quic_pq.test.one ... OK\n2/2 armor_quic_pq.test.two ... OK\n"
-                  b"All 2 tests passed.\n"
-                  b"PASS OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026): "
-                  b"ReleaseSafe native fixture; ML-DSA-65 root, ML-DSA-44 intermediate, deterministic Ed25519 leaf\n")
-        self.assertEqual(2, suite.validate_quic(output, "OpenSSL 3.5.9")["tests_passed"])
+        self.assertEqual(suite.expected_rows()[5]["expected"],
+                         suite.validate_quic(self.quic_output(), "OpenSSL 3.5.9"))
+
+    def test_quic_parser_requires_distinct_exchanges_and_amplification_limit(self) -> None:
+        output = self.quic_output()
+        one = output.splitlines(keepends=True)[1]
+        for changed in (
+            output.replace(one, b""),
+            output + one,
+            output.replace(b"policy=custom", b"policy=mldsa_only", 1),
+            output.replace(b"certificates=2", b"certificates=9", 1),
+            output.replace(b"dropped=1215", b"dropped=0", 1),
+            output.replace(b"dropped=1215", b"dropped=10683", 1),
+            output.replace(b"tx=10682", b"tx=11101", 1),
+        ):
+            with self.subTest(changed=changed), self.assertRaises(suite.SuiteFailure):
+                suite.validate_quic(changed, "OpenSSL 3.5.9")
 
     def test_skip_or_failure_on_either_stream_rejects_zero_exit(self) -> None:
         spec = suite.RowSpec("synthetic.row", ("not-run",), {"expected": True}, "ticket")

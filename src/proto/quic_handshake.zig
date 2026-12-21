@@ -354,6 +354,8 @@ pub const Error = error{
 
 /// Optional native trust policy for verifying a QUIC server certificate chain.
 pub const ServerTrust = quic_server_trust.ServerTrust;
+/// Accepted certificate-signature policy for a trusted QUIC server chain.
+pub const IssuerPolicy = quic_server_trust.IssuerPolicy;
 
 /// TLS 1.3 cipher suites for the QUIC handshake. The schedule hash follows the
 /// suite (SHA-256 for AES-128-GCM and ChaCha20-Poly1305, SHA-384 for AES-256).
@@ -4078,6 +4080,18 @@ fn expectClientHelloSignatureOffer(hello: []const u8, expect_signature_algorithm
 }
 
 fn expectClientHelloProofSchemes(hello: []const u8, expected: []const tls_signature_scheme.SignatureScheme) !void {
+    try expectClientHelloSchemes(hello, .signature_algorithms, expected);
+}
+
+fn expectClientHelloIssuerSchemes(hello: []const u8, expected: []const tls_signature_scheme.SignatureScheme) !void {
+    try expectClientHelloSchemes(hello, .signature_algorithms_cert, expected);
+}
+
+fn expectClientHelloSchemes(
+    hello: []const u8,
+    extension_type: tls_extension.ExtensionType,
+    expected: []const tls_signature_scheme.SignatureScheme,
+) !void {
     var offset: usize = 0;
     const msg = parseHandshakeMaybe(hello, &offset) orelse return error.TestUnexpectedResult;
     if (msg.typ != .client_hello or offset != hello.len) return error.TestUnexpectedResult;
@@ -4093,7 +4107,7 @@ fn expectClientHelloProofSchemes(hello: []const u8, expected: []const tls_signat
     var found = false;
     var ext_it = tls_extension.Iterator.init(ext_block);
     while (try ext_it.next()) |ext| {
-        if (ext.ext_type != @backingInt(tls_extension.ExtensionType.signature_algorithms)) continue;
+        if (ext.ext_type != @backingInt(extension_type)) continue;
         if (found) return error.TestUnexpectedResult;
         found = true;
         var schemes = try tls_signature_scheme.parse(ext.data);
@@ -4335,16 +4349,17 @@ test "quic CertificateVerify scheme mapping follows the configured signing key" 
     try testing.expectEqual(tls_signature_scheme.SignatureScheme.rsa_pss_rsae_sha256, signingKeyScheme(&key));
 }
 
-test "quic ClientHello preserves exact trusted proof-scheme order on both HRR flights" {
+test "quic ClientHello preserves exact trusted proof and issuer scheme order on both HRR flights" {
     const alloc = testing.allocator;
     var root_buf: [768]u8 = undefined;
     var leaf_buf: [768]u8 = undefined;
     const fixture = try makeHandshakeTrustFixture(&root_buf, &leaf_buf);
+    const issuer_order = [_]tls_signature_scheme.SignatureScheme{ .mldsa65, .ed25519 };
     const trust = ServerTrust{
         .trust_anchors = &.{fixture.root},
         .server_name = "quic.example.test",
         .now_unix_seconds = feat_now,
-        .issuer_policy = .ed25519_only,
+        .issuer_policy = .{ .custom = &issuer_order },
         .proof_schemes = &.{ .mldsa65, .ecdsa_secp256r1_sha256, .ed25519 },
         .ocsp_policy = .request,
     };
@@ -4360,6 +4375,7 @@ test "quic ClientHello preserves exact trusted proof-scheme order on both HRR fl
     defer alloc.free(ch1);
     try expectClientHelloSignatureOffer(ch1, true);
     try expectClientHelloProofSchemes(ch1, trust.proof_schemes);
+    try expectClientHelloIssuerSchemes(ch1, &issuer_order);
     try expectClientHelloStatusRequest(ch1, true);
     try server.feedCrypto(.initial, ch1);
     const hrr = try server.takeFlight(.initial);
@@ -4371,6 +4387,7 @@ test "quic ClientHello preserves exact trusted proof-scheme order on both HRR fl
     try testing.expect(client.hrr_received);
     try expectClientHelloSignatureOffer(ch2, true);
     try expectClientHelloProofSchemes(ch2, trust.proof_schemes);
+    try expectClientHelloIssuerSchemes(ch2, &issuer_order);
     try expectClientHelloStatusRequest(ch2, true);
 }
 
@@ -4476,11 +4493,12 @@ test "quic strict client trust advertises issuer policy and rejects PSK or early
     var root_buf: [768]u8 = undefined;
     var leaf_buf: [768]u8 = undefined;
     const fixture = try makeHandshakeTrustFixture(&root_buf, &leaf_buf);
+    const issuer_order = [_]tls_signature_scheme.SignatureScheme{ .mldsa87, .ed25519, .mldsa44 };
     const trust = ServerTrust{
         .trust_anchors = &.{fixture.root},
         .server_name = "quic.example.test",
         .now_unix_seconds = feat_now,
-        .issuer_policy = .ed25519_only,
+        .issuer_policy = .{ .custom = &issuer_order },
     };
     var fs: FeatServer = undefined;
     try fs.init();
@@ -4500,6 +4518,8 @@ test "quic strict client trust advertises issuer policy and rejects PSK or early
     var strict_hello = try strict_client.buildClientHello();
     defer strict_hello.deinit(alloc);
     try expectClientHelloSignatureOffer(strict_hello.items, true);
+    try expectClientHelloIssuerSchemes(strict_hello.items, &issuer_order);
+    try expectClientHelloProofSchemes(strict_hello.items, &.{.ed25519});
 
     // Default mode retains its existing resumption path.
     var default_client = try featClient(alloc, .{ .session = owned.get(), .offer_early_data = true });

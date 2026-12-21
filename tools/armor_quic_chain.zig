@@ -399,6 +399,9 @@ test "Armor QUIC strict hybrid large Ed25519 chain recovers and exchanges stream
     };
     const schemes: [presented_count]u16 = @splat(0x0807);
     try checkExchange(&presented, keys[key_count - 1], trust, &schemes);
+    var custom = trust;
+    custom.issuer_policy = .{ .custom = &.{ .rsa_pkcs1_sha256, .mldsa65, .ecdsa_secp256r1_sha256, .ed25519 } };
+    try checkExchange(&presented, keys[key_count - 1], custom, &schemes);
     var wrong = trust;
     wrong.server_name = "other.test";
     try std.testing.expectError(error.HandshakeFailed, checkExchange(&presented, keys[key_count - 1], wrong, &schemes));
@@ -449,11 +452,18 @@ fn checkOffers(client: *const quic_conn.Conn, trust: quic_handshake.ServerTrust)
         },
         50 => {
             try std.testing.expect(!found_issuers);
-            const expected: []const u8 = switch (trust.issuer_policy) {
-                .ed25519_only => "\x00\x02\x08\x07",
-                .mldsa_only => "\x00\x06\x09\x04\x09\x05\x09\x06",
-            };
-            try std.testing.expectEqualSlices(u8, expected, ext.data);
+            switch (trust.issuer_policy) {
+                .ed25519_only => try std.testing.expectEqualSlices(u8, "\x00\x02\x08\x07", ext.data),
+                .mldsa_only => try std.testing.expectEqualSlices(u8, "\x00\x06\x09\x04\x09\x05\x09\x06", ext.data),
+                .custom => |allowed| {
+                    try std.testing.expectEqual(2 + 2 * allowed.len, ext.data.len);
+                    try std.testing.expectEqual(2 * allowed.len, std.mem.readInt(u16, ext.data[0..2], .big));
+                    for (allowed, 0..) |scheme, i| {
+                        const id = std.mem.readInt(u16, ext.data[2 + 2 * i ..][0..2], .big);
+                        try std.testing.expectEqual(scheme.toInt(), id);
+                    }
+                },
+            }
             found_issuers = true;
         },
         else => {},
@@ -559,8 +569,9 @@ pub fn checkExchange(
     try require(std.mem.eql(u8, leaf.subject_public_key, &expected_leaf_public_key), "received leaf public key does not match QUIC CertificateVerify signing key");
 
     try exchangeStream(allocator, &client, &server, &ledger, established_at + 1);
-    std.debug.print("verified QUIC certificates={d} DER={d} bytes, before validation tx={d} rx={d}, dropped={d} bytes, request and response FIN\n", .{
-        presented.len, total_der_bytes, ledger.emitted_before_validation, ledger.delivered_before_validation, ledger.dropped_server_bytes,
+    std.debug.print("verified QUIC certificates={d} DER={d} bytes, before validation tx={d} rx={d}, dropped={d} bytes, request and response FIN policy={s}\n", .{
+        presented.len,                 total_der_bytes, ledger.emitted_before_validation, ledger.delivered_before_validation, ledger.dropped_server_bytes,
+        @tagName(trust.issuer_policy),
     });
 }
 

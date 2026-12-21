@@ -5,8 +5,9 @@
 
 The harness builds quic-go v0.67.0 with the cached Go 1.27.5 toolchain and
 offline module mode, then runs disposable Linux loopback peers. The Go peer
-creates each issuer and leaf key in memory; only its public root DER is passed
-to the Armor client. Build output, roots, and logs stay under
+creates each issuer and leaf key in memory. The Armor client receives a
+public root and, for OCSP refusals, a signed control response. Build output,
+roots, and logs stay under
 ``.zig-cache/rmap-quic-proof`` and are removed when the harness exits.
 
 Example::
@@ -48,6 +49,15 @@ PROOFS = (
     (0x0906, "mldsa87"),
 )
 ISSUERS = ("ed25519", "mldsa65")
+ISSUER_IDS = {
+    "ed25519": (0x0807,),
+    "mldsa65": (0x0905,),
+    "ecdsa-p256": (0x0403,),
+    "rsa-pss": (0x0804,),
+    # Leaf-to-anchor signature order: leaf by ML-DSA intermediate, then
+    # intermediate by ECDSA root.
+    "mixed-ecdsa-mldsa65": (0x0905, 0x0403),
+}
 PEER_READY_TIMEOUT = 12.0
 CLIENT_TIMEOUT = 35.0
 PEER_EXIT_TIMEOUT = 18.0
@@ -240,6 +250,24 @@ def ocsp_refusal(ocsp_mode: str) -> bool:
     }
 
 
+def issuer_offer(issuer: str, mode: str) -> str:
+    """Expected raw extension 50 body, separately from the accepted path."""
+    if mode == "wrong-issuer-leaf":
+        require(issuer == "mixed-ecdsa-mldsa65", "leaf omission requires a mixed chain")
+        return "00020403"
+    if mode == "wrong-issuer":
+        if issuer == "mixed-ecdsa-mldsa65":
+            return "00020905"
+        return "0006090409050906" if issuer == "ed25519" else "00020807"
+    return {
+        "ed25519": "00020807",
+        "mldsa65": "0006090409050906",
+        "ecdsa-p256": "00020403",
+        "rsa-pss": "00020804",
+        "mixed-ecdsa-mldsa65": "000404030905",
+    }[issuer]
+
+
 def run_client(client: Path, port: int, root_der: Path, scheme_id: int, issuer: str,
                mode: str, transport: str, ocsp_mode: str, control_path: Path) -> str:
     command = [str(client), str(port), str(root_der), str(int(time.time())), str(scheme_id), issuer, mode]
@@ -266,13 +294,15 @@ def run_client(client: Path, port: int, root_der: Path, scheme_id: int, issuer: 
             "ocsp=reject control=verified\n"
         )
     elif mode == "accept":
-        issuer_id = 0x0807 if issuer == "ed25519" else 0x0905
+        ids = ISSUER_IDS[issuer]
+        issuer_field = f"issuer={ids[0]}" if len(ids) == 1 else "issuers=" + ",".join(map(str, ids))
         staple = "true" if ocsp_mode == "valid" else "false"
         suffix = f" ocsp={staple}" if ocsp_mode != "none" else ""
-        expected = f"PASS proof={scheme_id} issuer={issuer_id} group={GROUP_ID} alpn=armor-test stream=0 fin=1{suffix}\n"
+        expected = f"PASS proof={scheme_id} {issuer_field} group={GROUP_ID} alpn=armor-test stream=0 fin=1{suffix}\n"
     else:
         expected = f"PASS refused={mode} evidence=none certificate=checked\n"
-    require(result.stdout == expected, "Armor QUIC proof client stdout did not match its exact result",
+    require(result.stdout == f"issuer_offer={issuer_offer(issuer, mode)}\n{expected}",
+            "Armor QUIC proof client issuer offer or outcome differed",
             result.stdout + result.stderr)
     require(not result.stderr, "Armor QUIC proof client wrote unexpected stderr", result.stderr)
     return expected.rstrip("\n")
@@ -287,6 +317,8 @@ def check_hello(report: dict, scheme_id: int, mode: str, expected_name: str, tra
             "Go peer observed the wrong ClientHello server name", repr(report))
     require(hello.get("signature_schemes") == [scheme_id],
             "Go peer did not observe the singleton proof-scheme offer", repr(report))
+    require(type(hello.get("issuer_offers")) is int and hello["issuer_offers"] == 1,
+            "Go peer did not observe exactly one certificate signature extension", repr(report))
     require(hello.get("supported_curves") == [GROUP_ID],
             "Go peer did not observe the singleton hybrid group offer", repr(report))
     require(hello.get("supported_protocols") == ["armor-test"],
@@ -315,7 +347,8 @@ def check_accepted_report(report: dict, scheme_id: int, issuer: str, transport: 
             "Go peer observed resumption or 0-RTT", repr(report))
     require(report.get("quic_version") == 1,
             "Go peer did not use QUIC version 1", repr(report))
-    require(report.get("local_certificate_count") == 1 and report.get("local_certificate_matches") is True,
+    require(report.get("local_certificate_count") == len(ISSUER_IDS[issuer]) and
+            report.get("local_certificate_matches") is True,
             "Go peer did not observe the selected leaf certificate", repr(report))
     require((report.get("stream_id"), report.get("request_matches"), report.get("request_fin"),
              report.get("response_matches"), report.get("response_fin")) == (0, True, True, True, True),
@@ -437,9 +470,22 @@ def main() -> None:
                 for scheme_id, proof_name in PROOFS
             ]
             cases.extend(
+                (0x0905, "mldsa65", issuer, "accept", "direct", False, "none")
+                for issuer in ("ecdsa-p256", "rsa-pss", "mixed-ecdsa-mldsa65")
+            )
+            cases.append((0x0807, "ed25519", "mixed-ecdsa-mldsa65", "accept", "direct", False, "none"))
+            cases.extend(
                 (0x0905, "mldsa65", issuer, mode, "direct", False, "none")
                 for issuer in ISSUERS
                 for mode in ("wrong-name", "wrong-issuer")
+            )
+            cases.extend(
+                (0x0905, "mldsa65", "mixed-ecdsa-mldsa65", mode, "direct", False, "none")
+                for mode in ("wrong-issuer", "wrong-issuer-leaf")
+            )
+            cases.extend(
+                (0x0905, "mldsa65", issuer, "wrong-issuer", "direct", False, "none")
+                for issuer in ("ecdsa-p256", "rsa-pss")
             )
             if args.direct_only:
                 cases.append((0x0905, "mldsa65", "mldsa65", "accept", "direct", True, "none"))
@@ -453,6 +499,7 @@ def main() -> None:
                         (0x0906, "mldsa87"),
                     )
                 )
+                cases.append((0x0905, "mldsa65", "mixed-ecdsa-mldsa65", "accept", "retry", False, "none"))
                 cases.extend(
                     (0x0905, "mldsa65", "mldsa65", "accept", transport, True, "none")
                     for transport in ("direct", "retry")
@@ -460,9 +507,11 @@ def main() -> None:
                 cases.append((0x0905, "mldsa65", "mldsa65", "accept", "retry", True, "valid"))
             cases.append((0x0905, "mldsa65", "ed25519", "accept", "direct", False, "valid"))
             cases.append((0x0905, "mldsa65", "mldsa65", "accept", "direct", False, "valid"))
+            cases.append((0x0905, "mldsa65", "mixed-ecdsa-mldsa65", "accept", "direct", False, "valid"))
             cases.append((0x0905, "mldsa65", "mldsa65", "accept", "direct", False, "request-missing"))
             cases.extend(
-                (0x0905, "mldsa65", "mldsa65", "accept", "direct", False, ocsp_mode)
+                (0x0905, "mldsa65", issuer, "accept", "direct", False, ocsp_mode)
+                for issuer in ("mldsa65", "mixed-ecdsa-mldsa65")
                 for ocsp_mode in (
                     "require-missing", "must-staple-missing", "revoked", "wrong-serial", "stale", "wrong-delegate",
                 )
@@ -494,25 +543,24 @@ def main() -> None:
                         failures.append(f"{label}: {exc}")
                         print(f"FAIL {label}: {exc}")
 
-        expected_positive = 12 if args.direct_only else 16
+        expected_positive = 16 if args.direct_only else 21
         expected_loss = 1 if args.direct_only else 3
-        expected_counts = (expected_positive, 4, expected_loss, 3, 6)
+        expected_counts = (expected_positive, 8, expected_loss, 4, 12)
         actual_counts = (passed_positive, passed_negative, passed_loss, passed_ocsp_positive, passed_ocsp_negative)
         if failures or actual_counts != expected_counts:
             raise HarnessFailure(
                 f"QUIC proof interop passed {passed_positive}/{expected_positive} positive, "
-                f"{passed_negative}/4 certificate refusals, {passed_loss}/{expected_loss} loss cases, "
-                f"{passed_ocsp_positive}/3 OCSP positive/optional cases, and "
-                f"{passed_ocsp_negative}/6 OCSP refusals; {len(failures)} failed\n" + "\n".join(failures)
+                f"{passed_negative}/8 certificate refusals, {passed_loss}/{expected_loss} loss cases, "
+                f"{passed_ocsp_positive}/4 OCSP positive/optional cases, and "
+                f"{passed_ocsp_negative}/12 OCSP refusals; {len(failures)} failed\n" + "\n".join(failures)
             )
         if args.direct_only:
-            print("PASS independent quic-go Armor proof interop: 12 direct positives, 4 certificate refusals, "
-                  "direct loss, 3 OCSP positive/optional cases, and 6 OCSP-specific refusals")
+            print("PASS independent quic-go Armor proof interop: 16 direct positives, 8 certificate refusals, "
+                  "direct loss, 4 OCSP positive/optional cases, and 12 OCSP-specific refusals")
         else:
-            print("PASS independent quic-go Armor proof interop: 12 direct positives, 4 Retry positives, "
-                  "4 certificate refusals, direct loss, unstapled Retry loss, stapled Retry loss, "
-                  "3 OCSP positive/optional cases, "
-                  "and 6 OCSP-specific refusals")
+            print("PASS independent quic-go Armor proof interop: 16 direct positives, 5 Retry positives, "
+                  "8 certificate refusals, direct loss, unstapled Retry loss, stapled Retry loss, "
+                  "4 OCSP positive/optional cases, and 12 OCSP-specific refusals")
     finally:
         os.umask(old_umask)
 

@@ -22,4 +22,14 @@ test "QUIC authenticates both ML-DSA issuer signatures with an Ed25519 proof" {
     wrong.issuer_policy = .ed25519_only;
     try std.testing.expectError(error.HandshakeFailed, exchange(&chain, key, wrong, &schemes));
     try std.testing.expectError(error.HandshakeFailed, exchange(chain[0..1], key, trust, &schemes));
+
+    // Issuer preference order differs from the actual path. Neither proof
+    // selection nor the path report may inherit the issuer offer order.
+    var custom = trust;
+    custom.issuer_policy = .{ .custom = &.{ .mldsa65, .mldsa44 } };
+    try exchange(&chain, key, custom, &schemes);
+    custom.issuer_policy = .{ .custom = &.{.mldsa65} };
+    try std.testing.expectError(error.HandshakeFailed, exchange(&chain, key, custom, &schemes));
+    custom.issuer_policy = .{ .custom = &.{.mldsa44} };
+    try std.testing.expectError(error.HandshakeFailed, exchange(&chain, key, custom, &schemes));
 }

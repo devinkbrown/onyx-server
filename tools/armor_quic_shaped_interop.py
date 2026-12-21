@@ -10,6 +10,8 @@ direction and serializes whole UDP payloads at 512 kbit/s uplink and 1 Mbit/s
 downlink. The reported client duration starts at the first client Initial seen
 by the shaper and ends when the existing proof runner returns after verifying
 the stream response FIN; it excludes peer launch and peer acknowledgement.
+Use --issuer mixed-ecdsa-mldsa65 to exercise an ML-DSA-65 intermediate
+under an ECDSA P-256 root with the same proof, staple and network settings.
 
 Example::
 
@@ -41,7 +43,7 @@ import armor_quic_proof_interop as proof
 
 SCRATCH = proof.SCRATCH
 SCHEME_ID = 0x0905
-ISSUER = "mldsa65"
+ISSUERS = ("mldsa65", "mixed-ecdsa-mldsa65")
 OCSP_MODE = "valid"
 PROPAGATION_NS = 45_000_000
 UPLINK_BPS = 512_000
@@ -369,10 +371,10 @@ class LoopbackShaper:
 
 
 def run_case(client: Path, peer_binary: Path, case_dir: Path, transport: str,
-             shaped: bool, loss: bool) -> dict[str, object]:
+             shaped: bool, loss: bool, *, issuer: str) -> dict[str, object]:
     root_der = case_dir / "root.der"
     log = case_dir / "go-peer.log"
-    with proof.PeerProcess(peer_binary, root_der, SCHEME_ID, ISSUER, "accept", transport,
+    with proof.PeerProcess(peer_binary, root_der, SCHEME_ID, issuer, "accept", transport,
                            OCSP_MODE, log) as peer:
         port = peer.wait_ready()
         require(root_der.is_file(), "Go peer did not write its public trust root", str(log))
@@ -395,11 +397,11 @@ def run_case(client: Path, peer_binary: Path, case_dir: Path, transport: str,
                 front_port = relay.address[1]
 
             client_run_started_ns = time.monotonic_ns()
-            proof.run_client(client, front_port, root_der, SCHEME_ID, ISSUER, "accept", transport,
+            proof.run_client(client, front_port, root_der, SCHEME_ID, issuer, "accept", transport,
                              OCSP_MODE, case_dir / "good-ocsp.der")
             client_return_ns = time.monotonic_ns()
             report = peer.finish(ACK)
-            proof.check_accepted_report(report, SCHEME_ID, ISSUER, transport, OCSP_MODE)
+            proof.check_accepted_report(report, SCHEME_ID, issuer, transport, OCSP_MODE)
         except BaseException as exc:
             failure = exc
         finally:
@@ -416,6 +418,7 @@ def run_case(client: Path, peer_binary: Path, case_dir: Path, transport: str,
         if failure is not None:
             now_ns = time.monotonic_ns()
             diagnostics = {
+                "issuer": issuer,
                 "error_name": type(failure).__name__,
                 "client_run_elapsed_ns": now_ns - client_run_started_ns if client_run_started_ns else None,
                 "first_initial_to_failure_ns": (
@@ -453,6 +456,7 @@ def run_case(client: Path, peer_binary: Path, case_dir: Path, transport: str,
                 raise ShaperFailure(f"quic-go {transport} loss relay evidence failed: {exc}") from exc
             relay_summary = relay.summary(transport, "quic-go")
         result = shaper.report(transport, loss=loss, initial_to_return_ns=initial_to_return_ns)
+        result["issuer"] = issuer
         result["loss_relay_summary"] = relay_summary
         return result
 
@@ -463,6 +467,8 @@ def main() -> None:
                         help="native Armor QUIC proof client executable")
     parser.add_argument("--go", default="go", help="Go 1.27.5 executable or PATH name")
     parser.add_argument("--go-cache", type=Path, help="optional Go build cache directory")
+    parser.add_argument("--issuer", choices=ISSUERS, default="mldsa65",
+                        help="certificate issuer profile, with a valid OCSP staple")
     args = parser.parse_args()
 
     client = proof.resolve_executable(args.client, "Armor QUIC proof client")
@@ -492,10 +498,11 @@ def main() -> None:
             for index, (transport, shaped, loss) in enumerate(CASE_MATRIX):
                 shape_label = "shaped" if shaped else "unshaped"
                 loss_label = "loss" if loss else "no-loss"
-                label = f"{transport}/{shape_label}/{loss_label}"
+                label = f"{args.issuer}/{transport}/{shape_label}/{loss_label}"
                 with tempfile.TemporaryDirectory(prefix=f"case-{index:02d}-", dir=work) as case_temp:
                     try:
-                        result = run_case(client, peer_binary, Path(case_temp), transport, shaped, loss)
+                        result = run_case(client, peer_binary, Path(case_temp), transport, shaped, loss,
+                                          issuer=args.issuer)
                         print("PASS Armor QUIC shaped interop " + json.dumps(result, sort_keys=True))
                         passed += 1
                     except (proof.HarnessFailure, OSError, RuntimeError, subprocess.SubprocessError) as exc:

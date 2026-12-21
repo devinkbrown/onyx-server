@@ -343,7 +343,8 @@ pub const ClientConfig = struct {
     alpn_protocols: []const []const u8 = &.{},
     transport_params: quic_transport_params.TransportParameters = .{},
     /// With a policy, require a fresh, verified server certificate path and
-    /// DNS identity. Borrow its name and anchors throughout the handshake.
+    /// DNS identity. Its name, anchors and scheme lists must remain alive
+    /// and unchanged throughout the handshake.
     /// Leaving this null preserves the loopback client's proof-only behavior.
     server_trust: ?quic_handshake.ServerTrust = null,
     /// This client's source connection id (long-header SCID).
@@ -4804,6 +4805,7 @@ fn driveStrictTrustFailure(
     leaf: []const u8,
     leaf_key: Ed25519.KeyPair,
     server_name: []const u8,
+    issuer_policy: quic_handshake.IssuerPolicy,
 ) !void {
     const cert_chain = [_][]const u8{leaf};
     const anchors = [_][]const u8{root};
@@ -4811,7 +4813,7 @@ fn driveStrictTrustFailure(
         .trust_anchors = &anchors,
         .server_name = server_name,
         .now_unix_seconds = 1_800_000_000,
-        .issuer_policy = .ed25519_only,
+        .issuer_policy = issuer_policy,
     };
     var server = try Conn.initServer(alloc, .{
         .cert_chain = &cert_chain,
@@ -4846,10 +4848,12 @@ fn driveStrictTrustFailure(
     }
     try testing.expect(failed);
     try testing.expect(client.handshake_keys != null);
+    try testing.expect(client.app_keys == null);
+    try testing.expect(client.verifiedProofId() == null);
     try expectHandshakeFailureClose(alloc, &client, &server, .handshake, 0x128, false, 4 * std.time.ns_per_s);
 }
 
-test "quic conn strict server trust keeps controls and sends a Handshake close for name or Must-Staple rejection" {
+test "quic conn strict server trust keeps controls and sends a Handshake close for name, issuer or Must-Staple rejection" {
     const alloc = testing.allocator;
     const root_key = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x61)));
     const leaf_key = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x62)));
@@ -4877,9 +4881,12 @@ test "quic conn strict server trust keeps controls and sends a Handshake close f
         .{ .dns_names = &.{"quic.example.test"}, .key_usage_digital_signature = true },
     );
 
-    // A valid strict-trust control completes and reports its authenticated
-    // issuer scheme.
-    {
+    // The selected path reports Ed25519 even when it appears last on the
+    // issuer list. The proof policy remains at its Ed25519 default.
+    for ([_]quic_handshake.IssuerPolicy{
+        .ed25519_only,
+        .{ .custom = &.{ .mldsa65, .ecdsa_secp256r1_sha256, .ed25519 } },
+    }) |issuer_policy| {
         const cert_chain = [_][]const u8{leaf};
         const anchors = [_][]const u8{root};
         var server = try Conn.initServer(alloc, .{
@@ -4899,7 +4906,7 @@ test "quic conn strict server trust keeps controls and sends a Handshake close f
                 .trust_anchors = &anchors,
                 .server_name = "quic.example.test",
                 .now_unix_seconds = 1_800_000_000,
-                .issuer_policy = .ed25519_only,
+                .issuer_policy = issuer_policy,
             },
             .local_cid = &test_client_cid,
             .initial_dcid = &test_initial_dcid,
@@ -4917,10 +4924,14 @@ test "quic conn strict server trust keeps controls and sends a Handshake close f
         }
         try testing.expect(client.isEstablished() and server.isEstablished());
         const issuer_ids = client.verifiedIssuerIds() orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(@as(usize, 1), issuer_ids.len);
+        try testing.expectEqualSlices(u16, &.{0x0807}, issuer_ids);
+        try testing.expectEqual(@as(?u16, 0x0807), client.verifiedProofId());
     }
 
-    try driveStrictTrustFailure(alloc, root, leaf, leaf_key, "wrong.quic.example.test");
+    try driveStrictTrustFailure(alloc, root, leaf, leaf_key, "wrong.quic.example.test", .ed25519_only);
+    try driveStrictTrustFailure(alloc, root, leaf, leaf_key, "quic.example.test", .{
+        .custom = &.{ .mldsa65, .ecdsa_secp256r1_sha256 },
+    });
 
     const tls_feature_oid = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x18 };
     const must_staple_value = [_]u8{ 0x30, 0x03, 0x02, 0x01, 0x05 };
@@ -4939,7 +4950,7 @@ test "quic conn strict server trust keeps controls and sends a Handshake close f
             .extra_value = &must_staple_value,
         },
     );
-    try driveStrictTrustFailure(alloc, root, must_staple_leaf, leaf_key, "quic.example.test");
+    try driveStrictTrustFailure(alloc, root, must_staple_leaf, leaf_key, "quic.example.test", .ed25519_only);
 }
 
 test "quic conn server pre-ServerHello rejection emits a budgeted Initial close and rolls back OOM" {

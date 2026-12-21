@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // armor_quic_proof_peer is a disposable quic-go server for Armor's QUIC
-// certificate-proof interoperability harness. It creates one fresh root and
-// server leaf in memory for each process and writes only the public root DER.
+// certificate-proof interoperability harness. It creates fresh in-memory
+// issuer and server keys for each process. The client reads the public root
+// and, for status refusal controls, a known-good response.
 package main
 
 import (
@@ -69,6 +70,7 @@ type helloReport struct {
 	SupportedCurves  []uint16 `json:"supported_curves"`
 	SupportedProtos  []string `json:"supported_protocols"`
 	OCSPRequested    bool     `json:"ocsp_requested"`
+	IssuerOffers     int      `json:"issuer_offers"`
 }
 
 type peerReport struct {
@@ -115,7 +117,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 4 || len(args) > 6 {
-		return errors.New("usage: armor_quic_proof_peer <root.der> <proof-scheme-id> <ed25519|mldsa65> <accept|wrong-name|wrong-issuer> [direct|retry] [ocsp=<case>]")
+		return errors.New("usage: armor_quic_proof_peer <root.der> <proof-scheme-id> <issuer-profile> <accept|wrong-name|wrong-issuer|wrong-issuer-leaf> [direct|retry] [ocsp=<case>]")
 	}
 	rootPath := args[0]
 	proofIDValue, err := strconv.ParseUint(args[1], 10, 16)
@@ -127,11 +129,12 @@ func run(args []string) error {
 		return errors.New("unsupported proof-scheme id")
 	}
 	issuerFamily := args[2]
-	if issuerFamily != "ed25519" && issuerFamily != "mldsa65" {
+	if issuerFamily != "ed25519" && issuerFamily != "mldsa65" && issuerFamily != "ecdsa-p256" &&
+		issuerFamily != "rsa-pss" && issuerFamily != "mixed-ecdsa-mldsa65" {
 		return errors.New("unsupported issuer family")
 	}
 	mode := args[3]
-	if mode != "accept" && mode != "wrong-name" && mode != "wrong-issuer" {
+	if mode != "accept" && mode != "wrong-name" && mode != "wrong-issuer" && mode != "wrong-issuer-leaf" {
 		return errors.New("unsupported proof mode")
 	}
 	transportMode := "direct"
@@ -183,6 +186,11 @@ func run(args []string) error {
 		for _, scheme := range info.SignatureSchemes {
 			seen.SignatureSchemes = append(seen.SignatureSchemes, uint16(scheme))
 		}
+		for _, id := range info.Extensions {
+			if id == 50 {
+				seen.IssuerOffers++
+			}
+		}
 		for _, curve := range info.SupportedCurves {
 			seen.SupportedCurves = append(seen.SupportedCurves, uint16(curve))
 		}
@@ -194,6 +202,9 @@ func run(args []string) error {
 		}
 		if len(info.SignatureSchemes) != 1 || info.SignatureSchemes[0] != proof.scheme {
 			return nil, fmt.Errorf("client did not offer exactly the requested proof scheme")
+		}
+		if seen.IssuerOffers != 1 {
+			return nil, fmt.Errorf("expected one certificate signature extension")
 		}
 		if len(info.SupportedCurves) != 1 || info.SupportedCurves[0] != tls.X25519MLKEM768 {
 			return nil, fmt.Errorf("client did not offer exactly the X25519MLKEM768 group")
@@ -268,7 +279,7 @@ func run(args []string) error {
 			return errors.New("QUIC client did not complete its handshake")
 		}
 		defer result.conn.CloseWithError(0, "proof complete")
-		if err := serveAccepted(result.conn, identity.Certificate[0], proof, issuerFamily, hello.Load(),
+		if err := serveAccepted(result.conn, identity.Certificate, proof, issuerFamily, hello.Load(),
 			transportMode, retryCallbackCount.Load(), ocspMode, len(identity.OCSPStaple) != 0); err != nil {
 			return err
 		}
@@ -311,11 +322,11 @@ func run(args []string) error {
 	return writeReport(report)
 }
 
-func serveAccepted(conn *quic.Conn, expectedLeafDER []byte, proof proofVariant, issuerFamily string,
+func serveAccepted(conn *quic.Conn, expectedCertificateDER [][]byte, proof proofVariant, issuerFamily string,
 	hello *helloReport, transportMode string, retryCallbackCount int32, ocspMode string,
 	ocspStaplePresent bool) error {
 	state := conn.ConnectionState()
-	localMatches := len(state.TLS.LocalCertificate) == 1 && bytes.Equal(state.TLS.LocalCertificate[0], expectedLeafDER)
+	localMatches := slices.EqualFunc(state.TLS.LocalCertificate, expectedCertificateDER, bytes.Equal)
 	if !state.TLS.HandshakeComplete || state.TLS.Version != tls.VersionTLS13 {
 		return errors.New("server did not observe a complete TLS 1.3 handshake")
 	}
@@ -472,6 +483,11 @@ func newIdentity(proof proofVariant, issuerFamily, ocspMode, rootPath string) (t
 		IsCA:                  true,
 		SignatureAlgorithm:    rootSignature,
 	}
+	if issuerFamily == "rsa-pss" {
+		// Only the leaf's PSS signature belongs in the client's issuer policy.
+		// Give its configured trust anchor a distinct self-signature.
+		rootTemplate.SignatureAlgorithm = x509.SHA384WithRSA
+	}
 	rootDER, err := x509.CreateCertificate(rand.Reader, rootTemplate, rootTemplate, rootKey.Public(), rootKey)
 	if err != nil {
 		return tls.Certificate{}, nil, errors.New("could not create the disposable issuer certificate")
@@ -482,6 +498,46 @@ func newIdentity(proof proofVariant, issuerFamily, ocspMode, rootPath string) (t
 	}
 	if err := rootCert.CheckSignatureFrom(rootCert); err != nil {
 		return tls.Certificate{}, nil, errors.New("disposable issuer certificate did not verify itself")
+	}
+
+	leafIssuer := rootCert
+	leafIssuerKey := rootKey
+	leafSignature := rootSignature
+	var chainDER [][]byte
+	var intermediatePool *x509.CertPool
+	if issuerFamily == "mixed-ecdsa-mldsa65" {
+		intermediateKey, keyErr := mldsa.GenerateKey(mldsa.MLDSA65())
+		if keyErr != nil {
+			return tls.Certificate{}, nil, errors.New("could not generate the disposable ML-DSA intermediate key")
+		}
+		intermediateTemplate := &x509.Certificate{
+			SerialNumber:          serialNumber(),
+			Subject:               pkix.Name{CommonName: "Armor QUIC proof ML-DSA intermediate"},
+			NotBefore:             now.Add(-5 * time.Minute),
+			NotAfter:              now.Add(2 * time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+			SignatureAlgorithm:    rootSignature,
+		}
+		intermediateDER, certErr := x509.CreateCertificate(rand.Reader, intermediateTemplate, rootCert,
+			intermediateKey.Public(), rootKey)
+		if certErr != nil {
+			return tls.Certificate{}, nil, errors.New("could not create the disposable ML-DSA intermediate certificate")
+		}
+		intermediateCert, parseErr := x509.ParseCertificate(intermediateDER)
+		if parseErr != nil {
+			return tls.Certificate{}, nil, errors.New("could not parse the disposable ML-DSA intermediate certificate")
+		}
+		if err := intermediateCert.CheckSignatureFrom(rootCert); err != nil {
+			return tls.Certificate{}, nil, errors.New("disposable intermediate did not verify under its root")
+		}
+		leafIssuer = intermediateCert
+		leafIssuerKey = intermediateKey
+		leafSignature = x509.MLDSA65
+		chainDER = append(chainDER, intermediateDER)
+		intermediatePool = x509.NewCertPool()
+		intermediatePool.AddCert(intermediateCert)
 	}
 
 	leafKey, err := newProofKey(proof)
@@ -497,7 +553,7 @@ func newIdentity(proof proofVariant, issuerFamily, ocspMode, rootPath string) (t
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
-		SignatureAlgorithm:    rootSignature,
+		SignatureAlgorithm:    leafSignature,
 	}
 	if ocspMode == "must-staple-missing" {
 		leafTemplate.ExtraExtensions = []pkix.Extension{{
@@ -505,7 +561,7 @@ func newIdentity(proof proofVariant, issuerFamily, ocspMode, rootPath string) (t
 			Value: []byte{0x30, 0x03, 0x02, 0x01, 0x05},
 		}}
 	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, rootCert, leafKey.Public(), rootKey)
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, leafIssuer, leafKey.Public(), leafIssuerKey)
 	if err != nil {
 		return tls.Certificate{}, nil, errors.New("could not create the disposable server leaf")
 	}
@@ -513,7 +569,7 @@ func newIdentity(proof proofVariant, issuerFamily, ocspMode, rootPath string) (t
 	if err != nil {
 		return tls.Certificate{}, nil, errors.New("could not parse the disposable server leaf")
 	}
-	if err := leafCert.CheckSignatureFrom(rootCert); err != nil {
+	if err := leafCert.CheckSignatureFrom(leafIssuer); err != nil {
 		return tls.Certificate{}, nil, errors.New("disposable server leaf did not verify under its issuer")
 	}
 	if err := leafCert.VerifyHostname("localhost"); err != nil {
@@ -522,15 +578,18 @@ func newIdentity(proof proofVariant, issuerFamily, ocspMode, rootPath string) (t
 	pool := x509.NewCertPool()
 	pool.AddCert(rootCert)
 	if _, err := leafCert.Verify(x509.VerifyOptions{
-		Roots:       pool,
-		CurrentTime: now,
-		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		Roots:         pool,
+		Intermediates: intermediatePool,
+		CurrentTime:   now,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}); err != nil {
 		return tls.Certificate{}, nil, errors.New("disposable server leaf did not verify under the public root")
 	}
 
+	identityChain := [][]byte{leafDER}
+	identityChain = append(identityChain, chainDER...)
 	identity := tls.Certificate{
-		Certificate:                  [][]byte{leafDER},
+		Certificate:                  identityChain,
 		PrivateKey:                   leafKey,
 		Leaf:                         leafCert,
 		SupportedSignatureAlgorithms: []tls.SignatureScheme{proof.scheme},
@@ -540,11 +599,11 @@ func newIdentity(proof proofVariant, issuerFamily, ocspMode, rootPath string) (t
 		if err != nil {
 			return tls.Certificate{}, nil, errors.New("could not generate the delegated OCSP responder key")
 		}
-		responderCert, err := createOCSPResponder(rootCert, rootKey, rootSignature, responderKey, now, true)
+		responderCert, err := createOCSPResponder(leafIssuer, leafIssuerKey, leafSignature, responderKey, now, true)
 		if err != nil {
 			return tls.Certificate{}, nil, errors.New("could not create the delegated OCSP responder certificate")
 		}
-		goodResponse, err := createOCSPResponse(rootCert, responderCert, responderKey, leafCert, ocsp.Good,
+		goodResponse, err := createOCSPResponse(leafIssuer, responderCert, responderKey, leafCert, ocsp.Good,
 			leafCert.SerialNumber, now, false)
 		if err != nil {
 			return tls.Certificate{}, nil, errors.New("could not create the valid delegated OCSP response")
@@ -558,24 +617,24 @@ func newIdentity(proof proofVariant, issuerFamily, ocspMode, rootPath string) (t
 		case "valid":
 			selectedStaple = goodResponse
 		case "revoked":
-			selectedStaple, err = createOCSPResponse(rootCert, responderCert, responderKey, leafCert, ocsp.Revoked,
+			selectedStaple, err = createOCSPResponse(leafIssuer, responderCert, responderKey, leafCert, ocsp.Revoked,
 				leafCert.SerialNumber, now, false)
 		case "wrong-serial":
-			selectedStaple, err = createOCSPResponse(rootCert, responderCert, responderKey, leafCert, ocsp.Good,
+			selectedStaple, err = createOCSPResponse(leafIssuer, responderCert, responderKey, leafCert, ocsp.Good,
 				serialNumber(), now, false)
 		case "stale":
-			selectedStaple, err = createOCSPResponse(rootCert, responderCert, responderKey, leafCert, ocsp.Good,
+			selectedStaple, err = createOCSPResponse(leafIssuer, responderCert, responderKey, leafCert, ocsp.Good,
 				leafCert.SerialNumber, now, true)
 		case "wrong-delegate":
 			badKey, keyErr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 			if keyErr != nil {
 				return tls.Certificate{}, nil, errors.New("could not generate the unauthorized OCSP responder key")
 			}
-			badCert, certErr := createOCSPResponder(rootCert, rootKey, rootSignature, badKey, now, false)
+			badCert, certErr := createOCSPResponder(leafIssuer, leafIssuerKey, leafSignature, badKey, now, false)
 			if certErr != nil {
 				return tls.Certificate{}, nil, errors.New("could not create the unauthorized OCSP responder certificate")
 			}
-			selectedStaple, err = createOCSPResponse(rootCert, badCert, badKey, leafCert, ocsp.Good,
+			selectedStaple, err = createOCSPResponse(leafIssuer, badCert, badKey, leafCert, ocsp.Good,
 				leafCert.SerialNumber, now, false)
 		case "request-missing", "require-missing", "must-staple-missing":
 			selectedStaple = nil
@@ -654,6 +713,12 @@ func newIssuerKey(family string) (crypto.Signer, x509.SignatureAlgorithm, error)
 	case "mldsa65":
 		key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 		return key, x509.MLDSA65, err
+	case "ecdsa-p256", "mixed-ecdsa-mldsa65":
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		return key, x509.ECDSAWithSHA256, err
+	case "rsa-pss":
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		return key, x509.SHA256WithRSAPSS, err
 	default:
 		return nil, x509.UnknownSignatureAlgorithm, errors.New("unsupported issuer family")
 	}

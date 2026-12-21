@@ -16,12 +16,30 @@ const tls_client = @import("../crypto/tls_client.zig");
 const tls_mldsa = @import("../crypto/tls_mldsa.zig");
 const tls_extension = @import("tls_extension.zig");
 const tls_signature_scheme = @import("tls_signature_scheme.zig");
+const cert_sig_scheme = @import("cert_sig_scheme.zig");
 const ech_config = @import("ech_config.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const SignatureScheme = tls_signature_scheme.SignatureScheme;
 
 pub const max_proof_schemes = 6;
+const supported_issuer_scheme_ids = [_]u16{
+    cert_sig_scheme.rsa_pkcs1_sha256,
+    cert_sig_scheme.rsa_pkcs1_sha384,
+    cert_sig_scheme.rsa_pkcs1_sha512,
+    cert_sig_scheme.ecdsa_secp256r1_sha256,
+    cert_sig_scheme.ecdsa_secp384r1_sha384,
+    cert_sig_scheme.ed25519,
+    cert_sig_scheme.rsa_pss_rsae_sha256,
+    cert_sig_scheme.rsa_pss_rsae_sha384,
+    cert_sig_scheme.rsa_pss_rsae_sha512,
+    cert_sig_scheme.mldsa44,
+    cert_sig_scheme.mldsa65,
+    cert_sig_scheme.mldsa87,
+};
+/// The bounded list of certificate-signature schemes understood by the X.509
+/// path validator and exposed through `signature_algorithms_cert`.
+pub const max_issuer_schemes = supported_issuer_scheme_ids.len;
 
 const ed25519_issuer_schemes = [_]SignatureScheme{.ed25519};
 const mldsa_issuer_schemes = [_]SignatureScheme{
@@ -67,7 +85,13 @@ pub const ProofKey = struct {
     }
 };
 
-pub const IssuerPolicy = enum { ed25519_only, mldsa_only };
+pub const IssuerPolicy = union(enum) {
+    ed25519_only,
+    mldsa_only,
+    /// Ordered, borrowed TLS SignatureScheme values accepted for certificate
+    /// signatures. This policy is independent of CertificateVerify schemes.
+    custom: []const SignatureScheme,
+};
 pub const OcspPolicy = enum { disabled, request, require };
 
 pub const ServerTrust = struct {
@@ -103,6 +127,15 @@ pub const ServerTrust = struct {
             }
         }
 
+        const issuer_schemes = issuerSchemes(self.issuer_policy);
+        if (issuer_schemes.len == 0 or issuer_schemes.len > max_issuer_schemes) return error.BadState;
+        for (issuer_schemes, 0..) |scheme, i| {
+            if (!isSupportedIssuerScheme(scheme)) return error.BadState;
+            for (issuer_schemes[0..i]) |previous| {
+                if (previous == scheme) return error.BadState;
+            }
+        }
+
         for (self.trust_anchors) |der| {
             const anchor = x509.parse(der) catch return error.BadState;
             if (!anchor.basic_constraints_ca or
@@ -128,9 +161,9 @@ pub const ServerTrust = struct {
             builder.addTyped(.status_request, &status_request_body) catch return error.BadState;
         }
 
-        const allowed = issuerSchemes(self.issuer_policy);
-        var schemes_body: [2 + 2 * mldsa_issuer_schemes.len]u8 = undefined;
-        const scheme_body = tls_signature_scheme.build(&schemes_body, allowed) catch return error.BadState;
+        const allowed_issuer_schemes = issuerSchemes(self.issuer_policy);
+        var schemes_body: [2 + 2 * max_issuer_schemes]u8 = undefined;
+        const scheme_body = tls_signature_scheme.build(&schemes_body, allowed_issuer_schemes) catch return error.BadState;
         builder.addTyped(.signature_algorithms_cert, scheme_body) catch return error.BadState;
     }
 
@@ -149,8 +182,9 @@ pub const ServerTrust = struct {
         if (leaf.basic_constraints_ca) return error.BadHandshake;
         const proof_key = parseProofKeyFromSpki(leaf.spki_der) catch return error.BadHandshake;
 
-        var allowed_storage: [mldsa_issuer_schemes.len]u16 = undefined;
-        const allowed = issuerSchemeIds(self.issuer_policy, &allowed_storage);
+        const allowed_issuer_schemes = issuerSchemes(self.issuer_policy);
+        var allowed_storage: [max_issuer_schemes]u16 = undefined;
+        const allowed = issuerSchemeIds(allowed_issuer_schemes, &allowed_storage);
         const validated = tls_client.verifyServerChainWithIssuerPolicy(
             chain,
             self.trust_anchors,
@@ -202,6 +236,13 @@ fn isSupportedProofScheme(scheme: SignatureScheme) bool {
         => true,
         else => false,
     };
+}
+
+fn isSupportedIssuerScheme(scheme: SignatureScheme) bool {
+    for (supported_issuer_scheme_ids) |allowed| {
+        if (scheme.toInt() == allowed) return true;
+    }
+    return false;
 }
 
 fn parseProofKeyFromSpki(spki_der: []const u8) error{BadHandshake}!ProofKey {
@@ -271,11 +312,11 @@ fn issuerSchemes(policy: IssuerPolicy) []const SignatureScheme {
     return switch (policy) {
         .ed25519_only => &ed25519_issuer_schemes,
         .mldsa_only => &mldsa_issuer_schemes,
+        .custom => |schemes| schemes,
     };
 }
 
-fn issuerSchemeIds(policy: IssuerPolicy, out: *[mldsa_issuer_schemes.len]u16) []const u16 {
-    const schemes = issuerSchemes(policy);
+fn issuerSchemeIds(schemes: []const SignatureScheme, out: *[max_issuer_schemes]u16) []const u16 {
     for (schemes, 0..) |scheme, i| out[i] = scheme.toInt();
     return out[0..schemes.len];
 }
@@ -849,6 +890,41 @@ test "QUIC server trust validates anchors and emits matching signature_algorithm
     }
     try std.testing.expect((try ext_it.next()) == null);
 
+    var ed_ext_buf: [64]u8 = undefined;
+    var ed_builder = try tls_extension.Builder.begin(&ed_ext_buf);
+    try (ServerTrust{
+        .trust_anchors = &.{fixture.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .ed25519_only,
+    }).addExtensions(&ed_builder);
+    const ed_block = try ed_builder.finish();
+    var ed_it = try tls_extension.Iterator.fromBlock(ed_block);
+    _ = (try ed_it.next()).?;
+    const ed_cert_sigs = (try ed_it.next()).?;
+    var ed_parsed = try tls_signature_scheme.parse(ed_cert_sigs.data);
+    try std.testing.expectEqual(SignatureScheme.ed25519, ed_parsed.next().?);
+    try std.testing.expect(ed_parsed.next() == null);
+    try std.testing.expect((try ed_it.next()) == null);
+
+    const custom_issuer_schemes = [_]SignatureScheme{ .mldsa65, .ed25519, .rsa_pss_rsae_sha256 };
+    var custom_ext_buf: [128]u8 = undefined;
+    var custom_builder = try tls_extension.Builder.begin(&custom_ext_buf);
+    try (ServerTrust{
+        .trust_anchors = &.{fixture.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .{ .custom = &custom_issuer_schemes },
+    }).addExtensions(&custom_builder);
+    const custom_block = try custom_builder.finish();
+    var custom_it = try tls_extension.Iterator.fromBlock(custom_block);
+    _ = (try custom_it.next()).?;
+    const custom_cert_sigs = (try custom_it.next()).?;
+    var custom_parsed = try tls_signature_scheme.parse(custom_cert_sigs.data);
+    for (custom_issuer_schemes) |scheme| try std.testing.expectEqual(scheme, custom_parsed.next().?);
+    try std.testing.expect(custom_parsed.next() == null);
+    try std.testing.expect((try custom_it.next()) == null);
+
     const invalid = ServerTrust{
         .trust_anchors = &.{fixture.leaf},
         .server_name = "quic.example.test",
@@ -889,6 +965,38 @@ test "QUIC server trust validates anchors and emits matching signature_algorithm
     };
     try std.testing.expectError(error.BadState, unsupported_proof.validate());
 
+    const empty_issuers = ServerTrust{
+        .trust_anchors = &.{fixture.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .{ .custom = &.{} },
+    };
+    try std.testing.expectError(error.BadState, empty_issuers.validate());
+    const duplicate_issuer_schemes = [_]SignatureScheme{ .ed25519, .mldsa65, .ed25519 };
+    const duplicate_issuers = ServerTrust{
+        .trust_anchors = &.{fixture.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .{ .custom = &duplicate_issuer_schemes },
+    };
+    try std.testing.expectError(error.BadState, duplicate_issuers.validate());
+    const unsupported_issuer_schemes = [_]SignatureScheme{SignatureScheme.fromInt(0x0809)};
+    const unsupported_issuers = ServerTrust{
+        .trust_anchors = &.{fixture.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .{ .custom = &unsupported_issuer_schemes },
+    };
+    try std.testing.expectError(error.BadState, unsupported_issuers.validate());
+    const over_capacity_issuer_schemes: [max_issuer_schemes + 1]SignatureScheme = @splat(.ed25519);
+    const over_capacity_issuers = ServerTrust{
+        .trust_anchors = &.{fixture.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .{ .custom = &over_capacity_issuer_schemes },
+    };
+    try std.testing.expectError(error.BadState, over_capacity_issuers.validate());
+
     const all_proofs = [_]SignatureScheme{
         .ed25519,
         .mldsa44,
@@ -897,12 +1005,32 @@ test "QUIC server trust validates anchors and emits matching signature_algorithm
         .ecdsa_secp256r1_sha256,
         .rsa_pss_rsae_sha256,
     };
+    const all_issuer_schemes = [_]SignatureScheme{
+        SignatureScheme.fromInt(cert_sig_scheme.rsa_pkcs1_sha256),
+        SignatureScheme.fromInt(cert_sig_scheme.rsa_pkcs1_sha384),
+        SignatureScheme.fromInt(cert_sig_scheme.rsa_pkcs1_sha512),
+        .ecdsa_secp256r1_sha256,
+        .ecdsa_secp384r1_sha384,
+        .ed25519,
+        .rsa_pss_rsae_sha256,
+        SignatureScheme.fromInt(cert_sig_scheme.rsa_pss_rsae_sha384),
+        SignatureScheme.fromInt(cert_sig_scheme.rsa_pss_rsae_sha512),
+        .mldsa44,
+        .mldsa65,
+        .mldsa87,
+    };
     try (ServerTrust{
         .trust_anchors = &.{fixture.root},
         .server_name = "quic.example.test",
         .now_unix_seconds = 1_800_000_000,
         .issuer_policy = .ed25519_only,
         .proof_schemes = &all_proofs,
+    }).validate();
+    try (ServerTrust{
+        .trust_anchors = &.{fixture.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .{ .custom = &all_issuer_schemes },
     }).validate();
 
     var cert_body_buf: [2048]u8 = undefined;
@@ -917,6 +1045,24 @@ test "QUIC server trust validates anchors and emits matching signature_algorithm
     // This leaf has a genuinely valid Ed25519 issuer path, but its Ed25519
     // endpoint proof cannot be produced under the advertised ML-DSA-only list.
     try std.testing.expectError(error.BadHandshake, not_offered.verify(valid_leaf_body));
+
+    const custom_allowed = ServerTrust{
+        .trust_anchors = &.{fixture.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .{ .custom = &custom_issuer_schemes },
+    };
+    const custom_verified = try custom_allowed.verify(valid_leaf_body);
+    try std.testing.expectEqual(@as(usize, 1), custom_verified.issuer_count);
+    try std.testing.expectEqual(SignatureScheme.ed25519.toInt(), custom_verified.issuer_ids[0]);
+
+    const custom_refused = ServerTrust{
+        .trust_anchors = &.{fixture.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = 1_800_000_000,
+        .issuer_policy = .{ .custom = &.{.mldsa65} },
+    };
+    try std.testing.expectError(error.BadHandshake, custom_refused.verify(valid_leaf_body));
 }
 
 test "QUIC proof SPKI parsing enforces exact parameters and key-to-scheme binding" {

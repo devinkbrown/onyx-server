@@ -229,17 +229,21 @@ def run_zig_fixture(
         str(local_cache),
         "--global-cache-dir",
         str(global_cache),
-        f"-O{args.optimize}",
     ]
+    module_flags = ["-Osafe" if args.optimize == "ReleaseSafe" else "-Odebug"]
     if args.qemu:
-        command.extend(("-target", "aarch64-linux-musl", "--test-no-exec", f"-femit-bin={binary}"))
+        module_flags.extend(("-target", "aarch64-linux-musl"))
+        command.extend(("--test-no-exec", f"-femit-bin={binary}"))
     command.extend([
+        *module_flags,
         "--dep",
         "onyx_server",
         "--dep",
         "fixture",
         "-Mroot=tools/armor_quic_pq.zig",
+        *module_flags,
         "-Monyx_server=src/root.zig",
+        *module_flags,
         f"-Mfixture={fixture}",
     ])
     try:
@@ -277,7 +281,17 @@ def run_zig_fixture(
     else:
         test_output = (result.stdout + b"\n" + result.stderr).decode("utf-8", "replace")
     count = re.search(r"\bAll\s+(\d+)\s+tests?\s+passed\b", test_output, re.IGNORECASE)
-    require(count is not None and int(count.group(1)) > 0, "Zig test run matched no tests")
+    require(count is not None and int(count.group(1)) == 2,
+            "expected both ML-DSA and Ed25519 issuer path tests")
+    receipts = re.findall(
+        r"verified QUIC certificates=(\d+) DER=[1-9]\d* bytes, "
+        r"before validation tx=[1-9]\d* rx=[1-9]\d*, dropped=[1-9]\d* bytes, "
+        r"request and response FIN policy=(\w+)$",
+        test_output, re.MULTILINE,
+    )
+    require(test_output.count("verified QUIC certificates=") == 4 and sorted(receipts) == [
+        ("2", "custom"), ("2", "mldsa_only"), ("9", "custom"), ("9", "ed25519_only"),
+    ], "expected exactly one preset and one custom success for each certificate chain")
 
 
 def prepare_and_verify(openssl: str, work: Path) -> tuple[dict[str, Path], tuple[Path, Path], dict[str, Path]]:

@@ -4,10 +4,10 @@
 //! Real Linux UDP loopback client for QUIC server proof and issuer policy.
 //!
 //! Usage: armor_quic_proof_client <port> <trusted-root.der> <unix-seconds>
-//!        <proof-scheme-id> <ed25519|mldsa65> <accept|wrong-name|wrong-issuer> [retry]
+//!        <proof-scheme-id> <issuer-profile> <accept|wrong-name|wrong-issuer|wrong-issuer-leaf> [retry]
 //!
 //! The tool connects only to 127.0.0.1, starts a fresh hybrid QUIC handshake,
-//! authenticates one localhost leaf directly under the supplied root, and
+//! authenticates a localhost leaf directly or through one intermediate, and
 //! checks an actual bidirectional stream exchange. Negative controls prove the
 //! requested certificate policy rejected the server flight before application
 //! keys, proof evidence, issuer evidence, or a stream became available.
@@ -32,8 +32,8 @@ const handshake_timeout_seconds: i64 = 20;
 const datagram_buffer_len = 65_535;
 const max_handshake_send_burst = 32;
 
-const Mode = enum { accept, wrong_name, wrong_issuer };
-const KeyFamily = enum { ed25519, mldsa65 };
+const Mode = enum { accept, wrong_name, wrong_issuer, wrong_issuer_leaf };
+const KeyFamily = enum { ed25519, mldsa65, ecdsa_p256, rsa_pss, mixed_ecdsa_mldsa65 };
 const OcspCase = enum {
     none,
     valid,
@@ -52,6 +52,7 @@ const OcspCase = enum {
         };
     }
 };
+const IssuerPolicy = quic_handshake.IssuerPolicy;
 
 fn parseOcspCase(text: []const u8) ?OcspCase {
     if (std.mem.eql(u8, text, "valid")) return .valid;
@@ -122,7 +123,7 @@ fn run(init: std.process.Init) !void {
     const unix_seconds = parseDecimal(i64, positional[2]) catch return error.InvalidTime;
     const proof_id = parseDecimal(u16, positional[3]) catch return error.InvalidProofScheme;
     if (!isAcceptedProof(proof_id)) return error.InvalidProofScheme;
-    const family = std.meta.stringToEnum(KeyFamily, positional[4]) orelse return error.InvalidKeyFamily;
+    const family = parseKeyFamily(positional[4]) orelse return error.InvalidKeyFamily;
     const mode = parseMode(positional[5]) orelse return error.InvalidMode;
     if (retry and mode != .accept) return error.InvalidArguments;
     if (ocsp_case != .none and mode != .accept) return error.InvalidArguments;
@@ -161,11 +162,11 @@ fn runScenario(
     defer std.crypto.secureZero(u8, &initial_dcid);
 
     const anchors = [_][]const u8{root_der};
-    var trust: quic_handshake.ServerTrust = .{
+    const trust: quic_handshake.ServerTrust = .{
         .trust_anchors = &anchors,
         .server_name = if (mode == .wrong_name) "wrong.example" else "localhost",
         .now_unix_seconds = unix_seconds,
-        .issuer_policy = if (family == .ed25519) .ed25519_only else .mldsa_only,
+        .issuer_policy = issuerPolicy(family, mode),
         .proof_schemes = &.{SignatureScheme.fromInt(proof_id)},
         .ocsp_policy = switch (ocsp_case) {
             .none => .disabled,
@@ -173,10 +174,6 @@ fn runScenario(
             else => .request,
         },
     };
-    if (mode == .wrong_issuer) {
-        trust.issuer_policy = if (family == .ed25519) .mldsa_only else .ed25519_only;
-    }
-
     const client_params: onyx_server.proto.quic_transport_params.TransportParameters = .{
         .initial_source_connection_id = &local_cid,
         .initial_max_data = 1 << 20,
@@ -205,6 +202,7 @@ fn runScenario(
         if (err != error.HandshakeFailed or (!ocsp_case.isRefusal() and mode == .accept) or !client.handshake_failed)
             return err;
         try checkRefusedHandshake(allocator, io, &client, trust, family, proof_id, mode, ocsp_case, control_path);
+        try reportIssuerOffer(io, &client);
         if (ocsp_case.isRefusal()) {
             try writeStdout(io, "PASS refused=ocsp-{s} evidence=none certificate=checked ocsp=reject control=verified\n", .{ocspLabel(ocsp_case)});
         } else {
@@ -232,9 +230,8 @@ fn runScenario(
     const verified_proof = client.verifiedProofId() orelse return error.MissingProofEvidence;
     try require(verified_proof == proof_id);
     const issuer_ids = client.verifiedIssuerIds() orelse return error.MissingIssuerEvidence;
-    try require(issuer_ids.len == 1);
-    const expected_issuer = if (family == .ed25519) @as(u16, 0x0807) else @as(u16, 0x0905);
-    try require(issuer_ids[0] == expected_issuer);
+    const expected_issuers = expectedIssuerIds(family);
+    try require(std.mem.eql(u16, issuer_ids, expected_issuers));
     if (ocsp_case == .valid) {
         const observed_staple = client.verifiedOcspStaple() orelse return error.MissingOCSPEvidence;
         try require(observed_staple);
@@ -243,21 +240,24 @@ fn runScenario(
         const observed_staple = client.verifiedOcspStaple() orelse return error.MissingOCSPEvidence;
         try require(!observed_staple);
     }
-    try requireSinglePresentedCertificate(clientCertificateBody(&client) catch return error.MissingCertificate);
+    try requirePresentedCertificateCount(clientCertificateBody(&client) catch return error.MissingCertificate, expected_issuers.len);
 
     try exchangeStream(allocator, io, &socket, &target, &client, deadline);
-    if (ocsp_case == .valid or ocsp_case == .request_missing) {
-        try writeStdout(io, "PASS proof={d} issuer={d} group=4588 alpn=armor-test stream=0 fin=1 ocsp={s}\n", .{
-            verified_proof,
-            issuer_ids[0],
-            if (ocsp_case == .valid) "true" else "false",
-        });
-    } else {
-        try writeStdout(io, "PASS proof={d} issuer={d} group=4588 alpn=armor-test stream=0 fin=1\n", .{
-            verified_proof,
-            issuer_ids[0],
-        });
-    }
+    try reportIssuerOffer(io, &client);
+    const status: []const u8 = switch (ocsp_case) {
+        .valid => " ocsp=true",
+        .request_missing => " ocsp=false",
+        else => "",
+    };
+    var issuer_buf: [32]u8 = undefined;
+    const issuers = switch (issuer_ids.len) {
+        1 => try std.fmt.bufPrint(&issuer_buf, "issuer={d}", .{issuer_ids[0]}),
+        2 => try std.fmt.bufPrint(&issuer_buf, "issuers={d},{d}", .{ issuer_ids[0], issuer_ids[1] }),
+        else => return error.UnexpectedIssuerCount,
+    };
+    try writeStdout(io, "PASS proof={d} {s} group=4588 alpn=armor-test stream=0 fin=1{s}\n", .{
+        verified_proof, issuers, status,
+    });
 }
 
 fn driveHandshake(
@@ -428,12 +428,15 @@ fn checkRefusedHandshake(
     const cv = try tls_cert_message.parseCertificateVerify(cv_body);
     try require(cv.scheme == proof_id and cv.signature.len != 0);
 
-    var cert_it = try tls_cert_message.parseCertificate(cert_body);
-    const leaf_der = (try cert_it.next()) orelse return error.MissingCertificate;
-    try require((try cert_it.next()) == null);
-
+    try requirePresentedCertificateCount(cert_body, expectedIssuerIds(family).len);
     if (ocsp_case.isRefusal()) {
-        const presented_staple = try certificateOcspStaple(cert_body);
+        var cert_it = try tls_cert_message.parseCertificate(cert_body);
+        const leaf_der = (try cert_it.next()) orelse return error.MissingCertificate;
+        // Keep the exact intermediate entries in the good-staple control.
+        // CertificateIterator has checked the leaf DER and extension lengths.
+        const intermediates = cert_it.body[cert_it.pos..];
+        const extensions = cert_it.body[3 + leaf_der.len + 2 .. cert_it.pos];
+        const presented_staple = try certificateOcspStaple(extensions);
         const should_have_staple = switch (ocsp_case) {
             .revoked, .wrong_serial, .stale, .wrong_delegate => true,
             .require_missing, .must_staple_missing => false,
@@ -447,13 +450,11 @@ fn checkRefusedHandshake(
         const path = control_path orelse return error.MissingOCSPControlResponse;
         const good_staple = try readBoundedDer(allocator, io, path);
         defer allocator.free(good_staple);
-        const control_body = try encodeCertificateWithOcsp(allocator, leaf_der, good_staple);
+        const control_body = try encodeCertificateWithOcsp(allocator, leaf_der, intermediates, good_staple);
         defer allocator.free(control_body);
         const control_verified = try rejecting_trust.verify(control_body);
         try require(control_verified.ocsp_stapled);
-        try require(control_verified.issuer_count == 1);
-        const expected_issuer = if (family == .ed25519) @as(u16, 0x0807) else @as(u16, 0x0905);
-        try require(control_verified.issuer_ids[0] == expected_issuer);
+        try require(std.mem.eql(u16, control_verified.issuer_ids[0..control_verified.issuer_count], expectedIssuerIds(family)));
         return;
     }
 
@@ -462,58 +463,21 @@ fn checkRefusedHandshake(
     } else |_| {
         var accepted_trust = rejecting_trust;
         accepted_trust.server_name = "localhost";
-        accepted_trust.issuer_policy = if (family == .ed25519) .ed25519_only else .mldsa_only;
+        accepted_trust.issuer_policy = issuerPolicy(family, .accept);
         const verified = try accepted_trust.verify(cert_body);
-        try require(verified.issuer_count == 1);
-        const expected_issuer = if (family == .ed25519) @as(u16, 0x0807) else @as(u16, 0x0905);
-        try require(verified.issuer_ids[0] == expected_issuer);
+        try require(std.mem.eql(u16, verified.issuer_ids[0..verified.issuer_count], expectedIssuerIds(family)));
         return;
     }
 }
 
-fn certificateOcspStaple(body: []const u8) !?[]const u8 {
-    if (body.len < 4) return error.InvalidCertificateBody;
-    var pos: usize = 1;
-    const context_len: usize = body[0];
-    if (context_len > body.len - pos) return error.InvalidCertificateBody;
-    pos += context_len;
-    if (body.len - pos < 3) return error.InvalidCertificateBody;
-    const list_len = readU24(body[pos..][0..3]);
-    pos += 3;
-    if (list_len != body.len - pos) return error.InvalidCertificateBody;
-    const list_end = pos + list_len;
-
+fn certificateOcspStaple(extensions: []const u8) !?[]const u8 {
+    var it = onyx_server.proto.tls_extension.Iterator.init(extensions);
     var result: ?[]const u8 = null;
-    var entries: usize = 0;
-    while (pos < list_end) {
-        entries += 1;
-        if (entries > 1 or list_end - pos < 3) return error.InvalidCertificateBody;
-        const cert_len = readU24(body[pos..][0..3]);
-        pos += 3;
-        if (cert_len > list_end - pos) return error.InvalidCertificateBody;
-        const cert_der = body[pos .. pos + cert_len];
-        pos += cert_len;
-        if (list_end - pos < 2) return error.InvalidCertificateBody;
-        const extensions_len = std.mem.readInt(u16, body[pos..][0..2], .big);
-        pos += 2;
-        if (extensions_len != list_end - pos) return error.InvalidCertificateBody;
-        const extensions_end = pos + extensions_len;
-        while (pos < extensions_end) {
-            if (extensions_end - pos < 4) return error.InvalidCertificateBody;
-            const extension_type = std.mem.readInt(u16, body[pos..][0..2], .big);
-            const extension_len = std.mem.readInt(u16, body[pos + 2 ..][0..2], .big);
-            pos += 4;
-            if (extension_len > extensions_end - pos) return error.InvalidCertificateBody;
-            const extension_data = body[pos .. pos + extension_len];
-            pos += extension_len;
-            if (extension_type == 5) {
-                if (result != null) return error.DuplicateOCSPStatusExtension;
-                result = try parseOcspStatusExtension(extension_data);
-            }
-        }
-        if (cert_der.len == 0) return error.MissingCertificate;
+    while (try it.next()) |extension| {
+        if (extension.typed() != .status_request) continue;
+        if (result != null) return error.DuplicateOCSPStatusExtension;
+        result = try parseOcspStatusExtension(extension.data);
     }
-    if (pos != list_end or entries != 1) return error.InvalidCertificateBody;
     return result;
 }
 
@@ -524,13 +488,13 @@ fn parseOcspStatusExtension(data: []const u8) ![]const u8 {
     return data[4..];
 }
 
-fn encodeCertificateWithOcsp(allocator: Allocator, leaf_der: []const u8, staple: []const u8) ![]u8 {
+fn encodeCertificateWithOcsp(allocator: Allocator, leaf_der: []const u8, intermediates: []const u8, staple: []const u8) ![]u8 {
     if (leaf_der.len > tls_cert_message.max_u24 or staple.len > tls_cert_message.max_u24)
         return error.CertificateTooLarge;
     const status_data_len = 4 + staple.len;
     const extensions_len = 4 + status_data_len;
     if (extensions_len > tls_cert_message.max_u16) return error.CertificateTooLarge;
-    const list_len = 3 + leaf_der.len + 2 + extensions_len;
+    const list_len = 3 + leaf_der.len + 2 + extensions_len + intermediates.len;
     if (list_len > tls_cert_message.max_u24) return error.CertificateTooLarge;
 
     var out: std.ArrayList(u8) = .empty;
@@ -549,6 +513,7 @@ fn encodeCertificateWithOcsp(allocator: Allocator, leaf_der: []const u8, staple:
     try out.append(allocator, 1); // OCSP status_type
     try appendU24(allocator, &out, staple.len);
     try out.appendSlice(allocator, staple);
+    try out.appendSlice(allocator, intermediates);
     return out.toOwnedSlice(allocator);
 }
 
@@ -594,10 +559,30 @@ fn clientCertificateBody(client: *const quic_conn.Conn) ![]const u8 {
     return error.MissingCertificate;
 }
 
-fn requireSinglePresentedCertificate(body: []const u8) !void {
+// Go reports the presence of extension 50 but does not expose its contents
+// in ClientHelloInfo. Give the harness only this public vector from the
+// actual ClientHello so it can compare the bytes with its own expectations.
+fn reportIssuerOffer(io: std.Io, client: *const quic_conn.Conn) !void {
+    const transcript = client.handshake.client.transcript.items;
+    if (transcript.len < 4 or transcript[0] != 1) return error.MissingClientHello;
+    const end = 4 + readU24(transcript[1..4]);
+    if (end > transcript.len) return error.TruncatedClientHello;
+    const hello = try onyx_server.proto.tls12_handshake.parseClientHello(transcript[4..end]);
+    var it = onyx_server.proto.tls_extension.Iterator.init(hello.extensions);
+    var offered: ?[]const u8 = null;
+    while (try it.next()) |ext| {
+        if (ext.ext_type != 50) continue;
+        if (offered != null or ext.data.len > 26) return error.InvalidIssuerOffer;
+        offered = ext.data;
+    }
+    try writeStdout(io, "issuer_offer={x}\n", .{offered orelse return error.MissingIssuerOffer});
+}
+
+fn requirePresentedCertificateCount(body: []const u8, expected: usize) !void {
     var cert_it = try tls_cert_message.parseCertificate(body);
-    _ = (try cert_it.next()) orelse return error.MissingCertificate;
-    try require((try cert_it.next()) == null);
+    var count: usize = 0;
+    while (try cert_it.next()) |_| count += 1;
+    try require(count == expected);
 }
 
 fn isAcceptedProof(proof_id: u16) bool {
@@ -611,7 +596,53 @@ fn parseMode(text: []const u8) ?Mode {
     if (std.mem.eql(u8, text, "accept")) return .accept;
     if (std.mem.eql(u8, text, "wrong-name")) return .wrong_name;
     if (std.mem.eql(u8, text, "wrong-issuer")) return .wrong_issuer;
+    if (std.mem.eql(u8, text, "wrong-issuer-leaf")) return .wrong_issuer_leaf;
     return null;
+}
+
+fn parseKeyFamily(text: []const u8) ?KeyFamily {
+    if (std.mem.eql(u8, text, "ed25519")) return .ed25519;
+    if (std.mem.eql(u8, text, "mldsa65")) return .mldsa65;
+    if (std.mem.eql(u8, text, "ecdsa-p256")) return .ecdsa_p256;
+    if (std.mem.eql(u8, text, "rsa-pss")) return .rsa_pss;
+    if (std.mem.eql(u8, text, "mixed-ecdsa-mldsa65")) return .mixed_ecdsa_mldsa65;
+    return null;
+}
+
+fn issuerPolicy(family: KeyFamily, mode: Mode) IssuerPolicy {
+    if (family == .mixed_ecdsa_mldsa65) {
+        return switch (mode) {
+            .wrong_issuer => .{ .custom = &.{.mldsa65} },
+            .wrong_issuer_leaf => .{ .custom = &.{.ecdsa_secp256r1_sha256} },
+            // Deliberately differ from the leaf-to-root path order.
+            else => .{ .custom = &.{ .ecdsa_secp256r1_sha256, .mldsa65 } },
+        };
+    }
+    if (mode == .wrong_issuer or mode == .wrong_issuer_leaf) {
+        return switch (family) {
+            .ed25519 => .mldsa_only,
+            .mldsa65 => .ed25519_only,
+            else => .{ .custom = &.{.ed25519} },
+        };
+    }
+    return switch (family) {
+        .ed25519 => .ed25519_only,
+        .mldsa65 => .mldsa_only,
+        .ecdsa_p256 => .{ .custom = &.{.ecdsa_secp256r1_sha256} },
+        .rsa_pss => .{ .custom = &.{.rsa_pss_rsae_sha256} },
+        .mixed_ecdsa_mldsa65 => unreachable,
+    };
+}
+
+fn expectedIssuerIds(family: KeyFamily) []const u16 {
+    return switch (family) {
+        .ed25519 => &.{0x0807},
+        .mldsa65 => &.{0x0905},
+        .ecdsa_p256 => &.{0x0403},
+        .rsa_pss => &.{0x0804},
+        // Certificate signatures are reported from the leaf toward its root.
+        .mixed_ecdsa_mldsa65 => &.{ 0x0905, 0x0403 },
+    };
 }
 
 fn modeLabel(mode: Mode) []const u8 {
@@ -619,6 +650,7 @@ fn modeLabel(mode: Mode) []const u8 {
         .accept => "accept",
         .wrong_name => "wrong-name",
         .wrong_issuer => "wrong-issuer",
+        .wrong_issuer_leaf => "wrong-issuer-leaf",
     };
 }
 

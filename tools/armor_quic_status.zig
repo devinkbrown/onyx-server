@@ -66,9 +66,20 @@ fn runCases(comptime folder: []const u8, comptime expected_id: u16) !void {
             .ocsp_policy = .require,
         };
         const body = @embedFile(folder ++ "/" ++ label ++ ".body");
+        // An accepted staple does not authorize an unlisted issuer. Allowing
+        // unrelated certificate schemes must not make a bad staple acceptable.
+        var custom = trust;
+        const Scheme = onyx.proto.tls_signature_scheme.SignatureScheme;
+        const allowed = [_]Scheme{ .ecdsa_secp256r1_sha256, .rsa_pss_rsae_sha256, Scheme.fromInt(expected_id) };
+        custom.issuer_policy = .{ .custom = &allowed };
         if (i < 2) {
             const verified = try trust.verify(body);
             try std.testing.expect(verified.ocsp_stapled and verified.issuer_count == 1 and verified.issuer_ids[0] == expected_id and verified.proof_key.scheme == .mldsa65);
+            const selected = try custom.verify(body);
+            try std.testing.expect(selected.ocsp_stapled and selected.proof_key.scheme == .mldsa65);
+            try std.testing.expectEqualSlices(u16, &.{expected_id}, selected.issuer_ids[0..selected.issuer_count]);
+            custom.issuer_policy = .{ .custom = allowed[0..2] };
+            try std.testing.expectError(error.BadHandshake, custom.verify(body));
             trust.ocsp_policy = .request;
             try std.testing.expect((try trust.verify(body)).ocsp_stapled);
             trust.now_unix_seconds = unix + 7200;
@@ -77,6 +88,7 @@ fn runCases(comptime folder: []const u8, comptime expected_id: u16) !void {
             trust.ocsp_policy = .disabled;
             try std.testing.expectError(error.BadHandshake, trust.verify(body));
         } else {
+            try std.testing.expectError(error.BadHandshake, custom.verify(body));
             try std.testing.expectError(error.BadHandshake, trust.verify(body));
             trust.ocsp_policy = .request;
             try std.testing.expectError(error.BadHandshake, trust.verify(body));
