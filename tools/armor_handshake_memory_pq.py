@@ -179,7 +179,13 @@ def prepare_chain(openssl: str, work: Path) -> tuple[dict[str, Path], list[tuple
     return root, [(ca65_1_der, ca65_1[1]), (ca65_2_der, ca65_2[1]), (ca65_3_der, ca65_3[1]), (ca44_der, ca44[1])], leaf
 
 
-def write_fixture(work: Path, root: dict[str, Path], intermediates: list[tuple[Path, Path]], leaf: dict[str, Path]) -> Path:
+def write_fixture(
+    work: Path,
+    root: dict[str, Path],
+    intermediates: list[tuple[Path, Path]],
+    leaf: dict[str, Path],
+    measure_record_limits: bool,
+) -> Path:
     public_files = {
         "leaf.der": leaf["der"],
         "intermediate_44.der": intermediates[3][0],
@@ -199,6 +205,7 @@ def write_fixture(work: Path, root: dict[str, Path], intermediates: list[tuple[P
         "pub const intermediate_65_2: []const u8 = @embedFile(\"intermediate_65_2.der\");\n"
         "pub const intermediate_65_1: []const u8 = @embedFile(\"intermediate_65_1.der\");\n"
         "pub const root: []const u8 = @embedFile(\"root.der\");\n"
+        f"pub const measure_record_limits: bool = {str(measure_record_limits).lower()};\n"
         f"pub const now: i64 = {now};\n",
         encoding="ascii",
     )
@@ -249,7 +256,7 @@ def run_zig(args: argparse.Namespace, fixture: Path, work: Path) -> str:
     return output
 
 
-def report(output: str) -> None:
+def report(output: str, record_limits: bool = False) -> None:
     preflight = next((line for line in output.splitlines() if line.startswith("preflight chain=long-mldsa65 ")), None)
     require(preflight is not None, "Zig omitted PQ chain preflight evidence")
     samples = [line for line in output.splitlines() if line.startswith("sample chain=long-mldsa65 ")]
@@ -300,6 +307,55 @@ def report(output: str) -> None:
         f"max_peak_requested_heap_bytes={max(peaks)} max_retained_requested_heap_bytes={max(retained)} "
         "residual_after_deinit_bytes=0",
     )
+    record_rows = [line for line in output.splitlines() if line.startswith("record-limit chain=long-mldsa65 ")]
+    record_complete = "record-limit-complete chain=long-mldsa65 verified_pairs=18 residual_after_deinit_bytes=0"
+    markers = [line for line in output.splitlines() if "record-limit-complete" in line]
+    require(markers == ([record_complete] if record_limits else []),
+            "unexpected, duplicated or incomplete RFC 8449 completion marker")
+    require(record_limits or not record_rows, "unexpected RFC 8449 observations")
+    if record_limits:
+        require(len(record_rows) == 18, "incomplete RFC 8449 record-limit pair count")
+        rows = [dict(re.findall(r"(?:^| )([a-z0-9_]+)=([A-Za-z0-9_.-]+)", line)) for line in record_rows]
+        expected_modes = {"direct", "empty_share_hrr"}
+        limits = {"64", "1024", "16385"}
+        matrix = {(row.get("mode"), row.get("client_receive"), row.get("server_receive")) for row in rows}
+        expected = {(mode, client_limit, server_limit) for mode in expected_modes for client_limit in limits for server_limit in limits}
+        require(matrix == expected, "RFC 8449 record-limit matrix is incomplete or duplicated")
+        for row in rows:
+            require(row.get("exact_chain") == "1", "record-limit pair did not verify the exact certificate chain")
+            require(int(row.get("payload_bytes", "0")) == 32_777, "record-limit pair used a payload too small to fragment")
+            client_limit = int(row["server_receive"]) - 1
+            server_limit = int(row["client_receive"]) - 1
+            expected_client_records = (32_777 + client_limit - 1) // client_limit
+            expected_server_records = (32_777 + server_limit - 1) // server_limit
+            require(int(row["client_to_server_records"]) == expected_client_records,
+                    "client-to-server protected record count does not match negotiated limit")
+            require(int(row["server_to_client_records"]) == expected_server_records,
+                    "server-to-client protected record count does not match negotiated limit")
+            require(int(row["client_to_server_records"]) > 1 and int(row["server_to_client_records"]) > 1,
+                    "record-limit payload was not fragmented in both directions")
+            for key in (
+                "peak_client_requested_heap_bytes",
+                "peak_server_requested_heap_bytes",
+                "retained_client_requested_heap_bytes",
+                "retained_server_requested_heap_bytes",
+            ):
+                require(int(row.get(key, "0")) > 0, f"record-limit row omitted {key}")
+            require(row.get("residual_client_bytes") == "0" and row.get("residual_server_bytes") == "0",
+                    "record-limit pair retained allocations after deinit")
+        print(record_complete)
+        for row in rows:
+            print(
+                f"record-limit chain=long-mldsa65 mode={'retry' if row['mode'] == 'empty_share_hrr' else 'direct'} "
+                f"client_receive={row['client_receive']} server_receive={row['server_receive']} "
+                f"payload_bytes={row['payload_bytes']} client_to_server_records={row['client_to_server_records']} "
+                f"server_to_client_records={row['server_to_client_records']} "
+                f"peak_client_requested_heap_bytes={row['peak_client_requested_heap_bytes']} "
+                f"peak_server_requested_heap_bytes={row['peak_server_requested_heap_bytes']} "
+                f"retained_client_requested_heap_bytes={row['retained_client_requested_heap_bytes']} "
+                f"retained_server_requested_heap_bytes={row['retained_server_requested_heap_bytes']} "
+                "residual_after_deinit_bytes=0",
+            )
 
 
 def main() -> None:
@@ -307,6 +363,11 @@ def main() -> None:
     parser.add_argument("--openssl", default="openssl", help="OpenSSL 3.5.9 or 4.1.1 executable")
     parser.add_argument("--zig", default="zig", help="Zig compiler executable")
     parser.add_argument("--optimize", choices=("Debug", "ReleaseSafe"), default="Debug")
+    parser.add_argument(
+        "--record-limits",
+        action="store_true",
+        help="also run the 3x3 asymmetric RFC 8449 matrix with direct and retried handshakes",
+    )
     args = parser.parse_args()
     openssl = str(Path(args.openssl).resolve()) if "/" in args.openssl else args.openssl
     os.environ["OPENSSL_CONF"] = os.devnull
@@ -321,9 +382,9 @@ def main() -> None:
             work = Path(temp)
             work.chmod(0o700)
             root, intermediates, leaf = prepare_chain(openssl, work)
-            fixture = write_fixture(work, root, intermediates, leaf)
+            fixture = write_fixture(work, root, intermediates, leaf, args.record_limits)
             output = run_zig(args, fixture, work)
-            report(output)
+            report(output, args.record_limits)
         print(f"PASS {version}: {args.optimize} long ML-DSA-65 issuer chain, Ed25519 proof, exact 78-pair memory matrix")
     finally:
         os.umask(old_umask)

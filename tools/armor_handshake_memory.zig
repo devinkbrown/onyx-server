@@ -92,6 +92,20 @@ const Case = struct {
     }
 };
 
+const RecordLimits = struct {
+    client_receive: u16,
+    server_receive: u16,
+};
+
+const RecordMetrics = struct {
+    client_to_server_records: usize,
+    server_to_client_records: usize,
+    payload_bytes: usize,
+};
+
+const RECORD_LIMIT_VALUES = [_]u16{ 64, 1024, 16_385 };
+const RECORD_LIMIT_PAYLOAD_BYTES = 32_777;
+
 const CASE_COUNT = Profiles.values.len * 2;
 const CONCURRENCY = [_]usize{ 1, 4, 8 };
 
@@ -296,6 +310,8 @@ const Worker = struct {
     server_ready: bool = false,
     failure: ?anyerror = null,
     verified_count: usize = 0,
+    record_limits: ?RecordLimits = null,
+    record_metrics: ?RecordMetrics = null,
     elapsed_ns: u64 = 0,
     retained_client_bytes: usize = 0,
     retained_server_bytes: usize = 0,
@@ -308,6 +324,7 @@ const Worker = struct {
             .signing_key = self.fixture.key_pair,
             .groups = self.case.profile.server_groups,
             .alpn_protocols = &.{"irc"},
+            .receive_record_size_limit = if (self.record_limits) |limits| limits.server_receive else 16_385,
             .enable_session_tickets = false,
             .now_unix_seconds = self.fixture.verify_time,
         });
@@ -318,6 +335,7 @@ const Worker = struct {
             .groups = self.case.profile.client_groups,
             .initial_share_count = if (self.case.mode == .empty_share_hrr) 0 else self.case.profile.client_groups.len,
             .alpn_protocols = &.{"irc"},
+            .receive_record_size_limit = if (self.record_limits) |limits| limits.client_receive else 16_385,
             .now_unix_seconds = self.fixture.verify_time,
             .grease = true,
         });
@@ -394,6 +412,36 @@ const Worker = struct {
         const selected_alpn = self.server.selectedAlpn() orelse return error.MissingServerAlpn;
         if (!std.mem.eql(u8, selected_alpn, "irc")) return error.UnexpectedServerAlpn;
 
+        if (self.record_limits) |limits| {
+            if (!self.client.record_size_limit_negotiated or !self.server.record_size_limit_offered)
+                return error.RecordSizeLimitNotNegotiated;
+            if (self.client.receive_record_size_limit != limits.client_receive or
+                self.server.receive_record_size_limit != limits.server_receive or
+                self.client.peer_record_size_limit != limits.server_receive or
+                self.server.peer_record_size_limit != limits.client_receive)
+                return error.WrongNegotiatedRecordSizeLimit;
+
+            var down_payload: [RECORD_LIMIT_PAYLOAD_BYTES]u8 = undefined;
+            var up_payload: [RECORD_LIMIT_PAYLOAD_BYTES]u8 = undefined;
+            fillRecordLimitPayload(&down_payload, 0x93);
+            fillRecordLimitPayload(&up_payload, 0x5a);
+
+            const down = try self.server.encrypt(&down_payload);
+            defer sa.free(down);
+            const down_records = try verifyProtectedPayload(&self.client, ca, down, &down_payload, limits.client_receive);
+
+            const up = try self.client.encrypt(&up_payload);
+            defer ca.free(up);
+            const up_records = try verifyProtectedPayload(&self.server, sa, up, &up_payload, limits.server_receive);
+
+            self.record_metrics = .{
+                .client_to_server_records = up_records,
+                .server_to_client_records = down_records,
+                .payload_bytes = RECORD_LIMIT_PAYLOAD_BYTES,
+            };
+            return;
+        }
+
         const down = try self.server.encrypt(SERVER_ECHO);
         defer sa.free(down);
         const down_plain = try self.client.decrypt(down);
@@ -418,6 +466,51 @@ const Worker = struct {
         }
     }
 };
+
+fn fillRecordLimitPayload(payload: []u8, seed: u8) void {
+    for (payload, 0..) |*byte, index| byte.* = seed +% @as(u8, @truncate(index));
+}
+
+/// Walks a concatenated TLS 1.3 application-data flight, authenticates every
+/// record with the receiver, and checks that each plaintext fragment matches
+/// the negotiated content limit and original payload.
+fn verifyProtectedPayload(
+    receiver: anytype,
+    allocator: std.mem.Allocator,
+    wire: []const u8,
+    expected_payload: []const u8,
+    receive_limit: u16,
+) !usize {
+    if (receive_limit < 64 or receive_limit > 16_385) return error.InvalidRecordSizeLimit;
+    const content_limit = @as(usize, receive_limit) - 1;
+    const expected_records = std.math.divCeil(usize, expected_payload.len, content_limit) catch
+        return error.InvalidRecordBatch;
+    var offset: usize = 0;
+    var consumed: usize = 0;
+    var records: usize = 0;
+    while (offset < wire.len) {
+        if (wire.len - offset < 5 or wire[offset] != 23 or wire[offset + 1] != 3 or wire[offset + 2] != 3)
+            return error.InvalidProtectedRecordHeader;
+        const record_len = (@as(usize, wire[offset + 3]) << 8) | wire[offset + 4];
+        offset += 5;
+        if (record_len > wire.len - offset or record_len < 17) return error.InvalidProtectedRecordLength;
+        // This profile uses a 16-byte AEAD tag. The receiver limit includes
+        // the inner content type and any padding, before decrypt strips them.
+        if (record_len - 16 > receive_limit) return error.InvalidRecordFragmentSize;
+
+        const plaintext = try receiver.decrypt(wire[offset - 5 .. offset + record_len]);
+        defer allocator.free(plaintext);
+        if (plaintext.len == 0 or plaintext.len > content_limit or plaintext.len > expected_payload.len - consumed)
+            return error.InvalidRecordFragmentSize;
+        if (!std.mem.eql(u8, plaintext, expected_payload[consumed .. consumed + plaintext.len]))
+            return error.RecordLimitPayloadMismatch;
+        consumed += plaintext.len;
+        records += 1;
+        offset += record_len;
+    }
+    if (consumed != expected_payload.len or records != expected_records) return error.IncompleteRecordBatch;
+    return records;
+}
 
 fn workerMain(worker: *Worker) void {
     if (!worker.gate.await()) return;
@@ -715,6 +808,82 @@ pub fn measureLongFixture(io: std.Io, fixture: *const Fixture) !usize {
     if (verified_total != expected) return error.IncompleteLongChainSampleSet;
     std.debug.print("complete chain={s} verified_pairs={d} residual_after_deinit_bytes=0\n", .{ fixture.label, verified_total });
     return verified_total;
+}
+
+fn runRecordLimitPair(
+    io: std.Io,
+    fixture: *const Fixture,
+    expected_leaf_not_after: i64,
+    mode: Mode,
+    limits: RecordLimits,
+) !void {
+    var gate: StartGate = .{};
+    var barrier = Barrier{ .participants = 1 };
+    var worker = Worker{
+        .io = io,
+        .fixture = fixture,
+        .case = .{ .profile = &Profiles.values[0], .mode = mode },
+        .worker_index = 0,
+        .concurrency = 1,
+        .round = 0,
+        .gate = &gate,
+        .barrier = &barrier,
+        .expected_leaf_not_after = expected_leaf_not_after,
+        .record_limits = limits,
+    };
+    defer worker.destroyEngines();
+
+    try worker.execute();
+    const metrics = worker.record_metrics orelse return error.MissingRecordLimitMetrics;
+    worker.retained_client_bytes = worker.client_allocator.live_bytes;
+    worker.retained_server_bytes = worker.server_allocator.live_bytes;
+    worker.destroyEngines();
+    worker.residual_client_bytes = worker.client_allocator.live_bytes;
+    worker.residual_server_bytes = worker.server_allocator.live_bytes;
+    if (worker.residual_client_bytes != 0 or worker.residual_server_bytes != 0 or
+        worker.client_allocator.accounting_errors != 0 or worker.server_allocator.accounting_errors != 0 or
+        worker.client_allocator.ceiling_hits != 0 or worker.server_allocator.ceiling_hits != 0)
+        return error.RecordLimitAllocatorAccountingFailed;
+
+    std.debug.print(
+        "record-limit chain={s} mode={s} client_receive={d} server_receive={d} payload_bytes={d} client_to_server_records={d} server_to_client_records={d} exact_chain=1 peak_client_requested_heap_bytes={d} peak_server_requested_heap_bytes={d} retained_client_requested_heap_bytes={d} retained_server_requested_heap_bytes={d} residual_client_bytes={d} residual_server_bytes={d}\n",
+        .{
+            fixture.label,
+            @tagName(mode),
+            limits.client_receive,
+            limits.server_receive,
+            metrics.payload_bytes,
+            metrics.client_to_server_records,
+            metrics.server_to_client_records,
+            worker.client_allocator.peak_bytes,
+            worker.server_allocator.peak_bytes,
+            worker.retained_client_bytes,
+            worker.retained_server_bytes,
+            worker.residual_client_bytes,
+            worker.residual_server_bytes,
+        },
+    );
+}
+
+/// Opt-in RFC 8449 acceptance matrix over the supplied long issuer chain.
+/// Each pair is isolated so peak and residual allocator measurements are clear.
+pub fn measureRecordLimitMatrix(io: std.Io, fixture: *const Fixture) !usize {
+    const expected_leaf_not_after = try preflightFixture(fixture);
+    var verified_pairs: usize = 0;
+    for ([_]Mode{ .direct, .empty_share_hrr }) |mode| {
+        for (RECORD_LIMIT_VALUES) |client_receive| {
+            for (RECORD_LIMIT_VALUES) |server_receive| {
+                try runRecordLimitPair(io, fixture, expected_leaf_not_after, mode, .{
+                    .client_receive = client_receive,
+                    .server_receive = server_receive,
+                });
+                verified_pairs += 1;
+            }
+        }
+    }
+    if (verified_pairs != 18) return error.IncompleteRecordLimitMatrix;
+    std.debug.print("record-limit-complete chain={s} verified_pairs={d} residual_after_deinit_bytes=0\n", .{ fixture.label, verified_pairs });
+    return verified_pairs;
 }
 
 fn printRole(

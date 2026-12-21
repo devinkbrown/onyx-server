@@ -34,6 +34,10 @@ fn run(io: std.Io) !void {
 
     const measured = try memory.measureLongFixture(io, &value);
     if (measured != 78) return error.IncompleteLongMldsaSampleSet;
+    if (fixture.measure_record_limits) {
+        const record_limit_pairs = try memory.measureRecordLimitMatrix(io, &value);
+        if (record_limit_pairs != 18) return error.IncompleteRecordLimitMatrix;
+    }
 }
 
 pub fn main(init: std.process.Init) void {
