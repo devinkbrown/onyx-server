@@ -2059,16 +2059,13 @@ pub const Client = struct {
         }
         // A malformed list ⇒ stand down (do not propagate the parse error out of
         // start()); a broken ECHConfigList should degrade to plain, not fail.
-        const selection = (ech_config.selectSupportedAead(list, ech.kem_id, ech.kdf_id, ech.hpke_public_key_len, ech.selectAeadId) catch {
+        const selection = (ech_config.selectSupportedSuite(list, ech.selectCipherSuite) catch {
             if (self.require_ech) return error.EchNotUsable;
             return false;
         }) orelse {
             if (self.require_ech) return error.EchNotUsable;
             return false;
         };
-        // `selectSupportedAead` checks the 32-byte X25519 key length and calls
-        // `ech.selectAeadId` while traversing the list, so this exact config is
-        // also sealable without a second, differently ordered selection pass.
         const cfg = selection.config;
         const public_name = try self.allocator.dupe(u8, cfg.public_name);
         errdefer self.allocator.free(public_name);
@@ -2364,6 +2361,7 @@ pub const Client = struct {
     fn buildOuterEchBody(
         self: *Client,
         cfg: ech_config.Config,
+        kdf_id: u16,
         aead_id: u16,
         enc: []const u8,
         payload: []const u8,
@@ -2371,7 +2369,7 @@ pub const Client = struct {
         const a = self.allocator;
         const ech_body = try a.alloc(u8, ech.outerExtBodyLen(enc.len, payload.len));
         defer a.free(ech_body);
-        _ = try ech.writeOuterExtBodyForSuite(ech_body, cfg.config_id, enc, payload, aead_id);
+        _ = try ech.writeOuterExtBodyForFullSuite(ech_body, cfg.config_id, enc, payload, kdf_id, aead_id);
         var body: std.ArrayList(u8) = .empty;
         errdefer body.deinit(a);
         try self.appendEchHelloBody(&body, self.ech_public_name.?, &self.legacy_session_id, &self.client_random, ech_body);
@@ -2409,17 +2407,17 @@ pub const Client = struct {
         const fresh = self.ech_sealer == null;
         if (fresh) {
             if (self.hrr_seen) return error.BadState; // CH2 must reuse CH1's context
-            var eph_seed: [32]u8 = undefined;
+            var eph_seed: [ech_hpke.max_encaps_seed_len]u8 = undefined;
             try osEntropy(&eph_seed);
             defer secureZero(&eph_seed);
-            self.ech_sealer = try ech.beginSeal(a, cfg, eph_seed);
+            self.ech_sealer = try ech.beginSealWithEntropy(a, cfg, &eph_seed);
         }
         errdefer if (fresh) {
             self.ech_sealer.?.wipe();
             self.ech_sealer = null;
         };
         const sealer = &self.ech_sealer.?;
-        const enc: []const u8 = if (fresh) &sealer.enc else &.{};
+        const enc: []const u8 = if (fresh) sealer.encSlice() else &.{};
 
         // 4. ClientHelloOuterAAD: the header-less outer ClientHello body with a
         //    zeroed payload placeholder of the exact sealed length.
@@ -2427,7 +2425,7 @@ pub const Client = struct {
         const zero_payload = try a.alloc(u8, payload_len);
         defer a.free(zero_payload);
         @memset(zero_payload, 0);
-        const aad_body = try self.buildOuterEchBody(cfg, sealer.aead_id, enc, zero_payload);
+        const aad_body = try self.buildOuterEchBody(cfg, sealer.kdf_id, sealer.aead_id, enc, zero_payload);
         defer a.free(aad_body);
 
         // 5. Seal the padded encoded inner, authenticating the AAD. The context
@@ -2439,7 +2437,7 @@ pub const Client = struct {
         // 6. Final ClientHelloOuter body — identical to the AAD body except the
         //    real payload replaces the zeros — wrapped into the handshake message
         //    and appended to `out`.
-        const outer_body = try self.buildOuterEchBody(cfg, sealer.aead_id, enc, payload);
+        const outer_body = try self.buildOuterEchBody(cfg, sealer.kdf_id, sealer.aead_id, enc, payload);
         defer a.free(outer_body);
         try writeHandshake(a, out, .client_hello, outer_body);
 

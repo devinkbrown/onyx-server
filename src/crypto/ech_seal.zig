@@ -56,6 +56,23 @@ pub fn selectAeadId(cfg: ech_config.Config) ?u16 {
     return null;
 }
 
+/// Select any supported `{kdf_id, aead_id}` pair for a supported KEM
+/// (`0x0020` X25519, `0x0041` ML-KEM-768, `0x647a` X-Wing) and exact key length.
+pub fn selectCipherSuite(cfg: ech_config.Config) ?ech_config.SymmetricCipherSuite {
+    const expected_pk_len = hpke.kemPublicKeyLen(cfg.kem_id) orelse return null;
+    if (cfg.public_key.len != expected_pk_len) return null;
+    const kdf_order = [_]u16{ hpke.kdf_id_hkdf_sha256, hpke.kdf_id_shake256 };
+    const aead_order = [_]u16{ aead_id, aead_id_aes128_gcm };
+    for (kdf_order) |cand_kdf| {
+        for (aead_order) |cand_aead| {
+            if (cfg.supportsSuite(cand_kdf, cand_aead)) {
+                return .{ .kdf_id = cand_kdf, .aead_id = cand_aead };
+            }
+        }
+    }
+    return null;
+}
+
 /// Expected HPKE recipient public-key length for our KEM (X25519 = 32). A
 /// KEM-`0x0020` config whose `public_key` is any other length is not sealable;
 /// the client checks this before offering ECH so `beginSeal` never fails on it.
@@ -142,47 +159,65 @@ pub fn paddingLen(encoded_len: usize, server_name_len: usize, maximum_name_lengt
 /// `enc` but not the (as-yet-unsealed) payload, so the caller reads `enc` here,
 /// builds the AAD with a zeroed payload placeholder, then calls `seal`.
 pub const Sealer = struct {
-    enc: [hpke.enc_len]u8,
+    enc: [hpke.enc_len]u8 = @splat(0),
+    enc_buf: [hpke.max_enc_len]u8 = @splat(0),
+    enc_len: u16 = hpke.enc_len,
+    kem_id: u16 = kem_id,
+    kdf_id: u16 = kdf_id,
     /// The AEAD id this sealer seals under (0x0003 or 0x0001), selected from
-    /// the config by `beginSeal`. Serialize it via `writeOuterExtBodyForSuite`.
+    /// the config by `beginSeal`. Serialize it via `writeOuterExtBodyForFullSuite`.
     aead_id: u16 = aead_id,
-    ctx: union(enum) {
-        chacha20_poly1305: hpke.ChaCha20Poly1305.Context,
-        aes128_gcm: hpke.Aes128Gcm.Context,
-    },
+    ctx: hpke.AnyContext,
 
-    /// Seal `pt` (the padded EncodedClientHelloInner) under `aad` (the
-    /// ClientHelloOuterAAD). Single-use: the context is wiped afterward. Returns
-    /// the owned ciphertext payload.
+    pub fn encSlice(self: *const Sealer) []const u8 {
+        return self.enc_buf[0..self.enc_len];
+    }
+
     pub fn seal(self: *Sealer, allocator: Allocator, aad: []const u8, pt: []const u8) Error![]u8 {
         const ct = try self.sealNext(allocator, aad, pt);
         self.wipe();
         return ct;
     }
 
-    /// Seal `pt` under `aad` and KEEP the context for a further message. The
-    /// HPKE sequence number advances, so the next call uses a fresh nonce.
-    /// draft-ietf-tls-esni §6.1.5: after a HelloRetryRequest the client seals
-    /// the second EncodedClientHelloInner "as a second message with the
-    /// previous HPKE context" (and sends an empty `enc`), so the first
-    /// ClientHello uses this and the context lives until the ServerHello. The
-    /// caller wipes it (`wipe`) once no further ClientHello can follow.
     pub fn sealNext(self: *Sealer, allocator: Allocator, aad: []const u8, pt: []const u8) Error![]u8 {
-        const ct = switch (self.ctx) {
-            .chacha20_poly1305 => |*c| try c.seal(allocator, aad, pt),
-            .aes128_gcm => |*c| try c.seal(allocator, aad, pt),
-        };
+        const ct = try self.ctx.seal(allocator, aad, pt);
         return ct.bytes;
     }
 
-    /// Wipe the sender context without sealing (error-path cleanup).
     pub fn wipe(self: *Sealer) void {
-        switch (self.ctx) {
-            .chacha20_poly1305 => |*c| c.wipe(),
-            .aes128_gcm => |*c| c.wipe(),
-        }
+        self.ctx.wipe();
     }
 };
+
+/// Generalized sender setup accepting X25519 (`0x0020`), ML-KEM-768 (`0x0041`),
+/// or X-Wing (`0x647a`) with HKDF-SHA256 (`0x0001`) or SHAKE256 (`0x0011`).
+pub fn beginSealWithEntropy(
+    allocator: Allocator,
+    cfg: ech_config.Config,
+    eph_seed: []const u8,
+) Error!Sealer {
+    const suite = selectCipherSuite(cfg) orelse return error.UnsupportedEchSuite;
+    const need_seed = hpke.kemEncapsSeedLen(cfg.kem_id) orelse return error.UnsupportedEchSuite;
+    if (eph_seed.len < need_seed) return error.BadLength;
+
+    const info = try buildInfo(allocator, cfg);
+    defer allocator.free(info);
+
+    var kem = hpke.encapAnyDeterministic(cfg.kem_id, cfg.public_key, eph_seed[0..need_seed]) catch return error.UnsupportedEchSuite;
+    defer kem.wipe();
+    var sealer: Sealer = .{
+        .enc_buf = kem.enc_buf,
+        .enc_len = kem.enc_len,
+        .kem_id = cfg.kem_id,
+        .kdf_id = suite.kdf_id,
+        .aead_id = suite.aead_id,
+        .ctx = try hpke.AnyContext.setupBaseS(cfg.kem_id, suite.kdf_id, suite.aead_id, kem.shared_secret, info),
+    };
+    if (kem.enc_len == hpke.enc_len) {
+        @memcpy(&sealer.enc, kem.enc_buf[0..hpke.enc_len]);
+    }
+    return sealer;
+}
 
 /// Set up the HPKE sender context for a selected config and ephemeral seed,
 /// exposing `enc` up front. Deterministic in `eph_seed` (the caller supplies
@@ -194,31 +229,9 @@ pub fn beginSeal(
     eph_seed: [hpke.secret_key_len]u8,
 ) Error!Sealer {
     if (cfg.kem_id != kem_id) return error.UnsupportedEchSuite;
-    const selected_aead_id = selectAeadId(cfg) orelse return error.UnsupportedEchSuite;
+    if (selectAeadId(cfg) == null) return error.UnsupportedEchSuite;
     if (cfg.public_key.len != hpke.public_key_len) return error.UnsupportedEchSuite;
-
-    var pk_r: hpke.PublicKey = undefined;
-    @memcpy(&pk_r, cfg.public_key);
-
-    const info = try buildInfo(allocator, cfg);
-    defer allocator.free(info);
-
-    // A config whose public key is not a usable X25519 point (e.g. all-zero /
-    // small-order) is not a config this module can seal under.
-    var kem = hpke.encapDeterministic(pk_r, eph_seed) catch return error.UnsupportedEchSuite;
-    defer kem.wipe();
-    if (selected_aead_id == aead_id_aes128_gcm) {
-        return .{
-            .enc = kem.enc,
-            .aead_id = selected_aead_id,
-            .ctx = .{ .aes128_gcm = hpke.Aes128Gcm.Context.setupBaseS(kem.shared_secret, info) },
-        };
-    }
-    return .{
-        .enc = kem.enc,
-        .aead_id = selected_aead_id,
-        .ctx = .{ .chacha20_poly1305 = hpke.ChaCha20Poly1305.Context.setupBaseS(kem.shared_secret, info) },
-    };
+    return beginSealWithEntropy(allocator, cfg, &eph_seed);
 }
 
 /// One-shot convenience: `beginSeal` then `seal`. The ECH client path uses the
@@ -271,7 +284,18 @@ pub fn writeOuterExtBodyForSuite(
     payload: []const u8,
     suite_aead_id: u16,
 ) Error![]const u8 {
-    if (suite_aead_id != aead_id and suite_aead_id != aead_id_aes128_gcm) return error.UnsupportedEchSuite;
+    return writeOuterExtBodyForFullSuite(out, config_id, enc, payload, kdf_id, suite_aead_id);
+}
+
+pub fn writeOuterExtBodyForFullSuite(
+    out: []u8,
+    config_id: u8,
+    enc: []const u8,
+    payload: []const u8,
+    suite_kdf_id: u16,
+    suite_aead_id: u16,
+) Error![]const u8 {
+    if (!hpke.kdfSupported(suite_kdf_id) or !hpke.aeadSupported(suite_aead_id)) return error.UnsupportedEchSuite;
     if (enc.len > std.math.maxInt(u16) or payload.len > std.math.maxInt(u16)) return error.BadLength;
     if (payload.len == 0) return error.BadLength; // payload<1..2^16-1>
     const need = outerExtBodyLen(enc.len, payload.len);
@@ -280,7 +304,7 @@ pub fn writeOuterExtBodyForSuite(
     var n: usize = 0;
     out[n] = @backingInt(ClientHelloType.outer);
     n += 1;
-    std.mem.writeInt(u16, out[n..][0..2], kdf_id, .big);
+    std.mem.writeInt(u16, out[n..][0..2], suite_kdf_id, .big);
     n += 2;
     std.mem.writeInt(u16, out[n..][0..2], suite_aead_id, .big);
     n += 2;

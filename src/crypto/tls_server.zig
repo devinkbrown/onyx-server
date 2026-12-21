@@ -148,11 +148,13 @@ fn shouldCompressCertificate(body_len: usize, compressed_len: usize) bool {
 const EchReceiverContext = union(enum) {
     chacha20_poly1305: hpke.ChaCha20Poly1305.Context,
     aes128_gcm: hpke.Aes128Gcm.Context,
+    any: hpke.AnyContext,
 
     fn open(self: *EchReceiverContext, allocator: Allocator, aad: []const u8, payload: []const u8) (Allocator.Error || hpke.Error)!hpke.Plaintext {
         return switch (self.*) {
             .chacha20_poly1305 => |*ctx| ctx.open(allocator, aad, payload),
             .aes128_gcm => |*ctx| ctx.open(allocator, aad, payload),
+            .any => |*ctx| ctx.open(allocator, aad, payload),
         };
     }
 
@@ -160,6 +162,7 @@ const EchReceiverContext = union(enum) {
         switch (self.*) {
             .chacha20_poly1305 => |*ctx| ctx.wipe(),
             .aes128_gcm => |*ctx| ctx.wipe(),
+            .any => |*ctx| ctx.wipe(),
         }
     }
 };
@@ -514,7 +517,15 @@ pub const EchKey = struct {
     config: []const u8,
     /// HPKE (X25519) recipient private key, 32 bytes, whose public key equals the
     /// `public_key` in `config`. Verified at `init`.
-    private_key: [hpke.secret_key_len]u8,
+    private_key: [hpke.secret_key_len]u8 = @splat(0),
+    /// Optional extended private key slice for PQ KEMs (e.g. 64-byte ML-KEM-768
+    /// seed for `0x0041`, or 32-byte X-Wing seed for `0x647a`). When null,
+    /// `private_key` is used. Borrowed; caller owns zeroization.
+    private_key_ext: ?[]const u8 = null,
+
+    pub fn privateKeySlice(self: *const EchKey) []const u8 {
+        return self.private_key_ext orelse &self.private_key;
+    }
 };
 
 /// One SNI-selectable certificate (see `Config.sni_certs`). The signing-key
@@ -1076,11 +1087,12 @@ pub const Server = struct {
         // misconfigured ECH deployment errors at boot, not silently per-handshake).
         for (config.ech_keys) |key| {
             const cfg = parseEchKeyConfig(key.config) orelse return error.BadEchConfig;
-            if (cfg.kem_id != ech.kem_id) return error.BadEchConfig;
-            if (cfg.public_key.len != hpke.public_key_len) return error.BadEchConfig;
-            if (ech.selectAeadId(cfg) == null) return error.BadEchConfig;
-            const derived_pub = zig_compat.x25519RecoverPublicKey(key.private_key) catch return error.BadEchConfig;
-            if (!std.mem.eql(u8, &derived_pub, cfg.public_key)) return error.BadEchConfig;
+            const expected_pk_len = hpke.kemPublicKeyLen(cfg.kem_id) orelse return error.BadEchConfig;
+            if (cfg.public_key.len != expected_pk_len) return error.BadEchConfig;
+            if (ech.selectCipherSuite(cfg) == null) return error.BadEchConfig;
+            var derived_buf: [hpke.max_public_key_len]u8 = undefined;
+            const derived_pub = hpke.derivePublicKeyAny(cfg.kem_id, key.privateKeySlice(), &derived_buf) catch return error.BadEchConfig;
+            if (!std.mem.eql(u8, derived_pub, cfg.public_key)) return error.BadEchConfig;
         }
         var seed: [kx.X25519Kx.seed_len]u8 = undefined;
         try osEntropy(&seed);
@@ -2455,9 +2467,7 @@ pub const Server = struct {
         // we cannot open it below, so retry_configs is sent ONLY in response to an
         // offer (draft §7.1), never unsolicited to a plain client.
         self.ech_offered = true;
-        if (found.enc.len != hpke.enc_len) return null; // our KEM (X25519) enc = 32
-        var enc: hpke.Enc = undefined;
-        @memcpy(&enc, found.enc);
+        if (!hpke.kdfSupported(found.kdf_id) or !hpke.aeadSupported(found.aead_id)) return null;
 
         // ClientHelloOuterAAD (draft §5.2): the ClientHelloOuter body with the ECH
         // payload zeroed in place. The Onyx Server client authenticates over the
@@ -2474,24 +2484,25 @@ pub const Server = struct {
         for (self.config.ech_keys) |key| {
             const cfg = parseEchKeyConfig(key.config) orelse continue;
             if (cfg.config_id != found.config_id) continue;
-            if (cfg.kem_id != ech.kem_id) continue;
-            // Only the suites implemented by HPKE are eligible, and the exact
-            // offered pair must also be advertised by this ECHConfig.
-            if (found.kdf_id != ech.kdf_id or
-                (found.aead_id != ech.aead_id and found.aead_id != ech.aead_id_aes128_gcm)) continue;
+            const expected_pk_len = hpke.kemPublicKeyLen(cfg.kem_id) orelse continue;
+            const expected_enc_len = hpke.kemEncLen(cfg.kem_id) orelse continue;
+            if (found.enc.len != expected_enc_len) continue;
+            if (cfg.public_key.len != expected_pk_len) continue;
             if (!cfg.supportsSuite(found.kdf_id, found.aead_id)) continue;
-            if (cfg.public_key.len != hpke.public_key_len) continue;
 
             const info = try ech.buildInfo(self.allocator, cfg);
             defer self.allocator.free(info);
             // RFC 9180 §5.1 SetupBaseR, then Open as message 0. Keep a copy of
             // this exact suite context only on success so ClientHelloOuter2
             // opens as message 1 after HRR.
-            var shared = hpke.decap(enc, key.private_key) catch continue;
-            var ctx: EchReceiverContext = if (found.aead_id == ech.aead_id_aes128_gcm)
-                .{ .aes128_gcm = hpke.Aes128Gcm.Context.setupBaseR(shared, info) }
+            var shared = hpke.decapAny(cfg.kem_id, found.enc, key.privateKeySlice()) catch continue;
+            var ctx: EchReceiverContext = if (cfg.kem_id == ech.kem_id and found.kdf_id == ech.kdf_id)
+                if (found.aead_id == ech.aead_id_aes128_gcm)
+                    .{ .aes128_gcm = hpke.Aes128Gcm.Context.setupBaseR(shared, info) }
+                else
+                    .{ .chacha20_poly1305 = hpke.ChaCha20Poly1305.Context.setupBaseR(shared, info) }
             else
-                .{ .chacha20_poly1305 = hpke.ChaCha20Poly1305.Context.setupBaseR(shared, info) };
+                .{ .any = hpke.AnyContext.setupBaseR(cfg.kem_id, found.kdf_id, found.aead_id, shared, info) catch continue };
             secureZero(&shared);
             defer ctx.wipe();
             const opened = ctx.open(self.allocator, aad, found.payload) catch |err| switch (err) {
@@ -15358,6 +15369,124 @@ test "per-key send budget retries each allocation and orders peer reply before d
     defer a.free(close);
     try std.testing.expectEqual(2, client.app_write_seq);
     try std.testing.expectError(error.TlsAlert, server.decrypt(close));
+}
+
+test "PQ ECH completes direct, HRR, and rejects corrupt payload for X-Wing+SHAKE256 and ML-KEM-768" {
+    const tls_client = @import("tls_client.zig");
+    const alloc = std.testing.allocator;
+    var cert_buf: [1024]u8 = undefined;
+    const fx = try groupTestCert(&cert_buf, 0xb7);
+    const cases = [_]struct {
+        kem_id: u16,
+        kdf_id: u16,
+        aead_id: u16,
+        config_id: u8,
+        enc_len: usize,
+    }{
+        .{ .kem_id = hpke.kem_id_xwing, .kdf_id = hpke.kdf_id_shake256, .aead_id = hpke.aead_id_chacha20_poly1305, .config_id = 0x51, .enc_len = 1120 },
+        .{ .kem_id = hpke.kem_id_mlkem768, .kdf_id = hpke.kdf_id_hkdf_sha256, .aead_id = hpke.aead_id_aes128_gcm, .config_id = 0x52, .enc_len = 1088 },
+    };
+    for (cases) |tc| {
+        var sk_buf: [hpke.max_secret_key_len]u8 = @splat(tc.config_id);
+        defer secureZero(&sk_buf);
+        const sk = sk_buf[0..hpke.kemSecretKeyLen(tc.kem_id).?];
+        var pk_buf: [hpke.max_public_key_len]u8 = undefined;
+        const pk = try hpke.derivePublicKeyAny(tc.kem_id, sk, &pk_buf);
+
+        // Build single-entry ECHConfigList for (kem_id, kdf_id, aead_id).
+        var contents: [2048]u8 = undefined;
+        var n: usize = 0;
+        contents[n] = tc.config_id;
+        n += 1;
+        std.mem.writeInt(u16, contents[n..][0..2], tc.kem_id, .big);
+        n += 2;
+        std.mem.writeInt(u16, contents[n..][0..2], @intCast(pk.len), .big);
+        n += 2;
+        @memcpy(contents[n..][0..pk.len], pk);
+        n += pk.len;
+        std.mem.writeInt(u16, contents[n..][0..2], 4, .big);
+        n += 2;
+        std.mem.writeInt(u16, contents[n..][0..2], tc.kdf_id, .big);
+        n += 2;
+        std.mem.writeInt(u16, contents[n..][0..2], tc.aead_id, .big);
+        n += 2;
+        contents[n] = 32; // maximum_name_length
+        n += 1;
+        const pub_name = "cover.armor.test";
+        contents[n] = @intCast(pub_name.len);
+        n += 1;
+        @memcpy(contents[n..][0..pub_name.len], pub_name);
+        n += pub_name.len;
+        std.mem.writeInt(u16, contents[n..][0..2], 0, .big);
+        n += 2;
+
+        var list_buf: [2056]u8 = undefined;
+        const entry_len = 4 + n;
+        std.mem.writeInt(u16, list_buf[0..2], @intCast(entry_len), .big);
+        std.mem.writeInt(u16, list_buf[2..4], ech_config.version_draft13, .big);
+        std.mem.writeInt(u16, list_buf[4..6], @intCast(n), .big);
+        @memcpy(list_buf[6..][0..n], contents[0..n]);
+        const ech_list = list_buf[0 .. 2 + entry_len];
+
+        const ech_keys = [_]EchKey{.{ .config = ech_list, .private_key_ext = sk }};
+
+        // Direct handshake + HRR handshake.
+        for ([_]bool{ false, true }) |force_hrr| {
+            var server = try Server.init(alloc, .{
+                .cert_chain = &.{fx.der},
+                .signing_key = fx.kp,
+                .ech_keys = &ech_keys,
+                .ech_retry_config_list = ech_list,
+                .groups = &.{.x25519mlkem768},
+            });
+            defer server.deinit();
+            var client = try tls_client.Client.init(alloc, .{
+                .server_name = "irc.test",
+                .trust_anchors = &.{fx.der},
+                .ech_config_list = ech_list,
+                .groups = &.{.x25519mlkem768},
+            });
+            defer client.deinit();
+            if (force_hrr) client.offerNoSharesForTest();
+            const flights = try groupTestDrive(&server, &client);
+            try std.testing.expectEqual(@as(usize, if (force_hrr) 2 else 1), flights);
+            try std.testing.expect(server.ech_accepted);
+            try std.testing.expectEqual(@as(?bool, true), client.echAccepted());
+            try std.testing.expectEqual(tc.kdf_id, server.ech_kdf_id);
+            try std.testing.expectEqual(tc.aead_id, server.ech_aead_id);
+        }
+
+        // Corrupt ECH payload falls back to rejection + retry_configs.
+        {
+            var server = try Server.init(alloc, .{
+                .cert_chain = &.{fx.der},
+                .signing_key = fx.kp,
+                .ech_keys = &ech_keys,
+                .ech_retry_config_list = ech_list,
+                .groups = &.{.x25519mlkem768},
+            });
+            defer server.deinit();
+            var client = try tls_client.Client.init(alloc, .{
+                .server_name = "irc.test",
+                .trust_anchors = &.{fx.der},
+                .ech_config_list = ech_list,
+                .groups = &.{.x25519mlkem768},
+            });
+            defer client.deinit();
+            const ch1 = try client.start();
+            defer alloc.free(ch1);
+            const found = try recordOuterEch(ch1);
+            try std.testing.expectEqual(tc.enc_len, found.enc.len);
+            ch1[ch1.len - 1] ^= 0xff;
+            const sflight = switch (try server.feed(ch1)) {
+                .bytes_to_send => |b| b,
+                .need_more => return error.TestUnexpectedResult,
+            };
+            defer alloc.free(sflight);
+            try std.testing.expect(!server.ech_accepted);
+            try std.testing.expect(server.ech_offered);
+        }
+    }
 }
 
 test "TLS certificate scheme list framing applies with and without chain enforcement" {

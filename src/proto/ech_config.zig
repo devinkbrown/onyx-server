@@ -362,6 +362,33 @@ pub const AeadSelection = struct {
     aead_id: u16,
 };
 
+pub const SuiteSelection = struct {
+    config: Config,
+    kdf_id: u16,
+    aead_id: u16,
+};
+
+/// Select the first usable config whose KEM, public-key length, and
+/// `{kdf_id, aead_id}` suite are accepted by `select_suite`.
+pub fn selectSupportedSuite(
+    list_bytes: []const u8,
+    select_suite: *const fn (Config) ?SymmetricCipherSuite,
+) Error!?SuiteSelection {
+    var list = try List.init(list_bytes);
+    while (try list.next()) |entry| {
+        if (entry.version != version_draft13) continue;
+        const cfg = parse(entry) catch |e| switch (e) {
+            error.Malformed => return error.Malformed,
+        };
+        if (try cfg.hasUnsupportedMandatoryExtension()) continue;
+        if (!isValidPublicName(cfg.public_name)) continue;
+        const suite = select_suite(cfg) orelse continue;
+        if (!cfg.supportsSuite(suite.kdf_id, suite.aead_id)) continue;
+        return .{ .config = cfg, .kdf_id = suite.kdf_id, .aead_id = suite.aead_id };
+    }
+    return null;
+}
+
 /// Select a config in one ordered ECHConfigList traversal. This applies the
 /// same version, KEM, mandatory-extension, and public-name checks as
 /// `selectSupported`, and also requires the exact public-key length expected by
