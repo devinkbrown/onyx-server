@@ -19,8 +19,11 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 
 | Selection | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
-| Full Debug suite, three test binaries | 12,632 | 313 | 0 |
-| Full ReleaseSafe suite, three test binaries | 12,632 | 313 | 0 |
+| ACME, Windows policy, QUIC and HTTP/3 selection on Linux, each of Debug and ReleaseSafe | 596 | 13 | 0 |
+| ACME, Windows policy and QUIC selection in Windows PE, each of Debug and ReleaseSafe | 148 | 0 | 0 |
+| Full Debug suite after ACME and QUIC changes, three test binaries | 12,675 | 315 | 0 |
+| Earlier full Debug suite, three test binaries | 12,632 | 313 | 0 |
+| Earlier full ReleaseSafe suite, three test binaries | 12,632 | 313 | 0 |
 | TLS and CLI, Debug | 1,485 | 19 | 0 |
 | TLS and CLI, ReleaseSafe | 1,485 | 19 | 0 |
 | Separate fail-closed tests, each of Debug and ReleaseSafe | 179 | 0 | 0 |
@@ -36,7 +39,9 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 | [TLS status with OpenSSL 3.5.9](#tls-certificate-status-on-loopback), each of Debug, ReleaseSafe and ReleaseFast | 64 | 0 | 0 |
 | [CLI status verification](#ocsp-request-encoding-and-cli-verification), each of Debug and ReleaseFast | 128 | 0 | 0 |
 
-Both modes accounted for all 12,945 discovered tests, with zero failures, leaks or log errors. In each run the module binary passed 12,446 cases, the executable passed 74 and the CLI passed 112. The hashes of all 1,309 recorded source and build inputs matched before and after both runs. A separate check verified the hashes of the six test binaries and their worker logs, matched each worker to its list of test names and compared the outcomes by name. Both modes passed and skipped the same cases. The 313 skips comprised 306 daemon tests, five substrate tests, one protocol test and the [GnuTLS case](#gnutls-proof-interoperability).
+The new Debug run accounted for all 12,990 cases across the module, server and CLI. It retained all earlier tests and added 45. Four new Windows chain checks ran in Windows PE and skipped on Linux. The HTTP/3 build of curl enabled two previously skipped WebTransport tests on Linux. The module passed 12,489 cases, the server passed 74 and the CLI passed 112. No failures, leaks or log errors were reported.
+
+The earlier runs in both modes accounted for all 12,945 discovered tests, with zero failures, leaks or log errors. In each run the module binary passed 12,446 cases, the executable passed 74 and the CLI passed 112. The hashes of all 1,309 recorded source and build inputs matched before and after both runs. A separate check verified the hashes of the six test binaries and their worker logs, matched each worker to its list of test names and compared the outcomes by name. Both modes passed and skipped the same cases. The 313 skips comprised 306 daemon tests, five substrate tests, one protocol test and the [GnuTLS case](#gnutls-proof-interoperability).
 
 The focused results include 1,373 TLS passes, 19 TLS skips and 112 CLI passes per build mode. The separate fail-closed tests overlap the TLS selection. Browser WSS, ECH reload and two sequential Linux Helix upgrades passed on the working tree. Peer and CLI rows count outcomes matching the expected result, including required refusals. The [Windows upgrade fixture](#isolated-windows-checks) changed after the first Linux run.
 
@@ -68,7 +73,11 @@ The Windows x86-64 tests ran inside disposable Windows PE guests under QEMU/KVM,
 
 Two setup problems surfaced. Localhost resolution first returned `HostNotFound`. Initializing networking with `wpeutil InitializeNetwork` and starting the DNS Client service allowed both builds to pass without changing the hosts file. The [Windows upgrade fixture](../../src/daemon/server/tests_cloak.zig) also reached candidate configuration validation with a placeholder file and no crypto I/O. The updated fixture supplies crypto I/O and a disposable configuration matching the bound listener. The replay-history assertions remain in place. All nine selected Windows operational tests passed. The one skip is Linux maintenance.
 
-The four issuer suites first establish trust with explicit anchors in Armor and then exercise the Windows refusal of the uninstalled private authority. An installed, managed issuer that Windows accepts still needs a separate test. The guest checks do not establish behavior under a production Windows service account.
+The four issuer suites first establish trust with explicit anchors in Armor and then exercise the Windows refusal of the uninstalled private authority.
+
+A separate [native policy fixture](../../src/crypto/windows_chain_policy.zig) ran 12 tests successfully in each build. The pure-Zig path builder first authenticated a fresh P-256 DNS leaf under a root with a distinct subject. A Windows chain engine with an [exclusive in-memory root](https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/ns-wincrypt-cert_chain_engine_config) accepted it with the matching hostname. With the same root, a different DNS name reached SSL policy and returned `0x800B010F`. An unrelated root produced exactly `0x20` at chain validation. The public entry point continued to use `CURRENT_USER` and refused the uninstalled issuer. No machine or user root store was modified.
+
+An earlier fixture used an identical subject and issuer on a leaf signed with a different key. The guest reported `0x28` before the name check. Giving the [issued certificate](../../src/proto/x509_selfsign.zig) a distinct subject isolated each outcome. An installed issuer under the intended Windows service account still needs separate acceptance.
 
 ### GnuTLS proof interoperability
 
@@ -1237,15 +1246,27 @@ Both Debug and ReleaseFast passed all three challenge types under both profiles 
 
 With `--check-ari`, the [test helper](../../tools/armor_acme_ari.py) reads the directory and the advertised renewal resource using separate HTTPS GETs to the pinned local API. It accepts no redirects, uses no proxy and never follows a response's explanation URL. It constructs the identifier from the authority key identifier and the encoded serial, preserving the positive INTEGER sign octet when required by [RFC 9773 §4.1](https://www.rfc-editor.org/rfc/rfc9773.html#section-4.1). The first directory GET failed with HTTP 400 because the helper omitted the ACME User-Agent. Both requests now send it.
 
-For every issued leaf, the separate renewalInfo GET returned an ordered suggested window inside the leaf lifetime and a six-hour Retry-After. These are checks of this issuer's responses. The [12 helper tests](../../tools/test_armor_acme_ari.py) include the published identifier example. The daemon still used the configured day thresholds. Acting on renewal windows, spreading work across nodes and sending replacement information in new orders remain open.
+For every issued leaf, the separate renewalInfo GET returned an ordered suggested window inside the leaf lifetime and a six-hour Retry-After. These are checks of this issuer's responses. The [12 helper tests](../../tools/test_armor_acme_ari.py) include the published identifier example. The original two orders used configured day thresholds.
+
+With `--check-daemon-ari`, the same fixture exercises the [daemon scheduler](../../src/daemon/acme_renewal.zig). Both Debug and ReleaseSafe used each issuer with HTTP-01, DNS-01 and TLS-ALPN-01. In each case the daemon obtained an initial certificate, replaced it under the local expiry policy, then started with a one-day threshold. Pebble issued 45-day leaves. Two checks outside the threshold produced one renewalInfo GET and no issuance. The local management endpoint then supplied a window in the past. On restart the daemon replaced the certificate early, rotated the leaf key, retained the account, served the new leaf and fetched advice for it. The outage check restored the 60-day threshold with advice enabled and verified that the failed local renewal left the active certificate, key and account intact. Each build covered 18 orders and six outages.
+
+The [Zig codec](../../src/proto/acme_ari.zig) retains the serial's required leading zero and rounds timestamps up to keep whole-second choices inside a half-open window. A valid response for an unchanged leaf and window retains its appointment. [Order tests](../../src/daemon/acme_client.zig) check the `replaces` value on creation, finalization and polling, and stop on a conflicting order. The worker rechecks the predecessor before every submission, including a nonce retry, and before writing either file. External writers must still coordinate access to the file pair.
+
+The [Linux handoff fixture](../../tools/armor_acme_helix.py) runs a separate TLS-ALPN-01 issuance and keeps the scheduler active during two sequential Helix upgrades. It requires a fresh worker check after each adoption, one renewalInfo GET across the sequence, unchanged certificate, key and account files, and a fresh verified TLS connection after each upgrade. Both issuers passed in Debug and ReleaseSafe, for eight adoptions in all. The single GET shows that the upgrades preserved the polling deadline. The scheduler tests check the appointment itself. The [checkpoint codec](../../src/daemon/helix/native_windows_acme.zig) keeps the original 58-byte payload when renewal information is off. The enabled payload adds 65 bytes under a separate checksum domain. The decoder requires the exact layout for the configured policy and rejects impossible polling deadlines.
+
+These checks use a disposable loopback CA. Live staging, cross-host scheduling, clock-source outages and managed CA account recovery remain separate exercises. See [renewal configuration](../reference/config.md#renewal-information) for retry behavior and limits.
 
 ```sh
 python3 -B tools/test_armor_acme_ari.py
+python3 -B tools/test_armor_acme_interop.py
+python3 -B tools/test_armor_acme_helix.py
 for issuer in ecdsa mldsa
 do
   python3 -B tools/armor_acme_interop.py zig-out/bin/onyx-server zig-out/bin/armor \
     --pebble "$(command -v pebble)" --challtestsrv "$(command -v pebble-challtestsrv)" \
-    --issuer "$issuer" --check-ari
+    --issuer "$issuer" --check-ari --check-daemon-ari
+  python3 -B tools/armor_acme_helix.py zig-out/bin/onyx-server zig-out/bin/armor \
+    --pebble "$(command -v pebble)" --issuer "$issuer"
 done
 ```
 

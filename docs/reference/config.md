@@ -750,6 +750,7 @@ Automatic in-daemon TLS certificate renewal on Linux, OpenBSD, and Windows. A ba
 | `directory_url` | string | Let's Encrypt prod | any URL | ACME directory endpoint. |
 | `domain` | string or null | unset | hostname | Certificate domain to renew. |
 | `contact` | string or null | unset | `mailto:…` | ACME account contact. |
+| `renewal_info` | bool | `false` | `true` or `false` | Allow the CA to suggest an earlier renewal. See [Renewal information](#renewal-information). |
 | `renew_before_days` | integer | `30` | `1..89` | Renew when the leaf is within N days of `notAfter`. |
 | `check_interval` | duration string | `"12h"` | positive `ms/s/m/h` duration | How often to check the leaf expiry. After a cold boot the first check runs 1 minute after start (or sooner when the interval is shorter); Helix reloads keep the carried schedule. |
 | `ca_bundle_path` | string | `/etc/ssl/certs/ca-certificates.crt` | file path | PEM trust bundle used to verify the ACME API endpoint and load Web Push and OCSP trust anchors. Set a Windows path explicitly. |
@@ -769,6 +770,18 @@ Automatic in-daemon TLS certificate renewal on Linux, OpenBSD, and Windows. A ba
 | `dns_hook` | string or null | unset | absolute path | `dns-01` only (required for it): executable that publishes and removes the TXT record. See "dns-01 hook" below. |
 | `dns_hook_timeout` | duration string | `"60s"` | `1s..10m` | Wall-clock limit for one hook run. When it runs out the hook is killed with SIGKILL and issuance fails. |
 | `dns_propagation_delay` | duration string | `"30s"` | `1ms..1h` | How long to wait after a successful `add` before asking the CA to validate. |
+
+### Renewal information
+
+To allow earlier renewal when the certificate authority requests it, set `renewal_info = true` under `[acme]`. This enables [ACME Renewal Information](https://www.rfc-editor.org/rfc/rfc9773.html) for the daemon. Leave it off to keep the existing expiry checks and network traffic.
+
+The worker checks the local deadline first. When the leaf has a matching DNS SAN, a usable authority key identifier and a positive serial number, the worker can ask the configured CA for advice. It connects over verified TLS 1.3 using `ca_bundle_path`, reuses one resolved address for the directory and advisory, and accepts only the same HTTPS host and port. Redirects, credentials in the URL, query strings and fragments are unsupported. The worker sends the public certificate identifier to the CA. It never follows the optional explanation link.
+
+The worker selects a random whole second in the suggested window and keeps that choice while the leaf and window are unchanged. An appointment in the past triggers renewal. Advice can advance the local deadline, and `renew_before_days` always remains in force. An ordinary check can run sooner than `check_interval` to honor a scheduled renewal or a poll. Polling follows `Retry-After` within one minute to one day. Transient failures back off exponentially. Persistent errors or unusable advice cause a six-hour wait between polls. A failed order still uses the configured issuance retry interval.
+
+An eligible replacement order uses the previous certificate identifier only with an existing account, accepted advice for that leaf and a directory advertising renewal information. A conflicting replacement ends the attempt. The worker checks the previous certificate again at order submission and publication. Keep a single writer for the certificate and key paths. A separate administrator or job can still race filesystem writes.
+
+Helix transfers the selected appointment, leaf digest, failure count and poll deadline with the scheduler. With renewal information disabled, the original scheduler checkpoint stays byte-compatible. Both sides must agree on the configuration. Plan a cold restart when changing this setting. A cold start reads the current leaf and makes a new scheduling decision.
 
 ### Account key
 
