@@ -154,6 +154,8 @@ def write_leaf_profile(
     eku_oid: str | None,
     san: str,
     key_usage: str,
+    *,
+    require_aki: bool = False,
 ) -> Path:
     ext = work / f"{name}.ext"
     lines = [
@@ -164,6 +166,8 @@ def write_leaf_profile(
     if eku_oid is not None:
         lines.append(f"extendedKeyUsage = {eku_oid}")
     lines.append(f"subjectAltName = DNS:{san}")
+    if require_aki:
+        lines.append("authorityKeyIdentifier = keyid:always")
     ext.write_text("\n".join(lines) + "\n", encoding="ascii")
     return ext
 
@@ -181,6 +185,7 @@ def issue_leaf(
     include_eku: bool = True,
     key_usage: str = "critical,digitalSignature",
     expired: bool = False,
+    require_aki: bool = False,
 ) -> dict[str, Path]:
     host = ROLES[role]
     cert_pem = work / f"{name}.cert.pem"
@@ -192,6 +197,7 @@ def issue_leaf(
         (eku_oid if eku_oid is not None else EKU_OIDS[role]) if include_eku else None,
         san or host,
         key_usage,
+        require_aki=require_aki,
     )
     command(
         openssl, "req", "-new", "-keyform", "DER", "-key", private_key["path"],

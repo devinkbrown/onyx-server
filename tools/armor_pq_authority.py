@@ -143,6 +143,11 @@ def _verify_leaf_profile(openssl: str, ca: dict[str, Path], leaf: dict[str, Path
             "generated identity has the wrong role EKU")
     require(mldsa.extension_value(openssl, leaf["pem"], "subjectAltName") == f"DNS:{host}",
             "generated identity has the wrong role SAN")
+    # Same-subject issuers can coexist during a key rollover. Check the
+    # actual issued extension independently of the CA configuration.
+    key_id = mldsa.extension_value(openssl, ca["cert"], "subjectKeyIdentifier")
+    require(key_id and mldsa.extension_value(openssl, leaf["pem"], "authorityKeyIdentifier") == key_id,
+            "generated identity did not identify its issuer key")
     public_algorithm, signatures = _algorithm_text(openssl, leaf["pem"])
     require(public_algorithm == algorithm, "generated identity has the wrong ML-DSA public-key scheme")
     require(len(signatures) == 2 and all(value == issuer_algorithm for value in signatures),
@@ -168,7 +173,7 @@ def issue_identity(
     _validate_label(label)
     key = mldsa.generate_seed_only_key(openssl, work, scheme, label)
     leaf = mldsa.issue_leaf(
-        openssl, work, ca, key, label, role, san=ROLES[role],
+        openssl, work, ca, key, label, role, san=ROLES[role], require_aki=True,
     )
     _verify_leaf_profile(openssl, ca, leaf, scheme, role)
     return {"leaf": leaf, "key": key}
