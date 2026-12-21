@@ -7,6 +7,8 @@ const onyx_server = @import("onyx_server");
 const transport = @import("tls_transport");
 
 const provision = onyx_server.crypto.tls_ech_provision;
+const svcb = onyx_server.crypto.tls_ech_svcb;
+const Options = onyx_server.crypto.tls_client.Options;
 const SignatureScheme = onyx_server.proto.tls_signature_scheme.SignatureScheme;
 const Group = onyx_server.proto.supported_groups.NamedGroup;
 
@@ -16,6 +18,9 @@ const alpn = [_][]const u8{"irc"};
 const groups = [_]Group{.x25519mlkem768};
 const issuer_schemes = [_]SignatureScheme{.mldsa65};
 const handshake_timeout_ms: i64 = 10_000;
+const max_svcb_rdata_count: usize = 32;
+const max_svcb_rdata_total_len: usize = 65_535;
+const max_svcb_rdata_file_len: usize = max_svcb_rdata_total_len + 2 * max_svcb_rdata_count;
 
 const DriveResult = enum { connected, reconnect_needed };
 
@@ -36,29 +41,30 @@ fn run(init: std.process.Init) !void {
         return error.InvalidArguments;
     if (port == 0) return error.InvalidArguments;
     const ca_path = args.next() orelse return error.InvalidArguments;
-    const initial_ech_path = args.next() orelse return error.InvalidArguments;
+    const binding_path = args.next() orelse return error.InvalidArguments;
+    const use_svcb = if (args.next()) |mode| blk: {
+        if (!std.mem.eql(u8, mode, "--svcb")) return error.InvalidArguments;
+        break :blk true;
+    } else false;
     if (args.next() != null) return error.InvalidArguments;
 
     const ca_der = try std.Io.Dir.cwd().readFileAlloc(io, ca_path, allocator, .limited(1024 * 1024));
     defer allocator.free(ca_der);
-    const initial_ech = try std.Io.Dir.cwd().readFileAlloc(io, initial_ech_path, allocator, .limited(65_537));
-    defer allocator.free(initial_ech);
+    const binding_bytes = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        binding_path,
+        allocator,
+        .limited(if (use_svcb) max_svcb_rdata_file_len else 65_537),
+    );
+    defer allocator.free(binding_bytes);
+    const rrdata_storage = if (use_svcb) try parseLengthFramedRdatas(allocator, binding_bytes) else null;
+    defer if (rrdata_storage) |rdatas| allocator.free(rdatas);
     const trust_anchors = [_][]const u8{ca_der};
 
     const now = wallNow(io);
     if (now <= 0) return error.NoUsableClock;
     const expiry = std.math.add(i64, now, 60) catch return error.NoUsableClock;
-    const binding = provision.AuthenticatedServiceBinding{
-        .original_hostname = localhost,
-        .original_port = original_port,
-        .destination = .{
-            .address = .{ .ipv4 = .{ 127, 0, 0, 1 } },
-            .port = port,
-        },
-        .expires_at_unix_seconds = expiry,
-        .ech_config_list = initial_ech,
-    };
-    var provisioner = try provision.Provisioner.init(allocator, .{
+    const options: Options = .{
         .server_name = localhost,
         .trust_anchors = &trust_anchors,
         .groups = &groups,
@@ -69,7 +75,45 @@ fn run(init: std.process.Init) !void {
         .cert_signature_schemes = &issuer_schemes,
         .enforce_cert_signature_schemes = true,
         .ech_config_list = null,
-    }, original_port, binding);
+    };
+    const authenticated_addresses = [_]svcb.AuthenticatedAddress{.{
+        .hostname = "alternate.test",
+        .address = .{ .ipv4 = .{ 127, 0, 0, 1 } },
+        .expires_at_unix_seconds = expiry,
+    }};
+    var seed_bytes: [8]u8 = undefined;
+    io.random(&seed_bytes);
+    var prng = std.Random.DefaultPrng.init(std.mem.readInt(u64, &seed_bytes, .little));
+    var provisioner = if (rrdata_storage) |rdatas| blk: {
+        const authenticated_rrset = svcb.AuthenticatedRrset{
+            .profile = .irc,
+            .owner = "_443._irc.localhost",
+            .rdatas = rdatas,
+            .expires_at_unix_seconds = expiry,
+        };
+        break :blk try svcb.init(
+            allocator,
+            options,
+            original_port,
+            .irc,
+            authenticated_rrset,
+            &authenticated_addresses,
+            now,
+            prng.random(),
+        );
+    } else blk: {
+        const binding = provision.AuthenticatedServiceBinding{
+            .original_hostname = localhost,
+            .original_port = original_port,
+            .destination = .{
+                .address = .{ .ipv4 = .{ 127, 0, 0, 1 } },
+                .port = port,
+            },
+            .expires_at_unix_seconds = expiry,
+            .ech_config_list = binding_bytes,
+        };
+        break :blk try provision.Provisioner.init(allocator, options, original_port, binding);
+    };
     defer provisioner.deinit();
 
     var retry = false;
@@ -88,6 +132,31 @@ fn run(init: std.process.Init) !void {
             },
         }
     }
+}
+
+/// Decode the harness's bounded sequence of big-endian u16-length-framed
+/// ServiceMode RDATA values. The returned slices borrow `encoded`, which stays
+/// live until after the provisioner is deinitialized.
+fn parseLengthFramedRdatas(allocator: std.mem.Allocator, encoded: []const u8) ![][]const u8 {
+    if (encoded.len == 0 or encoded.len > max_svcb_rdata_file_len) return error.InvalidServiceBinding;
+    var rdatas: std.ArrayList([]const u8) = .empty;
+    errdefer rdatas.deinit(allocator);
+    var cursor: usize = 0;
+    var total_rdata_len: usize = 0;
+    while (cursor < encoded.len) {
+        if (encoded.len - cursor < 2) return error.InvalidServiceBinding;
+        const length = (@as(u16, encoded[cursor]) << 8) | encoded[cursor + 1];
+        cursor += 2;
+        const frame_len: usize = length;
+        if (frame_len == 0 or frame_len > encoded.len - cursor or rdatas.items.len >= max_svcb_rdata_count or
+            frame_len > max_svcb_rdata_total_len - total_rdata_len)
+            return error.InvalidServiceBinding;
+        try rdatas.append(allocator, encoded[cursor .. cursor + frame_len]);
+        cursor += frame_len;
+        total_rdata_len += frame_len;
+    }
+    if (rdatas.items.len == 0) return error.InvalidServiceBinding;
+    return try rdatas.toOwnedSlice(allocator);
 }
 
 fn driveConnection(
