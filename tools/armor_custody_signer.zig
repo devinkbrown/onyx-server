@@ -5,8 +5,9 @@
 //!
 //! The worker accepts one seed-only RFC 9881 PrivateKeyInfo on timed stdin,
 //! validates it against the configured localhost server leaf, and serves one
-//! pinned CertificateVerify operation over one or more supervisor-provisioned
-//! inherited Unix seqpacket channels. It has no general signing operation.
+//! pinned CertificateVerify operation per supervisor-provisioned channel.
+//! The default uses inherited endpoints. With --admit, a trusted local
+//! supervisor supplies a fresh one-shot endpoint for each new handshake.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -14,6 +15,8 @@ const onyx_server = @import("onyx_server");
 const registry_mod = @import("armor_mldsa_registry.zig");
 const crl_args = @import("armor_mldsa_crl_args.zig");
 const wire = @import("armor_custody_protocol.zig");
+const admission = @import("armor_custody_admission.zig");
+const pool = @import("armor_custody_pool.zig");
 
 const linux = std.os.linux;
 const SignatureScheme = onyx_server.proto.tls_signature_scheme.SignatureScheme;
@@ -26,19 +29,17 @@ const step_timeout_ms: u64 = 10_000;
 const pin_lease_ms: u64 = 10_000;
 const thread_stack_size: usize = 2 * 1024 * 1024;
 
-const Outcome = enum { signed, cancelled };
-const SlotOutcome = enum { pending, signed, cancelled, failed };
+const Outcome = pool.Outcome;
+comptime {
+    if (pool.max_workers > registry_mod.max_pins)
+        @compileError("admission pool exceeds the registry's selection capacity");
+}
 
 const FdList = struct {
     // Keep the first over-limit descriptor too, so rejection cleanup can close
     // the accepted prefix and the descriptor that crossed the bound.
     values: [registry_mod.max_pins + 1]i32 = undefined,
     len: usize = 0,
-};
-
-const SocketIdentity = struct {
-    device: u64,
-    inode: u64,
 };
 
 const RefreshState = enum { ready, pending, failed };
@@ -53,9 +54,6 @@ const WorkerContext = struct {
     issuer_der: []const u8,
     leaf_der: []const u8,
     leaf_copy: []u8,
-    process_deadline_ms: u64,
-    channels: []wire.Channel,
-    outcomes: []SlotOutcome,
     mutex: std.Io.Mutex = .init,
     refresh_state: RefreshState,
 
@@ -89,7 +87,9 @@ fn run(init: std.process.Init) !void {
     defer args.deinit();
     _ = args.next() orelse return error.InvalidArguments;
 
-    const fd_text = args.next() orelse return error.InvalidArguments;
+    const first = args.next() orelse return error.InvalidArguments;
+    const supervised = std.mem.eql(u8, first, "--admit");
+    const fd_text = if (supervised) args.next() orelse return error.InvalidArguments else first;
     var descriptors: FdList = .{};
     var channels: [registry_mod.max_pins]wire.Channel = undefined;
     var initialized_channels: usize = 0;
@@ -98,6 +98,10 @@ fn run(init: std.process.Init) !void {
         for (descriptors.values[initialized_channels..descriptors.len]) |fd| closeFd(fd);
     }
     try parseFdListInto(fd_text, &descriptors);
+    const admission_count = if (supervised) blk: {
+        if (descriptors.len != 1) return error.InvalidControlDescriptor;
+        break :blk try parseAdmissionCount(args.next() orelse return error.InvalidArguments);
+    } else null;
 
     const scheme_text = args.next() orelse return error.InvalidArguments;
     const issuer_path = args.next() orelse return error.InvalidArguments;
@@ -158,7 +162,6 @@ fn run(init: std.process.Init) !void {
 
     const leaf_copy = try gpa.alloc(u8, leaf_der.len);
     defer gpa.free(leaf_copy);
-    var outcomes: [registry_mod.max_pins]SlotOutcome = @splat(.pending);
     var context = WorkerContext{
         .gpa = gpa,
         .io = io,
@@ -169,23 +172,24 @@ fn run(init: std.process.Init) !void {
         .issuer_der = issuer_der,
         .leaf_der = leaf_der,
         .leaf_copy = leaf_copy,
-        .process_deadline_ms = process_deadline_ms,
-        .channels = channels[0..descriptors.len],
-        .outcomes = outcomes[0..descriptors.len],
         .refresh_state = if (crl_options.refresh == null) .ready else .pending,
     };
 
-    if (descriptors.len == 1) {
-        outcomes[0] = processSlot(&context, 0) catch .failed;
-        channels[0].close();
-        switch (outcomes[0]) {
-            .signed => try writeOutcome(io, .signed, scheme),
-            .cancelled => try writeOutcome(io, .cancelled, scheme),
-            .pending, .failed => return error.WorkerFailed,
-        }
-        return;
+    if (admission_count) |count| {
+        // The startup deadline ends at activation. Subsequent admissions
+        // have independent deadlines. The registry and refresh latch live
+        // for the entire run, including when a worker slot becomes free.
+        try requireBefore(process_deadline_ms);
+        return pool.run(io, &channels[0], count, &context, processConnection);
     }
 
+    if (descriptors.len == 1) {
+        const outcome = try processConnection(&context, &channels[0], 1, process_deadline_ms);
+        channels[0].close();
+        return writeOutcome(io, outcome, scheme);
+    }
+
+    var outcomes: [registry_mod.max_pins]Outcome = @splat(.failed);
     var threads: [registry_mod.max_pins]std.Thread = undefined;
     var started: usize = 0;
     var joined: usize = 0;
@@ -194,21 +198,13 @@ fn run(init: std.process.Init) !void {
         joined += 1;
     };
 
-    var spawn_failed = false;
     for (0..descriptors.len) |index| {
         threads[started] = std.Thread.spawn(
             .{ .stack_size = thread_stack_size },
             workerMain,
-            .{ &context, index },
-        ) catch {
-            outcomes[index] = .failed;
-            spawn_failed = true;
-            break;
-        };
+            .{ &context, &channels[index], @as(u32, @intCast(index + 1)), process_deadline_ms, &outcomes[index] },
+        ) catch break; // Unstarted slots retain their failed status.
         started += 1;
-    }
-    if (spawn_failed) {
-        for (started..descriptors.len) |index| outcomes[index] = .failed;
     }
 
     while (joined < started) {
@@ -219,25 +215,24 @@ fn run(init: std.process.Init) !void {
     var failed = false;
     for (outcomes[0..descriptors.len], 0..) |outcome, index| {
         try writeBatchOutcome(io, index + 1, outcome, scheme);
-        if (outcome == .failed or outcome == .pending) failed = true;
+        if (outcome == .failed) failed = true;
     }
     if (failed) return error.WorkerFailed;
 }
 
-fn workerMain(context: *WorkerContext, index: usize) void {
-    defer context.channels[index].close();
-    context.outcomes[index] = processSlot(context, index) catch .failed;
+fn workerMain(context: *WorkerContext, channel: *wire.Channel, ordinal: u32, deadline_ms: u64, outcome: *Outcome) void {
+    defer channel.close();
+    outcome.* = processConnection(context, channel, ordinal, deadline_ms) catch .failed;
 }
 
-fn processSlot(context: *WorkerContext, index: usize) !SlotOutcome {
-    const channel = &context.channels[index];
-    const owner: registry_mod.OwnerId = @intCast(index + 1);
-
-    try requireBefore(context.process_deadline_ms);
-    const ready_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, context.process_deadline_ms);
+fn processConnection(context: *WorkerContext, channel: *const wire.Channel, ordinal: u32, deadline_ms: u64) !Outcome {
+    // The owner names an admission, never the reusable thread or FD.
+    const owner: registry_mod.OwnerId = ordinal;
+    try requireBefore(deadline_ms);
+    const ready_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, deadline_ms);
     try wire.sendReady(channel, context.scheme, context.leaf_der, context.issuer_der, ready_deadline_ms);
 
-    const pin_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, context.process_deadline_ms);
+    const pin_deadline_ms = try boundedDeadline(wire.nowMs(), step_timeout_ms, deadline_ms);
     const hash_len = (try wire.receivePin(
         channel,
         context.scheme,
@@ -260,7 +255,7 @@ fn processSlot(context: *WorkerContext, index: usize) !SlotOutcome {
         defer context.unlock();
 
         const pin_start_ms = wire.nowMs();
-        lease_deadline_ms = try boundedDeadline(pin_start_ms, pin_lease_ms, context.process_deadline_ms);
+        lease_deadline_ms = try boundedDeadline(pin_start_ms, pin_lease_ms, deadline_ms);
         pinned = try context.registry.pin(.{
             .owner = owner,
             .role = .server,
@@ -405,40 +400,20 @@ fn parseFdListInto(text: []const u8, result: *FdList) !void {
     if (result.len == 0) return error.InvalidSocketDescriptor;
 }
 
-fn validateDistinctEndpoints(fds: []const i32) !void {
-    var identities: [registry_mod.max_pins]SocketIdentity = undefined;
-    for (fds, 0..) |fd, index| {
-        identities[index] = try socketIdentity(fd);
-        for (identities[0..index]) |identity| {
-            if (identity.device == identities[index].device and identity.inode == identities[index].inode)
-                return error.DuplicateSocketDescriptor;
-        }
-    }
+fn parseAdmissionCount(text: []const u8) !u32 {
+    if (text.len == 0 or text[0] == '0' or text.len > 5) return error.InvalidAdmissionCount;
+    for (text) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidAdmissionCount;
+    const count = std.fmt.parseUnsigned(u32, text, 10) catch return error.InvalidAdmissionCount;
+    if (count > pool.max_admissions) return error.InvalidAdmissionCount;
+    return count;
 }
 
-fn socketIdentity(fd: i32) !SocketIdentity {
-    if (comptime builtin.os.tag != .linux) return error.UnsupportedPlatform;
-
-    var stat: linux.Statx = std.mem.zeroes(linux.Statx);
-    while (true) {
-        switch (linux.errno(linux.statx(
-            @intCast(fd),
-            "",
-            linux.AT.EMPTY_PATH,
-            .{ .TYPE = true, .INO = true },
-            &stat,
-        ))) {
-            .SUCCESS => break,
-            .INTR => continue,
-            else => return error.SocketIdentityUnavailable,
+fn validateDistinctEndpoints(fds: []const i32) !void {
+    for (fds, 0..) |fd, index| {
+        for (fds[0..index]) |other| {
+            if (try admission.sameEndpoint(fd, other)) return error.DuplicateSocketDescriptor;
         }
     }
-    if (!stat.mask.TYPE or !stat.mask.INO or (stat.mode & std.posix.S.IFMT) != std.posix.S.IFSOCK or stat.ino == 0)
-        return error.SocketIdentityUnavailable;
-    return .{
-        .device = (@as(u64, stat.dev_major) << 32) | stat.dev_minor,
-        .inode = stat.ino,
-    };
 }
 
 fn isMldsaScheme(scheme: SignatureScheme) bool {
@@ -455,6 +430,7 @@ fn closeFd(fd: i32) void {
 
 fn writeOutcome(io: std.Io, outcome: Outcome, scheme: SignatureScheme) !void {
     const line = switch (outcome) {
+        .failed => return error.WorkerFailed,
         .cancelled => "CANCELLED\n",
         .signed => switch (scheme) {
             .mldsa44 => "SIGNED mldsa44\n",
@@ -466,14 +442,22 @@ fn writeOutcome(io: std.Io, outcome: Outcome, scheme: SignatureScheme) !void {
     try std.Io.File.stdout().writeStreamingAll(io, line);
 }
 
-fn writeBatchOutcome(io: std.Io, index: usize, outcome: SlotOutcome, scheme: SignatureScheme) !void {
+fn writeBatchOutcome(io: std.Io, index: usize, outcome: Outcome, scheme: SignatureScheme) !void {
     var line: [64]u8 = undefined;
     const formatted = switch (outcome) {
         .signed => try std.fmt.bufPrint(&line, "SLOT {d} SIGNED {s}\n", .{ index, @tagName(scheme) }),
         .cancelled => try std.fmt.bufPrint(&line, "SLOT {d} CANCELLED\n", .{index}),
-        .pending, .failed => try std.fmt.bufPrint(&line, "SLOT {d} FAILED\n", .{index}),
+        .failed => try std.fmt.bufPrint(&line, "SLOT {d} FAILED\n", .{index}),
     };
     try std.Io.File.stdout().writeStreamingAll(io, formatted);
+}
+
+test "supervised service requires a finite canonical admission count" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 1), try parseAdmissionCount("1"));
+    try t.expectEqual(pool.max_admissions, try parseAdmissionCount("65535"));
+    for ([_][]const u8{ "", "0", "01", "+3", "-1", "2_3", "65536", "999999", " 1", "2 " }) |text|
+        try t.expectError(error.InvalidAdmissionCount, parseAdmissionCount(text));
 }
 
 test "custody signer fd list requires one to max distinct canonical descriptors" {
