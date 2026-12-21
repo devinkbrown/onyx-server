@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Synthetic parser, cleanup, drift, and redaction tests for armor_peer_suite."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import armor_peer_suite as suite
+
+
+def openssl_output() -> bytes:
+    return b"OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026)\n"
+
+
+def ech_output() -> bytes:
+    lines = [b"OpenSSL 4.1.1 1 Dec 2026 (Library: OpenSSL 4.1.1 1 Dec 2026)"]
+    for scheme in ("ed25519", "mldsa65"):
+        for hpke in ("AES-128-GCM", "ChaCha20-Poly1305"):
+            for mode in ("direct", "HRR"):
+                lines.append(f"PASS Armor client ECH {scheme}, {hpke}, {mode}".encode())
+    lines.extend((
+        b"PASS OpenSSL client ECH, pinned localhost, hybrid irc echo (hybrid-direct)",
+        b"PASS OpenSSL client ECH, pinned localhost, hybrid irc echo (hybrid-HRR-capable)",
+        b"PASS stale ECH config rejected with handshake/ech and TLS alert 121",
+    ))
+    for label in ("old", "new"):
+        for mode in ("direct", "HRR"):
+            lines.append(f"PASS OpenSSL ECH overlap accepts {label} config, {mode}".encode())
+    lines.extend((
+        b"PASS unknown overlap config receives exactly the new retry list",
+        b"PASS valid-cover control with PRIVATE_NAME: stale retry and explicit replacement accepted",
+        b"PASS wrong-cover stale config: identity failure with retry extension sent, no session or reconnect",
+        b"PASS old config against new-only private default: ECH refused without retry material or verified session",
+        b"ECH rotation counts: accepted HRR handshakes=2; new-connection retry responses=5; explicit fresh retry-config connections=1",
+    ))
+    return b"\n".join(lines) + b"\n"
+
+
+def peer_output() -> bytes:
+    lines = [
+        "PASS loss openssl/direct: dropped_datagram=1200B dropped_handshake=700B coalesced_initial=1 later_handshake=1 same_scid=1 retry_wire=0 token_initial=0 server_initial_only=0 post_drop_initial=0 post_drop_token_initial=0 repeated_initial=0",
+        "PASS loss openssl/retry: dropped_datagram=1200B dropped_handshake=700B coalesced_initial=1 later_handshake=1 same_scid=1 retry_wire=1 token_initial=1 server_initial_only=0 post_drop_initial=0 post_drop_token_initial=0 repeated_initial=0",
+        "PASS loss curl/direct: dropped_datagram=1200B dropped_handshake=700B coalesced_initial=1 later_handshake=1 same_scid=1 retry_wire=0 token_initial=0 server_initial_only=0 post_drop_initial=0 post_drop_token_initial=0 repeated_initial=0",
+        "PASS loss curl/retry: dropped_datagram=1200B dropped_handshake=700B coalesced_initial=1 later_handshake=1 same_scid=1 retry_wire=1 token_initial=1 server_initial_only=0 post_drop_initial=0 post_drop_token_initial=0 repeated_initial=0",
+        "PASS Armor QUIC PQ peers: 8 strict verification cases (OpenSSL 3.5.9, 4 baseline + 4 loss; OpenSSL and curl; direct and Retry)",
+    ]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    status = Path(f"/proc/{pid}/stat")
+    if status.is_file():
+        try:
+            if status.read_text().split()[2] == "Z":
+                return False
+        except (OSError, IndexError):
+            pass
+    return True
+
+
+def wait_gone(pid: int) -> bool:
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        if not process_alive(pid):
+            return True
+        time.sleep(0.01)
+    return not process_alive(pid)
+
+
+class ArmorPeerSuiteTests(unittest.TestCase):
+    def test_version_normalization_requires_expected_peer_features(self) -> None:
+        armor = suite.normalize_version("armor", suite.ProcessResult(
+            0, "armor — pure-Zig crypto toolkit (test)\nusage: armor".encode(), b""))
+        self.assertTrue(armor.startswith("unreported-version"))
+        self.assertEqual("OpenSSL 3.5.9", suite.normalize_version("openssl35", suite.ProcessResult(
+            0, openssl_output(), b"")))
+        curl = suite.normalize_version("curl", suite.ProcessResult(
+            0,
+            b"curl 8.24.0 (linux) OpenSSL/3.5.10\nFeatures: alt-svc HTTP3 IPv6\n",
+            b"",
+        ))
+        self.assertEqual("curl 8.24.0; HTTP/3; OpenSSL 3.5.10", curl)
+        with self.assertRaises(suite.SuiteFailure):
+            suite.normalize_version("curl", suite.ProcessResult(0, b"curl 8.24.0\nFeatures: SSL\n", b""))
+
+    def test_ech_parser_requires_distinct_pass_markers_and_exact_rotation_counts(self) -> None:
+        observed = suite.validate_ech(ech_output(), "OpenSSL 4.1.1")
+        self.assertEqual(19, observed["pass_lines"])
+        self.assertEqual([2, 5, 1], observed["rotation_counts"])
+        duplicate = ech_output().replace(
+            b"PASS valid-cover control with PRIVATE_NAME: stale retry and explicit replacement accepted",
+            b"PASS unknown overlap config receives exactly the new retry list",
+        )
+        with self.assertRaises(suite.SuiteFailure):
+            suite.validate_ech(duplicate, "OpenSSL 4.1.1")
+        wrong_rotation = ech_output().replace(b"handshakes=2;", b"handshakes=3;")
+        with self.assertRaises(suite.SuiteFailure):
+            suite.validate_ech(wrong_rotation, "OpenSSL 4.1.1")
+
+    def test_peer_parser_rejects_missing_or_duplicate_loss_rows(self) -> None:
+        observed = suite.validate_peers(peer_output(), "OpenSSL 3.5.9")
+        self.assertEqual(8, observed["strict_cases"])
+        missing = peer_output().replace(b"PASS loss curl/retry:", b"OMITTED loss curl/retry:")
+        with self.assertRaises(suite.SuiteFailure):
+            suite.validate_peers(missing, "OpenSSL 3.5.9")
+        duplicate = peer_output().replace(b"PASS loss curl/retry:", b"PASS loss curl/direct:")
+        with self.assertRaises(suite.SuiteFailure):
+            suite.validate_peers(duplicate, "OpenSSL 3.5.9")
+
+    def test_quic_parser_accepts_full_dated_openssl_version(self) -> None:
+        output = (b"1/2 armor_quic_pq.test.one ... OK\n2/2 armor_quic_pq.test.two ... OK\n"
+                  b"All 2 tests passed.\n"
+                  b"PASS OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026): "
+                  b"ReleaseSafe native fixture; ML-DSA-65 root, ML-DSA-44 intermediate, deterministic Ed25519 leaf\n")
+        self.assertEqual(2, suite.validate_quic(output, "OpenSSL 3.5.9")["tests_passed"])
+
+    def test_skip_or_failure_on_either_stream_rejects_zero_exit(self) -> None:
+        spec = suite.RowSpec("synthetic.row", ("not-run",), {"expected": True}, "ticket")
+        result = suite.ProcessResult(0, b"All 1 test passed.\n", b"SKIP hidden\n")
+        self.assertEqual("skip_or_failure_output", suite.validate_row(spec, result)["outcome"])
+
+    def test_source_snapshot_detects_content_drift_and_rejects_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "src" / "root.zig"
+            source.parent.mkdir()
+            source.write_text("pub const before = true;\n", encoding="utf-8")
+            tool = root / "tools" / "driver.py"
+            tool.parent.mkdir()
+            tool.write_text("pass\n", encoding="utf-8")
+            before = suite.snapshot_paths(root, ["src/root.zig", "tools/driver.py"])
+            source.write_text("pub const after = true;\n", encoding="utf-8")
+            after = suite.snapshot_paths(root, ["src/root.zig", "tools/driver.py"])
+            self.assertNotEqual(before["sha256"], after["sha256"])
+            link = root / "src" / "linked.zig"
+            link.symlink_to(source)
+            with self.assertRaises(suite.SuiteFailure):
+                suite.snapshot_paths(root, ["src/linked.zig"])
+
+    def test_copy_public_inputs_stays_inside_temporary_root_and_cleans(self) -> None:
+        with tempfile.TemporaryDirectory() as source_temp:
+            source = Path(source_temp)
+            (source / "src").mkdir()
+            (source / "src" / "root.zig").write_text("pub const root = true;\n", encoding="utf-8")
+            with tempfile.TemporaryDirectory() as destination_temp:
+                destination = Path(destination_temp) / "repo"
+                destination.mkdir()
+                suite.copy_public_inputs(source, destination, ["src/root.zig"])
+                self.assertEqual("pub const root = true;\n", (destination / "src/root.zig").read_text())
+                root_path = destination
+            self.assertFalse(root_path.exists())
+
+    def test_timeout_kills_leader_and_redirected_grandchild(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_file = Path(temporary) / "child.pid"
+            child_code = "import time; time.sleep(60)"
+            parent_code = (
+                "import pathlib,subprocess,sys,time; "
+                f"p=subprocess.Popen([sys.executable,'-c',{child_code!r}],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); time.sleep(60)"
+            )
+            result = suite.run_process((sys.executable, "-c", parent_code), cwd=Path(temporary),
+                                       env=dict(os.environ), timeout_seconds=0.15)
+            self.assertTrue(result.timed_out)
+            self.assertTrue(pid_file.exists())
+            self.assertTrue(wait_gone(int(pid_file.read_text())))
+            if result.pid is not None:
+                self.assertTrue(wait_gone(result.pid))
+
+    def test_completed_leader_cannot_leave_redirected_grandchild(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_file = Path(temporary) / "child.pid"
+            child_code = "import time; time.sleep(60)"
+            parent_code = (
+                "import pathlib,subprocess,sys; "
+                f"p=subprocess.Popen([sys.executable,'-c',{child_code!r}],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))"
+            )
+            result = suite.run_process((sys.executable, "-c", parent_code), cwd=Path(temporary),
+                                       env=dict(os.environ), timeout_seconds=5)
+            self.assertEqual(0, result.returncode)
+            self.assertTrue(wait_gone(int(pid_file.read_text())))
+
+    def test_interruption_kills_owned_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_file = Path(temporary) / "child.pid"
+            child_code = "import time; time.sleep(60)"
+            parent_code = (
+                "import pathlib,subprocess,sys,time; "
+                f"p=subprocess.Popen([sys.executable,'-c',{child_code!r}],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); time.sleep(60)"
+            )
+            original_popen = subprocess.Popen
+            launched: list[subprocess.Popen[bytes]] = []
+
+            def launch(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+                proc = original_popen(*args, **kwargs)
+                original_communicate = proc.communicate
+                calls = 0
+
+                def interrupted_communicate(*cargs: Any, **ckwargs: Any) -> tuple[bytes | None, bytes | None]:
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        deadline = time.monotonic() + 2.0
+                        while time.monotonic() < deadline:
+                            if pid_file.is_file():
+                                try:
+                                    if int(pid_file.read_text()) > 0:
+                                        break
+                                except (OSError, ValueError):
+                                    pass
+                            time.sleep(0.01)
+                        else:
+                            raise AssertionError("child did not publish its pid")
+                        raise KeyboardInterrupt
+                    return original_communicate(*cargs, **ckwargs)
+
+                proc.communicate = interrupted_communicate  # type: ignore[method-assign]
+                launched.append(proc)
+                return proc
+
+            with mock.patch.object(suite.subprocess, "Popen", side_effect=launch):
+                with self.assertRaises(KeyboardInterrupt):
+                    suite.run_process((sys.executable, "-c", parent_code), cwd=Path(temporary),
+                                      env=dict(os.environ), timeout_seconds=5)
+            self.assertTrue(pid_file.exists())
+            self.assertTrue(wait_gone(int(pid_file.read_text())))
+            self.assertTrue(wait_gone(launched[0].pid))
+
+    def test_receipt_and_argument_errors_redact_paths_and_child_output(self) -> None:
+        sentinel = "/tmp/ARMOR_PEER_SECRET_PATH_SENTINEL"
+        spec = suite.RowSpec("synthetic.row", (sentinel,), {"expected": True}, "ticket")
+        failed_row = suite.validate_row(
+            spec,
+            suite.ProcessResult(7, f"private {sentinel}".encode(), b"fixture material"),
+        )
+        receipt = suite.make_receipt(status="failed", error_code="row_failed", versions={},
+                                     sources=None, rows=[failed_row])
+        encoded = suite.json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+        self.assertNotIn(sentinel, encoded)
+        self.assertNotIn("fixture material", encoded)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        parser = suite.build_parser()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                parser.parse_args(["--unknown-option", sentinel])
+        self.assertEqual(2, raised.exception.code)
+        self.assertEqual("", stderr.getvalue())
+        self.assertNotIn(sentinel, stdout.getvalue())
+        parsed = suite.json.loads(stdout.getvalue())
+        self.assertEqual("invalid_arguments", parsed["error_code"])
+
+        missing_stdout = io.StringIO()
+        missing_stderr = io.StringIO()
+        with contextlib.redirect_stdout(missing_stdout), contextlib.redirect_stderr(missing_stderr):
+            with self.assertRaises(SystemExit) as missing:
+                parser.parse_args(["--armor", sentinel])
+        self.assertEqual(2, missing.exception.code)
+        self.assertEqual("", missing_stderr.getvalue())
+        self.assertNotIn(sentinel, missing_stdout.getvalue())
+        self.assertEqual("invalid_arguments", suite.json.loads(missing_stdout.getvalue())["error_code"])
+
+
+if __name__ == "__main__":
+    unittest.main()
