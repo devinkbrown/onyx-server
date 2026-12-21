@@ -9541,10 +9541,16 @@ test "threaded server: reusable session and MARKREAD stay exact-once across a th
         fn waitEligible(server: *Server, token: sessions_mod.Token, origin: u64) !void {
             for (0..200) |_| {
                 server.world.lockWrite();
+                // The signed OFFER and its attachment lease are distinct mesh
+                // events. Without the lease both candidates rank as detached,
+                // so the competing, newer session can legitimately win.
+                const now: i64 = @intCast(server.meshWallMs());
                 const known = server.session_replica_store.getOrigin(token, origin) != null;
-                const staged = if (server.pending_migrations) |*pm| pm.getLive(token, @intCast(server.meshWallMs())) != null else false;
+                const pending = if (server.pending_migrations) |*pm| pm.getLive(token, now) else null;
+                const staged = if (pending) |entry| server.stagedSessionReplicaTrusted(&server.session_replica_store, token, entry) else false;
+                const live = server.tokenHasLiveMeshAttachmentLease(token, now);
                 server.world.unlockWrite();
-                if (known and staged) return;
+                if (known and staged and live) return;
                 testSleepMs(10);
             }
             return error.TestTimeout;
