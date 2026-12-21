@@ -234,7 +234,10 @@ The client accepts a token of 1 through 1,024 bytes. This local limit bounds bot
 | Mooring handshake payload AEAD | Handshake payloads are sealed/opened with ChaCha20-Poly1305. Keys are derived with HKDF-SHA256 over the X-Wing secret and a BLAKE3 salt over label/AAD. | `src/crypto/mooring_handshake.zig` |
 | TLS listener AEADs | TLS 1.3 server supports `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256`; TLS 1.2 policy allows only ECDHE AEAD suites. | `src/crypto/tls_server.zig`, `src/crypto/tls.zig` |
 | Secret(T) | Fixed-size and runtime-length byte-secret wrappers require explicit `expose`/`declassify`, compare without data-dependent early exit, format as redacted, and wipe wrapped bytes. Compile-time checks reject non-byte wrappers or non-mutable storage for wipe. | `src/crypto/secret.zig` |
-| HPKE | Base mode DHKEM(X25519, HKDF-SHA256) and HKDF-SHA256. ECH supports ChaCha20-Poly1305 and AES-128-GCM. | `src/crypto/hpke.zig`, `src/crypto/ech_seal.zig` |
+| HPKE | Base mode DHKEM(X25519, HKDF-SHA256), ML-KEM-768 (`0x0041`), and X-Wing (`0x647a`) with HKDF-SHA256 (`0x0001`) or one-stage SHAKE256 (`0x0011`). ECH supports ChaCha20-Poly1305 and AES-128-GCM across all 12 KEM × KDF × AEAD combinations. | `src/crypto/hpke.zig`, `src/crypto/ech_seal.zig` |
+| Constant-time P-384 ECDH | Constant-time P-384 scalar multiplication and ECDH feeding `SecP384r1MLKEM1024` (`0x11ed`); verified by `zig build ct-check` in both `ReleaseFast` and `ReleaseSafe`. | `src/crypto/p384_ct.zig`, `src/crypto/ecdh_p384.zig` |
+| ML-DSA TLS server signing | RFC 9881 §6 54-byte seed-only PKCS#8 parser, SPKI binding, pure empty-context hedged signing with OS entropy and self-verification; `src/crypto/ml_dsa.zig` remains verification-only. | `src/crypto/tls_mldsa_sign.zig` |
+| Composite ML-DSA (RFC 10073) | All 6 profiles (`0x090a..0x090f`, OIDs `1.3.6.1.5.5.7.6.{39,40,45,46,48,49}`), absent AlgorithmIdentifier params enforced, `CompositeAlgorithmSignatures2025` framing, strict AND-verification, hedged live signing, and SPKI binding (opt-in). | `src/crypto/composite_mldsa.zig` |
 | TreeKEM-style group root | MLS-like left-balanced tree; leaves are X25519 member keys and parent/path secrets use HKDF-SHA256. | `src/crypto/treekem.zig` |
 | Session reclaim | Canonical length-prefixed fields with trailing HMAC-SHA256 tag. | `src/proto/session_reclaim_mesh.zig` |
 | CoilPack | Canonical self-describing binary atoms and a canonical value layer for stable signing. | `src/proto/coilpack.zig`, `src/proto/coilpack_value.zig` |
@@ -557,12 +560,12 @@ step, `zig build test-cli` (`build.zig`).
 | Listener type | Separate implicit-TLS client listener; no STARTTLS. | `src/main.zig`, `src/daemon/server.zig` |
 | Certificate material | Loads PEM/DER leaf-first chains and Ed25519, ECDSA-P256, or RSA private keys when cert/key paths are set. If enabled without paths, bootstraps a self-signed Ed25519 leaf for TLS 1.3; the hardened TLS 1.2 bootstrap mints an ECDSA-P256 leaf. | `src/daemon/tls_certs.zig` |
 | Server state machine | Socketless TLS 1.3 server state machine; `TlsConn` can route a first ClientHello to either TLS 1.3 or the optional hardened TLS 1.2 server. | `src/crypto/tls_server.zig`, `src/daemon/tls_conn.zig` |
-| Key exchange | Armor prefers X25519MLKEM768, X25519, then P-256 among available client shares by default. The TCP library and CLI can explicitly allow SecP256r1MLKEM768. The daemon can require X25519MLKEM768. QUIC implements X25519MLKEM768 and X25519. | `src/crypto/tls.zig`, `src/crypto/tls_server.zig`, `src/proto/quic_handshake.zig` |
+| Key exchange | Armor prefers X25519MLKEM768, X25519, then P-256 among available client shares by default (`default_groups`). Opt-in TLS 1.3 and QUIC groups also include `SecP256r1MLKEM768` (`0x11eb`), `SecP384r1MLKEM1024` (`0x11ed`, constant-time P-384 in `p384_ct.zig`/`ecdh_p384.zig`), and standalone `MLKEM512`/`768`/`1024` (`0x0200..0x0202`). Only hybrid groups satisfy `require_hybrid_kex = true` (enforced in both `parseToml` and `mapToServerConfig`). | `src/crypto/tls.zig`, `src/crypto/tls_server.zig`, `src/proto/quic_handshake.zig` |
 | HelloRetryRequest | If there is no matching share, the server can request an advertised, permitted group once. The selected suite must stay the same. The second ClientHello must supply exactly one share for the requested group and omit early data. A missing, additional or mismatched share ends the handshake. See [RFC 9846 §4.2.2](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.2.2). | `src/crypto/tls_server.zig` |
 | 0-RTT early data | Opt-in via `[tls] early_data_max_size` (default 0 = off); wired through `TlsConn`. Acceptance requires a non-zero current and sealed limit, a binder not seen before, a configured clock, and sealed issue time, age-add, and lifetime. The reported age must fit `early_data_age_skew_ms` (default 10 s; a `tls_server.Config` field, not a TOML key, so operators cannot change it). Missing freshness evidence refuses early data before consuming a replay slot; eligible tickets may still resume at 1-RTT under the separate lifetime policy. Freshness alone does not prevent replay across nodes. HRR forecloses early data entirely. | `src/crypto/tls_server.zig` (`handleClientHello`, `tryAcceptPsk`, `ticketAgeWithinWindow`), `src/crypto/tls_resumption.zig`, `src/daemon/config_format.zig`, `src/main.zig` |
 | ECH (Encrypted Client Hello) | The daemon loads ECH keys and the merged retry list at startup and supports reload on supported platforms. Only an offered, declined ECH gets retry configurations. [OpenSSL interoperability](../audit/armor-roadmap-validation.md#encrypted-client-hello) covers direct acceptance, a retry and authenticated rejection under [RFC 9849](https://www.rfc-editor.org/rfc/rfc9849.html). | `src/crypto/tls_server.zig`, `src/main.zig`, `src/daemon/server.zig` |
 | TLS 1.3 PQ hybrid | X25519MLKEM768 places ML-KEM first in both key shares and in the input to the TLS key schedule. [RFC 10024 §4](https://www.rfc-editor.org/rfc/rfc10024.html#section-4) defines the component order and lengths for each group separately. | `src/crypto/tls_client.zig`, `src/crypto/tls_server.zig` |
-| CertificateVerify | Server signs `CertificateVerify` with the active Ed25519, ECDSA-P256, RSA-PSS, or delegated-credential key. | `src/crypto/tls_server.zig` |
+| CertificateVerify & dual credentials | Server signs `CertificateVerify` with Ed25519, ECDSA-P256, RSA-PSS, delegated-credential key, ML-DSA (`src/crypto/tls_mldsa_sign.zig`, RFC 9881 §6 54-byte seed-only), or opt-in RFC 10073 composite ML-DSA (`src/crypto/composite_mldsa.zig`, hedged live signing, SPKI-bound). `[tls] pq_cert_file`, `pq_key_file`, and `prefer_pq_cert` (default `true`) configure a secondary PQ chain alongside a classical fallback; `activeOcspStaple()`, `selectedDelegatedCredential()`, and `selectedDelegatedCredentialScheme()` return empty/null when `use_pq_cert` is true so classical staples/DCs never leak onto PQ handshakes. `tls12Config()` stays strictly classical-only. | `src/crypto/tls_server.zig`, `src/crypto/tls_mldsa_sign.zig`, `src/crypto/composite_mldsa.zig` |
 | Hardened TLS 1.2 | Optional fallback is TLS 1.2 only, secp256r1 ECDHE, ECDSA-P256/RSA authentication, null compression, and AEAD suites; RSA key exchange, CBC/RC4/export/NULL suites, TLS 1.0/1.1, compression, and renegotiation are outside policy. | `src/crypto/tls12_server.zig`, `src/crypto/tls.zig` |
 | TLS 1.2 Extended Master Secret | RFC 7627 EMS is REQUIRED by default on both the TLS 1.2 server and client (`require_extended_master_secret = true`): a ServerHello that fails to echo the (empty) `extended_master_secret` extension aborts with `EmsRequired`, and the master secret derives from the session hash rather than the raw randoms. The policy flag can be relaxed only for legacy interop; even then EMS is still negotiated and used whenever the peer offers it, and resumption tickets carry an `EM12` tag so resumed sessions prove the original handshake was EMS. | `src/crypto/tls12_server.zig`, `src/crypto/tls12_client.zig`, `src/crypto/tls12.zig` |
 | mTLS | Optional TLS 1.3 client possession proofs support Ed25519, ECDSA-P256 and RSA-PSS. With `allow_mldsa_client_cert`, an X.509 client can also prove possession using ML-DSA-44/65/87. Clients may decline. Authorization uses CertFP. | `src/crypto/tls_server.zig`, `src/crypto/tls_mldsa.zig` |
@@ -1212,9 +1215,22 @@ AEAD AAD, and maintains a bounded skipped-key window
 
 ### HPKE
 
-HPKE base mode uses X25519 DH, labeled HKDF-SHA256, ChaCha20-Poly1305, sequence
-number nonces, and rejects message limit exhaustion
-(`src/crypto/hpke.zig`).
+HPKE base mode supports `DHKEM(X25519, HKDF-SHA256)` (`0x0020`), `ML-KEM-768`
+(`0x0041`), and `X-Wing` (`0x647a`) with `HKDF-SHA256` (`0x0001`) or one-stage
+`SHAKE256` (`0x0011`, `LabeledDerive` / `CombineSecrets_OneStage`), paired with
+ChaCha20-Poly1305 or AES-128-GCM, sequence number nonces, secret zeroization on
+error/wipe, and message limit exhaustion checks (`src/crypto/hpke.zig`).
+
+### Helix snapshot compatibility note (active PQ handshakes)
+
+`quic_conn.ServerHandshakeSnapshot.hybrid_keyshare` widened from `1120` to
+`1665` bytes and `dtls13_server.SessionSnapshot.flight` widened from `2048` to
+`4096` bytes to carry `SecP384r1MLKEM1024` and DTLS 1.3 hybrid flights.
+`quic_conn.zig` snapshot group wire codes remain backward-compatible
+(`0=x25519`, `1=x25519mlkem768`, `2..6=new`). Idle-listener Helix reloads
+across `0.13.0+a26c4f920ded` and `0.13.0+8e945617ce8a` succeed; active
+in-flight QUIC/DTLS 1.3 handshakes are non-downgradeable across the buffer
+size change.
 
 ### TreeKEM
 

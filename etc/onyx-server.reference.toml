@@ -236,6 +236,14 @@ port = 6697
 # On-disk PEM/DER material; set both to load instead of bootstrapping.
 # cert_path = "/etc/onyx-server/tls/cert.pem"
 # key_path  = "/etc/onyx-server/tls/key.pem"
+# Optional secondary ML-DSA chain and RFC 9881 section 6 54-byte seed-only
+# PKCS#8 private key for dual PQ/classical TLS 1.3 serving. Set both together.
+# Classical OCSP staples and delegated credentials are never attached to this
+# chain; TLS 1.2 remains strictly classical-only.
+# pq_cert_file = "/etc/onyx-server/tls/pq-cert.pem"
+# pq_key_file  = "/etc/onyx-server/tls/pq-key.pem"
+# Prefer the PQ chain when a TLS 1.3 client advertises its ML-DSA scheme.
+# prefer_pq_cert = true
 # CN/SAN for the self-signed bootstrap leaf.
 dns_name = "irc.example.net"
 # Ask clients for a certificate so SASL EXTERNAL can match its fingerprint to
@@ -272,9 +280,11 @@ raw_public_key = false
 # negotiated a record_size_limit below 16384 stays in userspace.
 ktls = "off"
 # Key-exchange groups for TLS 1.3, most preferred first. Supported names are
-# "X25519MLKEM768", "x25519" and "secp256r1" (also "P-256" or "P256"). Omit
-# for the default. WebTransport needs X25519MLKEM768 or x25519 in the list.
-# With require_hybrid_kex, omit groups or list only X25519MLKEM768.
+# "X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "MLKEM512",
+# "MLKEM768", "MLKEM1024", "x25519" and "secp256r1" (also "P-256" or "P256").
+# Omit for the default. With [listen] webtransport set, at least one entry must
+# be QUIC-capable. Only hybrid groups satisfy require_hybrid_kex (standalone
+# ML-KEM does not).
 # groups = ["X25519MLKEM768", "x25519", "secp256r1"]
 # RFC 9345 delegated credentials: mint a short-lived credential from the
 # default leaf on boot, renew it before expiry and whenever the leaf changes

@@ -258,23 +258,26 @@ produces no success JSON. Each invocation starts with a fresh lookup.
 
 ## Hybrid key exchange and ML-DSA
 
-Both TLS commands accept an ordered, colon-separated `-groups` list with one
-to four distinct names. The default is `X25519MLKEM768:X25519:secp256r1`.
+Both TLS commands accept an ordered, colon-separated `-groups` list from
+`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM512`,
+`MLKEM768`, `MLKEM1024`, `X25519`, and `P-256`. The default is
+`X25519MLKEM768:X25519:secp256r1`.
 The `tls13_groups` field in `armor ciphers -json` lists that default offer.
-To use the additional [RFC 10024 §7.2](https://www.rfc-editor.org/rfc/rfc10024.html#section-7.2)
-group, include `SecP256r1MLKEM768` explicitly. The group printed by
-`s_client` comes from the completed handshake, including after a retry.
+The group printed by `s_client` comes from the completed handshake, including
+after a retry.
 
 | TCP command option | Permitted exchange |
 | --- | --- |
 | `-groups X25519MLKEM768` | X25519 and ML-KEM-768, group 4588 |
 | `-groups SecP256r1MLKEM768` | P-256 and ML-KEM-768, group 4587 |
-| `-groups X25519MLKEM768:SecP256r1MLKEM768` | Either hybrid group |
+| `-groups SecP384r1MLKEM1024` | Constant-time P-384 and ML-KEM-1024, group 4589 |
+| `-groups MLKEM768` | Standalone ML-KEM-768, group 514 (`MLKEM512`=512, `MLKEM1024`=515) |
+| `-groups X25519MLKEM768:SecP256r1MLKEM768` | Either ML-KEM-768 hybrid group |
 | `-groups P-256` | Classical P-256 alone |
 
-The additional group is an opt-in for the Armor TCP API and CLI. The daemon's
-`[tls].groups` configuration and QUIC group list keep their existing names.
-The daemon's `require_hybrid_kex` setting continues to require group 4588.
+`armor s_server` also accepts RFC 9881 §6 54-byte seed-only ML-DSA private
+keys alongside classical Ed25519, P-256, and RSA keys. Note that standalone
+ML-KEM groups do not satisfy the daemon's `require_hybrid_kex = true`.
 
 Use `-initial-shares N` to send shares for the first N configured groups.
 The default sends all. Zero requests a retry and the upper bound is the group

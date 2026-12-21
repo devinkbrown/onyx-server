@@ -19,6 +19,11 @@ The Linux x86-64 checks used Zig 0.17.0. Test selections overlap. Do not add the
 
 | Selection | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
+| Complete post-quantum suite (`0.13.0+8e945617ce8a`), each of Debug and ReleaseSafe | 12,798 | 317 | 0 |
+| `ct-check` (`ReleaseFast` `max\|t\|<=2.10`; `ReleaseSafe` `max\|t\|<=2.16`; incl. `ECDH-P384` `1.32`/`1.23`) | PASS | 0 | 0 |
+| `setup_tls_smoke.py` (`0.13.0+8e945617ce8a`) | 6 | 0 | 0 |
+| `armor_pq_interop.py` (`0.13.0+8e945617ce8a`, OpenSSL 3.5.9) | PASS | 0 | 0 |
+| Strict OpenSSL daemon checks (`0.13.0+8e945617ce8a`, OpenSSL 3.5.9) | 64 | 0 | 0 |
 | Full suite with verified path reporting, each of Debug and ReleaseSafe | 12,780 | 317 | 0 |
 | TLS, CLI and fail-closed tests with verified path reporting, each of Debug and ReleaseSafe | 1,716 | 19 | 0 |
 | Mesh and Helix tests with verified path reporting, each of Debug and ReleaseSafe | 2,610 | 102 | 0 |

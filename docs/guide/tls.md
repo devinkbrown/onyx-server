@@ -143,8 +143,8 @@ The hardened TLS 1.2 client and server engines live in standalone modules (`src/
 | Capability | Detail |
 |---|---|
 | Cipher suites | Armor implements `TLS_AES_128_GCM_SHA256` and both additional suites recommended by [RFC 9846 §9.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-9.1), `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256`. The key schedule supports SHA-256 and SHA-384. |
-| Key exchange | The default client offer and server preference are X25519MLKEM768 (0x11ec), X25519 and secp256r1 (P-256). The server considers available shares first. QUIC/WebTransport uses the configured order restricted to X25519MLKEM768 and X25519. |
-| Server certificates | Ed25519, ECDSA-P256 or RSA signing material supported by `tls_server.Config` and the typed PEM loader. Select a chain and signature scheme compatible with intended clients; successful config parsing alone is insufficient. |
+| Key exchange | The default client offer and server preference are X25519MLKEM768 (0x11ec), X25519 and secp256r1 (P-256). Opt-in TLS 1.3 and QUIC groups also include `SecP256r1MLKEM768` (0x11eb), `SecP384r1MLKEM1024` (0x11ed, constant-time P-384), and standalone `MLKEM512`/`768`/`1024` (0x0200..0x0202). Only hybrid groups satisfy `require_hybrid_kex = true`. |
+| Server certificates | Ed25519, ECDSA-P256 or RSA classical signing material, plus opt-in ML-DSA (`pq_cert_file`/`pq_key_file`, RFC 9881 §6 54-byte seed-only) with `prefer_pq_cert = true` and automatic classical fallback (OCSP/DC isolated from the PQ chain; TLS 1.2 remains classical-only). Select a chain and signature scheme compatible with intended clients; successful config parsing alone is insufficient. |
 | HelloRetryRequest | The client echoes the cookie, checks the requested group against the original policy, incorporates the synthetic `message_hash` and refuses a second retry. See [RFC 9846 §4.1.4](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.1.4). |
 | Post-handshake KeyUpdate | Honored in both directions: the receiving side rotates its traffic keys and replies with its own KeyUpdate when requested. |
 | Mutual TLS | TLS 1.3 supports Ed25519, ECDSA-P256/SHA-256 and RSA-PSS-RSAE-SHA256 client proofs. Operators can also allow ML-DSA X.509 client proofs. A matching fingerprint can back SASL EXTERNAL. Account login remains a separate step. |
@@ -171,13 +171,17 @@ handshakes on the IRC and secure WebSocket listeners and to WebTransport
 group selection. Existing Helix connections keep their keys. Plaintext
 listeners, outbound HTTPS, mesh links and media have separate policies.
 
-The [Armor TCP library and CLI](../reference/armor-cli.md) also support
-`SecP256r1MLKEM768` for explicitly configured peers. That option is outside
-the daemon's group list. A successful test with group 4587 alone does not
-establish compatibility with this listener, which requires group 4588.
+The [Armor TCP library and CLI](../reference/armor-cli.md) and daemon config
+also support `SecP256r1MLKEM768` (4587), `SecP384r1MLKEM1024` (4589), and
+standalone `MLKEM512`/`768`/`1024` when explicitly configured. Only hybrid
+groups satisfy `require_hybrid_kex = true`; standalone ML-KEM never does.
 
-This profile protects key establishment. Onyx Server still signs with a
-classical certificate key. For optional TLS 1.3 client possession proofs,
+For dual PQ/classical server identities on TLS 1.3, configure `pq_cert_file`
+and `pq_key_file` (an ML-DSA certificate chain and matching RFC 9881 §6
+54-byte seed-only PKCS#8 private key) alongside your classical `cert_path` and
+`key_path`. `prefer_pq_cert` defaults to `true`. Classical OCSP staples and
+delegated credentials are never attached to the secondary PQ chain, and TLS 1.2
+remains strictly classical-only. For optional TLS 1.3 client possession proofs,
 set both `request_client_cert = true` and `allow_mldsa_client_cert = true`
 in `[tls]`. Browser WebSockets do not request a client certificate on either TLS version.
 

@@ -8,6 +8,7 @@ The [Armor TLS readiness review](armor-post-quantum-2026-12-20.md) and
 [post-quantum roadmap](../design/armor-post-quantum-roadmap.md) describe local
 engineering work. The following records cover past releases and audits.
 
+- [0.13.0 post-quantum release, December 21](release-0.13.0-post-quantum-2026-12-21.md)
 - [0.13.0 Neon audit and PQ trust-root release, December 14](release-0.13.0-neon-audit-2026-12-14.md)
 - [0.13.0 security release, December 10](release-0.13.0-security-2026-12-10.md)
 - [0.13.0 release, December 6](release-0.13.0-2026-12-06.md)

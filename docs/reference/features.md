@@ -1,8 +1,8 @@
 # Feature and interface index
 
 This is the source-backed entry point for the **0.13.0** feature surface, reconciled
-on **2026-12-13**. It links canonical detailed references instead of maintaining a
-second implementation manual. The [0.13.0 security release record](../audit/release-0.13.0-security-2026-12-10.md)
+on **2026-12-21**. It links canonical detailed references instead of maintaining a
+second implementation manual. The [0.13.0+8e945617ce8a post-quantum release record](../audit/release-0.13.0-post-quantum-2026-12-21.md)
 separately records the latest accepted Linux fleet deployment. Source availability, configured
 enablement, client support and live acceptance are distinct claims.
 
@@ -108,5 +108,5 @@ Follow [development](../development.md), [testing](../guide/testing.md),
 cached filters accelerate iteration; only complete source-bound full-suite
 receipts establish a ship gate. External interoperability checks and native
 platform acceptance have separate scopes. The production revision and test-only
-revision need not be the same; the [release record](../audit/release-0.13.0-security-2026-12-10.md)
+revision need not be the same; the [release record](../audit/release-0.13.0-post-quantum-2026-12-21.md)
 records both rather than implying that every later documentation commit was deployed.

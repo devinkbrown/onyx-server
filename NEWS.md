@@ -11,22 +11,63 @@ A source-only line is dated when the manifest changes and says so.
 
 ---
 
-## Unreleased — Armor TLS compatibility changes
+## 0.13.0+8e945617ce8a — Complete post-quantum cryptography across Armor TLS, QUIC, ECH, and DTLS 1.3 (2026-12-21)
 
-**Check client ALPN settings before upgrading.** On TLS 1.3 and 1.2, a listener
-with ALPN enabled now rejects a client that offers only unrelated protocol names.
-The client receives alert 120. Clients that omit ALPN can still connect. Use
-`irc` for implicit IRC TLS and `http/1.1` for a WebSocket upgrade when the
-listener supports those names. Monitor
-`onyx_tls_handshake_failures_total{reason="no_application_protocol"}`.
-If legacy clients need a temporary exception, set `strict_alpn = false` under
-`[tls]` and remove the exception once the clients are updated.
-
-Public listeners continue to prefer hybrid key exchange. Managed deployments can
-[require X25519MLKEM768](docs/guide/tls.md#requiring-hybrid-key-exchange).
-The IRC listener can also verify optional ML-DSA client proofs. Account
-enrollment remains separate, and the daemon still signs with a classical
-server key. See the [migration and rollback plan](docs/design/armor-post-quantum-roadmap.md#release-and-rollback).
+- **Constant-time P-384 ECDH, `SecP384r1MLKEM1024`, and standalone ML-KEM groups:**
+  Added `src/crypto/p384_ct.zig` and `src/crypto/ecdh_p384.zig` verified by
+  `zig build ct-check`, wired `SecP384r1MLKEM1024` (`0x11ed`) and standalone
+  `MLKEM512`/`MLKEM768`/`MLKEM1024` (`0x0200..0x0202`) across TLS 1.3, QUIC,
+  CLI, and daemon configuration. `default_groups` remains
+  `["X25519MLKEM768", "x25519", "secp256r1"]`, and standalone ML-KEM cannot
+  satisfy `require_hybrid_kex = true`.
+- **ML-DSA server signing & dual PQ/classical credentials:**
+  Added `src/crypto/tls_mldsa_sign.zig` (RFC 9881 §6 54-byte seed-only PKCS#8,
+  SPKI match, pure empty-context hedged signing with self-verification;
+  `src/crypto/ml_dsa.zig` stays verification-only). Wired `[tls] pq_cert_file`,
+  `pq_key_file`, and `prefer_pq_cert` (default `true`) while keeping TLS 1.2
+  strictly classical-only.
+- **RFC 10073 composite ML-DSA X.509 and TLS signatures:**
+  Added `src/crypto/composite_mldsa.zig` covering all 6 profiles
+  (`0x090a..0x090f`), absent AlgorithmIdentifier parameters enforcement,
+  `CompositeAlgorithmSignatures2025` framing, strict AND-verification, hedged
+  live signing, and SPKI binding (opt-in; `default_signature_schemes` unchanged).
+- **Post-quantum HPKE for ECH:**
+  Extended `src/crypto/hpke.zig`, `ech_config.zig`, `ech_seal.zig`,
+  `tls_client.zig`, and `tls_server.zig` with `ML-KEM-768` (`0x0041`), `X-Wing`
+  (`0x647a`), and one-stage `SHAKE256` (`0x0011`) alongside classical `X25519` +
+  `HKDF-SHA256`.
+- **DTLS 1.3 PQ hybrid media key exchange:**
+  Added `X25519MLKEM768` (`0x11ec`) and `SecP256r1MLKEM768` (`0x11eb`) (plus
+  `X25519`) to `dtls13_messages.zig` and `dtls13_server.zig`, widened
+  reassembly/flight caps to `4096` bytes, and kept
+  `browser_interop_caveat_held = true` with `[media].dtls13` default-off.
+- **Custom QUIC issuer lists, custody load, and audit hardening:**
+  Supported 1..12-scheme QUIC issuer signature lists verified against all twelve
+  OpenSSL vectors, measured bounded custody service load, and resolved all
+  findings from the independent PQ security & integration audit (isolated
+  classical OCSP staples and delegated credentials from secondary PQ chains,
+  composite SPKI binding, `mapToServerConfig` `require_hybrid_kex` enforcement,
+  hedged composite signing, canonical multi-byte DER length checks, ECH shared
+  secret wiping, and DTLS 1.3 CH2 extra-share rejection).
+- **Compatibility note (ALPN strictness):** On TLS 1.3 and 1.2, a listener
+  with ALPN enabled now rejects a client that offers only unrelated protocol
+  names with alert 120. Clients that omit ALPN can still connect. Use `irc` for
+  implicit IRC TLS and `http/1.1` for a WebSocket upgrade when the listener
+  supports those names. Monitor
+  `onyx_tls_handshake_failures_total{reason="no_application_protocol"}`. Set
+  `strict_alpn = false` under `[tls]` only as a temporary legacy exception.
+- **Verification & deployment:** Both full Debug and ReleaseSafe suites passed
+  identically (`13,115` discovered, `12,798` passed, `317` skipped, `0` failed,
+  `0` leaked, `0` log errors); `ct-check` passed in ReleaseFast
+  (`max|t| <= 2.10`) and ReleaseSafe (`max|t| <= 2.16`); strict OpenSSL 3.5.9
+  interop (`64/64`), `setup_tls_smoke.py` (`6/6`), and `armor_pq_interop.py`
+  all passed. Deployed reproducible static `ReleaseSafe` `0.13.0+8e945617ce8a`
+  (`23,584,744` bytes, SHA-256 `e8542f91d960…`) sequentially via zero-drop
+  Helix (`ircx.us` PID `664416`, `eshmaki.me` PID `38509` with ACME schedule
+  carried). Both nodes verified `TLSv1.3` + `X25519MLKEM768` +
+  `Verification: OK` on `:6697`, healthy mesh links, and verified-TLS `#root`
+  chat; see the
+  [release record](docs/audit/release-0.13.0-post-quantum-2026-12-21.md).
 
 ## 0.13.0+a26c4f920ded — Neon security audit, multi-hop ROUTE, and Mooring PQ trust-root pinning (2026-12-14)
 

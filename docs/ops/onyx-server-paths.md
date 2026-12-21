@@ -4,7 +4,7 @@
 
 This is the canonical current-topology document. It was refreshed from the
 running processes, `/proc/<pid>/exe`, executable hashes, and loopback metrics
-on **2026-12-14**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
+on **2026-12-21**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
 ircx.us supervises it with systemd. Re-run the commands below after any
 deployment; release notes preserve the exact historical inputs and are not
 substitutes for this table.
@@ -23,7 +23,40 @@ substitutes for this table.
 | **WebTransport** | UDP `:4433` | UDP `:4433` |
 | **Operational log** | `/home/kain/onyx-server-run/onyx-server.log` (`0600`) | journal for `onyx-server.service` |
 
-## Verified fleet baseline (2026-12-14, 0.13.0+a26c4f920ded)
+## Verified fleet baseline (2026-12-21, 0.13.0+8e945617ce8a)
+
+Both nodes run `0.13.0+8e945617ce8a` from commit `8e945617ce8a`. The static
+`ReleaseSafe` (`x86_64-linux-musl`, `-Dcpu=baseline`) build with Zig `0.17.0`
+is `23,584,744` bytes (reproducible across two isolated clean builds); its
+SHA-256 matches the running executable on each node:
+`e8542f91d960d3512a75108be08733721d2405fe62a9581d46c3556a8dda9994`.
+
+Both full Debug and ReleaseSafe test suites passed identically: `13,115`
+discovered, `13,115` executed, `12,798` passed, `317` skipped, `0` failed,
+`0` leaked, `0` log errors, alongside `ct-check` in both `ReleaseFast`
+(`max|t| <= 2.10`) and `ReleaseSafe` (`max|t| <= 2.16`), strict OpenSSL 3.5.9
+interop (`64/64`), `setup_tls_smoke.py` (`6/6`), and `armor_pq_interop.py`.
+Both live configs were unchanged and passed candidate `--check-config` from
+each service's working directory.
+
+Both nodes upgraded sequentially via zero-drop Helix reload (`SIGUSR2`):
+`ircx.us` reloaded first keeping PID `664416` (`42` capsules, issuer epoch
+`14`, commit gen `29`, `2` TLS clients re-attached with `kTLS TX+RX`,
+`mesh S2S established (helix-resume)`), and `eshmaki.me` reloaded second
+keeping PID `38509` (`41` capsules, issuer epoch `16`, commit gen `109`,
+`2` TLS clients re-attached with `kTLS TX+RX`, ACME schedule carried,
+`mesh S2S established (helix-resume)`). Both nodes report one secured mesh
+link, one peer up, zero partitions, and zero registered TLS errors
+(`tools/mesh_health_smoke.py` and verified-TLS `tools/mesh_chat_smoke.py`
+passed), and live `openssl s_client -tls1_3 -groups X25519MLKEM768` verified
+`TLSv1.3` + `X25519MLKEM768` + `Verification: OK` on `:6697` on both hosts.
+
+Both hosts retain `onyx-server.0.13.0-a26c4f92` (`22,942,952` bytes, SHA-256
+`29eddbcf3f0a62dfe73808fb84a9452f862ecd6bc1eef7f9f89839d4f2381a26`) as the
+previous rollback image. Details are in the
+[0.13.0+8e945617ce8a post-quantum release record](../audit/release-0.13.0-post-quantum-2026-12-21.md).
+
+## Prior fleet baseline (2026-12-14, 0.13.0+a26c4f920ded)
 
 Both nodes run `0.13.0+a26c4f920ded` from commit `a26c4f920ded`. The static
 `ReleaseSafe` (`x86_64-linux-musl`, `-Dcpu=baseline`) build with Zig `0.17.0`

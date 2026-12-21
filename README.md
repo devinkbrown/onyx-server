@@ -41,7 +41,7 @@ and verification, see [packaging](packaging/README.md).
 | Capabilities and history | IRCv3 negotiation, message IDs/timestamps, history and conversation tags. Advertised capabilities depend on runtime configuration. | [Capabilities](docs/reference/protocol/caps.md), [messaging](docs/reference/commands/messaging.md) |
 | Accounts and reusable sessions | Account authentication, SCRAM, certificate authentication, durable account tokens, exact attachment credentials and mesh session policy. These credential types have different recovery guarantees. | [Services](docs/reference/commands/accounts-services.md), [credential domains](docs/reference/credential-domains.md) |
 | Mesh and event delivery | Hybrid post-quantum secured links, signed-origin events, retained replay authority, retry and duplicate/equivocation handling. Cold-restart custody has explicit limits. | [Mesh](docs/guide/mesh.md), [MESSAGE_V2 contract](docs/design/message-v2-exact-once.md) |
-| TLS and cryptography | Armor TLS 1.3, hardened TLS 1.2, certificate tooling and configured kTLS offload; supported paths vary by platform and certificate policy. | [TLS](docs/guide/tls.md), [cryptography](docs/architecture/crypto.md) |
+| TLS and cryptography | Armor TLS 1.3 (hybrid `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, standalone ML-KEM, ML-DSA signing and dual PQ/classical credentials, opt-in RFC 10073 composite ML-DSA, PQ HPKE ECH with X-Wing/ML-KEM-768/SHAKE256), DTLS 1.3 hybrid KEX (default-off), hardened TLS 1.2, certificate tooling and configured kTLS offload; supported paths vary by platform and certificate policy. | [TLS](docs/guide/tls.md), [cryptography](docs/architecture/crypto.md) |
 | Browser and media | WebSocket, WebTransport, native media and WebRTC/SFU components, codecs and authenticated media paths. Active transport state can block upgrades. | [Media architecture](docs/architecture/03-media.md), [media commands](docs/reference/commands/media.md) |
 | Operations | Connection classes, bounded queues, anti-abuse policy, cloaking, metrics, status feeds, backups, diagnostics, setup plans and service kits. | [Configuration](docs/reference/config.md), [operators](docs/guide/operators.md), [runbook](docs/RUNBOOK.md) |
 | Helix upgrades | Guarded, transactional handoff where the platform, candidate and active listener/session state are compatible. Refusal preserves the predecessor. | [Upgrade guide](docs/guide/upgrade.md), [architecture](docs/architecture/04-upgrade-wasm.md) |
@@ -76,11 +76,15 @@ roots with bounded parallel workers. Cached lanes reuse a root binary for
 runtime selections; documentation-only commits no longer invalidate test
 version metadata. Windows and cross targets retain their documented graphs.
 
-The complete 0.11.8 Debug and ReleaseSafe gates each executed **12,479 tests:
-12,166 passed, 313 skipped, zero failures, leaks or log errors**. Cold ReleaseSafe
-compilation remains expensive. Exact provenance and limits are in the
-[0.11.8 release record](docs/audit/release-0.11.8-2026-11-25.md); earlier test-speed
-measurements are in the [2026-11-03 report](docs/audit/release-and-test-speed-2026-11-03.md).
+The complete `0.13.0+8e945617ce8a` Debug and ReleaseSafe gates each executed
+**13,115 tests: 12,798 passed, 317 skipped, zero failures, leaks or log errors**
+alongside `ct-check` (ReleaseFast `max|t| <= 2.10`, ReleaseSafe `max|t| <= 2.16`),
+strict OpenSSL 3.5.9 interop (`64/64`), `setup_tls_smoke.py` (`6/6`), and
+`armor_pq_interop.py`. Cold ReleaseSafe compilation remains expensive. Exact
+provenance and limits are in the
+[0.13.0+8e945617ce8a release record](docs/audit/release-0.13.0-post-quantum-2026-12-21.md);
+earlier test-speed measurements are in the
+[2026-11-03 report](docs/audit/release-and-test-speed-2026-11-03.md).
 
 Start with [development](docs/development.md), then use the detailed
 [testing guide](docs/guide/testing.md), [source map](docs/architecture/source-modules.md),

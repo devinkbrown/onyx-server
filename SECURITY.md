@@ -26,11 +26,18 @@ before any public disclosure, and coordinate timing with us.
 
 High-interest areas include:
 
-- The TLS 1.3 / hardened TLS 1.2 stack and certificate handling. The TLS 1.2
-  profile requires Extended Master Secret (RFC 7627) by default, and the TLS 1.3
-  server pins the HelloRetryRequest cipher suite, validates the retried
-  `key_share` group, enforces a 0-RTT ticket-age freshness window, and is
-  fail-closed across the handshake state machine.
+- The TLS 1.3 / hardened TLS 1.2 stack and certificate handling, including
+  post-quantum hybrid (`X25519MLKEM768`, `SecP256r1MLKEM768`,
+  `SecP384r1MLKEM1024`) and standalone ML-KEM (`MLKEM512`/`768`/`1024`) key
+  exchange, ML-DSA and opt-in RFC 10073 composite ML-DSA signatures, dual
+  PQ/classical credentials (with classical OCSP/DC isolation), PQ HPKE ECH
+  (`X-Wing`, `ML-KEM-768`, `SHAKE256`), default-off DTLS 1.3 hybrid key
+  exchange, and constant-time P-256/P-384/X25519/Ed25519/X-Wing/RSA-2048
+  verification via `zig build ct-check`. The TLS 1.2 profile remains strictly
+  classical-only and requires Extended Master Secret (RFC 7627) by default, and
+  the TLS 1.3 server pins the HelloRetryRequest cipher suite, validates the
+  retried `key_share` group, enforces a 0-RTT ticket-age freshness window, and
+  is fail-closed across the handshake state machine.
 - The Mooring handshake and Undertow mesh record layer (server-to-server crypto).
 - Authentication: SASL (PLAIN / SCRAM / EXTERNAL), session tokens, CERTFP.
 - Host cloaking: the Argon2id-derived cloak key and the epoch-rotated anonymous
