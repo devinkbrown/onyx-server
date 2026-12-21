@@ -216,6 +216,13 @@ pub const Registry = struct {
         return null;
     }
 
+    /// Exclusive wall-clock boundary for scheduling a replacement. A
+    /// retained snapshot alone never grants permission to pin or sign.
+    pub fn installedCrlNextUpdate(self: *const Registry) ?i64 {
+        if (self._crl_status) |*status| return status.next_update;
+        return null;
+    }
+
     /// Validate a candidate credential before publishing it as staged.
     /// `key_info` is consumed and wiped on every path. The leaf DER is borrowed
     /// only for the duration of this call; Credential owns its accepted copy.
