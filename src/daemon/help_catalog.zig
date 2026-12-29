@@ -755,3 +755,21 @@ test "help catalog: allocation failure at every index frees everything" {
         try t.expect(index > 0);
     }
 }
+
+test "Wave 31: help_long is populated and renders bounded lines for key commands" {
+    const cmds = [_][]const u8{
+        "CONFIG", "DIAG",  "WARD",    "REHASH", "PRIVACY", "POLICY",
+        "UNFURL", "MEDIA", "SESSION", "SEARCH", "UPGRADE", "ACCESS",
+        "PRESET",
+    };
+    for (cmds) |name| {
+        const entry = Live.lookupCommand(name) orelse return error.TestUnexpectedResult;
+        try t.expect(entry.spec.help_long.len > 0);
+        const line_count = std.mem.count(u8, entry.spec.help_long, "\n") + 1;
+        try t.expect(line_count <= max_long_lines);
+        const reply = try buildHelpReply(t.allocator, "irc.example", "alice", name, oper_caps);
+        defer t.allocator.free(reply);
+        try t.expect(std.mem.indexOf(u8, reply, " 704 ") != null or std.mem.indexOf(u8, reply, " 705 ") != null);
+        try t.expect(std.mem.indexOf(u8, reply, " 706 ") != null);
+    }
+}

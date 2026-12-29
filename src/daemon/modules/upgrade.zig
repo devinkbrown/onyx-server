@@ -21,7 +21,17 @@ pub const module = registry.Module{
     .id = "ops.upgrade",
     .category = .core,
     .commands = &.{
-        .{ .name = "UPGRADE", .access = .oper, .handler = upgrade },
+        .{
+            .name = "UPGRADE",
+            .access = .oper,
+            .handler = upgrade,
+            .summary = "plan or execute a Helix hot in-place upgrade",
+            .help_long =
+            \\Usage: UPGRADE <PLAN|EXEC> [candidate-path]
+            \\Example: UPGRADE PLAN
+            \\Blocks seamless upgrade when listeners or mandatory schemas differ.
+            ,
+        },
     },
 };
 

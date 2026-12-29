@@ -107,20 +107,62 @@ pub const module = registry.Module{
     .id = "feature.misc",
     .commands = &.{
         .{ .name = "VHOST", .handler = vhost },
-        .{ .name = "PRIVACY", .access = .registered, .handler = privacy, .summary = "Preview public host visibility and account linkability before changing identity" },
+        .{
+            .name = "PRIVACY",
+            .access = .registered,
+            .handler = privacy,
+            .summary = "Preview public host visibility and account linkability before changing identity",
+            .help_long =
+            \\Usage: PRIVACY [STRUCTURED] [CURRENT|OFF|DEFAULT|PERSONA <name>|LOGIN <account>|HOST <host>]
+            \\Example: PRIVACY CURRENT
+            \\Example: PRIVACY STRUCTURED HOST alice.example
+            \\Read-only: never reveals moderation internals or account existence.
+            ,
+        },
         .{ .name = "PRIVS", .handler = privs },
         .{ .name = "FILTER", .handler = filter },
-        .{ .name = "POLICY", .handler = policyCmd, .summary = "List or roll back ward, filter, class, and ban generations" },
+        .{
+            .name = "POLICY",
+            .handler = policyCmd,
+            .summary = "List or roll back ward, filter, class, and ban generations",
+            .help_long =
+            \\Usage: POLICY <LIST|ROLLBACK|SIMULATE> ...
+            \\Example: POLICY SIMULATE #room Alice speak hello
+            \\Simulation is dry-run and redacts credential-like text.
+            ,
+        },
         .{ .name = "OUTHOOK", .handler = outhook, .summary = "Register an outbound webhook URL, secret, and category mask" },
         .{ .name = "BOTGRANT", .handler = botgrant, .summary = "List, add, or revoke a scoped expiring bot grant" },
         .{ .name = "DEFER", .min_params = 4, .access = .registered, .handler = deferCmd, .summary = "Defer a channel message or an oper mode until a timestamp or a cron fire" },
-        .{ .name = "UNFURL", .min_params = 1, .access = .registered, .handler = unfurlCmd, .summary = "Opt-in https link preview. Default off. UNFURL OFF refuses previews" },
+        .{
+            .name = "UNFURL",
+            .min_params = 1,
+            .access = .registered,
+            .handler = unfurlCmd,
+            .summary = "Opt-in https link preview. Default off. UNFURL OFF refuses previews",
+            .help_long =
+            \\Usage: UNFURL <ON|OFF|https://host/path>
+            \\Example: UNFURL OFF
+            \\Example: UNFURL https://example.com/article
+            \\Private, loopback, and link-local destinations are always refused.
+            ,
+        },
         .{ .name = "APPEAL", .min_params = 1, .access = .any, .handler = appealCmd, .summary = "File one ban appeal per window without joining. Oper LIST and ANSWER are audited" },
         .{ .name = "CHALLENGE", .min_params = 1, .access = .oper, .handler = challengeCmd, .summary = "Set the pre-001 challenge method or question. An unregistered client answers with CHALLENGE" },
         .{ .name = "HOLD", .min_params = 3, .access = .oper, .handler = holdCmd, .summary = "Release or drop a channel's held first messages" },
         .{ .name = "QUARANTINE", .min_params = 3, .access = .oper, .handler = quarantineCmd, .summary = "Move a joiner into a quarantine channel and audit the reason" },
         .{ .name = "BOTCMD", .min_params = 1, .access = .registered, .handler = botcmdCmd, .summary = "Register or run a bot command. A speak grant allows it. Buttons are not part of this command" },
-        .{ .name = "MEDIA", .feature = "media", .handler = media },
+        .{
+            .name = "MEDIA",
+            .feature = "media",
+            .handler = media,
+            .summary = "voice/video room signaling, codecs, and consent-led recording",
+            .help_long =
+            \\Usage: MEDIA <JOIN|LEAVE|OFFER|ANSWER|MUTE|DEAFEN|RECORD> <#channel> ...
+            \\Example: MEDIA JOIN #room voice
+            \\Requires the media feature to be enabled by server configuration.
+            ,
+        },
         .{ .name = "MEMO", .handler = memoCmd },
         .{ .name = "REPORT", .min_params = 1, .access = .registered, .handler = communityReportCmd, .summary = "Private community report intake and authorized review" },
         .{ .name = "WEBPUSH", .handler = webpushCmd, .summary = "Browser push subscriptions (VAPID/SUBSCRIBE/UNSUBSCRIBE/LIST)" },

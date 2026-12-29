@@ -68,7 +68,16 @@ pub const module = registry.Module{
         .{ .name = "REPLY", .handler = data },
         .{ .name = "WHISPER", .handler = whisper },
         .{ .name = "PROP", .handler = prop },
-        .{ .name = "ACCESS", .handler = access },
+        .{
+            .name = "ACCESS",
+            .handler = access,
+            .summary = "manage, explain, preview, or undo channel ACCESS entries",
+            .help_long =
+            \\Usage: ACCESS <channel> <LIST|ADD|DELETE|CLEAR|EXPLAIN|PREVIEW|UNDO> ...
+            \\Example: ACCESS #room PREVIEW HOST *!*@example.com alice!u@example.com
+            \\Example: ACCESS #room UNDO 1
+            ,
+        },
         .{ .name = "SACCESS", .access = .oper, .handler = saccess },
         .{ .name = "AUTH", .handler = auth },
         .{ .name = "EVENT", .handler = event },

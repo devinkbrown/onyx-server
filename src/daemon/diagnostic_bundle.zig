@@ -632,6 +632,77 @@ pub fn sendNotices(server: anytype, conn: anytype, options: Options) !void {
     try server.noticeTo(conn, formatTrailer(&trailer, &bundle));
 }
 
+/// Non-secret config summary for `onyx-server --diag-bundle <config>` (Q08).
+pub const OfflineConfigSummary = struct {
+    server_name: []const u8,
+    node_id: u64,
+    num_shards: u16,
+    max_clients: u32,
+    tls_enabled: bool,
+    irc_port: u16,
+    tls_port: u16,
+    ws_port: u16,
+    s2s_port: u16,
+    media_enabled: bool,
+    mesh_require_secured: bool,
+    mesh_require_pq_auth: bool,
+    relay_v2_authoring: []const u8,
+    resource_memory_budget_bytes: u64,
+};
+
+fn writeJsonAsciiString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: []const u8) !void {
+    try out.append(allocator, '"');
+    for (value) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            else => if (ch >= 0x20 and ch <= 0x7e) {
+                try out.append(allocator, ch);
+            } else {
+                try out.append(allocator, '?');
+            },
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+/// Render a redacted minified printable-ASCII offline diagnostic bundle JSON
+/// matching `schema_version = 1` / `kind = "onyx-diagnostic-bundle"` (Q08).
+/// Never includes secrets, private keys, bearer tokens, or raw peer addresses.
+pub fn renderOfflineJson(allocator: std.mem.Allocator, summary: OfflineConfigSummary) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "{{\"schema_version\":{d},\"kind\":\"{s}\",\"offline\":true,\"version\":", .{ schema_version, kind });
+    try writeJsonAsciiString(&out, allocator, build_info.version);
+    try out.appendSlice(allocator, ",\"server_name\":");
+    try writeJsonAsciiString(&out, allocator, summary.server_name);
+    try out.print(
+        allocator,
+        ",\"node_id\":{d},\"shards\":{d},\"max_clients\":{d},\"tls_enabled\":{},\"ports\":{{\"irc\":{d},\"tls\":{d},\"ws\":{d},\"s2s\":{d}}},\"media_enabled\":{},\"mesh\":{{\"require_secured\":{},\"require_pq_auth\":{},\"relay_v2_authoring\":",
+        .{
+            summary.node_id,
+            summary.num_shards,
+            summary.max_clients,
+            summary.tls_enabled,
+            summary.irc_port,
+            summary.tls_port,
+            summary.ws_port,
+            summary.s2s_port,
+            summary.media_enabled,
+            summary.mesh_require_secured,
+            summary.mesh_require_pq_auth,
+        },
+    );
+    try writeJsonAsciiString(&out, allocator, summary.relay_v2_authoring);
+    try out.print(allocator, "}},\"resource_memory_budget_bytes\":{d},\"capabilities\":[", .{summary.resource_memory_budget_bytes});
+    for (live_cap_metadata.cap_specs, 0..) |spec, i| {
+        if (i != 0) try out.append(allocator, ',');
+        try writeJsonAsciiString(&out, allocator, spec.name);
+    }
+    try out.appendSlice(allocator, "]}");
+    return out.toOwnedSlice(allocator);
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 
@@ -1190,4 +1261,35 @@ test "diagnostic bundle: DEBUG BUNDLE oper egress streams live counters as reass
     defer broken.deinit();
     try testing.expectError(error.WouldBlock, sendNotices(&broken, @as(u8, 7), .{}));
     try testing.expectEqual(@as(usize, 0), broken.notices.items.len);
+}
+
+test "Wave 31: diagnostic_bundle renderOfflineJson emits redacted schema v1 JSON" {
+    const json_bytes = try renderOfflineJson(testing.allocator, .{
+        .server_name = "irc.onyx.example",
+        .node_id = 42,
+        .num_shards = 2,
+        .max_clients = 1024,
+        .tls_enabled = true,
+        .irc_port = 6680,
+        .tls_port = 6697,
+        .ws_port = 8080,
+        .s2s_port = 7000,
+        .media_enabled = false,
+        .mesh_require_secured = true,
+        .mesh_require_pq_auth = false,
+        .relay_v2_authoring = "compat",
+        .resource_memory_budget_bytes = 64 * 1024 * 1024,
+    });
+    defer testing.allocator.free(json_bytes);
+    for (json_bytes) |ch| try testing.expect(ch >= 0x20 and ch <= 0x7e);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json_bytes, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try testing.expectEqual(@as(i64, 1), obj.get("schema_version").?.integer);
+    try testing.expectEqualStrings(kind, obj.get("kind").?.string);
+    try testing.expect(obj.get("offline").?.bool);
+    try testing.expectEqual(@as(i64, 42), obj.get("node_id").?.integer);
+    try testing.expectEqualStrings("compat", obj.get("mesh").?.object.get("relay_v2_authoring").?.string);
+    try testing.expect(obj.get("capabilities").?.array.items.len > 0);
 }

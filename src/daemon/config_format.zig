@@ -3350,6 +3350,27 @@ const startup_only_config_fields = [_][]const u8{
     "oper_ocg2.enabled",
     "oper_ocg2.projection_enabled",
     "oper_ocg2.minting_enabled",
+    // Network identity, mesh trust/authoring, IO reactor, history index bounds,
+    // and experimental media transport are fixed at startup.
+    "network.name",
+    "network.server_name",
+    "network.discoverable",
+    "mesh.trust_roots",
+    "mesh.pq_trust_roots",
+    "mesh.relay_v2_authoring",
+    "mesh.require_secured",
+    "mesh.require_signed_frames",
+    "mesh.require_pq_auth",
+    "media.enabled",
+    "media.dtls13",
+    "media.max_participants",
+    "io.ring_entries",
+    "io.cqe_batch",
+    "io.defer_taskrun",
+    "io.sqpoll",
+    "history.search.max_words",
+    "history.search.max_ids_per_word",
+    "history.search.max_token_bytes",
 };
 
 /// Every field with a proven classification, for change previews.
@@ -3540,6 +3561,11 @@ test "configFieldChanged: detects value, presence, and table changes only" {
     try testing.expect(configFieldChanged(&base, &changed, "tls.cert_path"));
     try testing.expect(!configFieldChanged(&base, &changed, "listen.irc"));
     try testing.expect(classified_config_fields.len >= reloadable_config_fields.len);
+    for (classified_config_fields, 0..) |field, i| {
+        for (classified_config_fields[i + 1 ..]) |other| {
+            try testing.expect(!std.mem.eql(u8, field, other));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -159,7 +159,17 @@ pub const module = registry.Module{
         // operator-gated here. The rest require operator authority, enforced
         // declaratively by the registry (access=.oper).
         .{ .name = "OPER", .handler = oper },
-        .{ .name = "REHASH", .access = .oper, .handler = rehash },
+        .{
+            .name = "REHASH",
+            .access = .oper,
+            .handler = rehash,
+            .summary = "reload supported configuration fields without restarting",
+            .help_long =
+            \\Usage: REHASH
+            \\Example: REHASH
+            \\Run CONFIG PREVIEW first to inspect reloadable vs restart-required keys.
+            ,
+        },
         .{ .name = "GRANT", .access = .oper, .handler = grant, .summary = "grant a registered account operator authority network-wide" },
         .{ .name = "REVOKE", .access = .oper, .handler = revoke, .summary = "revoke a runtime operator grant network-wide" },
         .{ .name = "GRANTS", .access = .oper, .handler = grants, .summary = "list live runtime operator grants" },
@@ -167,7 +177,17 @@ pub const module = registry.Module{
         .{ .name = "CLOSE", .access = .oper, .handler = close },
         .{ .name = "DRAIN", .access = .oper, .handler = drain },
         .{ .name = "UNREJECT", .access = .oper, .handler = unreject },
-        .{ .name = "WARD", .access = .oper, .handler = ward },
+        .{
+            .name = "WARD",
+            .access = .oper,
+            .handler = ward,
+            .summary = "manage node and mesh wards with dry-run impact preview",
+            .help_long =
+            \\Usage: WARD ADD|DEL|LIST|TEST|PREVIEW <match> <pattern> [scope] [action] [secs] [:reason]
+            \\Example: WARD PREVIEW host *.bad.example node expel 3600 -- host=x.bad.example
+            \\Mesh-scope WARD changes follow two-person approval when enabled.
+            ,
+        },
         .{ .name = "SPAMTRAP", .access = .oper, .handler = spamtrap },
         .{ .name = "KLINE", .access = .oper, .handler = kline },
         .{ .name = "DLINE", .access = .oper, .handler = dline },
@@ -194,7 +214,29 @@ pub const module = registry.Module{
         .{ .name = "NETSTAT", .access = .oper, .handler = mesh, .summary = "alias of MESH" },
         .{ .name = "ROUTE", .access = .oper, .handler = route, .summary = "mesh routing table" },
         .{ .name = "NETHEALTH", .access = .oper, .handler = nethealth, .summary = "mesh node liveness (Ripple view)" },
-        .{ .name = "CONFIG", .access = .oper, .handler = configCmd, .summary = "preview pending configuration changes safely" },
-        .{ .name = "DIAG", .access = .oper, .handler = diagCmd, .summary = "emit redacted operator diagnostic bundle" },
+        .{
+            .name = "CONFIG",
+            .access = .oper,
+            .handler = configCmd,
+            .summary = "preview pending configuration changes safely",
+            .help_long =
+            \\Usage: CONFIG <PREVIEW|AUDIT>
+            \\Example: CONFIG PREVIEW
+            \\Example: CONFIG AUDIT
+            \\Read-only: never mutates live config or prints secret values.
+            ,
+        },
+        .{
+            .name = "DIAG",
+            .access = .oper,
+            .handler = diagCmd,
+            .summary = "emit redacted operator diagnostic bundle",
+            .help_long =
+            \\Usage: DIAG <BUNDLE|LATENCY|MEMORY|SECURITY|HELIX>
+            \\Example: DIAG BUNDLE
+            \\Example: DIAG MEMORY
+            \\All emitted fields pass through credential redaction.
+            ,
+        },
     },
 };

@@ -1596,15 +1596,15 @@ fn daemonOwnsTerminationSignals(first: ?[]const u8) bool {
     // These branches exit before a reactor exists. Keep their ordinary signal
     // disposition so interactive stdin/network operations remain interruptible.
     for ([_][]const u8{
-        "setup",              "cloak-audit",               "session-fences", "doctor",                   "acme-issue",                                         "delegated-credential",
-        "--init-private-dir", "--initialize-guest-issuer", "--check-config", "--check-service-identity", "--restore-drill",                                    "--version",
-        "-v",                 "-V",                        "--help",         "-h",                       onyx_server.daemon.helix.live.upgrade_capability_arg,
+        "setup",              "cloak-audit",               "session-fences", "doctor",        "acme-issue",               "delegated-credential",
+        "--init-private-dir", "--initialize-guest-issuer", "--check-config", "--diag-bundle", "--check-service-identity", "--restore-drill",
+        "--version",          "-v",                        "-V",             "--help",        "-h",                       onyx_server.daemon.helix.live.upgrade_capability_arg,
     }) |offline| if (std.mem.eql(u8, arg, offline)) return false;
     return true;
 }
 
 test "termination signal ownership excludes offline commands and retains daemon successors" {
-    for ([_][]const u8{ "setup", "doctor", "cloak-audit", "session-fences", "acme-issue", "delegated-credential", "--check-config", "--check-service-identity", "--restore-drill", "--help", "--version" }) |offline|
+    for ([_][]const u8{ "setup", "doctor", "cloak-audit", "session-fences", "acme-issue", "delegated-credential", "--check-config", "--diag-bundle", "--check-service-identity", "--restore-drill", "--help", "--version" }) |offline|
         try std.testing.expect(!daemonOwnsTerminationSignals(offline));
     for ([_]?[]const u8{ null, "onyx-server.local.toml", "--supervisor", "--strict-existing-identity" }) |daemon|
         try std.testing.expect(daemonOwnsTerminationSignals(daemon));
@@ -2057,6 +2057,54 @@ pub fn main(init: std.process.Init) !void {
         // read/parse error. `--against` compares configured listeners with the
         // file the running daemon booted, and refuses an add, removal, or port
         // move before the operator sends SIGUSR2.
+        if (std.mem.eql(u8, first, "--diag-bundle")) {
+            const path = args.next() orelse {
+                std.debug.print("usage: onyx-server --diag-bundle <config.toml>\n", .{});
+                std.process.exit(2);
+            };
+            if (args.next() != null) {
+                std.debug.print("usage: onyx-server --diag-bundle <config.toml>\n", .{});
+                std.process.exit(2);
+            }
+            const resolver = onyx_server.daemon.config_format.Resolver{
+                .ctx = @ptrCast(&resolver_ctx),
+                .env = envLookup,
+                .file = fileLookup,
+            };
+            const text = std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(onyx_server.daemon.config_format.max_config_bytes)) catch |err| {
+                std.debug.print("diag-bundle ERROR reading {s}: {s}\n", .{ path, @errorName(err) });
+                std.process.exit(1);
+            };
+            defer allocator.free(text);
+            var loaded = onyx_server.daemon.config_boot.loadFromText(allocator, text, srv_cfg, resolver) catch |err| {
+                std.debug.print("diag-bundle ERROR in {s}: {s}\n", .{ path, @errorName(err) });
+                std.process.exit(1);
+            };
+            defer loaded.deinit(allocator);
+            const json_bytes = try onyx_server.daemon.diagnostic_bundle.renderOfflineJson(allocator, .{
+                .server_name = loaded.config.server_name,
+                .node_id = loaded.parsed.node.id,
+                .num_shards = loaded.parsed.limits.num_shards,
+                .max_clients = @intCast(loaded.parsed.limits.max_clients),
+                .tls_enabled = loaded.parsed.tls.enabled,
+                .irc_port = loaded.parsed.listen.irc,
+                .tls_port = loaded.parsed.tls.port,
+                .ws_port = loaded.parsed.listen.ws,
+                .s2s_port = loaded.parsed.listen.s2s,
+                .media_enabled = loaded.parsed.media.enabled,
+                .mesh_require_secured = loaded.parsed.mesh.require_secured,
+                .mesh_require_pq_auth = loaded.parsed.mesh.require_pq_auth,
+                .relay_v2_authoring = @tagName(loaded.parsed.mesh.relay_v2_authoring),
+                .resource_memory_budget_bytes = loaded.config.resource_memory_budget_bytes,
+            });
+            defer allocator.free(json_bytes);
+            var stdout_buf: [4096]u8 = undefined;
+            var stdout = std.Io.File.stdout().writer(init.io, &stdout_buf);
+            try stdout.interface.writeAll(json_bytes);
+            try stdout.interface.writeByte('\n');
+            try stdout.interface.flush();
+            return;
+        }
         if (std.mem.eql(u8, first, "--check-config")) {
             const path = args.next() orelse {
                 std.debug.print("usage: onyx-server --check-config <path> [--against <running.toml>]\n", .{});
@@ -2357,6 +2405,7 @@ pub fn main(init: std.process.Init) !void {
                 \\usage: onyx-server [CONFIG_PATH]
                 \\       onyx-server --initialize-guest-issuer <config.toml>
                 \\       onyx-server --check-config <path>
+                \\       onyx-server --diag-bundle <config.toml>
                 \\       onyx-server --check-service-identity <path>
                 \\       onyx-server --strict-existing-identity <path>
                 \\       onyx-server --init-private-dir <path>  (Windows)

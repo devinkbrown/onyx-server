@@ -71,6 +71,16 @@ pub const module = registry.Module{
         .{ .name = "CREATE", .handler = create },
         .{ .name = "RENAME", .handler = rename },
         .{ .name = "CHANBADWORDS", .handler = chanbadwords },
-        .{ .name = "PRESET", .access = .registered, .handler = preset, .summary = "List, inspect, create, or apply transparent channel permission presets" },
+        .{
+            .name = "PRESET",
+            .access = .registered,
+            .handler = preset,
+            .summary = "List, inspect, create, or apply transparent channel permission presets",
+            .help_long =
+            \\Usage: PRESET <LIST|SHOW|CREATE|APPLY> ...
+            \\Example: PRESET LIST
+            \\Example: PRESET APPLY #room community
+            ,
+        },
     },
 };

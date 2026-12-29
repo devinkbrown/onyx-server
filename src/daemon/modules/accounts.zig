@@ -149,7 +149,18 @@ pub const RECOVER_spec = registry.CommandSpec{ .name = "RECOVER", .feature = acc
 pub const RELEASE_spec = registry.CommandSpec{ .name = "RELEASE", .feature = accounts_feature, .handler = release, .summary = "drop a server hold on your registered nick" };
 pub const CHANNEL_spec = registry.CommandSpec{ .name = "CHANNEL", .feature = accounts_feature, .handler = channel };
 pub const CS_spec = registry.CommandSpec{ .name = "CS", .feature = accounts_feature, .handler = channel };
-pub const SESSION_spec = registry.CommandSpec{ .name = "SESSION", .feature = accounts_feature, .handler = session };
+pub const SESSION_spec = registry.CommandSpec{
+    .name = "SESSION",
+    .feature = accounts_feature,
+    .handler = session,
+    .summary = "inspect, list, health-check, or revoke reusable session attachments",
+    .help_long =
+    \\Usage: SESSION <HEALTH|INSPECT|LIST|REVOKE> ...
+    \\Example: SESSION HEALTH
+    \\Example: SESSION INSPECT
+    \\Never displays raw bearer tokens or resume credentials.
+    ,
+};
 pub const SESSIONTOKEN_spec = registry.CommandSpec{ .name = "SESSIONTOKEN", .feature = accounts_feature, .handler = sessionToken };
 pub const CERTADD_spec = registry.CommandSpec{ .name = "CERTADD", .feature = accounts_feature, .handler = certAdd };
 pub const WEBAUTHN_spec = registry.CommandSpec{ .name = "WEBAUTHN", .min_params = 1, .feature = accounts_feature, .handler = webauthn, .summary = "manage passkeys / passwordless login (REGISTER|REGISTER-FINISH|AUTH|AUTH-FINISH|LIST|REMOVE|RENAME|STATUS)" };

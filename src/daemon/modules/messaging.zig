@@ -65,7 +65,16 @@ pub const module = registry.Module{
         .{ .name = "REDACT", .handler = redact },
         .{ .name = "EDIT", .handler = edit },
         .{ .name = "CHATHISTORY", .handler = chathistory },
-        .{ .name = "SEARCH", .handler = search },
+        .{
+            .name = "SEARCH",
+            .handler = search,
+            .summary = "search visible channel or DM message history (draft/search)",
+            .help_long =
+            \\Usage: SEARCH <target> :<query>
+            \\Example: SEARCH #room :hello world
+            \\Requires draft/search capability and enforces per-client rate limits.
+            ,
+        },
         .{ .name = "MARKREAD", .handler = markread },
         .{ .name = "PINS", .handler = pins },
         .{ .name = "METADATA", .handler = metadata },

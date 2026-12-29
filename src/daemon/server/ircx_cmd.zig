@@ -602,18 +602,30 @@ fn handleAccessPreview(self: anytype, id: client_model.ClientId, conn: *ConnStat
     }
     self.access.now_seconds = self.accessNowSeconds();
     var rows: [16]ircx_access_store.AccessStore.PreviewRow = undefined;
-    const preview = self.access.previewMatch(.{
+    const cloak_ctx = self.cloakMatchContext(conn);
+    const preview = self.access.previewMatchWithCloak(.{
         .channel = channel,
         .level = level,
         .mask = params[3],
         .timeout = timeout,
-    }, subjects, self.access.now_seconds, &rows) catch {
+    }, subjects, cloak_ctx, self.access.now_seconds, &rows) catch {
         try self.noticeTo(conn, "ACCESS PREVIEW unavailable");
         return;
     };
+    const precedence = self.access.previewPrecedence(channel, level, params[3], self.access.now_seconds);
     var line: [default_reply_bytes]u8 = undefined;
     const expiry: u64 = preview.expires_at orelse 0;
-    try self.noticeTo(conn, try std.fmt.bufPrint(&line, "ACCESS PREVIEW channel={s} level={s} matched={d}/{d} shown={d} expires_at={d} expired={} cloak=not_evaluated precedence=not_evaluated", .{ channel, @tagName(level), preview.matched_total, preview.subjects_total, preview.rows.len, expiry, preview.expired }));
+    try self.noticeTo(conn, try std.fmt.bufPrint(&line, "ACCESS PREVIEW channel={s} level={s} matched={d}/{d} shown={d} expires_at={d} expired={} cloak={s} precedence={s}", .{
+        channel,
+        @tagName(level),
+        preview.matched_total,
+        preview.subjects_total,
+        preview.rows.len,
+        expiry,
+        preview.expired,
+        if (cloak_ctx != null) "evaluated" else "unconfigured",
+        precedence.token(),
+    }));
     for (preview.rows) |row| {
         if (!explanationFieldSafe(row.subject)) continue;
         try self.noticeTo(conn, try std.fmt.bufPrint(&line, "ACCESS PREVIEW subject={s} matches={}", .{ row.subject, row.matches }));
@@ -652,12 +664,62 @@ pub fn remindAccessExpiringIssuers(self: anytype) void {
     );
 }
 
+/// Q05: `ACCESS <channel> UNDO <change_id>` — reverse a recorded channel
+/// ACCESS ADD/DELETE as a new authorized, conflict-checked event.
+fn handleAccessUndo(self: anytype, id: client_model.ClientId, conn: *ConnState, params: []const []const u8) !void {
+    if (params.len != 3) {
+        try self.failReply(conn, "ACCESS", "INVALID_USAGE", "Usage: ACCESS <channel> UNDO <change_id>");
+        return;
+    }
+    const channel = params[0];
+    const change_id = std.fmt.parseUnsigned(u64, params[2], 10) catch {
+        try self.failReply(conn, "ACCESS", "INVALID_ID", "Change id must be a positive integer");
+        return;
+    };
+    const level = self.access_undo.levelFor(change_id, channel) orelse {
+        try self.failReply(conn, "ACCESS", "UNDO_NOT_FOUND", "Unknown or evicted ACCESS change id for this channel");
+        return;
+    };
+    if (!self.accessCanManage(id, conn, channel, level)) {
+        try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{channel}, "You're not channel operator");
+        return;
+    }
+    self.access.now_seconds = self.accessNowSeconds();
+    self.syncAccessLocalNode();
+    const access_hlc_before = self.access.hlc;
+    const applied = self.access_undo.applyUndo(&self.access, change_id, channel, conn.session.displayName()) catch |err| {
+        const mapped = switch (err) {
+            error.NotFound => .{ "UNDO_NOT_FOUND", "Unknown or evicted ACCESS change id for this channel" },
+            error.AlreadyUndone => .{ "UNDO_ALREADY_APPLIED", "ACCESS change was already undone" },
+            error.Conflict => .{ "UNDO_CONFLICT", "ACCESS entry changed since this record; undo refused" },
+            else => .{ "UNDO_FAILED", "Could not apply ACCESS undo" },
+        };
+        try self.failReply(conn, "ACCESS", mapped[0], mapped[1]);
+        return;
+    };
+    self.broadcastAccessChangesSince(access_hlc_before, channel);
+    var detail_buf: [256]u8 = undefined;
+    const detail = std.fmt.bufPrint(&detail_buf, "UNDO {d} -> {d} {s} {s}", .{ change_id, applied.undo_id, applied.level.token(), applied.mask }) catch "UNDO";
+    auditAccessChange(self, conn, .undo, channel, detail);
+    var msg_buf: [default_reply_bytes]u8 = undefined;
+    const msg = std.fmt.bufPrint(&msg_buf, "ACCESS UNDO {s} reverted={d} undo_id={d} level={s} mask={s}", .{
+        channel,
+        change_id,
+        applied.undo_id,
+        applied.level.token(),
+        applied.mask,
+    }) catch return;
+    try self.noticeTo(conn, msg);
+}
+
 pub fn handleAccess(self: anytype, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {
     if (try ircx_access_advisor.handleAccessExtended(self, id, conn, parsed)) return;
     if (parsed.param_count >= 2 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[1], "EXPLAIN"))
         return handleAccessExplain(self, id, conn, parsed.paramSlice());
     if (parsed.param_count >= 2 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[1], "PREVIEW"))
         return handleAccessPreview(self, id, conn, parsed.paramSlice());
+    if (parsed.param_count >= 2 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[1], "UNDO"))
+        return handleAccessUndo(self, id, conn, parsed.paramSlice());
     if (parsed.param_count >= 1 and std.mem.eql(u8, parsed.paramSlice()[0], "*")) {
         const req = ircx_saccess.parseAccess(parsed.paramSlice()) catch {
             try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"ACCESS"}, "Invalid ACCESS");
@@ -708,10 +770,13 @@ pub fn handleAccess(self: anytype, id: client_model.ClientId, conn: *ConnState, 
                 self.auditOverrideUse(conn, "ACCESS", a.channel, detail);
             }
             const access_hlc_before = self.access.hlc;
+            const before_snap = self.access.snapshotEntry(a.channel, a.level, a.mask) orelse ircx_access_store.AccessUndoEntrySnapshot{};
             self.access.add(a.channel, a.level, a.mask, conn.session.displayName(), a.timeout) catch {
                 try queueNumeric(conn, .ERR_NOPRIVILEGES, &.{a.channel}, "Cannot add ACCESS entry");
                 return;
             };
+            const after_snap = self.access.snapshotEntry(a.channel, a.level, a.mask) orelse ircx_access_store.AccessUndoEntrySnapshot{};
+            _ = self.access_undo.record(a.channel, a.level, a.mask, before_snap, after_snap);
             self.broadcastAccessChangesSince(access_hlc_before, a.channel);
             const ev = ircx_access_store.EntryView{
                 .channel = a.channel,
@@ -738,11 +803,17 @@ pub fn handleAccess(self: anytype, id: client_model.ClientId, conn: *ConnState, 
                 self.auditOverrideUse(conn, "ACCESS", d.channel, detail);
             }
             const access_hlc_before = self.access.hlc;
+            const before_snap = self.access.snapshotEntry(d.channel, d.level, d.mask) orelse ircx_access_store.AccessUndoEntrySnapshot{};
             // A missed DELETE still stamps a tombstone (it may retract an
             // in-flight ADD), so originate whenever the store accepted
             // the write, not only when a local row existed.
-            if ((self.access.remove(d.channel, d.level, d.mask) catch null) != null)
+            const removed = (self.access.remove(d.channel, d.level, d.mask) catch null) != null;
+            if (removed) {
+                if (before_snap.present) {
+                    _ = self.access_undo.record(d.channel, d.level, d.mask, before_snap, .{});
+                }
                 self.broadcastAccessChangesSince(access_hlc_before, d.channel);
+            }
             if (ircx_access_store.buildAccessDelete(&buf, ctx, d)) |line| {
                 try appendToConn(conn, line);
             } else |_| {}

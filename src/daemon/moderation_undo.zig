@@ -615,6 +615,109 @@ pub const Ledger = struct {
         self.next_id = std.math.clamp(first_id, 1, std.math.maxInt(u64) - 1);
     }
 
+    /// True when `change_id` is retained in this ledger.
+    pub fn contains(self: *const Ledger, change_id: u64) bool {
+        return self.find(change_id) != null;
+    }
+
+    pub const snapshot_magic = "MUND";
+    pub const snapshot_version: u16 = 1;
+
+    /// Serialize retained ledger metadata for durable inspection/export (Q05).
+    /// Layout: "MUND"(4) + version LE(2) + next_id LE(8) + count LE(4) +
+    /// entries[count]: change_id(8), audit_seq(8), action(1), at_ms(8),
+    /// undone_by(8, 0=none), external(1), scope_len(2)+scope, mask_len(2)+mask.
+    pub fn encodeSnapshot(self: *const Ledger, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.appendSlice(allocator, snapshot_magic);
+        var buf8: [8]u8 = undefined;
+        var buf4: [4]u8 = undefined;
+        var buf2: [2]u8 = undefined;
+        std.mem.writeInt(u16, &buf2, snapshot_version, .little);
+        try out.appendSlice(allocator, &buf2);
+        std.mem.writeInt(u64, &buf8, self.next_id, .little);
+        try out.appendSlice(allocator, &buf8);
+        std.mem.writeInt(u32, &buf4, @intCast(self.count), .little);
+        try out.appendSlice(allocator, &buf4);
+
+        var i: usize = 0;
+        while (i < self.count) : (i += 1) {
+            const rec = self.slots[(self.start + i) % cap].?;
+            std.mem.writeInt(u64, &buf8, rec.change_id, .little);
+            try out.appendSlice(allocator, &buf8);
+            std.mem.writeInt(u64, &buf8, rec.audit_seq, .little);
+            try out.appendSlice(allocator, &buf8);
+            try out.append(allocator, @backingInt(rec.action));
+            std.mem.writeInt(i64, &buf8, rec.at_ms, .little);
+            try out.appendSlice(allocator, &buf8);
+            std.mem.writeInt(u64, &buf8, rec.undone_by orelse 0, .little);
+            try out.appendSlice(allocator, &buf8);
+            try out.append(allocator, @intFromBool(rec.externally_changed));
+            std.mem.writeInt(u16, &buf2, @intCast(rec.key.scope.len), .little);
+            try out.appendSlice(allocator, &buf2);
+            try out.appendSlice(allocator, rec.key.scope);
+            std.mem.writeInt(u16, &buf2, @intCast(rec.key.mask.len), .little);
+            try out.appendSlice(allocator, &buf2);
+            try out.appendSlice(allocator, rec.key.mask);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub const SnapshotMeta = struct {
+        next_id: u64,
+        count: usize,
+        last_change_id: u64,
+        undone_count: usize,
+        external_count: usize,
+    };
+
+    /// Strictly validate and summarize an encoded ledger snapshot.
+    pub fn decodeSnapshotSummary(wire: []const u8) !SnapshotMeta {
+        if (wire.len < 18) return error.InvalidSnapshot;
+        if (!std.mem.eql(u8, wire[0..4], snapshot_magic)) return error.InvalidSnapshot;
+        if (std.mem.readInt(u16, wire[4..6], .little) != snapshot_version) return error.InvalidSnapshot;
+        const next_id = std.mem.readInt(u64, wire[6..14], .little);
+        const count = std.mem.readInt(u32, wire[14..18], .little);
+        if (count > cap) return error.InvalidSnapshot;
+
+        var pos: usize = 18;
+        var last_id: u64 = 0;
+        var undone: usize = 0;
+        var external: usize = 0;
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            if (wire.len - pos < 36) return error.InvalidSnapshot;
+            const cid = std.mem.readInt(u64, wire[pos..][0..8], .little);
+            last_id = cid;
+            pos += 8;
+            pos += 8; // audit_seq
+            pos += 1; // action
+            pos += 8; // at_ms
+            if (std.mem.readInt(u64, wire[pos..][0..8], .little) != 0) undone += 1;
+            pos += 8;
+            if (wire[pos] > 1) return error.InvalidSnapshot;
+            if (wire[pos] == 1) external += 1;
+            pos += 1;
+            const scope_len = std.mem.readInt(u16, wire[pos..][0..2], .little);
+            pos += 2;
+            if (wire.len - pos < @as(usize, scope_len) + 2) return error.InvalidSnapshot;
+            pos += scope_len;
+            const mask_len = std.mem.readInt(u16, wire[pos..][0..2], .little);
+            pos += 2;
+            if (wire.len - pos < mask_len) return error.InvalidSnapshot;
+            pos += mask_len;
+        }
+        if (pos != wire.len) return error.InvalidSnapshot;
+        return .{
+            .next_id = next_id,
+            .count = count,
+            .last_change_id = last_id,
+            .undone_count = undone,
+            .external_count = external,
+        };
+    }
+
     pub fn deinit(self: *Ledger) void {
         var i: usize = 0;
         while (i < self.count) : (i += 1) {
@@ -1738,4 +1841,32 @@ test "moderation_undo: AKILL and GLINE are explicitly non-reversible with a stat
     try testing.expectError(error.NotReversible, ledger.record(globalChange(.akill, key, absent(1), FactState.ofWard(w, 2))));
     try testing.expectError(error.NotReversible, ledger.record(globalChange(.gline, key, absent(1), FactState.ofWard(w, 2))));
     try testing.expectEqual(@as(usize, 0), ledger.len());
+}
+
+test "Wave 31: moderation_undo snapshot encodes, summarizes, and rejects malformed wires" {
+    var ledger = Ledger.init(testing.allocator);
+    defer ledger.deinit();
+    const w = quarantineWard();
+    const key = FactKey.ofWard(w.match, w.pattern);
+    const cid = try ledger.record(globalChange(.ward_add, key, absent(1), FactState.ofWard(w, 2)));
+    const wire = try ledger.encodeSnapshot(testing.allocator);
+    defer testing.allocator.free(wire);
+
+    const meta = try Ledger.decodeSnapshotSummary(wire);
+    try testing.expectEqual(@as(usize, 1), meta.count);
+    try testing.expectEqual(cid, meta.last_change_id);
+    try testing.expectEqual(@as(usize, 0), meta.undone_count);
+    try testing.expectEqual(@as(usize, 0), meta.external_count);
+
+    // Reject bad magic, truncated input, and trailing garbage.
+    var bad = try testing.allocator.dupe(u8, wire);
+    defer testing.allocator.free(bad);
+    bad[0] = 'X';
+    try testing.expectError(error.InvalidSnapshot, Ledger.decodeSnapshotSummary(bad));
+    try testing.expectError(error.InvalidSnapshot, Ledger.decodeSnapshotSummary(wire[0 .. wire.len - 1]));
+    var trailing = try testing.allocator.alloc(u8, wire.len + 1);
+    defer testing.allocator.free(trailing);
+    @memcpy(trailing[0..wire.len], wire);
+    trailing[wire.len] = 0;
+    try testing.expectError(error.InvalidSnapshot, Ledger.decodeSnapshotSummary(trailing));
 }

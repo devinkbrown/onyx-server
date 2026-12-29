@@ -6102,6 +6102,8 @@ pub const LinuxServer = struct {
     /// ids start at `moderation_undo.channel_list_id_base`. Allocated on first
     /// record; node-local and non-migrating exactly like `moderation_ledger`.
     moderation_list_ledger: ?*moderation_undo.Ledger = null,
+    /// Bounded Q05 undo ring for channel ACCESS ADD/DELETE operations.
+    access_undo: ircx_access_store.AccessUndoLedger = .{},
     /// Network-wide clone aggregate: local + per-peer connection counts keyed by
     /// salted-IP-hash, for the `max_clones_per_ip_net` cap. Inert when that cap is 0.
     mesh_clones: mesh_clones_mod.MeshClones,
@@ -14208,7 +14210,7 @@ pub const LinuxServer = struct {
                 const nick = conn.session.displayName();
                 if (conn.session.registered() and nick.len != 0 and !std.mem.eql(u8, nick, "*")) {
                     const id = slotClientId(reactor, i, slot.gen);
-                    self.applyVhostLineWithSource(id, conn, next, .generated_address) catch {};
+                    self.applyVhostLineWithSourceQuiet(id, conn, next, .generated_address) catch {};
                     if (!std.mem.eql(u8, conn.session.host(), next)) setPresentedHost(conn, next, .generated_address);
                     // Publish the existing signed public winner first. The
                     // receiver also admits queued prior presence in its prepare
@@ -47329,6 +47331,14 @@ pub const LinuxServer = struct {
     }
 
     pub fn applyVhostLineWithSource(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, new_host: []const u8, source: host_presentation_snapshot.Source) !void {
+        return self.applyVhostLineWithSourceImpl(id, conn, new_host, source, false);
+    }
+
+    pub fn applyVhostLineWithSourceQuiet(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, new_host: []const u8, source: host_presentation_snapshot.Source) !void {
+        return self.applyVhostLineWithSourceImpl(id, conn, new_host, source, true);
+    }
+
+    fn applyVhostLineWithSourceImpl(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, new_host: []const u8, source: host_presentation_snapshot.Source, quiet_notice: bool) !void {
         if (conn.session.account()) |account| {
             if (!self.claimedPersonaAllowsHost(account, new_host)) return error.NotYours;
         }
@@ -47347,20 +47357,22 @@ pub const LinuxServer = struct {
         if (conn.session.hasCap(.chghost)) {
             if (self.enqueueDeliveryMaybeClose(id, msg, false, "") != .delivered) return error.HostChangeDeliveryFailed;
         }
-        var nb: [default_reply_bytes]u8 = undefined;
-        const note = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :Your host is now {s}\r\n", .{ self.serverName(), conn.session.displayName(), new_host }) catch return;
-        if (id.shard == self.rx().shard_id) {
-            // Preserve the active command's labeled reply semantics locally.
-            emitReplyLine(conn, note) catch |err| {
-                self.poisonOwnedDelivery(conn);
-                return err;
-            };
-            self.armSendIfNeeded(conn) catch |err| {
-                self.poisonOwnedDelivery(conn);
-                return err;
-            };
-        } else {
-            if (self.enqueueDeliveryMaybeClose(id, note, false, "") != .delivered) return error.HostChangeDeliveryFailed;
+        if (!quiet_notice) {
+            var nb: [default_reply_bytes]u8 = undefined;
+            const note = std.fmt.bufPrint(&nb, ":{s} NOTICE {s} :Your host is now {s}\r\n", .{ self.serverName(), conn.session.displayName(), new_host }) catch return;
+            if (id.shard == self.rx().shard_id) {
+                // Preserve the active command's labeled reply semantics locally.
+                emitReplyLine(conn, note) catch |err| {
+                    self.poisonOwnedDelivery(conn);
+                    return err;
+                };
+                self.armSendIfNeeded(conn) catch |err| {
+                    self.poisonOwnedDelivery(conn);
+                    return err;
+                };
+            } else {
+                if (self.enqueueDeliveryMaybeClose(id, note, false, "") != .delivered) return error.HostChangeDeliveryFailed;
+            }
         }
         // Complete the subject's notification custody before allocating a large
         // MONITOR watcher list. A failed fanout cannot silently lose its own

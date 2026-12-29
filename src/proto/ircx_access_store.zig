@@ -699,6 +699,74 @@ pub const AccessStore = struct {
         };
     }
 
+    pub const PrecedenceHint = enum {
+        effective,
+        duplicate_exact,
+        shadowed_by_higher_level,
+
+        pub fn token(self: PrecedenceHint) []const u8 {
+            return switch (self) {
+                .effective => "effective",
+                .duplicate_exact => "duplicate_exact",
+                .shadowed_by_higher_level => "shadowed_by_higher_level",
+            };
+        }
+    };
+
+    fn levelRank(level: Level) u8 {
+        return switch (level) {
+            .founder => 5,
+            .owner => 4,
+            .host => 3,
+            .voice => 2,
+            .grant => 1,
+            .deny => 0,
+        };
+    }
+
+    /// Read-only precedence hint comparing a proposed rule against live,
+    /// non-expired entries for the exact `(channel, mask)` tuple (P08).
+    pub fn previewPrecedence(
+        self: *const AccessStore,
+        channel: []const u8,
+        level: Level,
+        mask: []const u8,
+        now_seconds: u64,
+    ) PrecedenceHint {
+        var exact_dup = false;
+        var higher = false;
+        for (self.entries.items) |entry| {
+            if (!std.ascii.eqlIgnoreCase(entry.channel, channel)) continue;
+            if (!std.ascii.eqlIgnoreCase(entry.mask, mask)) continue;
+            if (entry.expires_at) |exp| {
+                if (now_seconds >= exp) continue;
+            }
+            if (entry.level == level) {
+                exact_dup = true;
+            } else if (levelRank(entry.level) > levelRank(level)) {
+                higher = true;
+            }
+        }
+        if (exact_dup) return .duplicate_exact;
+        if (higher) return .shadowed_by_higher_level;
+        return .effective;
+    }
+
+    /// Snapshot the current live entry fields matching `(channel, level, mask)`
+    /// into caller-owned fixed buffers for conflict-checked undo recording.
+    pub fn snapshotEntry(self: *const AccessStore, channel: []const u8, level: Level, mask: []const u8) ?AccessUndoEntrySnapshot {
+        const idx = self.findIndex(channel, level, mask) orelse return null;
+        const entry = self.entries.items[idx];
+        var snap = AccessUndoEntrySnapshot{
+            .present = true,
+            .duration = entry.duration,
+        };
+        const n = @min(entry.set_by.len, snap.set_by_buf.len);
+        @memcpy(snap.set_by_buf[0..n], entry.set_by[0..n]);
+        snap.set_by_len = @intCast(n);
+        return snap;
+    }
+
     pub fn deinit(self: *AccessStore) void {
         for (self.entries.items) |entry| freeEntry(self.allocator, entry);
         self.entries.deinit(self.allocator);
@@ -3093,4 +3161,169 @@ test "preview cap truncates in input order and store is unchanged" {
         try std.testing.expectEqual(want.hlc, got.hlc);
         try std.testing.expectEqual(want.origin_node, got.origin_node);
     }
+}
+
+pub const AccessUndoEntrySnapshot = struct {
+    present: bool = false,
+    set_by_buf: [DEFAULT_MAX_SET_BY_BYTES]u8 = undefined,
+    set_by_len: u8 = 0,
+    duration: ?u64 = null,
+
+    pub fn setBy(self: *const AccessUndoEntrySnapshot) []const u8 {
+        return self.set_by_buf[0..self.set_by_len];
+    }
+
+    pub fn eql(a: AccessUndoEntrySnapshot, b: AccessUndoEntrySnapshot) bool {
+        if (a.present != b.present) return false;
+        if (!a.present) return true;
+        return a.duration == b.duration and std.mem.eql(u8, a.setBy(), b.setBy());
+    }
+};
+
+pub const AccessUndoApplied = struct {
+    undo_id: u64,
+    level: Level,
+    mask: []const u8,
+};
+
+pub const AccessUndoError = error{
+    NotFound,
+    AlreadyUndone,
+    Conflict,
+} || StoreError;
+
+/// Bounded, zero-heap-allocation ring of reversible channel ACCESS ADD/DELETE
+/// changes with exact conflict detection against live store state (Q05).
+pub const AccessUndoLedger = struct {
+    pub const max_entries: usize = 64;
+
+    const Record = struct {
+        occupied: bool = false,
+        id: u64 = 0,
+        channel_buf: [DEFAULT_MAX_CHANNEL_BYTES]u8 = undefined,
+        channel_len: u8 = 0,
+        level: Level = .voice,
+        mask_buf: [DEFAULT_MAX_MASK_BYTES]u8 = undefined,
+        mask_len: u8 = 0,
+        before: AccessUndoEntrySnapshot = .{},
+        after: AccessUndoEntrySnapshot = .{},
+        undone_by: ?u64 = null,
+
+        fn channel(self: *const Record) []const u8 {
+            return self.channel_buf[0..self.channel_len];
+        }
+
+        fn mask(self: *const Record) []const u8 {
+            return self.mask_buf[0..self.mask_len];
+        }
+    };
+
+    slots: [max_entries]Record = @splat(.{}),
+    next_id: u64 = 1,
+    write_idx: usize = 0,
+
+    pub fn record(
+        self: *AccessUndoLedger,
+        channel: []const u8,
+        level: Level,
+        mask: []const u8,
+        before: AccessUndoEntrySnapshot,
+        after: AccessUndoEntrySnapshot,
+    ) ?u64 {
+        if (channel.len == 0 or channel.len > DEFAULT_MAX_CHANNEL_BYTES) return null;
+        if (mask.len == 0 or mask.len > DEFAULT_MAX_MASK_BYTES) return null;
+        const id = self.next_id;
+        self.next_id +%= 1;
+        if (self.next_id == 0) self.next_id = 1;
+        var slot = &self.slots[self.write_idx];
+        slot.* = .{
+            .occupied = true,
+            .id = id,
+            .channel_len = @intCast(channel.len),
+            .level = level,
+            .mask_len = @intCast(mask.len),
+            .before = before,
+            .after = after,
+            .undone_by = null,
+        };
+        @memcpy(slot.channel_buf[0..channel.len], channel);
+        @memcpy(slot.mask_buf[0..mask.len], mask);
+        self.write_idx = (self.write_idx + 1) % max_entries;
+        return id;
+    }
+
+    fn find(self: *AccessUndoLedger, change_id: u64, channel: []const u8) ?*Record {
+        for (&self.slots) |*slot| {
+            if (!slot.occupied or slot.id != change_id) continue;
+            if (!std.ascii.eqlIgnoreCase(slot.channel(), channel)) return null;
+            return slot;
+        }
+        return null;
+    }
+
+    pub fn levelFor(self: *AccessUndoLedger, change_id: u64, channel: []const u8) ?Level {
+        const rec = self.find(change_id, channel) orelse return null;
+        return rec.level;
+    }
+
+    pub fn applyUndo(
+        self: *AccessUndoLedger,
+        store: *AccessStore,
+        change_id: u64,
+        channel: []const u8,
+        actor: []const u8,
+    ) AccessUndoError!AccessUndoApplied {
+        const rec = self.find(change_id, channel) orelse return error.NotFound;
+        if (rec.undone_by != null) return error.AlreadyUndone;
+        const live = store.snapshotEntry(rec.channel(), rec.level, rec.mask()) orelse AccessUndoEntrySnapshot{};
+        if (!live.eql(rec.after)) return error.Conflict;
+
+        if (rec.before.present) {
+            try store.add(rec.channel(), rec.level, rec.mask(), actor, rec.before.duration);
+        } else {
+            _ = try store.remove(rec.channel(), rec.level, rec.mask());
+        }
+        const after_undo = store.snapshotEntry(rec.channel(), rec.level, rec.mask()) orelse AccessUndoEntrySnapshot{};
+        const undo_id = self.record(rec.channel(), rec.level, rec.mask(), live, after_undo) orelse 0;
+        rec.undone_by = undo_id;
+        return .{ .undo_id = undo_id, .level = rec.level, .mask = rec.mask() };
+    }
+};
+
+test "Wave 31: AccessUndoLedger enforces conflict checks and previewPrecedence detects duplicates and shadowing" {
+    var store = AccessStore.init(std.testing.allocator);
+    defer store.deinit();
+    var ledger: AccessUndoLedger = .{};
+    store.now_seconds = 100;
+
+    // Empty store -> effective.
+    try std.testing.expectEqual(AccessStore.PrecedenceHint.effective, store.previewPrecedence("#ops", .voice, "*!*@example.com", 100));
+
+    // Record ADD.
+    const before = store.snapshotEntry("#ops", .voice, "*!*@example.com") orelse AccessUndoEntrySnapshot{};
+    try store.add("#ops", .voice, "*!*@example.com", "Op", null);
+    const after = store.snapshotEntry("#ops", .voice, "*!*@example.com").?;
+    const id1 = ledger.record("#ops", .voice, "*!*@example.com", before, after).?;
+
+    // Duplicate exact and shadowed by higher level.
+    try std.testing.expectEqual(AccessStore.PrecedenceHint.duplicate_exact, store.previewPrecedence("#ops", .voice, "*!*@example.com", 100));
+    try store.add("#ops", .host, "*!*@example.com", "Op", null);
+    try std.testing.expectEqual(AccessStore.PrecedenceHint.shadowed_by_higher_level, store.previewPrecedence("#ops", .grant, "*!*@example.com", 100));
+
+    // Wrong channel fails closed.
+    try std.testing.expectError(error.NotFound, ledger.applyUndo(&store, id1, "#other", "Op"));
+
+    // Undo removes the VOICE entry; double-undo fails closed.
+    const applied = try ledger.applyUndo(&store, id1, "#ops", "Op");
+    try std.testing.expect(applied.undo_id != 0);
+    try std.testing.expect(store.snapshotEntry("#ops", .voice, "*!*@example.com") == null);
+    try std.testing.expectError(error.AlreadyUndone, ledger.applyUndo(&store, id1, "#ops", "Op"));
+
+    // External modification causes conflict refusal.
+    const b2 = store.snapshotEntry("#ops", .voice, "*!*@conflict.test") orelse AccessUndoEntrySnapshot{};
+    try store.add("#ops", .voice, "*!*@conflict.test", "Op", null);
+    const a2 = store.snapshotEntry("#ops", .voice, "*!*@conflict.test").?;
+    const id2 = ledger.record("#ops", .voice, "*!*@conflict.test", b2, a2).?;
+    try store.add("#ops", .voice, "*!*@conflict.test", "OtherOp", 300);
+    try std.testing.expectError(error.Conflict, ledger.applyUndo(&store, id2, "#ops", "Op"));
 }

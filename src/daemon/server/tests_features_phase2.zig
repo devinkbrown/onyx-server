@@ -847,3 +847,74 @@ test "Wave 28: isValidHostnameCached, connectionTier, connectionShedLevel, TAGMS
     try ts.expectContains(alice.send_buf[0..alice.send_len], "FAIL SEARCH RATE_LIMITED");
     try ts.expectContains(alice.send_buf[0..alice.send_len], "Rate limit exceeded");
 }
+
+test "Wave 31: Q10 quiet cloak rotation, P08 ACCESS PREVIEW cloak/precedence, and Q05 ACCESS UNDO" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer ts.clearCurrentReactor();
+    const allocator = std.testing.allocator;
+
+    const server = ts.createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = std.testing.io,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    ts.setCurrentReactor(&server.reactors[0]);
+    server.start();
+
+    const op_id = try ts.addTestLocalClient(server, "W31Op", "w31op");
+    const op = server.connFor(op_id).?;
+    op.session.registration.registered = true;
+    op.send_armed = true;
+    op.session.addCap(.chghost);
+    try ts.reconcileTestOper(&op.session, srv.oper_mod.OperPrivileges.full, "admin", "Admin");
+
+    // 1. Q10: quiet rotation suppresses alarming NOTICE while delivering CHGHOST.
+    op.send_len = 0;
+    try server.applyVhostLineWithSourceQuiet(op_id, op, "rotated.opq4.onyx", .generated_address);
+    const quiet_out = op.send_buf[0..op.send_len];
+    try ts.expectContains(quiet_out, "CHGHOST ");
+    try ts.expectContains(quiet_out, "rotated.opq4.onyx");
+    try std.testing.expect(std.mem.indexOf(u8, quiet_out, "NOTICE ") == null);
+
+    // Explicit host change still emits NOTICE.
+    op.send_len = 0;
+    try server.applyVhostLineWithSource(op_id, op, "manual.example", .operator);
+    const loud_out = op.send_buf[0..op.send_len];
+    try ts.expectContains(loud_out, "NOTICE ");
+    try ts.expectContains(loud_out, "Your host is now manual.example");
+
+    // 2. P08: ACCESS PREVIEW reports cloak=unconfigured|evaluated and live precedence hint.
+    try server.joinOne(op_id, op, "#w31", null, 0);
+    op.send_len = 0;
+    const prev_line = try irc_line.parseLine("ACCESS #w31 PREVIEW VOICE *!*@example.com alice!u@example.com");
+    try server.handleAccess(op_id, op, &prev_line);
+    try ts.expectContains(op.send_buf[0..op.send_len], "cloak=unconfigured precedence=effective");
+
+    // 3. Q05: ACCESS ADD records undo entry; ACCESS UNDO reverses it and rejects double-undo.
+    op.send_len = 0;
+    const add_line = try irc_line.parseLine("ACCESS #w31 ADD VOICE *!*@example.com");
+    try server.handleAccess(op_id, op, &add_line);
+    try std.testing.expect(server.access.snapshotEntry("#w31", .voice, "*!*@example.com") != null);
+
+    op.send_len = 0;
+    const prev_dup = try irc_line.parseLine("ACCESS #w31 PREVIEW VOICE *!*@example.com alice!u@example.com");
+    try server.handleAccess(op_id, op, &prev_dup);
+    try ts.expectContains(op.send_buf[0..op.send_len], "precedence=duplicate_exact");
+
+    op.send_len = 0;
+    const undo_line = try irc_line.parseLine("ACCESS #w31 UNDO 1");
+    try server.handleAccess(op_id, op, &undo_line);
+    try ts.expectContains(op.send_buf[0..op.send_len], "ACCESS UNDO #w31 reverted=1");
+    try std.testing.expect(server.access.snapshotEntry("#w31", .voice, "*!*@example.com") == null);
+
+    op.send_len = 0;
+    try server.handleAccess(op_id, op, &undo_line);
+    try ts.expectContains(op.send_buf[0..op.send_len], "UNDO_ALREADY_APPLIED");
+}
