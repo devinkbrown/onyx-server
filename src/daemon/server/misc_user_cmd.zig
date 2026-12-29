@@ -283,6 +283,10 @@ pub fn handleUnfurl(self: anytype, conn: *ConnState, parsed: *const irc_line.Lin
         try self.noticeTo(conn, "UNFURL: https URLs only");
         return;
     };
+    if (target.literal == null and !self.isValidHostnameCached(target.host)) {
+        try self.noticeTo(conn, "UNFURL: invalid host");
+        return;
+    }
     const addr = resolveUnfurlAddress(self, target) catch |err| {
         try self.noticeTo(conn, if (err == error.PrivateUnfurlAddress) "UNFURL: address refused" else "UNFURL: could not resolve");
         return;

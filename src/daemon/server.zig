@@ -27405,6 +27405,26 @@ pub const LinuxServer = struct {
         return self.validation_cache.isValidNick(nick, &self.stats);
     }
 
+    pub fn isValidHostnameCached(self: *LinuxServer, host: []const u8) bool {
+        return self.validation_cache.isValidHostname(host, &self.stats);
+    }
+
+    pub fn connectionTier(self: *const LinuxServer, conn: *const ConnState, is_chanop: bool) rate_budget_governor.Tier {
+        _ = self;
+        return rate_budget_governor.tierFor(
+            conn.session.registered(),
+            conn.session.account() != null,
+            is_chanop,
+            conn.session.isOper(),
+        );
+    }
+
+    pub fn connectionShedLevel(self: *const LinuxServer, conn: *const ConnState) rate_budget_governor.ShedLevel {
+        _ = self;
+        const queued: usize = @intCast(@min(sendq.backlog(conn), @as(u64, std.math.maxInt(usize))));
+        return rate_budget_governor.classifyConnectionShed(queued, conn.sendq_cap);
+    }
+
     pub fn admitRateBudget(self: *LinuxServer, key: u64, tier: rate_budget_governor.Tier, cost: u32) bool {
         const ok = self.rate_governor.admit(key, tier, cost, self.nowMs());
         if (!ok) self.stats.onRateBudgetThrottled();

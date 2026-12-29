@@ -748,3 +748,102 @@ test "audit-fix regressions: mesh trust roots fail closed, SHUN/WARD overflow sa
         .mask = .{},
     }, "{}"));
 }
+
+test "Wave 28: isValidHostnameCached, connectionTier, connectionShedLevel, TAGMSG shedding, UNFURL host cache, and SEARCH governor" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer ts.clearCurrentReactor();
+    const allocator = std.testing.allocator;
+
+    const server = ts.createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = std.testing.io,
+        .unfurl_enabled = true,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    ts.setCurrentReactor(&server.reactors[0]);
+    server.start();
+
+    // 1. isValidHostnameCached caches hits/misses and rejects invalid DNS hosts.
+    const hits0 = server.validation_cache.hits();
+    const misses0 = server.validation_cache.misses();
+    try std.testing.expect(server.isValidHostnameCached("irc.onyx.example"));
+    try std.testing.expect(server.isValidHostnameCached("irc.onyx.example"));
+    try std.testing.expect(!server.isValidHostnameCached("bad_host.example"));
+    try std.testing.expect(server.isValidHostnameCached("xn--nxasmq6b.example"));
+    try std.testing.expectEqual(hits0 + 1, server.validation_cache.hits());
+    try std.testing.expectEqual(misses0 + 3, server.validation_cache.misses());
+
+    const alice_id = try ts.addTestLocalClient(server, "W28Alice", "w28alice");
+    const bob_id = try ts.addTestLocalClient(server, "W28Bob", "w28bob");
+    const alice = server.connFor(alice_id).?;
+    const bob = server.connFor(bob_id).?;
+    alice.session.registration.registered = true;
+    bob.session.registration.registered = true;
+    alice.send_armed = true;
+    bob.send_armed = true;
+    alice.session.addCap(.message_tags);
+    bob.session.addCap(.message_tags);
+    alice.session.addCap(.search);
+    alice.unfurl_opt_in = true;
+
+    // 2. UNFURL uses isValidHostnameCached before DNS resolution.
+    alice.send_len = 0;
+    const bad_unfurl = try irc_line.parseLine("UNFURL https://bad_host.example/a");
+    try server.handleUnfurl(alice, &bad_unfurl);
+    try ts.expectContains(alice.send_buf[0..alice.send_len], "UNFURL: invalid host");
+
+    // 3. connectionTier resolves unregistered -> registered -> verified -> channel_op -> oper.
+    var raw_conn = srv.ConnState{};
+    try std.testing.expectEqual(rate_budget_governor.Tier.unregistered, server.connectionTier(&raw_conn, false));
+    raw_conn.session.registration.registered = true;
+    try std.testing.expectEqual(rate_budget_governor.Tier.registered, server.connectionTier(&raw_conn, false));
+    try std.testing.expectEqual(rate_budget_governor.Tier.verified, server.connectionTier(alice, false));
+    try std.testing.expectEqual(rate_budget_governor.Tier.channel_op, server.connectionTier(alice, true));
+    try ts.reconcileTestOper(&alice.session, srv.oper_mod.OperPrivileges.full, "admin", "Admin");
+    try std.testing.expectEqual(rate_budget_governor.Tier.oper, server.connectionTier(alice, true));
+
+    // 4. Optional ephemeral TAGMSG is shed at SendQ >= drop_optional; durable TAGMSG and PRIVMSG are kept.
+    _ = try server.world.join("#w28", srv.worldIdFromClient(alice_id));
+    _ = try server.world.join("#w28", srv.worldIdFromClient(bob_id));
+    const fill = (bob.send_buf.len * 86) / 100;
+    bob.send_offset = 0;
+    bob.send_len = fill;
+    bob.sendq_cap = bob.send_buf.len;
+    @memset(bob.send_buf[0..fill], ' ');
+    try std.testing.expectEqual(rate_budget_governor.ShedLevel.drop_optional, server.connectionShedLevel(bob));
+
+    const typing_line = try irc_line.parseLine("@+typing=active TAGMSG #w28");
+    try server.handleTagmsg(alice_id, alice, &typing_line);
+    try std.testing.expectEqual(fill, bob.send_len);
+
+    const react_line = try irc_line.parseLine("@+draft/react=:+1: TAGMSG #w28");
+    try server.handleTagmsg(alice_id, alice, &react_line);
+    try std.testing.expect(bob.send_len > fill);
+    try ts.expectContains(bob.send_buf[fill..bob.send_len], "TAGMSG #w28");
+
+    const len_after_react = bob.send_len;
+    const privmsg_line = try irc_line.parseLine("PRIVMSG #w28 :must-deliver");
+    try server.handleMessage(alice_id, alice, &privmsg_line, "PRIVMSG");
+    try std.testing.expect(bob.send_len > len_after_react);
+    try ts.expectContains(bob.send_buf[len_after_react..bob.send_len], "PRIVMSG #w28 :must-deliver");
+
+    // 5. SEARCH enforces the tiered rate governor even when last_search_ms is reset.
+    const tier = server.connectionTier(alice, false);
+    const budget = server.rate_governor.config.budgetFor(tier);
+    var i: u32 = 0;
+    while (i < budget.burst_tokens) : (i += 1) {
+        try std.testing.expect(server.admitRateBudget(@intFromPtr(alice), tier, 1));
+    }
+    alice.last_search_ms = 0;
+    alice.send_len = 0;
+    try server.handleSearch(alice_id, alice, "SEARCH #w28 :hello");
+    try ts.expectContains(alice.send_buf[0..alice.send_len], "FAIL SEARCH RATE_LIMITED");
+    try ts.expectContains(alice.send_buf[0..alice.send_len], "Rate limit exceeded");
+}

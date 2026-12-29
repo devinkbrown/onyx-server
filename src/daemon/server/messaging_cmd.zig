@@ -60,6 +60,7 @@ const overrideActive = server_mod.LinuxServer.overrideActive;
 const permission_explain = server_mod.permission_explain;
 const platform = server_mod.platform;
 const queueNumeric = server_mod.queueNumeric;
+const rate_budget_governor = server_mod.rate_budget_governor;
 const retainCloseReason = server_mod.LinuxServer.retainCloseReason;
 const rewriteDccOfferToSender = server_mod.rewriteDccOfferToSender;
 const s2s_link = server_mod.s2s_link;
@@ -201,6 +202,9 @@ pub fn handleTagmsg(self: anytype, id: client_model.ClientId, conn: *ConnState, 
             if (mid.eql(id) and !echo) continue;
             if (self.memberSkipsChatter(mid, tagmsg_chatter)) continue;
             const mconn = self.connFor(mid) orelse continue;
+            if (!tagmsgHistoryEligible(tags) and
+                @backingInt(self.connectionShedLevel(mconn)) >= @backingInt(rate_budget_governor.ShedLevel.drop_optional))
+                continue;
             var visible_tags_buf: [irc_line.max_client_tags_raw_len]u8 = undefined;
             if (clientTagsForSession(&mconn.session, tags, &visible_tags_buf).len == 0) continue;
             self.deliverTaggedMode(

@@ -72,10 +72,15 @@ pub fn handle(self: anytype, world_id: anytype, conn: anytype, line: []const u8)
         return;
     }
 
-    // Rate limit (anti-abuse): reject a too-fast second SEARCH.
+    // Rate limit (anti-abuse): reject a too-fast second SEARCH or an exhausted
+    // tiered rate-budget bucket.
     const now = self.nowMs();
     if (conn.last_search_ms != 0 and now - conn.last_search_ms < rate_limit_ms) {
         try self.failReply(conn, "SEARCH", "RATE_LIMITED", "Please wait before searching again");
+        return;
+    }
+    if (!self.admitRateBudget(@intFromPtr(conn), self.connectionTier(conn, false), 1)) {
+        try self.failReply(conn, "SEARCH", "RATE_LIMITED", "Rate limit exceeded; retry shortly");
         return;
     }
 
@@ -269,6 +274,12 @@ test "search_cmd: enforces historyPolicyAllows and gated-bot history grants" {
 
         pub fn nowMs(_: *const @This()) i64 {
             return 10_000;
+        }
+        pub fn connectionTier(_: *const @This(), _: *const MockConn, _: bool) u8 {
+            return 0;
+        }
+        pub fn admitRateBudget(_: *const @This(), _: u64, _: u8, _: u32) bool {
+            return true;
         }
         pub fn grantNowU64(_: *const @This()) u64 {
             return 10_000;
