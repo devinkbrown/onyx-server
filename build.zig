@@ -1945,6 +1945,32 @@ pub fn build(b: *std.Build) void {
     const release_install = b.addInstallArtifact(release_exe, .{});
     release_step.dependOn(&release_install.step);
 
+    // `zig build release-safe` — stripped ReleaseSafe daemon with its own
+    // ReleaseSafe core module (keeps `zig build release` as ReleaseFast).
+    const release_safe_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize_release_safe,
+        .link_libc = needs_libc,
+        .strip = true,
+    });
+    release_safe_mod.addImport("build_info", build_info_mod);
+    const release_safe_step = b.step("release-safe", "Build a safety-checked, stripped daemon (ReleaseSafe)");
+    const release_safe_exe = b.addExecutable(.{
+        .name = "onyx-server",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize_release_safe,
+            .link_libc = needs_libc,
+            .strip = true,
+            .imports = &.{.{ .name = "onyx_server", .module = release_safe_mod }},
+        }),
+    });
+    if (windows_self_hosted) release_safe_exe.use_llvm = false;
+    const release_safe_install = b.addInstallArtifact(release_safe_exe, .{});
+    release_safe_step.dependOn(&release_safe_install.step);
+
     // `zig build package` — a deployment bundle: the optimized daemon binary plus
     // the operational assets an operator needs to stand a node up, all staged into
     // the install prefix (`zig-out/` by default; override with `--prefix`). This

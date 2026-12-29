@@ -29,6 +29,10 @@ jobs:
         run: |
           python3 -B tools/test_check_docs.py
           python3 -B tools/check_docs.py
+      - name: Toolkit and BSD/macOS packaging checks
+        run: |
+          python3 .agents/skills/onyx-server-agent-toolkit/scripts/validate_toolkit.py
+          python3 -B tools/test_bsd_packaging.py
       # Use the official release archive and verify the pinned archive digest.
       - name: Install Zig ${{ env.ZIG_VERSION }}
         run: |
@@ -42,10 +46,18 @@ jobs:
           test "$("${install_root}/zig-x86_64-linux-${ZIG_VERSION}/zig" version)" = "$ZIG_VERSION"
           echo "${install_root}/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
       - run: zig version
+      - name: Format check
+        run: zig fmt --check src/
       # `zig build check` semantically analyses the daemon without emitting a
       # binary — the fastest signal that the tree still compiles.
       - name: Semantic check
         run: zig build check
+      - name: Cross-target semantic checks
+        run: |
+          zig build check -Dtarget=aarch64-linux-musl
+          zig build check -Dtarget=x86_64-freebsd
+          zig build check -Dtarget=x86_64-openbsd
+          zig build check -Dtarget=aarch64-macos
 
   windows-native:
     name: native Windows full daemon
@@ -473,6 +485,28 @@ jobs:
           zig build ct-check -Doptimize=safe
       - name: Run exploit regression suite
         run: zig build test-exploit --summary all
+      - name: Run CLI test suite
+        run: zig build test-cli --summary all
+      - name: Verify gap holds
+        run: zig build test-cached -- --test-filter=gap_holds
+      - name: Build and verify ReleaseSafe static musl artifact
+        run: |
+          zig build release-safe -Dtarget=x86_64-linux-musl
+          python3 - zig-out/bin/onyx-server <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          # LLD tail-merges "safe\0" onto "unsafe\0" in .rodata.str1.1, so check
+          # for the NUL-terminated suffix plus compiled-in runtime safety checks,
+          # while forbidding any non-ReleaseSafe mode tag from either root.
+          if b"safe\x00" not in data:
+              sys.exit("artifact lacks the 'safe' build-mode tag")
+          for safety in (b"index out of bounds", b"integer overflow"):
+              if safety not in data:
+                  sys.exit(f"artifact lacks ReleaseSafe runtime safety string {safety!r}")
+          for other in (b"\x00debug\x00", b"\x00fast\x00", b"\x00small\x00"):
+              if other in data:
+                  sys.exit(f"artifact embeds a non-ReleaseSafe build-mode tag {other!r}")
+          PY
       - name: Run ReleaseSafe TLS and mesh assurance suites
         run: |
           zig build test-tls-verbose -Doptimize=safe --summary all
