@@ -3,7 +3,9 @@
 
 //! In-process IRC services over OroStore with typed results and no IRC I/O.
 const std = @import("std");
+const builtin = @import("builtin");
 
+const argon2_kdf = @import("../crypto/argon2_kdf.zig");
 const sign = @import("../crypto/sign.zig");
 const store_mod = @import("store.zig");
 const store_contracts = @import("store/contracts.zig");
@@ -139,6 +141,14 @@ const hash_hex_len = hash_len * 2;
 const generation_len = 16;
 const generation_hex_len = generation_len * 2;
 pub const default_pbkdf2_rounds: u32 = 100_000;
+/// Production OWASP Argon2id cost parameters (t=2, m=64 MiB, p=1).
+pub const production_argon2_params: argon2_kdf.Params = argon2_kdf.default_params;
+/// Default Argon2id cost parameters: reduced in unit test builds to keep the
+/// test suite fast while production builds always use `production_argon2_params`.
+pub const default_argon2_params: argon2_kdf.Params = if (builtin.is_test)
+    .{ .t = 1, .m = 64, .p = 1 }
+else
+    production_argon2_params;
 pub const default_password_min_len: usize = 8;
 pub const default_password_max_len: usize = 512;
 pub const password_policy_min_len_max: usize = 64;
@@ -149,8 +159,10 @@ pub const password_policy_max_len: usize = 4096;
 /// hardcoded behaviour; the orchestrator overlays the `[accounts]` TOML section
 /// via `Config.applyToml` before constructing `Services`.
 pub const Config = struct {
-    /// PBKDF2-HMAC-SHA256 iteration count for account password hashing.
+    /// PBKDF2-HMAC-SHA256 iteration count for legacy account password checks.
     pbkdf2_rounds: u32 = default_pbkdf2_rounds,
+    /// Argon2id parameters for newly registered/rehashed account passwords.
+    argon2_params: argon2_kdf.Params = default_argon2_params,
     /// Minimum length for newly registered or changed account passwords.
     password_min_len: usize = default_password_min_len,
     /// Maximum length for newly registered or changed account passwords.
@@ -179,6 +191,8 @@ pub const Config = struct {
 
 const account_version = "A1";
 const account_version_v2 = "A2";
+const account_version_v3 = "A3";
+const phc_max: usize = 128;
 const channel_version = "C1";
 const channel_version_v2 = "C2";
 const access_version = "X1";
@@ -516,13 +530,31 @@ pub const CommandResult = union(enum) {
     set_channel: ChannelInfo,
 };
 
+const PasswordVerifier = union(enum) {
+    pbkdf2: struct {
+        salt: [salt_len]u8,
+        hash: [hash_len]u8,
+    },
+    argon2id: InlineText(phc_max),
+};
+
 const AccountRecord = struct {
     name: AccountName,
-    salt: [salt_len]u8,
-    hash: [hash_len]u8,
+    verifier: PasswordVerifier,
     email: Email = Email.empty(),
     email_verified: bool = false,
     flags: u32 = 0,
+
+    fn verifierSalt(self: AccountRecord) [salt_len]u8 {
+        return switch (self.verifier) {
+            .pbkdf2 => |p| p.salt,
+            .argon2id => |phc| blk: {
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(phc.asSlice(), &digest, .{});
+                break :blk digest[0..salt_len].*;
+            },
+        };
+    }
 
     fn allowsPasswordLogin(self: AccountRecord) bool {
         return (self.flags & (account_flag_suspended | account_flag_forbidden | account_flag_passkey_only)) == 0;
@@ -2990,18 +3022,11 @@ pub const Services = struct {
         if (self.store.family(.accounts).get(key.asSlice()) != null) return error.AlreadyExists;
         try self.validateNewPassword(password);
 
-        var salt: [salt_len]u8 = undefined;
-        defer secureZero(salt[0..]);
-        self.store.io.randomSecure(&salt) catch self.store.io.random(&salt);
-
-        var hash: [hash_len]u8 = undefined;
-        defer secureZero(hash[0..]);
-        try hashPassword(&hash, password, &salt, self.cfg.pbkdf2_rounds);
+        const phc = try hashPasswordArgon2(self.store.allocator, password, self.cfg.argon2_params);
 
         const record = AccountRecord{
             .name = AccountName.init(key.asSlice()) catch return error.InvalidName,
-            .salt = salt,
-            .hash = hash,
+            .verifier = .{ .argon2id = phc },
             .email = if (email) |value| try validateEmail(value) else Email.empty(),
             .email_verified = email_verified and email != null,
         };
@@ -3241,7 +3266,7 @@ pub const Services = struct {
         if (self.store.preparedWritesPoisoned()) return false;
         const record = self.loadAccount(account) catch return false;
         return record.allowsPasswordLogin() and !self.accountForbiddenUnlocked(account) and
-            std.crypto.timing_safe.eql([salt_len]u8, record.salt, proof.salt);
+            std.crypto.timing_safe.eql([salt_len]u8, record.verifierSalt(), proof.salt);
     }
 
     /// Password login that records one audit row. Password checks that are not
@@ -3261,23 +3286,91 @@ pub const Services = struct {
     }
 
     fn identifyAccountChecked(self: *Services, name: []const u8, password: []const u8, proof: ?*PasswordVerifierProof) ServiceError!CommandResult {
+        var shared_held = true;
         self.lock.lockShared();
-        defer self.lock.unlockShared();
+        defer if (shared_held) self.lock.unlockShared();
 
         if (self.store.preparedWritesPoisoned()) return error.StorePoisoned;
 
         const key = try accountKey(name);
         const value = self.store.family(.accounts).get(key.asSlice()) orelse {
-            try rejectMissingAccount(password, self.cfg.pbkdf2_rounds);
+            try rejectMissingAccount(self.store.allocator, password, self.cfg.argon2_params);
             return error.AuthFailed;
         };
         const record = try decodeAccount(value);
-        try verifyPassword(record, password, self.cfg.pbkdf2_rounds);
+        try verifyPassword(self.store.allocator, record, password, self.cfg.pbkdf2_rounds);
         // A suspended OR admin-forbidden account cannot authenticate: FORBID must
         // lock the owner out of every credential path, matching issueSessionToken
         // and validateSessionToken which already reject both flags.
         if (!record.allowsPasswordLogin()) return error.AuthFailed;
-        if (proof) |out| out.* = .{ .salt = record.salt };
+
+        var proof_salt = record.verifierSalt();
+        const needs_account_rehash = record.verifier == .pbkdf2;
+        const needs_scram_upgrade = if (self.scram) |scram| blk: {
+            if (scram.lookup(key.asSlice())) |rec256| {
+                const rec512 = scram.lookup512(key.asSlice());
+                break :blk rec512 == null or rec256.iterations < scram.derivationIterations();
+            }
+            var kb: [scram_key_max]u8 = undefined;
+            const scram_key = scramKey(&kb, key.asSlice()) orelse break :blk false;
+            const bytes = self.store.family(.props).get(scram_key) orelse break :blk true;
+            const full = ScramStore.deserializeFullRecord(bytes) orelse break :blk true;
+            break :blk !full.has_512 or full.iterations < scram.derivationIterations();
+        } else false;
+
+        if ((needs_account_rehash or needs_scram_upgrade) and !self.store.isReadOnly()) {
+            shared_held = false;
+            self.lock.unlockShared();
+            self.lock.lockExclusive();
+            defer self.lock.unlockExclusive();
+
+            if (!self.store.preparedWritesPoisoned()) {
+                if (self.loadAccount(key.asSlice())) |loaded| {
+                    var current = loaded;
+                    if (current.allowsPasswordLogin() and
+                        std.crypto.timing_safe.eql([salt_len]u8, current.verifierSalt(), proof_salt))
+                    {
+                        if (needs_account_rehash and current.verifier == .pbkdf2) {
+                            if (hashPasswordArgon2(self.store.allocator, password, self.cfg.argon2_params)) |new_phc| {
+                                current.verifier = .{ .argon2id = new_phc };
+                                var scratch: [record_max]u8 = undefined;
+                                if (encodeAccount(current, &scratch)) |encoded| {
+                                    const persisted: bool = if (self.bound_state_context != null) blk: {
+                                        var prepared = self.store.prepareBatch(&.{
+                                            .{ .family = .accounts, .kind = .put, .key = current.name.asSlice(), .value = encoded },
+                                        }) catch break :blk false;
+                                        defer prepared.abort();
+                                        prepared.commit() catch break :blk false;
+                                        break :blk true;
+                                    } else blk: {
+                                        self.store.family(.accounts).put(current.name.asSlice(), encoded) catch break :blk false;
+                                        break :blk true;
+                                    };
+                                    if (persisted) proof_salt = current.verifierSalt();
+                                } else |_| {}
+                            } else |_| {}
+                        }
+                        if (needs_scram_upgrade and !self.store.preparedWritesPoisoned()) {
+                            if (self.scram) |scram| {
+                                const iters = scram.derivationIterations();
+                                const derived = if (iters == scram_store_mod.default_iterations)
+                                    scram.deriveAndStore(current.name.asSlice(), password)
+                                else blk: {
+                                    var scram_salt: [salt_len]u8 = undefined;
+                                    defer secureZero(scram_salt[0..]);
+                                    self.store.io.randomSecure(&scram_salt) catch self.store.io.random(&scram_salt);
+                                    break :blk scram.storeWithSalt(current.name.asSlice(), password, &scram_salt, iters);
+                                };
+                                if (derived) |_| {
+                                    self.persistScram(scram, current.name.asSlice());
+                                } else |_| {}
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+        if (proof) |out| out.* = .{ .salt = proof_salt };
         return .{ .identified = .{ .name = record.name } };
     }
 
@@ -3302,7 +3395,7 @@ pub const Services = struct {
         if (self.store.preparedWritesPoisoned()) return error.StorePoisoned;
 
         const record = try self.loadAccount(name);
-        try verifyPassword(record, password, self.cfg.pbkdf2_rounds);
+        try verifyPassword(self.store.allocator, record, password, self.cfg.pbkdf2_rounds);
         if (!record.allowsPasswordLogin() or self.accountForbiddenUnlocked(record.name.asSlice())) return error.AuthFailed;
 
         const acct = record.name.asSlice();
@@ -3427,19 +3520,17 @@ pub const Services = struct {
         if (self.store.preparedWritesPoisoned()) return error.StorePoisoned;
 
         var record = try self.loadAccount(name);
-        try verifyPassword(record, old_password, self.cfg.pbkdf2_rounds);
+        try verifyPassword(self.store.allocator, record, old_password, self.cfg.pbkdf2_rounds);
         if (!record.allowsPasswordLogin() or self.accountForbiddenUnlocked(record.name.asSlice())) return error.AuthFailed;
         try self.validateNewPassword(new_password);
         // A change must actually change the password.
         if (std.mem.eql(u8, old_password, new_password)) return error.InvalidPassword;
 
+        const phc = try hashPasswordArgon2(self.store.allocator, new_password, self.cfg.argon2_params);
+        record.verifier = .{ .argon2id = phc };
         var salt: [salt_len]u8 = undefined;
+        defer secureZero(salt[0..]);
         self.store.io.randomSecure(&salt) catch self.store.io.random(&salt);
-        var hash: [hash_len]u8 = undefined;
-        defer secureZero(&hash);
-        try hashPassword(&hash, new_password, &salt, self.cfg.pbkdf2_rounds);
-        record.salt = salt;
-        record.hash = hash;
 
         const encoded = try encodeAccount(record, scratch);
         var account_token_key_buf: [session_token_account_key_max]u8 = undefined;
@@ -3510,12 +3601,11 @@ pub const Services = struct {
         var record = try self.loadAccount(name);
         try self.validateNewPassword(new_password);
 
+        const phc = try hashPasswordArgon2(self.store.allocator, new_password, self.cfg.argon2_params);
+        record.verifier = .{ .argon2id = phc };
         var salt: [salt_len]u8 = undefined;
+        defer secureZero(salt[0..]);
         self.store.io.randomSecure(&salt) catch self.store.io.random(&salt);
-        var hash: [hash_len]u8 = undefined;
-        try hashPassword(&hash, new_password, &salt, self.cfg.pbkdf2_rounds);
-        record.salt = salt;
-        record.hash = hash;
         // Recovery replacement is the break-glass path back to a password.
         // It clears the passkey-only refusal. An account that was locked, or
         // that was already waiting on a passkey before operator elevation,
@@ -3577,7 +3667,7 @@ pub const Services = struct {
         if (self.store.preparedWritesPoisoned()) return error.StorePoisoned;
 
         const record = try self.loadAccount(name);
-        try verifyPassword(record, password, self.cfg.pbkdf2_rounds);
+        try verifyPassword(self.store.allocator, record, password, self.cfg.pbkdf2_rounds);
         if ((record.flags & account_flag_passkey_only) != 0) return error.AuthFailed;
         const clean_nick = try validateNick(nick);
         return .{ .ghosted = .{ .account = record.name, .nick = clean_nick } };
@@ -3600,12 +3690,12 @@ pub const Services = struct {
             // throttle and returns the identical ERR_PASSWDMISMATCH). Run the
             // dummy PBKDF2, matching identifyAccount, before returning NotFound.
             error.NotFound => {
-                try rejectMissingAccount(password, self.cfg.pbkdf2_rounds);
+                try rejectMissingAccount(self.store.allocator, password, self.cfg.argon2_params);
                 return error.NotFound;
             },
             else => return err,
         };
-        try verifyPassword(record, password, self.cfg.pbkdf2_rounds);
+        try verifyPassword(self.store.allocator, record, password, self.cfg.pbkdf2_rounds);
         if ((record.flags & account_flag_passkey_only) != 0) return error.AuthFailed;
         switch (field) {
             .email => |email| {
@@ -6042,29 +6132,65 @@ fn hashPassword(out: *[hash_len]u8, password: []const u8, salt: *const [salt_len
     try std.crypto.pwhash.pbkdf2(out, password, salt, rounds, std.crypto.auth.hmac.sha2.HmacSha256);
 }
 
-fn verifyPassword(record: AccountRecord, password: []const u8, rounds: u32) ServiceError!void {
-    try validatePassword(password);
-    var candidate: [hash_len]u8 = undefined;
-    defer secureZero(candidate[0..]);
-    try hashPassword(&candidate, password, &record.salt, rounds);
-    if (!std.crypto.timing_safe.eql([hash_len]u8, candidate, record.hash)) return error.AuthFailed;
+fn hashPasswordArgon2(allocator: std.mem.Allocator, password: []const u8, params: argon2_kdf.Params) ServiceError!InlineText(phc_max) {
+    const phc = argon2_kdf.hash(allocator, password, params) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRecord,
+    };
+    defer {
+        secureZero(phc);
+        allocator.free(phc);
+    }
+    if (!std.mem.startsWith(u8, phc, "$argon2id$") or hasCtlOrSep(phc)) return error.InvalidRecord;
+    return InlineText(phc_max).init(phc) catch return error.InvalidRecord;
 }
 
-fn rejectMissingAccount(password: []const u8, rounds: u32) ServiceError!void {
+fn verifyPassword(allocator: std.mem.Allocator, record: AccountRecord, password: []const u8, rounds: u32) ServiceError!void {
+    try validatePassword(password);
+    switch (record.verifier) {
+        .pbkdf2 => |p| {
+            var candidate: [hash_len]u8 = undefined;
+            defer secureZero(candidate[0..]);
+            try hashPassword(&candidate, password, &p.salt, rounds);
+            if (!std.crypto.timing_safe.eql([hash_len]u8, candidate, p.hash)) return error.AuthFailed;
+        },
+        .argon2id => |phc| {
+            const ok = argon2_kdf.verify(allocator, password, phc.asSlice()) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidRecord,
+            };
+            if (!ok) return error.AuthFailed;
+        },
+    }
+}
+
+fn rejectMissingAccount(allocator: std.mem.Allocator, password: []const u8, params: argon2_kdf.Params) ServiceError!void {
     try validatePassword(password);
     var candidate: [hash_len]u8 = undefined;
     defer secureZero(candidate[0..]);
-    try hashPassword(&candidate, password, &missing_account_salt, rounds);
+    argon2_kdf.deriveKey(allocator, &candidate, password, &missing_account_salt, params) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidRecord,
+    };
 }
 
 fn encodeAccount(record: AccountRecord, scratch: []u8) ServiceError![]const u8 {
-    var salt_hex = std.fmt.bytesToHex(record.salt, .lower);
-    var hash_hex = std.fmt.bytesToHex(record.hash, .lower);
-    return std.fmt.bufPrint(
-        scratch,
-        "{s}|{s}|{s}|{s}|{}|{s}|{}",
-        .{ account_version_v2, record.name.asSlice(), &salt_hex, &hash_hex, record.flags, record.email.asSlice(), record.email_verified },
-    ) catch error.BufferTooSmall;
+    return switch (record.verifier) {
+        .pbkdf2 => |p| blk: {
+            var salt_hex = std.fmt.bytesToHex(p.salt, .lower);
+            var hash_hex = std.fmt.bytesToHex(p.hash, .lower);
+            break :blk std.fmt.bufPrint(
+                scratch,
+                "{s}|{s}|{s}|{s}|{}|{s}|{}",
+                .{ account_version_v2, record.name.asSlice(), &salt_hex, &hash_hex, record.flags, record.email.asSlice(), record.email_verified },
+            ) catch error.BufferTooSmall;
+        },
+        .argon2id => |phc| std.fmt.bufPrint(
+            scratch,
+            "{s}|{s}|{s}|{}|{s}|{}",
+            .{ account_version_v3, record.name.asSlice(), phc.asSlice(), record.flags, record.email.asSlice(), record.email_verified },
+        ) catch error.BufferTooSmall,
+    };
 }
 
 fn decodeAccount(value: []const u8) ServiceError!AccountRecord {
@@ -6072,8 +6198,25 @@ fn decodeAccount(value: []const u8) ServiceError!AccountRecord {
     const version = it.next() orelse return error.InvalidRecord;
     const is_v1 = std.mem.eql(u8, version, account_version);
     const is_v2 = std.mem.eql(u8, version, account_version_v2);
-    if (!is_v1 and !is_v2) return error.InvalidRecord;
+    const is_v3 = std.mem.eql(u8, version, account_version_v3);
+    if (!is_v1 and !is_v2 and !is_v3) return error.InvalidRecord;
     const name = try accountKey(it.next() orelse return error.InvalidRecord);
+    if (is_v3) {
+        const phc_text = it.next() orelse return error.InvalidRecord;
+        const flags_text = it.next() orelse return error.InvalidRecord;
+        const email_text = it.next() orelse "";
+        const verified_text = it.next() orelse return error.InvalidRecord;
+        if (it.next() != null) return error.InvalidRecord;
+        if (!std.mem.startsWith(u8, phc_text, "$argon2id$") or hasCtlOrSep(phc_text)) return error.InvalidRecord;
+        const phc = InlineText(phc_max).init(phc_text) catch return error.InvalidRecord;
+        return .{
+            .name = name,
+            .verifier = .{ .argon2id = phc },
+            .flags = std.fmt.parseInt(u32, flags_text, 10) catch return error.InvalidRecord,
+            .email = try validateEmail(email_text),
+            .email_verified = std.mem.eql(u8, verified_text, "true"),
+        };
+    }
     const salt_hex = it.next() orelse return error.InvalidRecord;
     const hash_hex = it.next() orelse return error.InvalidRecord;
     const flags_text = it.next() orelse return error.InvalidRecord;
@@ -6082,17 +6225,17 @@ fn decodeAccount(value: []const u8) ServiceError!AccountRecord {
     if (it.next() != null) return error.InvalidRecord;
     if (salt_hex.len != salt_hex_len or hash_hex.len != hash_hex_len) return error.InvalidRecord;
 
-    var record = AccountRecord{
+    var salt: [salt_len]u8 = undefined;
+    var hash: [hash_len]u8 = undefined;
+    _ = std.fmt.hexToBytes(&salt, salt_hex) catch return error.InvalidRecord;
+    _ = std.fmt.hexToBytes(&hash, hash_hex) catch return error.InvalidRecord;
+    return .{
         .name = name,
-        .salt = undefined,
-        .hash = undefined,
+        .verifier = .{ .pbkdf2 = .{ .salt = salt, .hash = hash } },
         .flags = std.fmt.parseInt(u32, flags_text, 10) catch return error.InvalidRecord,
         .email = try validateEmail(email_text),
         .email_verified = std.mem.eql(u8, verified_text, "true"),
     };
-    _ = std.fmt.hexToBytes(&record.salt, salt_hex) catch return error.InvalidRecord;
-    _ = std.fmt.hexToBytes(&record.hash, hash_hex) catch return error.InvalidRecord;
-    return record;
 }
 
 fn encodeChannel(record: ChannelRecord, scratch: []u8) ServiceError![]const u8 {
@@ -7562,7 +7705,7 @@ test "TOTP Services atomic policy write and sync ambiguity deny every auth until
                 var scram_record_buf: [ScramStore.serialized_max]u8 = undefined;
                 const scram_record = ScramStore.serializeFullRecord(.{
                     .salt = "old-scram-salt16",
-                    .iterations = 1,
+                    .iterations = scram_store_mod.min_iterations,
                     .stored_key = @splat(1),
                     .server_key = @splat(2),
                 }, &scram_record_buf).?;
@@ -7675,12 +7818,12 @@ test "TOTP Services forced reset reserves SCRAM cache before durable mutation an
         var store = try openTestStore(tmp, "auth-reset-scram.wal");
         defer store.deinit();
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-        var scram = ScramStore.init(failing.allocator());
+        var scram = ScramStore.initWithIterationsForTesting(failing.allocator(), scram_store_mod.min_iterations);
         defer scram.deinit();
         var services = Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
         var scratch: [record_max]u8 = undefined;
         _ = try services.registerAccount("alice", auth_atomic_old_password, &scratch);
-        try scram.storeWithSalt("alice", auth_atomic_old_password, "old-scram-salt16", 1);
+        try scram.storeWithSalt("alice", auth_atomic_old_password, "old-scram-salt16", scram_store_mod.min_iterations);
         services.attachScramStore(&scram);
         services.persistScram(&scram, "alice");
         const old_record = scram.lookup("alice").?;
@@ -7763,7 +7906,7 @@ test "TOTP Services forced reset ambiguity preserves live SCRAM and replays one 
             var services = Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
             var scratch: [record_max]u8 = undefined;
             _ = try services.registerAccount("alice", auth_atomic_old_password, &scratch);
-            try scram.storeWithSalt("alice", auth_atomic_old_password, "old-scram-salt16", 1);
+            try scram.storeWithSalt("alice", auth_atomic_old_password, "old-scram-salt16", scram_store_mod.min_iterations);
             services.attachScramStore(&scram);
             services.persistScram(&scram, "alice");
             old_key = scram.lookup("alice").?.stored_key;
@@ -7855,7 +7998,7 @@ test "TOTP Services SCRAM backfill holds durable borrow through cache publicatio
     _ = try services.registerAccount("alice", auth_atomic_old_password, &scratch);
     var fixture_scram = ScramStore.init(std.testing.allocator);
     defer fixture_scram.deinit();
-    try fixture_scram.storeWithSalt("alice", auth_atomic_old_password, "old-scram-salt16", 1);
+    try fixture_scram.storeWithSalt("alice", auth_atomic_old_password, "old-scram-salt16", scram_store_mod.min_iterations);
     services.persistScram(&fixture_scram, "alice");
     const old_token = try services.issueSessionToken("alice", 1000);
     var pausing: PausingAllocator = .{};
@@ -11804,7 +11947,7 @@ test "DST GAP-A9 account verifiers and channel AKICK replicate and disagree fail
 
     const stored = peer_store.family(.accounts).get("alice") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, stored, password) == null);
-    try std.testing.expect(std.mem.startsWith(u8, stored, "A2|alice|"));
+    try std.testing.expect(std.mem.startsWith(u8, stored, "A3|alice|$argon2id$"));
     try std.testing.expect(peer_store.family(.props).get("scram:alice") == null);
 
     switch (try peer.identifyAccount("Alice", password)) {
@@ -12707,7 +12850,7 @@ test "dropAccount purges all secondary credentials atomically and rejects suspen
 
     var store = try openTestStore(tmp, "services-drop-complete.wal");
     defer store.deinit();
-    var scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, 1);
+    var scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, scram_store_mod.min_iterations);
     defer scram.deinit();
     var binds = certfp_bind_mod.CertfpBindStore.init(std.testing.allocator);
     defer binds.deinit();
@@ -12800,7 +12943,7 @@ test "changeAccountPassword revokes session tokens atomically and rejects poison
 
     var store = try openTestStore(tmp, "services-changepass.wal");
     defer store.deinit();
-    var scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, 1);
+    var scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, scram_store_mod.min_iterations);
     defer scram.deinit();
     var services = Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
     services.attachScramStore(&scram);
@@ -12838,7 +12981,7 @@ test "stale SCRAM or session-token state fails closed when .accounts row is abse
 
     var store = try openTestStore(tmp, "services-stale-absent.wal");
     defer store.deinit();
-    var scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, 1);
+    var scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, scram_store_mod.min_iterations);
     defer scram.deinit();
     var services = Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
     services.attachScramStore(&scram);
@@ -12863,4 +13006,84 @@ test "stale SCRAM or session-token state fails closed when .accounts row is abse
     try std.testing.expect(scram.lookup("alice") != null);
     try std.testing.expect(!services.scramCredentialMatches("alice", fp));
     try std.testing.expect(services.validateSessionToken("alice", tok.tokenSlice(), 1001, &out) == null);
+}
+
+test "Argon2id A3 account registration, legacy A1/A2 transparent rehash, SCRAM upgrade, and proof invalidation" {
+    try std.testing.expectEqual(@as(u32, 64 * 1024), production_argon2_params.m);
+    try std.testing.expectEqual(@as(u32, 2), production_argon2_params.t);
+    try std.testing.expectEqual(@as(u32, 1), production_argon2_params.p);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var scratch: [record_max]u8 = undefined;
+    {
+        var store = try openTestStore(tmp, "services-argon2-a3.wal");
+        defer store.deinit();
+        var scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, scram_store_mod.min_iterations);
+        defer scram.deinit();
+        var services = Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+        services.attachScramStore(&scram);
+        scram.setLoader(services.scramLoader());
+
+        // New registration stores A3|$argon2id$...
+        _ = try services.registerAccount("carol", "correct horse battery staple", &scratch);
+        const carol_raw = store.family(.accounts).get("carol").?;
+        try std.testing.expect(std.mem.startsWith(u8, carol_raw, "A3|carol|$argon2id$"));
+        _ = try services.identifyAccount("carol", "correct horse battery staple");
+        try std.testing.expectError(error.AuthFailed, services.identifyAccount("carol", "wrong password value"));
+
+        // Seed legacy A1 and A2 PBKDF2 records directly in the store.
+        const salt_a1: [salt_len]u8 = @splat(0x11);
+        var hash_a1: [hash_len]u8 = undefined;
+        try hashPassword(&hash_a1, "legacy password one", &salt_a1, 1);
+        const salt_a1_hex = std.fmt.bytesToHex(salt_a1, .lower);
+        const hash_a1_hex = std.fmt.bytesToHex(hash_a1, .lower);
+        var legacy_buf: [record_max]u8 = undefined;
+        const a1_row = try std.fmt.bufPrint(&legacy_buf, "A1|alice|{s}|{s}|0|alice@example.test", .{ &salt_a1_hex, &hash_a1_hex });
+        try store.family(.accounts).put("alice", a1_row);
+
+        const salt_a2: [salt_len]u8 = @splat(0x22);
+        var hash_a2: [hash_len]u8 = undefined;
+        try hashPassword(&hash_a2, "legacy password two", &salt_a2, 1);
+        const salt_a2_hex = std.fmt.bytesToHex(salt_a2, .lower);
+        const hash_a2_hex = std.fmt.bytesToHex(hash_a2, .lower);
+        const a2_row = try std.fmt.bufPrint(&legacy_buf, "A2|bob|{s}|{s}|0|bob@example.test|true", .{ &salt_a2_hex, &hash_a2_hex });
+        try store.family(.accounts).put("bob", a2_row);
+
+        // First login authenticates A1 and A2, transparently rehashes to A3,
+        // and backfills missing SCRAM (both SHA-256 and SHA-512).
+        var proof: PasswordVerifierProof = .{};
+        _ = try services.identifyAccountForAttachment("alice", "legacy password one", &proof);
+        const alice_after = store.family(.accounts).get("alice").?;
+        try std.testing.expect(std.mem.startsWith(u8, alice_after, "A3|alice|$argon2id$"));
+        try std.testing.expect(services.passwordAttachmentProofMatches("alice", proof));
+        try std.testing.expect(scram.lookup("alice") != null);
+        try std.testing.expect(scram.lookup512("alice") != null);
+
+        _ = try services.identifyAccount("bob", "legacy password two");
+        const bob_after = store.family(.accounts).get("bob").?;
+        try std.testing.expect(std.mem.startsWith(u8, bob_after, "A3|bob|$argon2id$"));
+        try std.testing.expect(std.mem.endsWith(u8, bob_after, "|bob@example.test|true"));
+        try std.testing.expect(scram.lookup512("bob") != null);
+
+        // Changing password rotates the A3 PHC hash and invalidates the proof.
+        try services.changeAccountPassword("alice", "legacy password one", "brand new secret phrase", &scratch);
+        try std.testing.expect(!services.passwordAttachmentProofMatches("alice", proof));
+        try std.testing.expectError(error.AuthFailed, services.identifyAccount("alice", "legacy password one"));
+    }
+
+    // Cold reopen confirms upgraded A3 records and SCRAM rows persist cleanly.
+    var reopened = try openTestStore(tmp, "services-argon2-a3.wal");
+    defer reopened.deinit();
+    var cold_scram = ScramStore.initWithIterationsForTesting(std.testing.allocator, scram_store_mod.min_iterations);
+    defer cold_scram.deinit();
+    var cold = Services.initWithConfig(&reopened, null, .{ .pbkdf2_rounds = 1 });
+    cold.attachScramStore(&cold_scram);
+    cold_scram.setLoader(cold.scramLoader());
+    _ = try cold.identifyAccount("alice", "brand new secret phrase");
+    _ = try cold.identifyAccount("bob", "legacy password two");
+    _ = try cold.identifyAccount("carol", "correct horse battery staple");
+    try std.testing.expect(cold_scram.resolve512("alice") != null);
+    try std.testing.expect(cold_scram.resolve512("bob") != null);
 }

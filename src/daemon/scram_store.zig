@@ -42,6 +42,9 @@ pub const digest512_len = scram512.digest_len;
 /// the account store's PBKDF2 salt width and exceeds the RFC's minimum.
 pub const salt_len: usize = 16;
 
+/// RFC 7677 §4 minimum PBKDF2 iteration count for SCRAM credentials.
+pub const min_iterations: u32 = 4096;
+
 /// PBKDF2-HMAC-SHA256 iteration count used when deriving SCRAM credentials.
 /// RFC 7677 mandates a minimum of 4096; the higher default here matches the
 /// account store's password-hashing cost so SCRAM is no weaker than PLAIN.
@@ -137,7 +140,7 @@ pub const ScramStore = struct {
     /// must use `init`, which always keeps the 100,000-round default.
     pub fn initWithIterationsForTesting(allocator: std.mem.Allocator, iterations: u32) ScramStore {
         if (!@import("builtin").is_test) @compileError("test-only SCRAM iteration override");
-        std.debug.assert(iterations > 0);
+        std.debug.assert(iterations >= min_iterations);
         return .{ .allocator = allocator, .entries = .empty, .derivation_iterations = iterations };
     }
 
@@ -238,6 +241,7 @@ pub const ScramStore = struct {
         salt: []const u8,
         iterations: u32,
     ) ScramStoreError!void {
+        if (iterations < min_iterations) return error.DeriveFailed;
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
 
@@ -321,6 +325,7 @@ pub const ScramStore = struct {
     /// material. Used by the durable-store backfill loader so a SCRAM-SHA-512
     /// login resolves after a restart. Overwrites any existing entry.
     pub fn importFullRecord(self: *ScramStore, account: []const u8, record: FullRecord) ScramStoreError!void {
+        if (record.iterations < min_iterations) return error.DeriveFailed;
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
 
@@ -360,6 +365,7 @@ pub const ScramStore = struct {
     /// this candidate. Commit and abort allocate nothing. Do not copy an active
     /// prepared import, or call back into this store until it is consumed.
     pub fn prepareImportFullRecord(self: *ScramStore, account: []const u8, record: FullRecord) ScramStoreError!PreparedImport {
+        if (record.iterations < min_iterations) return error.DeriveFailed;
         self.lock.lockExclusive();
         errdefer self.lock.unlockExclusive();
         if (account.len == 0 or account.len > MAX_ACCOUNT_LEN) return error.InvalidAccount;
@@ -588,6 +594,7 @@ pub const ScramStore = struct {
     pub fn deserializeFullRecord(bytes: []const u8) ?FullRecord {
         if (bytes.len < 6) return null;
         const iterations = std.mem.readInt(u32, bytes[0..4], .big);
+        if (iterations < min_iterations) return null;
         const sl = std.mem.readInt(u16, bytes[4..6], .big);
         const base = 6 + @as(usize, sl) + digest_len + digest_len;
         if (bytes.len < base) return null;
@@ -1132,6 +1139,48 @@ test "resolve512 backfills SHA-512 material from the loader, then caches" {
     try std.testing.expectEqualSlices(u8, &rec512.stored_key, &resolved.stored_key);
     try std.testing.expect(cold.lookup512("alice") != null); // now cached
     try std.testing.expect(cold.resolve512("bob") == null); // loader declines
+}
+
+test "SCRAM rejects iteration counts below RFC 7677 minimum (4096)" {
+    var store = ScramStore.init(std.testing.allocator);
+    defer store.deinit();
+
+    const salt = "0123456789abcdef";
+    const bad_iters = [_]u32{ 0, 1, min_iterations - 1 };
+    for (bad_iters) |iters| {
+        try std.testing.expectError(error.DeriveFailed, store.storeWithSalt("alice", "pencil", salt, iters));
+        const bad_rec = ScramStore.FullRecord{
+            .salt = salt,
+            .iterations = iters,
+            .stored_key = @splat(1),
+            .server_key = @splat(2),
+        };
+        try std.testing.expectError(error.DeriveFailed, store.importFullRecord("alice", bad_rec));
+        try std.testing.expectError(error.DeriveFailed, store.prepareImportFullRecord("alice", bad_rec));
+        var buf: [ScramStore.serialized_max]u8 = undefined;
+        const raw = ScramStore.serializeFullRecord(bad_rec, &buf).?;
+        try std.testing.expect(ScramStore.deserializeFullRecord(raw) == null);
+        try std.testing.expect(ScramStore.deserializeRecord(raw) == null);
+    }
+
+    // Exact minimum (4096) succeeds across all paths.
+    try store.storeWithSalt("alice", "pencil", salt, min_iterations);
+    const rec = store.lookup("alice").?;
+    try std.testing.expectEqual(min_iterations, rec.iterations);
+    var ok_buf: [ScramStore.serialized_max]u8 = undefined;
+    const ok_raw = ScramStore.serializeRecord(rec, &ok_buf).?;
+    try std.testing.expectEqual(min_iterations, ScramStore.deserializeFullRecord(ok_raw).?.iterations);
+    try std.testing.expectEqual(min_iterations, ScramStore.deserializeRecord(ok_raw).?.iterations);
+    const ok_full = ScramStore.FullRecord{
+        .salt = salt,
+        .iterations = min_iterations,
+        .stored_key = rec.stored_key,
+        .server_key = rec.server_key,
+    };
+    try store.importFullRecord("bob", ok_full);
+    var prepared = try store.prepareImportFullRecord("carol", ok_full);
+    prepared.commit();
+    try std.testing.expectEqual(min_iterations, store.lookup("carol").?.iterations);
 }
 
 test {
