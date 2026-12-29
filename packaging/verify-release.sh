@@ -28,6 +28,16 @@ case "$TARGET" in
   *) echo "verify: unsupported target" >&2; exit 2 ;;
 esac
 CPU=baseline
+OPTIMIZE_MODE="${ONYX_RELEASE_OPTIMIZE:-safe}"
+case "$OPTIMIZE_MODE" in
+  safe|fast)
+    ZIG_RELEASE_FLAG="--release=${OPTIMIZE_MODE}"
+    ;;
+  *)
+    echo "verify: unsupported ONYX_RELEASE_OPTIMIZE=$OPTIMIZE_MODE (expected safe or fast)" >&2
+    exit 2
+    ;;
+esac
 
 if [ ! -f "$SUMS" ]; then
   echo "verify: no manifest at $SUMS — run packaging/release.sh first (or pass its path)" >&2
@@ -54,9 +64,9 @@ ZIG_BIN="${ZIG_BIN:-$(command -v zig)}"
 ZIGVER="$("$ZIG_BIN" version)"
 ZIG_SHA256="$(sha256sum "$ZIG_BIN" | cut -d' ' -f1)"
 export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
-EXPECTED="$(python3 - "$SUMS" "$SUMS_DIR/onyx-server.build.json" "$TARGET" "$ARCH" "$CPU" "$VERSION" "$FULLSHA" "$ZIGVER" "$ZIG_SHA256" "$ARTIFACT" "$SOURCE_DATE_EPOCH" <<'PYMETA'
+EXPECTED="$(python3 - "$SUMS" "$SUMS_DIR/onyx-server.build.json" "$TARGET" "$ARCH" "$CPU" "$VERSION" "$FULLSHA" "$ZIGVER" "$ZIG_SHA256" "$ARTIFACT" "$SOURCE_DATE_EPOCH" "$ZIG_RELEASE_FLAG" <<'PYMETA'
 import hashlib, json, re, sys
-sums, path, target, arch, cpu, version, commit, zigver, zigsha, artifact, epoch = sys.argv[1:]
+sums, path, target, arch, cpu, version, commit, zigver, zigsha, artifact, epoch, release_flag = sys.argv[1:]
 try:
     entries = {}
     with open(sums, encoding='utf-8') as f:
@@ -75,7 +85,7 @@ try:
                 'version': version, 'commit': commit, 'zig_version': zigver,
                 'zig_sha256': zigsha, 'artifact': artifact, 'sha256': expected_digest,
                 'source_date_epoch': epoch,
-                'flags': ['build', '-Dtarget=' + target, '-Dcpu=' + cpu, '--release=fast']}
+                'flags': ['build', '-Dtarget=' + target, '-Dcpu=' + cpu, release_flag]}
     if data != expected:
         raise ValueError('metadata mismatch')
     print(expected_digest)
@@ -89,7 +99,7 @@ echo "verify: rebuilding from source @ $(git rev-parse --short HEAD) with a clea
 
 CACHE="$(mktemp -d)"
 trap 'rm -rf "$CACHE"' EXIT
-"$ZIG_BIN" build -Dtarget="$TARGET" -Dcpu="$CPU" --release=fast --cache-dir "$CACHE" --prefix "$CACHE/out" >/dev/null
+"$ZIG_BIN" build -Dtarget="$TARGET" -Dcpu="$CPU" "$ZIG_RELEASE_FLAG" --cache-dir "$CACHE" --prefix "$CACHE/out" >/dev/null
 
 ACTUAL="$(sha256sum "$CACHE/out/bin/onyx-server" | cut -d' ' -f1)"
 echo "verify: rebuilt  $ACTUAL"

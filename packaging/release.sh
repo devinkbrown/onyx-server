@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build an attested, optionally signed Onyx Server release candidate.
 #
-# Builds a static ReleaseFast binary for x86_64-linux-musl or
-# aarch64-linux-musl. Reproducibility requires independent verification with
-# the same source, compiler and recorded flags. This script emits:
+# Builds a static ReleaseSafe (default) or ReleaseFast binary for
+# x86_64-linux-musl or aarch64-linux-musl. Reproducibility requires independent
+# verification with the same source, compiler and recorded flags. This script emits:
 #
 #   * SHA256SUMS            — integrity manifest over ALL artifacts (binary first)
 #   * onyx-server.cdx.json       — a one-screen CycloneDX SBOM
@@ -36,6 +36,21 @@ case "$TARGET" in
 esac
 CPU=baseline
 REPO_URL="https://github.com/devinkbrown/onyx-server"
+OPTIMIZE_MODE="${ONYX_RELEASE_OPTIMIZE:-safe}"
+case "$OPTIMIZE_MODE" in
+  safe)
+    ZIG_RELEASE_FLAG="--release=safe"
+    OPTIMIZE_LABEL="ReleaseSafe"
+    ;;
+  fast)
+    ZIG_RELEASE_FLAG="--release=fast"
+    OPTIMIZE_LABEL="ReleaseFast"
+    ;;
+  *)
+    echo "release: unsupported ONYX_RELEASE_OPTIMIZE=$OPTIMIZE_MODE (expected safe or fast)" >&2
+    exit 2
+    ;;
+esac
 
 # A clean tree gives a clean `<semver>+<hash>` version (no `-dirty` suffix), which
 # is what makes the artifact reproducible for anyone building the same commit.
@@ -69,13 +84,13 @@ export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
 [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || { echo "release: invalid commit time" >&2; exit 1; }
 COMMIT_ISO="$(git show -s --format=%cI HEAD)"
 # The standard release switch works with both development and stable Zig enum
-# spellings (ReleaseFast versus fast) without weakening the selected mode.
-BUILD_CMD="zig build -Dtarget=${TARGET} -Dcpu=${CPU} --release=fast"
+# spellings (ReleaseSafe/ReleaseFast versus safe/fast) without weakening the selected mode.
+BUILD_CMD="zig build -Dtarget=${TARGET} -Dcpu=${CPU} ${ZIG_RELEASE_FLAG}"
 
-echo "release: building ${ARTIFACT} @ ${COMMIT} (static ReleaseFast; verification required)…"
+echo "release: building ${ARTIFACT} @ ${COMMIT} (static ${OPTIMIZE_LABEL}; verification required)…"
 CACHE="$(mktemp -d)"
 trap 'rm -rf "$CACHE"' EXIT
-"$ZIG_BIN" build "-Dtarget=$TARGET" "-Dcpu=$CPU" --release=fast --cache-dir "$CACHE" --prefix "$CACHE/out"
+"$ZIG_BIN" build "-Dtarget=$TARGET" "-Dcpu=$CPU" "$ZIG_RELEASE_FLAG" --cache-dir "$CACHE" --prefix "$CACHE/out"
 
 mkdir -p "$OUT"
 cp "$CACHE/out/bin/onyx-server" "$OUT/$ARTIFACT"
@@ -92,7 +107,7 @@ REPRO_CHECK="${ONYX_RELEASE_REPRO_CHECK:-1}"
 REPRO_STATUS="verification_required"
 if [ "$REPRO_CHECK" = "1" ]; then
   echo "release: gate reproducibility (clean rebuild comparison, $TARGET cpu=$CPU)…"
-  "$ZIG_BIN" build "-Dtarget=$TARGET" "-Dcpu=$CPU" --release=fast --cache-dir "$CACHE/repro-cache" --prefix "$CACHE/repro-out"
+  "$ZIG_BIN" build "-Dtarget=$TARGET" "-Dcpu=$CPU" "$ZIG_RELEASE_FLAG" --cache-dir "$CACHE/repro-cache" --prefix "$CACHE/repro-out"
   DIGEST2="$(sha256sum "$CACHE/repro-out/bin/onyx-server" | cut -d' ' -f1)"
   if [ "$DIGEST" != "$DIGEST2" ]; then
     echo "release: FATAL — build is not reproducible (first=${DIGEST}, second=${DIGEST2})" >&2
@@ -163,15 +178,15 @@ if [ "${ONYX_RELEASE_BOGO:-0}" = "1" ]; then
 fi
 
 # Machine-readable reproduction inputs, included in SHA256SUMS below.
-python3 - "$OUT/onyx-server.build.json" "$TARGET" "$ARCH" "$CPU" "$VERSION" "$FULLSHA" "$ZIGVER" "$ZIG_SHA256" "$ARTIFACT" "$DIGEST" "$SOURCE_DATE_EPOCH" <<'PYMETA'
+python3 - "$OUT/onyx-server.build.json" "$TARGET" "$ARCH" "$CPU" "$VERSION" "$FULLSHA" "$ZIGVER" "$ZIG_SHA256" "$ARTIFACT" "$DIGEST" "$SOURCE_DATE_EPOCH" "$ZIG_RELEASE_FLAG" <<'PYMETA'
 import json, sys
-path, target, arch, cpu, version, commit, zigver, zigsha, artifact, digest, epoch = sys.argv[1:]
+path, target, arch, cpu, version, commit, zigver, zigsha, artifact, digest, epoch, release_flag = sys.argv[1:]
 with open(path, 'w', encoding='utf-8') as out:
     json.dump({'format': 1, 'target': target, 'architecture': arch, 'cpu': cpu,
                'version': version, 'commit': commit, 'zig_version': zigver,
                'zig_sha256': zigsha, 'artifact': artifact, 'sha256': digest,
                'source_date_epoch': epoch,
-               'flags': ['build', '-Dtarget=' + target, '-Dcpu=' + cpu, '--release=fast']}, out, sort_keys=True, indent=2)
+               'flags': ['build', '-Dtarget=' + target, '-Dcpu=' + cpu, release_flag]}, out, sort_keys=True, indent=2)
     out.write('\n')
 PYMETA
 
@@ -197,6 +212,7 @@ cat > "$OUT/onyx-server.cdx.json" <<JSON
       { "name": "onyx-server:reproducibility", "value": "${REPRO_STATUS}" },
       { "name": "onyx-server:ctCheck", "value": "${CT_STATUS}" },
       { "name": "onyx-server:target", "value": "${TARGET}" },
+      { "name": "onyx-server:optimize", "value": "${OPTIMIZE_LABEL}" },
       { "name": "onyx-server:linkage", "value": "static" },
       { "name": "onyx-server:commit", "value": "${FULLSHA}" },
       { "name": "onyx-server:sizeBytes", "value": "${SIZE}" }
@@ -237,7 +253,7 @@ cat > "$OUT/onyx-server.provenance.json" <<JSON
         "commit": "${FULLSHA}",
         "target": "${TARGET}",
         "cpu": "${CPU}",
-        "optimize": "ReleaseFast",
+        "optimize": "${OPTIMIZE_LABEL}",
         "buildCommand": "${BUILD_CMD}"
       },
       "internalParameters": {

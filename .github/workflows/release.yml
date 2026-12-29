@@ -12,6 +12,7 @@ concurrency:
 
 permissions:
   contents: write
+  id-token: write
 
 env:
   ZIG_VERSION: "0.17.0"
@@ -19,10 +20,16 @@ env:
   ZIG_LINUX_SHA256: "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
 
 jobs:
-  publish:
-    name: build, verify, and publish release
+  build:
+    name: build & verify (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        target:
+          - x86_64-linux-musl
+          - aarch64-linux-musl
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,25 +69,83 @@ jobs:
           test "$("${install_root}/zig-x86_64-linux-${ZIG_VERSION}/zig" version)" = "$ZIG_VERSION"
           echo "${install_root}/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
 
-      - name: Build and attest static musl release
-        run: |
-          set -euo pipefail
-          bash packaging/release.sh "${RUNNER_TEMP}/dist" x86_64-linux-musl
+      - name: Install cosign for keyless OIDC signing
+        if: github.ref_type == 'tag'
+        uses: sigstore/cosign-installer@v3
 
-      - name: Independently verify release manifest and reproducibility
+      - name: Build and attest static musl release (ReleaseSafe)
+        env:
+          ONYX_RELEASE_OPTIMIZE: safe
+          COSIGN_EXPERIMENTAL: ${{ github.ref_type == 'tag' && '1' || '' }}
         run: |
           set -euo pipefail
-          bash packaging/verify-release.sh "${RUNNER_TEMP}/dist/SHA256SUMS" x86_64-linux-musl
+          bash packaging/release.sh "${RUNNER_TEMP}/dist" "${{ matrix.target }}"
+
+      - name: Independently verify release manifest, reproducibility, and signature
+        env:
+          ONYX_RELEASE_OPTIMIZE: safe
+          COSIGN_IDENTITY: ${{ github.ref_type == 'tag' && format('https://github.com/{0}/.github/workflows/release.yml@refs/tags/{1}', github.repository, steps.meta.outputs.tag) || '' }}
+          COSIGN_OIDC_ISSUER: ${{ github.ref_type == 'tag' && 'https://token.actions.githubusercontent.com' || '' }}
+        run: |
+          set -euo pipefail
+          bash packaging/verify-release.sh "${RUNNER_TEMP}/dist/SHA256SUMS" "${{ matrix.target }}"
+
+      - name: Package per-target attestation archive
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          TARGET="${{ matrix.target }}"
+          DIST="${RUNNER_TEMP}/dist"
+          FILES=(SHA256SUMS onyx-server.build.json onyx-server.cdx.json onyx-server.provenance.json)
+          if [ -f "${DIST}/SHA256SUMS.sig" ]; then FILES+=(SHA256SUMS.sig); fi
+          if [ -f "${DIST}/SHA256SUMS.cosign.bundle" ]; then FILES+=(SHA256SUMS.cosign.bundle); fi
+          tar -C "${DIST}" -czf "${DIST}/onyx-server-${VERSION}-${TARGET}-attestation.tar.gz" "${FILES[@]}"
+
+      - name: Upload verified target release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish GitHub release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version and tag metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -oE '\.version = "[^"]+"' build.zig.zon | head -1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          TAG="${GITHUB_REF_NAME}"
+          if [ "$TAG" != "v${VERSION}" ]; then
+            echo "tag ${TAG} does not match build.zig.zon version v${VERSION}" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download verified matrix artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/release
 
       - name: Extract release notes from NEWS.md
         run: |
-          python3 - "${RUNNER_TEMP}/release-notes.md" "${{ steps.meta.outputs.tag }}" <<'PY'
+          python3 - "${RUNNER_TEMP}/release-notes.md" "${{ steps.meta.outputs.tag }}" "${{ steps.meta.outputs.version }}" "${{ github.repository }}" <<'PY'
           from pathlib import Path
           import sys
 
-          out_path, tag = sys.argv[1], sys.argv[2]
+          out_path, tag, version, repo = sys.argv[1:]
           lines = Path("NEWS.md").read_text(encoding="utf-8").splitlines()
-          sections = []
           current = None
           for line in lines:
               if line.startswith("## "):
@@ -92,33 +157,40 @@ jobs:
           if current:
               body = "\n".join(current).strip() + "\n"
           else:
-              body = f"Onyx Server {tag} source and reproducible static x86_64-linux-musl release.\n"
+              body = f"Onyx Server {tag} source and reproducible static musl releases.\n"
+          identity = f"https://github.com/{repo}/.github/workflows/release.yml@refs/tags/{tag}"
           body += (
               "\n### Release assets\n\n"
               "- Tagged source archives (`Source code (tar.gz)` and `Source code (zip)`) attached automatically by GitHub.\n"
-              "- Reproducible static `x86_64-linux-musl` `ReleaseFast` binary (`onyx-server-${VERSION}-x86_64-linux-musl`).\n"
-              "- `SHA256SUMS`, `onyx-server.build.json`, `onyx-server.cdx.json` (CycloneDX SBOM), `onyx-server.provenance.json`, and `onyx-server.quickstart.toml`.\n"
-              "- This automated GitHub release is unsigned; verify with `SHA256SUMS` and `packaging/verify-release.sh`.\n"
-          ).replace("${VERSION}", "${{ steps.meta.outputs.version }}")
+              f"- Reproducible static `ReleaseSafe` binaries: `onyx-server-{version}-x86_64-linux-musl` and `onyx-server-{version}-aarch64-linux-musl`.\n"
+              f"- Per-target attestation archives: `onyx-server-{version}-x86_64-linux-musl-attestation.tar.gz` and `onyx-server-{version}-aarch64-linux-musl-attestation.tar.gz` (containing `SHA256SUMS`, `onyx-server.build.json`, `onyx-server.cdx.json`, `onyx-server.provenance.json`, `SHA256SUMS.sig`, and `SHA256SUMS.cosign.bundle`).\n"
+              "- Top-level `x86_64-linux-musl` `SHA256SUMS`, `onyx-server.build.json`, `onyx-server.cdx.json`, `onyx-server.provenance.json`, `SHA256SUMS.sig`, `SHA256SUMS.cosign.bundle`, and `onyx-server.quickstart.toml`.\n"
+              f"- Keyless Sigstore OIDC signature verified against identity `{identity}` and issuer `https://token.actions.githubusercontent.com`.\n"
+          )
           Path(out_path).write_text(body, encoding="utf-8")
           PY
 
       - name: Publish GitHub release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
           VERSION="${{ steps.meta.outputs.version }}"
-          DIST="${RUNNER_TEMP}/dist"
+          X86="${RUNNER_TEMP}/release/release-x86_64-linux-musl"
+          ARM="${RUNNER_TEMP}/release/release-aarch64-linux-musl"
           NOTES="${RUNNER_TEMP}/release-notes.md"
           ASSETS=(
-            "${DIST}/onyx-server-${VERSION}-x86_64-linux-musl"
-            "${DIST}/onyx-server.build.json"
-            "${DIST}/onyx-server.cdx.json"
-            "${DIST}/onyx-server.provenance.json"
-            "${DIST}/SHA256SUMS"
+            "${X86}/onyx-server-${VERSION}-x86_64-linux-musl"
+            "${X86}/onyx-server-${VERSION}-x86_64-linux-musl-attestation.tar.gz"
+            "${ARM}/onyx-server-${VERSION}-aarch64-linux-musl"
+            "${ARM}/onyx-server-${VERSION}-aarch64-linux-musl-attestation.tar.gz"
+            "${X86}/onyx-server.build.json"
+            "${X86}/onyx-server.cdx.json"
+            "${X86}/onyx-server.provenance.json"
+            "${X86}/SHA256SUMS"
+            "${X86}/SHA256SUMS.sig"
+            "${X86}/SHA256SUMS.cosign.bundle"
             "packaging/onyx-server.quickstart.toml"
           )
           if gh release view "${TAG}" >/dev/null 2>&1; then

@@ -36,25 +36,26 @@ esac
 if [ "$1" = version ]; then printf '0.17.0-test\\n'; exit 0; fi
 [ "$1" = build ] || exit 1
 if [ "$2" = ct-check ]; then echo "$*" >> "$TMPDIR/ct-check.calls"; exit 0; fi
-target= cpu= prefix=
+target= cpu= prefix= release=
 while [ "$#" -gt 0 ]; do
  case "$1" in
   -Dtarget=*) target=${1#-Dtarget=} ;;
   -Dcpu=*) cpu=${1#-Dcpu=} ;;
+  --release=*) release=$1 ;;
   --prefix) shift; prefix=$1 ;;
  esac
  shift
 done
-[ "$cpu" = baseline ] && [ -n "$target" ] && [ -n "$prefix" ] || exit 1
+[ "$cpu" = baseline ] && [ -n "$target" ] && [ -n "$prefix" ] && [ -n "$release" ] || exit 1
 echo "$*" >> "$TMPDIR/build.calls"
 mkdir -p "$prefix/bin"
-printf 'fixture:%s:%s' "$target" "$cpu" > "$prefix/bin/onyx-server"
+printf 'fixture:%s:%s:%s' "$target" "$cpu" "$release" > "$prefix/bin/onyx-server"
 ''')
         self.env = os.environ.copy()
         self.env['PATH'] = str(self.root / 'bin') + os.pathsep + os.defpath
         self.env.pop('COSIGN_KEY', None)
         self.env.pop('COSIGN_EXPERIMENTAL', None)
-        for gate in ('ONYX_RELEASE_CT_CHECK', 'ONYX_RELEASE_REPRO_CHECK', 'ONYX_RELEASE_INTEROP', 'ONYX_RELEASE_BOGO'):
+        for gate in ('ONYX_RELEASE_CT_CHECK', 'ONYX_RELEASE_REPRO_CHECK', 'ONYX_RELEASE_INTEROP', 'ONYX_RELEASE_BOGO', 'ONYX_RELEASE_OPTIMIZE'):
             self.env.pop(gate, None)
         self.env['TMPDIR'] = str(self.root)
 
@@ -80,9 +81,13 @@ printf 'fixture:%s:%s' "$target" "$cpu" > "$prefix/bin/onyx-server"
                 meta = json.loads((out / 'onyx-server.build.json').read_text())
                 self.assertEqual((meta['target'], meta['architecture'], meta['cpu']), (target, arch, 'baseline'))
                 self.assertEqual(meta['zig_sha256'], hashlib.sha256((self.root / 'bin/zig').read_bytes()).hexdigest())
-                self.assertEqual(meta['flags'], ['build', '-Dtarget=' + target, '-Dcpu=baseline', '--release=fast'])
+                self.assertEqual(meta['flags'], ['build', '-Dtarget=' + target, '-Dcpu=baseline', '--release=safe'])
                 sbom = json.loads((out / 'onyx-server.cdx.json').read_text())
                 self.assertIn('arch=' + arch, sbom['metadata']['component']['purl'])
+                props = {p['name']: p['value'] for p in sbom['metadata']['properties']}
+                self.assertEqual(props['onyx-server:optimize'], 'ReleaseSafe')
+                prov = json.loads((out / 'onyx-server.provenance.json').read_text())
+                self.assertEqual(prov['predicate']['buildDefinition']['externalParameters']['optimize'], 'ReleaseSafe')
                 # The target artifact need not be the first checksum line.
                 sums = out / 'SHA256SUMS'
                 sums.write_text(''.join(reversed(sums.read_text().splitlines(keepends=True))))
@@ -172,9 +177,9 @@ printf 'fixture:%s:%s' "$target" "$cpu" > "$prefix/bin/onyx-server"
         self.assertEqual(props['onyx-server:reproducibility'], 'verified')
 
         nondet_stub = (self.root / 'bin' / 'zig').read_text().replace(
-            'printf \'fixture:%s:%s\' "$target" "$cpu" > "$prefix/bin/onyx-server"',
+            'printf \'fixture:%s:%s:%s\' "$target" "$cpu" "$release" > "$prefix/bin/onyx-server"',
             'n=0; [ -f "$TMPDIR/build.n" ] && n=$(cat "$TMPDIR/build.n"); n=$((n + 1)); echo "$n" > "$TMPDIR/build.n"; '
-            'printf \'fixture:%s:%s:%s\' "$target" "$cpu" "$n" > "$prefix/bin/onyx-server"')
+            'printf \'fixture:%s:%s:%s:%s\' "$target" "$cpu" "$release" "$n" > "$prefix/bin/onyx-server"')
         self.stub('zig', nondet_stub)
         failed = self.invoke('release.sh', self.root / 'nondet-out', 'x86_64-linux-musl')
         self.assertNotEqual(failed.returncode, 0)
@@ -248,6 +253,42 @@ printf 'fixture:%s:%s' "$target" "$cpu" > "$prefix/bin/onyx-server"
         failed = self.invoke('release.sh', self.root / 'interop-foreign', foreign)
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn(b'cannot run', failed.stderr)
+
+    def test_optimize_mode_controls_and_tamper_refusal(self):
+        target = 'x86_64-linux-musl'
+        # Explicit opt-in to ReleaseFast records fast metadata and refuses default safe verify.
+        self.env['ONYX_RELEASE_OPTIMIZE'] = 'fast'
+        fast_out = self.release(target)
+        fast_meta = json.loads((fast_out / 'onyx-server.build.json').read_text())
+        self.assertEqual(fast_meta['flags'], ['build', '-Dtarget=' + target, '-Dcpu=baseline', '--release=fast'])
+        fast_sbom = json.loads((fast_out / 'onyx-server.cdx.json').read_text())
+        fast_props = {p['name']: p['value'] for p in fast_sbom['metadata']['properties']}
+        self.assertEqual(fast_props['onyx-server:optimize'], 'ReleaseFast')
+        fast_prov = json.loads((fast_out / 'onyx-server.provenance.json').read_text())
+        self.assertEqual(fast_prov['predicate']['buildDefinition']['externalParameters']['optimize'], 'ReleaseFast')
+        self.assertEqual(self.invoke('verify-release.sh', fast_out / 'SHA256SUMS', target).returncode, 0)
+        self.env.pop('ONYX_RELEASE_OPTIMIZE', None)
+        self.assertNotEqual(self.invoke('verify-release.sh', fast_out / 'SHA256SUMS', target).returncode, 0)
+
+        # Invalid optimize modes fail closed in both release and verify scripts.
+        safe_out = self.release(target)
+        for bad_mode in ('debug', 'small'):
+            with self.subTest(bad_mode=bad_mode):
+                self.env['ONYX_RELEASE_OPTIMIZE'] = bad_mode
+                self.assertNotEqual(self.invoke('release.sh', self.root / ('bad-' + bad_mode), target).returncode, 0)
+                self.assertNotEqual(self.invoke('verify-release.sh', safe_out / 'SHA256SUMS', target).returncode, 0)
+        self.env.pop('ONYX_RELEASE_OPTIMIZE', None)
+
+        # Tampering flags from --release=safe to --release=fast with a rehashed manifest fails verify.
+        meta_path = safe_out / 'onyx-server.build.json'
+        data = json.loads(meta_path.read_text())
+        data['flags'][-1] = '--release=fast'
+        meta_path.write_text(json.dumps(data) + '\n')
+        sums = safe_out / 'SHA256SUMS'
+        lines = sums.read_text().splitlines()
+        digest = hashlib.sha256(meta_path.read_bytes()).hexdigest()
+        sums.write_text('\n'.join((digest + '  onyx-server.build.json') if line.endswith('  onyx-server.build.json') else line for line in lines) + '\n')
+        self.assertNotEqual(self.invoke('verify-release.sh', sums, target).returncode, 0)
 
 if __name__ == '__main__':
     unittest.main()
