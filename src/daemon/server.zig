@@ -47,7 +47,6 @@ const signed_s2s_frame = @import("../substrate/undertow/signed_frame.zig");
 pub const s2s_peer_mod = @import("../substrate/undertow/s2s_peer.zig");
 pub const mesh_uid_alloc = @import("../substrate/undertow/uid_alloc.zig");
 pub const mesh_clock_mod = @import("../substrate/undertow/mesh_clock.zig");
-const route_table_mod = @import("../substrate/undertow/route_table.zig");
 pub const tiered_keys = @import("tiered_keys.zig");
 const svc_akick = @import("svc_akick.zig");
 const svc_resv = @import("svc_resv.zig");
@@ -104,7 +103,6 @@ pub const world_model = @import("world.zig");
 pub const world_projection = @import("world_projection.zig");
 pub const sasl = @import("../proto/sasl.zig");
 const sasl_mechrouter = @import("../proto/sasl_mechrouter.zig");
-const sasl_scram_server_mod = @import("../proto/sasl_scram_server.zig");
 const sasl_scram512_mod = @import("../proto/sasl_scram512_server.zig");
 pub const certfp = @import("../proto/certfp.zig");
 const names_reply = @import("../proto/names_reply.zig");
@@ -213,7 +211,6 @@ const rehash_dry = @import("rehash_dry.zig");
 const config_change_preview = @import("config_change_preview.zig");
 const resource_limits = @import("resource_limits.zig");
 pub const whox = @import("../proto/whox.zig");
-const metadata_proto = @import("../proto/metadata.zig");
 pub const metadata_store = @import("../proto/metadata_store.zig");
 pub const ircx_prop_store = @import("../proto/ircx_prop_store.zig");
 pub const account_identity = @import("../proto/account_identity.zig");
@@ -518,7 +515,8 @@ pub const memo_push_relay = @import("../proto/memo_push_relay.zig");
 pub const message_mutation_relay = @import("../proto/message_mutation_relay.zig");
 const media_ws_relay = @import("../proto/media_ws_relay.zig");
 const transcript_mod = @import("transcript.zig");
-const announce_board_mod = @import("announce_board.zig");
+const metrics_prom = @import("server/metrics_prom.zig");
+const media_record_cmd = @import("server/media_record_cmd.zig");
 const bot_registry_mod = @import("bot_registry.zig");
 pub const ircx_create_cmd = @import("../proto/ircx_create_cmd.zig");
 pub const ircx_auth = @import("../proto/ircx_auth.zig");
@@ -5503,7 +5501,7 @@ pub const OrdinaryGuestPublicFacts = struct {
 };
 
 /// One active strict-recording journal (see `LinuxServer.media_recorders`).
-const ActiveMediaRecorder = struct {
+pub const ActiveMediaRecorder = struct {
     writer: media_record.Writer,
     queue: media_record.Queue,
     dir: std.Io.Dir,
@@ -8633,178 +8631,31 @@ pub const LinuxServer = struct {
     /// generated TLS 1.2 side leaf, and each `[[tls.sni]]` entry). The expiry
     /// series reads the live chains directly, so it works without ACME.
     pub fn writeTlsPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8), now_unix: i64) !void {
-        try self.tls_stats.writePrometheus(allocator, out);
-        try @import("outbound_tls_stats.zig").writePrometheus(allocator, out);
-        // RFC 9345 delegated credential: seconds until the servable credential
-        // expires (0 when none is being presented).
-        try writePromGauge(allocator, out, "onyx_tls_delegated_credential_expiry_seconds", "Seconds until the presented delegated credential expires (0 = none)", self.delegatedCredentialSecondsLeft(now_unix) orelse 0);
-        // QUIC (WebTransport listener) resumption, 0-RTT and stateless resets.
-        const quic = &managed_wt.quic_stats;
-        try quic.writePrometheus(allocator, out);
-
-        // OCSP: `status` is exactly one of none/good/expired. `good` means the
-        // staple is inside its validated window and is being stapled.
-        const staple = self.config.tls_ocsp_staple;
-        const status: []const u8 = if (staple == null) "none" else if (now_unix < self.ocsp_staple_valid_until_unix) "good" else "expired";
-        try out.appendSlice(allocator, "# HELP onyx_tls_ocsp_staple_status Current OCSP staple state for the default certificate\n# TYPE onyx_tls_ocsp_staple_status gauge\n");
-        for ([_][]const u8{ "none", "good", "expired" }) |name| {
-            try out.print(allocator, "onyx_tls_ocsp_staple_status{{status=\"{s}\"}} {d}\n", .{ name, @intFromBool(std.mem.eql(u8, name, status)) });
-        }
-        if (staple) |der| {
-            if (ocspStapleThisUpdate(der)) |this_update| {
-                try writePromGauge(allocator, out, "onyx_tls_ocsp_staple_age_seconds", "Seconds since the stapled OCSP response's thisUpdate", now_unix -| this_update);
-            }
-            try writePromGauge(allocator, out, "onyx_tls_ocsp_staple_expires_in_seconds", "Seconds until the stapled OCSP response stops being served", self.ocsp_staple_valid_until_unix -| now_unix);
-        }
-
-        try out.appendSlice(allocator, "# HELP onyx_tls_certificate_expiry_days Whole days until the serving leaf certificate's notAfter (negative once expired)\n# TYPE onyx_tls_certificate_expiry_days gauge\n");
-        try writeCertExpiry(allocator, out, "default", "", self.config.tls_cert_chain, now_unix);
-        if (self.config.tls12_cert_chain.len != 0 and self.config.tls_cert_chain.len != 0 and
-            self.config.tls12_cert_chain[0].ptr != self.config.tls_cert_chain[0].ptr)
-            try writeCertExpiry(allocator, out, "tls12", "", self.config.tls12_cert_chain, now_unix);
-        for (self.config.tls_sni_certs) |entry| {
-            const name = if (entry.server_names.len != 0) entry.server_names[0] else "";
-            try writeCertExpiry(allocator, out, "sni", name, entry.cert_chain, now_unix);
-        }
+        return metrics_prom.writeTlsPrometheus(self, allocator, out, now_unix);
     }
 
-    fn writeCertExpiry(allocator: std.mem.Allocator, out: *std.ArrayList(u8), source: []const u8, sni_name: []const u8, chain: []const []const u8, now_unix: i64) !void {
-        if (chain.len == 0) return;
-        const leaf = crypto_x509.parse(chain[0]) catch return;
-        const days = @divFloor(leaf.not_after.epoch_seconds -| now_unix, 86_400);
-        try out.print(allocator, "onyx_tls_certificate_expiry_days{{source=\"{s}\",server_name=\"", .{source});
-        try server_stats.writePromLabelValue(allocator, out, sni_name);
-        try out.print(allocator, "\"}} {d}\n", .{days});
+    fn writePromGauge(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, help: []const u8, value: anytype) !void {
+        return metrics_prom.writePromGauge(allocator, out, name, help, value);
     }
 
-    /// thisUpdate of the stapled response. A served staple was verified for
-    /// the leaf before install, so its first SingleResponse is the leaf's.
-    fn ocspStapleThisUpdate(der: []const u8) ?i64 {
-        const ocsp = @import("../crypto/ocsp.zig");
-        const parsed = ocsp.parse(der) catch return null;
-        const single = parsed.responseAt(0) orelse return null;
-        return crypto_x509.generalizedTimeToEpoch(single.this_update) catch null;
-    }
-
-    fn writePromGauge(
-        allocator: std.mem.Allocator,
-        out: *std.ArrayList(u8),
-        name: []const u8,
-        help: []const u8,
-        value: anytype,
-    ) !void {
-        try out.print(allocator, "# HELP {s} {s}\n", .{ name, help });
-        try out.print(allocator, "# TYPE {s} gauge\n", .{name});
-        try out.print(allocator, "{s} {d}\n", .{ name, value });
-    }
-
-    fn writePromCounter(
-        allocator: std.mem.Allocator,
-        out: *std.ArrayList(u8),
-        name: []const u8,
-        help: []const u8,
-        value: u64,
-    ) !void {
-        try out.print(allocator, "# HELP {s} {s}\n", .{ name, help });
-        try out.print(allocator, "# TYPE {s} counter\n", .{name});
-        try out.print(allocator, "{s} {d}\n", .{ name, value });
+    fn writePromCounter(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, help: []const u8, value: u64) !void {
+        return metrics_prom.writePromCounter(allocator, out, name, help, value);
     }
 
     fn writeNodeHealthPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        const health = self.currentNodeHealth();
-        try writePromGauge(allocator, out, "onyx_mesh_quorum", "Whether this node currently holds mesh quorum (1=yes, 0=no)", @as(u8, if (health.mesh_quorum) 1 else 0));
-        try writePromGauge(allocator, out, "onyx_mesh_partitioned", "Whether this node sees a mesh partition (1=yes, 0=no)", @as(u8, if (health.mesh_partitioned) 1 else 0));
-        try writePromGauge(allocator, out, "onyx_mesh_components", "Mesh connected components known to this node", health.mesh_components);
-        try writePromGauge(allocator, out, "onyx_mesh_peers_up", "Mesh peers currently established from this node", health.mesh_peers_up);
-        try writePromGauge(allocator, out, "onyx_mesh_peers_total", "Mesh peers tracked by this node", health.mesh_peers_total);
+        return metrics_prom.writeNodeHealthPrometheus(self, allocator, out);
     }
 
-    /// M04 route-preference metrics: per direct peer ranked cost and
-    /// eligibility (bounded by `route_cost.max_ranked_peers`), plus hysteresis
-    /// counters. Copied under the lock; formatting happens outside it.
     pub fn writeRoutePreferencePrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        const Row = struct { node: u64, ranked: ?u32 };
-        var rows: [route_cost.max_ranked_peers]Row = undefined;
-        lockSpin(&self.route_rank_mu);
-        const stats = self.route_rank.stats;
-        const tracked = self.route_rank.tracked();
-        for (tracked, rows[0..tracked.len]) |entry, *row| row.* = .{ .node = entry.node, .ranked = entry.ranked };
-        const row_count = tracked.len;
-        self.route_rank_mu.unlock();
-
-        const counters = [_]struct { name: []const u8, help: []const u8, value: u64 }{
-            .{ .name = "onyx_route_rank_changes_total", .help = "Ranked mesh peer cost changes (promotion, demotion, or sustained move beyond the margin)", .value = stats.changes },
-            .{ .name = "onyx_route_rank_demotions_total", .help = "Mesh peers demoted at once because their link became unusable", .value = stats.demotions },
-            .{ .name = "onyx_route_rank_promotions_total", .help = "Mesh peers promoted back to eligible after the hysteresis delay", .value = stats.promotions },
-            .{ .name = "onyx_route_rank_held_total", .help = "Mesh peer cost moves beyond the margin held back by hysteresis", .value = stats.held },
-            .{ .name = "onyx_route_rank_refused_total", .help = "Mesh peers left unranked because the bounded ranking table was full", .value = stats.refused },
-        };
-        for (counters) |counter| {
-            try out.print(allocator, "# HELP {s} {s}\n# TYPE {s} counter\n{s} {d}\n", .{ counter.name, counter.help, counter.name, counter.name, counter.value });
-        }
-        var eligible: usize = 0;
-        for (rows[0..row_count]) |row| {
-            if (row.ranked != null) eligible += 1;
-        }
-        try writePromGauge(allocator, out, "onyx_route_ranked_peers", "Direct mesh peers tracked by measured-cost route preference", row_count);
-        try writePromGauge(allocator, out, "onyx_route_eligible_peers", "Ranked direct mesh peers with a usable measured cost", eligible);
-        if (row_count == 0) return;
-        try out.appendSlice(allocator, "# HELP onyx_route_peer_cost Hysteresis-stable measured cost of a direct mesh peer (absent while ineligible)\n" ++
-            "# TYPE onyx_route_peer_cost gauge\n");
-        for (rows[0..row_count]) |row| {
-            const cost = row.ranked orelse continue;
-            try out.print(allocator, "onyx_route_peer_cost{{node=\"{x:0>16}\"}} {d}\n", .{ row.node, cost });
-        }
-        try out.appendSlice(allocator, "# HELP onyx_route_peer_eligible Whether a ranked direct mesh peer currently has a usable measured cost\n" ++
-            "# TYPE onyx_route_peer_eligible gauge\n");
-        for (rows[0..row_count]) |row| {
-            try out.print(allocator, "onyx_route_peer_eligible{{node=\"{x:0>16}\"}} {d}\n", .{ row.node, @intFromBool(row.ranked != null) });
-        }
+        return metrics_prom.writeRoutePreferencePrometheus(self, allocator, out);
     }
 
-    /// M07 MESSAGE_V2 backpressure: paced resends, per-origin admission sheds
-    /// and stalled peers. One snapshot under `relay_v2_replay_mu`; rendering
-    /// happens after release.
     pub fn writeRelayV2BackpressurePrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        lockSpin(&self.relay_v2_replay_mu);
-        const gate = self.relay_v2_gate;
-        const rows = self.relay_v2_event_log.len();
-        const pacing: struct { emitted: u64 = 0, suppressed: u64 = 0, window_full: u64 = 0, stalled: usize = 0 } =
-            if (self.relay_v2_pressure) |*p| .{
-                .emitted = p.resend_emitted,
-                .suppressed = p.resend_suppressed,
-                .window_full = p.window_full_deferred,
-                .stalled = p.stalledPeerCount(),
-            } else .{};
-        self.relay_v2_replay_mu.unlock();
-        const counters = [_]struct { name: []const u8, help: []const u8, value: u64 }{
-            .{ .name = "onyx_relay_v2_resend_total", .help = "MESSAGE_V2 retained heads re-sent after their paced RTO", .value = pacing.emitted },
-            .{ .name = "onyx_relay_v2_resend_suppressed_total", .help = "MESSAGE_V2 re-sends held back because the head's RTO had not elapsed", .value = pacing.suppressed },
-            .{ .name = "onyx_relay_v2_resend_window_full_total", .help = "MESSAGE_V2 heads deferred because the peer's in-flight window was full", .value = pacing.window_full },
-            .{ .name = "onyx_relay_v2_local_shed_total", .help = "Locally authored MESSAGE_V2 events refused because this origin's retained share was spent", .value = gate.local_shed },
-            .{ .name = "onyx_relay_v2_transit_shed_total", .help = "Transit MESSAGE_V2 events left unacknowledged because their origin's retained share was spent", .value = gate.transit_shed },
-            .{ .name = "onyx_relay_v2_transit_capacity_withheld_total", .help = "Transit MESSAGE_V2 events left unacknowledged after a store capacity failure", .value = gate.transit_capacity_withheld },
-        };
-        for (counters) |counter| {
-            try out.print(allocator, "# HELP {s} {s}\n# TYPE {s} counter\n{s} {d}\n", .{ counter.name, counter.help, counter.name, counter.name, counter.value });
-        }
-        try writePromGauge(allocator, out, "onyx_relay_v2_stalled_peers", "Direct peers whose MESSAGE_V2 head reached the resend backoff cap", pacing.stalled);
-        try writePromGauge(allocator, out, "onyx_relay_v2_retained_rows", "MESSAGE_V2 events retained until every required node confirms", rows);
-        try writePromGauge(allocator, out, "onyx_relay_v2_origin_rows_peak", "Peak retained MESSAGE_V2 rows of one origin seen at admission", gate.peak_origin.rows);
-        try writePromGauge(allocator, out, "onyx_relay_v2_deferred", "Inbound MESSAGE_V2 events waiting for authority before admission", self.relay_v2_deferred_published.load(.monotonic));
-        try writePromGauge(allocator, out, "onyx_relay_v2_deferred_capacity", "Inbound MESSAGE_V2 deferred queue bound; a full queue closes the feeding link", relay_v2_deferred_capacity);
+        return metrics_prom.writeRelayV2BackpressurePrometheus(self, allocator, out);
     }
 
-    /// W09 `[resources]` admission. The refusal counter is process-local and
-    /// restarts at zero after a Helix upgrade or restart (not carried; it is a
-    /// diagnostic, not state). Budget gauges are the boot values in force
-    /// (REHASH never changes them); 0 means `[resources]` admission is off.
     fn writeResourceBudgetPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        try out.print(allocator, "# HELP onyx_resource_budget_refusals_total Client accepts refused by the [resources] memory budget share of their shard\n" ++
-            "# TYPE onyx_resource_budget_refusals_total counter\nonyx_resource_budget_refusals_total {d}\n", .{self.resource_budget_refusals.load(.monotonic)});
-        const budget = self.config.resource_memory_budget_bytes;
-        try writePromGauge(allocator, out, "onyx_resource_memory_budget_bytes", "Configured [resources] memory budget for client connections (0 = admission off)", budget);
-        try writePromGauge(allocator, out, "onyx_resource_per_client_bytes", "Committed bytes per client used by [resources] admission (0 = admission off)", if (budget == 0) 0 else self.config.resource_per_client_bytes);
+        return metrics_prom.writeResourceBudgetPrometheus(self, allocator, out);
     }
 
     /// Publish this owner's output class counters for the metrics scrape.
@@ -8815,23 +8666,11 @@ pub const LinuxServer = struct {
     }
 
     fn writeOutputClassPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        var merged: output_class_budget.Counters = .{};
-        const flat: *[output_class_counter_slots]u64 = @ptrCast(&merged.values);
-        for (self.reactors) |*reactor| {
-            for (flat, &reactor.output_class_published) |*total, *published| total.* +|= published.load(.monotonic);
-        }
-        try merged.writePrometheus(allocator, out);
+        return metrics_prom.writeOutputClassPrometheus(self, allocator, out);
     }
 
     fn writeReactorAcceptPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        try out.appendSlice(allocator, "# HELP onyx_reactor_accepts_total Sockets admitted by reactor shard\n" ++
-            "# TYPE onyx_reactor_accepts_total counter\n");
-        for (self.reactors, 0..) |*reactor, shard| {
-            try out.print(allocator, "onyx_reactor_accepts_total{{shard=\"{d}\"}} {d}\n", .{
-                shard,
-                reactor.accepted_count.load(.acquire),
-            });
-        }
+        return metrics_prom.writeReactorAcceptPrometheus(self, allocator, out);
     }
 
     pub const E2eeGroupOperationalState = struct {
@@ -8999,37 +8838,11 @@ pub const LinuxServer = struct {
     /// T09 churn counters and T10 replica retention bounds. The Store is read
     /// under the same world write lock as every other metrics-refresh read.
     pub fn writeSessionCredentialPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        lockSpin(&self.session_credential_churn_mu);
-        const churn = self.session_credential_churn.snapshot();
-        self.session_credential_churn_mu.unlock();
-        var churn_buf: [2048]u8 = undefined;
-        try out.appendSlice(allocator, try session_credential_churn.renderPrometheus(&churn_buf, churn));
-        const now_wall: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
-        const report = self.session_replica_store.retentionReport(now_wall);
-        try writePromGauge(allocator, out, "onyx_session_replica_entries", "Live session replica entries retained", report.entries);
-        try writePromGauge(allocator, out, "onyx_session_replica_max_entries", "Configured live session replica entry cap", report.max_entries);
-        try writePromGauge(allocator, out, "onyx_session_replica_tombstones", "Session replica revocation tombstones retained", report.tombstones);
-        try writePromGauge(allocator, out, "onyx_session_replica_max_tombstones", "Configured soft cap for unknown-token revocation tombstones", report.max_tombstones);
-        try writePromGauge(allocator, out, "onyx_session_replica_soft_capped_tombstones", "Tombstones counted against the unknown-token soft cap", report.soft_capped_tombstones);
-        try writePromGauge(allocator, out, "onyx_session_replica_exported_tombstones", "Tombstones still exportable to peers by anti-entropy", report.exported_tombstones);
-        try writePromGauge(allocator, out, "onyx_session_replica_local_only_tombstones", "Tombstones retained locally after their signed REVOKE expired", report.local_only_tombstones);
-        try writePromGauge(allocator, out, "onyx_session_replica_worst_case_retained_bytes", "Worst-case bytes of signed replica wires under the combined entry and tombstone caps", report.worst_case_bytes);
-        if (self.account_services) |svc| {
-            const fence_stats = session_group_durable.stats(svc.store);
-            try writePromGauge(allocator, out, "onyx_session_group_fences", "Durable session group revocation fences persisted in the account store", fence_stats.count);
-            try writePromGauge(allocator, out, "onyx_session_group_fences_max", "Configured maximum durable session group revocation fences", fence_stats.max_fences);
-        }
+        return metrics_prom.writeSessionCredentialPrometheus(self, allocator, out);
     }
 
     pub fn writeE2eeGroupPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        const state = self.e2eeGroupOperationalState();
-        try writePromGauge(allocator, out, "onyx_e2ee_group_local_authoring_enabled", "Whether this node accepts new locally authored E2EEGROUP controls (1=yes, 0=quiesced)", @as(u8, if (state.authoring_enabled) 1 else 0));
-        try writePromGauge(allocator, out, "onyx_e2ee_group_current_capable_peers", "Direct mesh peers established with current E2EEGROUP support", state.current_peers);
-        try writePromGauge(allocator, out, "onyx_e2ee_group_required_peers", "Configured or authenticated direct mesh peers required before authoring resumes", state.required_peers);
-        try writePromGauge(allocator, out, "onyx_e2ee_group_activation_ready", "Whether every required direct mesh peer is current-capable (1=yes, 0=no)", @as(u8, if (state.activationReady()) 1 else 0));
-        try writePromGauge(allocator, out, "onyx_e2ee_group_hop_custody", "Exact E2EEGROUP hop wires awaiting peer ACK", state.custody);
-        try writePromGauge(allocator, out, "onyx_e2ee_group_ingress_receipts", "E2EEGROUP ingress receipts awaiting ACK_CONFIRM", state.receipts);
-        try writePromGauge(allocator, out, "onyx_e2ee_group_pending", "Unsettled exact E2EEGROUP relay identities", state.pending);
+        return metrics_prom.writeE2eeGroupPrometheus(self, allocator, out);
     }
 
     /// The per-webhook rate policy assembled from config.
@@ -11790,198 +11603,24 @@ pub const LinuxServer = struct {
         stats_publish_mod.maybeWriteStats(self);
     }
 
-    fn mediaRecordIo(self: *LinuxServer) ?std.Io {
-        return self.config.crypto_io;
-    }
+    pub const max_active_media_recorders: usize = media_record_cmd.max_active_media_recorders;
 
-    fn openMediaRecordingDir(self: *LinuxServer, io: std.Io) !std.Io.Dir {
-        const path = self.config.media_recording_dir orelse return error.RecordingUnavailable;
-        if (path.len == 0) return error.RecordingUnavailable;
-        const base = std.fs.path.basename(path);
-        if (base.len == 0) return error.RecordingUnavailable;
-        if (std.fs.path.dirname(path)) |parent_path| {
-            var parent = try std.Io.Dir.cwd().openDir(io, parent_path, .{});
-            defer parent.close(io);
-            return media_record.ensurePrivateDir(parent, io, base);
-        }
-        return media_record.ensurePrivateDir(std.Io.Dir.cwd(), io, base);
-    }
-
-    /// Delete owned journal segments/manifests older than the retention
-    /// window. Runs once per boot on the first recorder start; foreign
-    /// files in the directory are never touched.
-    fn sweepMediaRecordingRetention(self: *LinuxServer, io: std.Io, dir: std.Io.Dir) void {
-        if (self.media_recording_retention_swept) return;
-        self.media_recording_retention_swept = true;
-        const days = self.config.media_recording_retention_days;
-        if (days == 0) return;
-        const cutoff_sec = @divTrunc(platform.realtimeMillis(), 1000) - @as(i64, @intCast(days)) * 86_400;
-        var iterable = dir.openDir(io, ".", .{ .iterate = true }) catch return;
-        defer iterable.close(io);
-        var it = iterable.iterate();
-        while (it.next(io) catch return) |entry| {
-            if (entry.kind != .file) continue;
-            const owned = media_record.isOwnedSegmentName(entry.name) or
-                (std.mem.startsWith(u8, entry.name, "rec-") and std.mem.endsWith(u8, entry.name, ".manifest.json"));
-            if (!owned) continue;
-            const stat = dir.statFile(io, entry.name, .{}) catch continue;
-            if (stat.mtime.toSeconds() < cutoff_sec) dir.deleteFile(io, entry.name) catch {};
-        }
-    }
-
-    pub const max_active_media_recorders: usize = 64;
-
-    /// Create the packet journal for `channel`. Caller (`MEDIA RECORD`) has
-    /// already established unanimous consent in `media_rooms`.
     pub fn startMediaRecorder(self: *LinuxServer, channel: []const u8) bool {
-        if (!self.config.media_recording_enabled) return false;
-        const io = self.mediaRecordIo() orelse return false;
-        lockSpin(&self.media_recorder_mu);
-        defer self.media_recorder_mu.unlock();
-        if (self.media_recorders.contains(channel)) return true;
-        if (self.media_recorders.count() >= max_active_media_recorders) return false;
-        var dir = self.openMediaRecordingDir(io) catch return false;
-        self.sweepMediaRecordingRetention(io, dir);
-        const active = self.allocator.create(ActiveMediaRecorder) catch {
-            dir.close(io);
-            return false;
-        };
-        const key = self.allocator.dupe(u8, channel) catch {
-            self.allocator.destroy(active);
-            dir.close(io);
-            return false;
-        };
-        var queue = media_record.Queue.init(self.allocator, 512, 8 * 1024 * 1024, 1024 * 1024) catch {
-            self.allocator.free(key);
-            self.allocator.destroy(active);
-            dir.close(io);
-            return false;
-        };
-        const writer = media_record.Writer.create(self.allocator, io, dir, .{
-            .config = .{
-                .max_segment_bytes = @min(64 * 1024 * 1024, self.config.media_recording_max_total_bytes),
-                .max_tracks = media_record.max_tracks_hard,
-                .max_total_bytes = self.config.media_recording_max_total_bytes,
-                .max_duration_us = @intCast(@min(self.config.media_recording_max_duration_secs, std.math.maxInt(i64) / 1_000_000) * 1_000_000),
-            },
-            .created_unix_ms = platform.realtimeMillis(),
-        }) catch {
-            queue.deinit();
-            self.allocator.free(key);
-            self.allocator.destroy(active);
-            dir.close(io);
-            return false;
-        };
-        active.* = .{ .writer = writer, .queue = queue, .dir = dir, .channel = key, .started_ms = self.nowMs() };
-        self.media_recorders.put(self.allocator, key, active) catch {
-            active.writer.abort();
-            active.queue.deinit();
-            active.dir.close(io);
-            self.allocator.free(key);
-            self.allocator.destroy(active);
-            return false;
-        };
-        active.next = self.media_recorder_head;
-        self.media_recorder_head = active;
-        return true;
+        return media_record_cmd.startMediaRecorder(self, channel);
     }
 
-    /// Drain/finalize one retired recorder, owned exclusively by maintenance
-    /// (or shutdown after both media pumps stopped). No producer mutex is held.
-    fn finalizeActiveMediaRecorder(self: *LinuxServer, active: *ActiveMediaRecorder) bool {
-        const io = active.writer.io;
-        active.queue.close();
-        if (active.final_manifest == null) {
-            _ = active.writer.drainQueue(&active.queue, std.math.maxInt(usize)) catch |err| blk: {
-                // Retain custody of a sealed segment until its sidecar has
-                // published, including when the successor writer has failed.
-                if (err == error.OutOfMemory or active.writer.pending_manifest != null) return false;
-                break :blk 0;
-            };
-            if (active.writer.track_count == 0) {
-                active.writer.abort();
-            } else {
-                active.final_manifest = active.writer.finalize() catch |err| blk: {
-                    if (err == error.OutOfMemory or active.writer.pending_manifest != null or active.writer.final_manifest != null) return false;
-                    // A failed writer leaves its partial file for recovery.
-                    break :blk null;
-                };
-            }
-        }
-        if (active.final_manifest) |*manifest| {
-            media_record.writeManifestFile(self.allocator, io, active.dir, manifest) catch return false;
-            active.final_manifest = null;
-        }
-        active.writer.deinit();
-        active.queue.deinit();
-        active.dir.close(io);
-        return true;
-    }
-
-    /// Remove recording authority at the no-fail domain commit. The lifetime
-    /// list keeps its queue/writer alive until maintenance finalizes it outside
-    /// both the media mutex and the World transaction.
     pub fn stopMediaRecorder(self: *LinuxServer, channel: []const u8) bool {
-        lockSpin(&self.media_recorder_mu);
-        defer self.media_recorder_mu.unlock();
-        const kv = self.media_recorders.fetchRemove(channel) orelse return false;
-        kv.value.retired = true;
-        return true;
+        return media_record_cmd.stopMediaRecorder(self, channel);
     }
 
     pub fn reapRetiredMediaRecorders(self: *LinuxServer) void {
-        // Detach one bounded batch. Retry failures on a later tick, allowing
-        // every other retired recorder to progress despite one failing disk.
-        var batch: ?*ActiveMediaRecorder = null;
-        lockSpin(&self.media_recorder_mu);
-        var slot = &self.media_recorder_head;
-        while (slot.*) |active| {
-            if (active.retired) {
-                slot.* = active.next;
-                active.next = batch;
-                batch = active;
-            } else slot = &active.next;
-        }
-        self.media_recorder_mu.unlock();
-        while (batch) |active| {
-            batch = active.next;
-            if (self.finalizeActiveMediaRecorder(active)) {
-                self.allocator.free(active.channel);
-                self.allocator.destroy(active);
-            } else {
-                lockSpin(&self.media_recorder_mu);
-                active.next = self.media_recorder_head;
-                self.media_recorder_head = active;
-                self.media_recorder_mu.unlock();
-            }
-        }
+        media_record_cmd.reapRetiredMediaRecorders(self);
     }
 
     fn finalizeAllMediaRecorders(self: *LinuxServer) void {
-        lockSpin(&self.media_recorder_mu);
-        var cursor = self.media_recorder_head;
-        while (cursor) |active| : (cursor = active.next) active.retired = true;
-        self.media_recorders.deinit(self.allocator);
-        self.media_recorders = .empty;
-        self.media_recorder_mu.unlock();
-        self.reapRetiredMediaRecorders();
-        // Shutdown cannot wait indefinitely for a failed filesystem. Keep
-        // artifacts on disk for recovery while releasing in-memory resources.
-        while (self.media_recorder_head) |active| {
-            self.media_recorder_head = active.next;
-            const io = active.writer.io;
-            active.writer.deinit();
-            active.queue.deinit();
-            active.dir.close(io);
-            self.allocator.free(active.channel);
-            self.allocator.destroy(active);
-        }
+        media_record_cmd.finalizeAllMediaRecorders(self);
     }
 
-    /// Producer seam for the native media tap and server-visible captions:
-    /// assign (or reuse) a journal track for `(participant, kind, codec)` and
-    /// queue one encoded packet. Never blocks; drops are silent here and
-    /// accounted inside the journal queue.
     pub fn recordMediaPacket(
         self: *LinuxServer,
         channel: []const u8,
@@ -11996,133 +11635,15 @@ pub const LinuxServer = struct {
         keyframe: bool,
         payload: []const u8,
     ) void {
-        if (payload.len == 0 or pts_us < 0) return;
-        if (!self.media_recorder_mu.tryLock()) return;
-        defer self.media_recorder_mu.unlock();
-        const active = self.media_recorders.get(channel) orelse return;
-        var key_buf: [256]u8 = undefined;
-        const key_text = std.fmt.bufPrint(&key_buf, "{s}\x00{d}\x00{s}", .{ participant, @backingInt(kind), codec }) catch return;
-        const key = std.hash.Wyhash.hash(0x4f4e5958, key_text);
-        var track_id: u16 = 0;
-        var track_slot: usize = 0;
-        for (active.track_keys[0..active.track_count], 0..) |existing, i| {
-            if (existing == key) {
-                track_id = active.track_ids[i];
-                track_slot = i;
-                break;
-            }
-        }
-        const new_track = track_id == 0;
-        var track: media_record.Track = undefined;
-        if (new_track) {
-            if (active.track_count >= active.track_keys.len) return;
-            const candidate: u16 = @intCast(active.track_count + 1);
-            track = media_record.Track.init(candidate, kind, codec, clock_rate) catch return;
-            if (kind == .video or kind == .screen) {
-                track = track.withDimensions(if (width == 0) 16 else width, if (height == 0) 16 else height) catch return;
-            }
-            track_slot = active.track_count;
-            track_id = candidate;
-        } else track = active.tracks[track_slot];
-        // Captions carry Unix time; RTP/cadence carry independent wrapping media
-        // clocks. Only this recorder-relative monotonic clock orders the journal.
-        const elapsed_ms = @max(@as(i64, 0), self.nowMs() - active.started_ms);
-        const relative_us = @min(elapsed_ms, @divTrunc(std.math.maxInt(i64), 1000)) * 1000;
-        const clamped_pts = @max(relative_us, active.track_last_pts[track_slot]);
-        const outcome = active.queue.tryPushTrack(track, .{
-            .track_id = track_id,
-            .pts_us = clamped_pts,
-            .duration_us = duration_us,
-            .keyframe = keyframe,
-            .payload = payload,
-        });
-        if (outcome == .queued) {
-            if (new_track) {
-                active.track_keys[track_slot] = key;
-                active.track_ids[track_slot] = track_id;
-                active.tracks[track_slot] = track;
-                active.track_count += 1;
-            }
-            active.track_last_pts[track_slot] = clamped_pts;
-        }
+        media_record_cmd.recordMediaPacket(self, channel, participant, kind, codec, clock_rate, width, height, pts_us, duration_us, keyframe, payload);
     }
 
-    /// Native/WebRTC pump tap: runs on the forwarding thread, so it only
-    /// maps the event and queues it (`recordMediaPacket` never blocks).
-    /// Events without channel/participant identity (routed WebRTC graph)
-    /// cannot be attributed to a consented call and are not recorded.
     pub fn mediaRecordTap(ctx: *anyopaque, event: native_media_link.TapEvent) void {
-        const self: *LinuxServer = @ptrCast(@alignCast(ctx));
-        if (event.channel.len == 0 or event.participant.len == 0 or event.payload.len == 0) return;
-        const kind: media_record.TrackKind = switch (event.kind) {
-            .voice => .audio,
-            .video => .video,
-            .screen => .screen,
-            .unknown => return,
-        };
-        const codec: []const u8 = switch (event.codec) {
-            .cadencevox => "cadencevox",
-            .cadencevis => "cadencevis",
-            .opus => "opus",
-            .vp8 => "vp8",
-            .raw => "raw",
-            .unknown => return,
-        };
-        const clock_rate: u32 = switch (event.codec) {
-            .cadencevox, .opus => 48000,
-            else => 90000,
-        };
-        const ts = event.timestamp orelse return;
-        const pts_us: i64 = @intCast(@min(@as(u128, ts) * 1_000_000 / clock_rate, @as(u128, std.math.maxInt(i64))));
-        // RTP cannot report keyframes without codec parsing; admit its
-        // packets (decoders resync at the next IDR) instead of gate-dropping
-        // the whole track. Native cadence reports real keyframe flags.
-        const keyframe = event.keyframe orelse (event.transport == .webrtc_rtp);
-        var width: u32 = event.width;
-        var height: u32 = event.height;
-        if (event.codec == .vp8 and (width == 0 or height == 0)) {
-            if (native_media_link.probeVp8KeyframeDimensions(event.payload, event.transport == .webrtc_rtp)) |dims| {
-                width = dims.width;
-                height = dims.height;
-            }
-        }
-        self.recordMediaPacket(event.channel, event.participant, kind, codec, clock_rate, width, height, pts_us, 0, keyframe, event.payload);
+        media_record_cmd.mediaRecordTap(ctx, event);
     }
 
-    /// Maintenance is the only writer consumer. Keep recorder lifetimes until
-    /// this pass ends, and perform all disk I/O outside the producer mutex.
     pub fn drainMediaRecorders(self: *LinuxServer) void {
-        if (!self.isMaintenanceReactor()) return;
-        lockSpin(&self.media_recorder_mu);
-        var cursor = self.media_recorder_head;
-        self.media_recorder_mu.unlock();
-        const now = self.nowMs();
-        const max_ms: i64 = @intCast(@min(self.config.media_recording_max_duration_secs, std.math.maxInt(i64) / 1000) * 1000);
-        while (cursor) |active| {
-            lockSpin(&self.media_recorder_mu);
-            cursor = active.next;
-            const retired = active.retired;
-            self.media_recorder_mu.unlock();
-            if (retired) continue;
-            var terminal = false;
-            _ = active.writer.drainQueue(&active.queue, 256) catch |err| blk: {
-                // Allocation pressure retains the exact head for retry. A
-                // filesystem/format failure terminates this recording visibly.
-                terminal = err != error.OutOfMemory;
-                break :blk 0;
-            };
-            if (!terminal and !active.queue.isClosed() and !(max_ms > 0 and now - active.started_ms >= max_ms)) continue;
-            lockSpin(&self.media_recorder_mu);
-            const still_active = !active.retired;
-            if (still_active) {
-                _ = self.media_recorders.remove(active.channel);
-                active.retired = true;
-            }
-            self.media_recorder_mu.unlock();
-            if (still_active and self.media_rooms.stopRecording(active.channel))
-                self.broadcastMediaEvent(active.channel, "RECORD", self.serverName(), "stopped") catch {};
-        }
-        self.reapRetiredMediaRecorders();
+        media_record_cmd.drainMediaRecorders(self);
     }
 
     pub fn maybeRunBackups(self: *LinuxServer) void {
