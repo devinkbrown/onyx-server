@@ -5794,13 +5794,17 @@ test "parseToml: tls.groups maps IANA names in order and rejects bad lists" {
         defer allocator.free(text);
         try testing.expectError(error.@"tls.groups", parseToml(allocator, text, .{}));
     }
-    // secp256r1 alone is fine for TCP TLS but leaves QUIC without a group.
+    // secp256r1 alone is now supported for both TCP TLS and QUIC/WebTransport.
     {
         var cfg = try parseToml(allocator, base ++ "groups = [\"secp256r1\"]\n", .{});
         defer cfg.deinit(allocator);
         try testing.expectEqualSlices(supported_groups.NamedGroup, &.{.secp256r1}, cfg.tls.groups.?);
     }
-    try testing.expectError(error.@"tls.groups", parseToml(allocator, "[node]\nid=1\n[listen]\nirc=6680\nwebtransport=8443\n[tls]\ngroups = [\"secp256r1\"]\n", .{}));
+    {
+        var cfg = try parseToml(allocator, "[node]\nid=1\n[listen]\nirc=6680\nwebtransport=8443\n[tls]\ngroups = [\"secp256r1\"]\n", .{});
+        defer cfg.deinit(allocator);
+        try testing.expectEqualSlices(supported_groups.NamedGroup, &.{.secp256r1}, cfg.tls.groups.?);
+    }
 }
 
 test "parseToml: tls.delegated_credentials parses lifetimes and fails closed" {

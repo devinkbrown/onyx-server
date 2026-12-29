@@ -3409,16 +3409,17 @@ test "stateless reset — never answers a datagram that could be one of our own 
 
 test "QUIC policy — [tls] groups map to the QUIC subset in operator order" {
     const o1 = quicGroupOrderFor(&.{ .x25519mlkem768, .x25519, .secp256r1 }).?;
-    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .x25519mlkem768, .x25519 }, o1.slice());
+    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .x25519mlkem768, .x25519, .secp256r1 }, o1.slice());
     const o2 = quicGroupOrderFor(&.{ .secp256r1, .x25519, .x25519mlkem768 }).?;
-    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .x25519, .x25519mlkem768 }, o2.slice());
+    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .secp256r1, .x25519, .x25519mlkem768 }, o2.slice());
     const o3 = quicGroupOrderFor(&.{ .x25519, .secp256r1 }).?;
-    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{.x25519}, o3.slice());
+    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .x25519, .secp256r1 }, o3.slice());
     const o4 = quicGroupOrderFor(&.{.x25519mlkem768}).?;
     try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{.x25519mlkem768}, o4.slice());
     const o5 = quicGroupOrderFor(&.{ .secp384r1mlkem1024, .secp256r1mlkem768, .mlkem768 }).?;
     try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{ .secp384r1mlkem1024, .secp256r1mlkem768, .mlkem768 }, o5.slice());
-    try testing.expect(quicGroupOrderFor(&.{.secp256r1}) == null);
+    const o6 = quicGroupOrderFor(&.{.secp256r1}).?;
+    try testing.expectEqualSlices(quic_handshake.KeyExchangeGroup, &.{.secp256r1}, o6.slice());
 }
 
 test "QUIC policy — applyQuicPolicy wires resumption, 0-RTT, lifetime, reset key and groups into new connections" {

@@ -578,7 +578,7 @@ test "tls groups, delegated credentials and the webtransport QUIC policy reach t
     try std.testing.expect(!defaults.tls_allow_mldsa_client_cert);
     try std.testing.expect(!defaults.webtransport_quic.resumption);
     try std.testing.expect(!defaults.webtransport_quic.early_data);
-    try std.testing.expectEqual(@as(usize, 2), defaults.webtransport_quic.groupOrderSlice().len);
+    try std.testing.expectEqual(@as(usize, 3), defaults.webtransport_quic.groupOrderSlice().len);
 
     const groups = [_]@TypeOf(defaults.tls_groups[0]){ .secp256r1, .x25519 };
     parsed.tls.groups = &groups;
@@ -591,8 +591,9 @@ test "tls groups, delegated credentials and the webtransport QUIC policy reach t
     try std.testing.expect(mapped.webtransport_quic.early_data);
     try std.testing.expectEqual(@as(u32, 600), mapped.webtransport_quic.ticket_lifetime_seconds);
     try std.testing.expectEqual(@as([32]u8, @splat(7)), mapped.webtransport_quic.stateless_reset_key.?);
-    try std.testing.expectEqual(@as(usize, 1), mapped.webtransport_quic.groupOrderSlice().len);
-    try std.testing.expectEqual(@TypeOf(mapped.webtransport_quic.groupOrderSlice()[0]).x25519, mapped.webtransport_quic.groupOrderSlice()[0]);
+    try std.testing.expectEqual(@as(usize, 2), mapped.webtransport_quic.groupOrderSlice().len);
+    try std.testing.expectEqual(@TypeOf(mapped.webtransport_quic.groupOrderSlice()[0]).secp256r1, mapped.webtransport_quic.groupOrderSlice()[0]);
+    try std.testing.expectEqual(@TypeOf(mapped.webtransport_quic.groupOrderSlice()[0]).x25519, mapped.webtransport_quic.groupOrderSlice()[1]);
 }
 
 test "sqpoll idle boot projection reaches the real reactor and neutral preflight" {

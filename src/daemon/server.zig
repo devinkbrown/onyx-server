@@ -3065,7 +3065,11 @@ pub const WsState = struct {
                 },
             }
         }
-        self.text_deframer = .{};
+        self.text_deframer.len = 0;
+        self.text_deframer.fragmented = false;
+        self.text_deframer.msg_binary = false;
+        self.text_deframer.pending = null;
+        self.text_deframer.pending_error = null;
         self.media = m;
         return m;
     }

@@ -6925,7 +6925,7 @@ test "protected MEDIA advertisement: independently valid foreign agreed FEC refu
     const offers = try fixture.domain.prepareOffers("#foreign-ad", fixture.tls.id, &.{.{ .leg = .native, .mode = .legacy_group }});
     defer offers.deinit();
     var foreign = negotiation.agreed;
-    foreign.fec = .{ .scheme = .none, .redundancy = 0 };
+    foreign.fec = .{ .scheme = .rs_block, .redundancy = 1 };
     const native = try server.native_media.prepareOffer(fixture.domain, offers, "#foreign-ad", conn.session.displayName(), foreign, 1);
     defer native.deinit();
     var advertisements = try PreparedMediaAdvertisements.prepare(&negotiation, fixture.domain, offers, native, null, 1);
