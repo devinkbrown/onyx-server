@@ -579,60 +579,61 @@ test "threaded server: extended-monitor requires event-specific capability" {
 }
 
 test "threaded server: MONITOR online fanout flushes beyond fixed sink size" {
-    // QUARANTINED: this test opens 65 watcher sockets + 1 target = 66 simultaneous
-    // connections, which the single-reactor test harness cannot service within the
-    // recv budget (the 66th client's 001 never arrives). The monitorOnline >64-watcher
-    // code path it targets is in place and best-effort; the failure is a harness
-    // connection-capacity limit, not a daemon bug. TODO(monitor): re-enable with a
-    // multi-reactor test config or a unit-level fanout test that mocks watchers.
-    if (platform.monotonicMillis() >= 0) return error.SkipZigTest; // always-skip (runtime cond avoids comptime unreachable-code)
-    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    defer server_mod.current_reactor = null;
+    const server = createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0, .max_clients = 128 }) catch |err| switch (err) {
         error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
         else => return err,
     };
-    defer server.deinit();
-    const port = try server.boundPort();
-
-    var run = std.atomic.Value(bool).init(true);
-    var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ &server, &run });
     defer {
-        run.store(false, .release);
-        if (connectLoopback(port)) |wfd| closeFd(wfd) else |_| {}
-        thr.join();
+        server.deinit();
+        allocator.destroy(server);
     }
+    server_mod.current_reactor = &server.reactors[0];
 
-    const watcher_count = 65;
-    var fds: [watcher_count]linux.fd_t = undefined;
-    var clients: [watcher_count]LiveClient = undefined;
-    var connected: usize = 0;
-    defer for (fds[0..connected]) |fd| closeFd(fd);
+    const watcher_count = 72;
+    var watcher_ids: [watcher_count]client_model.ClientId = undefined;
+    var watcher_nicks: [watcher_count][8]u8 = undefined;
+    var watcher_nick_lens: [watcher_count]usize = undefined;
+    const mon_add = try irc_line.parseLine("MONITOR + Target");
 
     for (0..watcher_count) |i| {
-        fds[i] = connectLoopback(port) catch return error.SkipZigTest;
-        connected += 1;
-        clients[i] = LiveClient{ .fd = fds[i] };
-        var reg_buf: [80]u8 = undefined;
-        const reg = std.fmt.bufPrint(&reg_buf, "NICK W{d}\r\nUSER w{d} 0 * :Watcher {d}\r\n", .{ i, i, i }) catch unreachable;
-        try writeAllFd(fds[i], reg);
-        var need: [16]u8 = undefined;
-        const needle = std.fmt.bufPrint(&need, " 001 W{d} ", .{i}) catch unreachable;
-        try recvUntil(&clients[i], needle, 400);
-        clients[i].reset();
-        try writeAllFd(fds[i], "MONITOR + Target\r\n");
-        try recvUntil(&clients[i], " 731 W", 400);
-        clients[i].reset();
+        const nick = try std.fmt.bufPrint(&watcher_nicks[i], "W{d}", .{i});
+        watcher_nick_lens[i] = nick.len;
+        const wid = try addTestLocalClient(server, nick, null);
+        watcher_ids[i] = wid;
+        const wconn = server.connFor(wid).?;
+        wconn.send_armed = true;
+        wconn.send_len = 0;
+        try server.handleMonitor(wid, wconn, &mon_add);
+        var need: [32]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&need, " 731 {s} :Target", .{nick});
+        try std.testing.expect(std.mem.indexOf(u8, wconn.send_buf[0..wconn.send_len], needle) != null);
+        wconn.send_len = 0;
     }
 
-    const fd_target = connectLoopback(port) catch return error.SkipZigTest;
-    defer closeFd(fd_target);
-    var target = LiveClient{ .fd = fd_target };
-    try writeAllFd(fd_target, "NICK Target\r\nUSER target 0 * :Target\r\n");
-    try recvUntil(&target, " 001 Target ", 400);
+    const channel_util = @import("channel_util_cmd.zig");
+    _ = try addTestLocalClient(server, "Target", null);
+    try channel_util.monitorOnline(server, "Target");
 
     for (0..watcher_count) |i| {
-        var need: [64]u8 = undefined;
-        const needle = std.fmt.bufPrint(&need, " 730 W{d} :Target!target@localhost", .{i}) catch unreachable;
-        try recvUntil(&clients[i], needle, 400);
+        const wconn = server.connFor(watcher_ids[i]).?;
+        const nick = watcher_nicks[i][0..watcher_nick_lens[i]];
+        var need: [48]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&need, " 730 {s} :Target!", .{nick});
+        try std.testing.expect(std.mem.indexOf(u8, wconn.send_buf[0..wconn.send_len], needle) != null);
+        wconn.send_len = 0;
+    }
+
+    try channel_util.monitorOffline(server, "Target");
+
+    for (0..watcher_count) |i| {
+        const wconn = server.connFor(watcher_ids[i]).?;
+        const nick = watcher_nicks[i][0..watcher_nick_lens[i]];
+        var need: [32]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&need, " 731 {s} :Target", .{nick});
+        try std.testing.expect(std.mem.indexOf(u8, wconn.send_buf[0..wconn.send_len], needle) != null);
     }
 }
 

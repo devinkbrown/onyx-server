@@ -109,7 +109,7 @@ fn hashU64(h: *Blake3, value: u64) void {
 // Topology: explicit non-clique node/edge graphs.
 // ---------------------------------------------------------------------------
 
-const max_nodes: usize = 5;
+const max_nodes: usize = 32;
 
 const Edge = struct { a: u64, b: u64 };
 
@@ -164,6 +164,44 @@ const topology_ring_chord = Topology{
         .{ .a = 5, .b = 1 },
         .{ .a = 1, .b = 3 },
     },
+};
+
+/// 8-node dual-quad topology: two 4-rings connected by two redundant bridges
+/// (2-5 and 4-7). Max degree is 3 (`required.len <= 4`).
+const topology_dual_quad_8 = Topology{
+    .name = "8-node dual-quad",
+    .nodes = &.{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    .edges = &.{
+        .{ .a = 1, .b = 2 },
+        .{ .a = 2, .b = 3 },
+        .{ .a = 3, .b = 4 },
+        .{ .a = 4, .b = 1 },
+        .{ .a = 5, .b = 6 },
+        .{ .a = 6, .b = 7 },
+        .{ .a = 7, .b = 8 },
+        .{ .a = 8, .b = 5 },
+        .{ .a = 2, .b = 5 },
+        .{ .a = 4, .b = 7 },
+    },
+};
+
+/// 32-node chord-ring topology: ring edges plus 16 diametric chords (i <-> i+16),
+/// so every node has exact degree 3 (`required.len == 4 <= 8`).
+const chord_ring_32_nodes = blk: {
+    var nodes: [32]u64 = undefined;
+    for (0..32) |i| nodes[i] = i + 1;
+    break :blk nodes;
+};
+const chord_ring_32_edges = blk: {
+    var edges: [48]Edge = undefined;
+    for (0..32) |i| edges[i] = .{ .a = i + 1, .b = ((i + 1) % 32) + 1 };
+    for (0..16) |i| edges[32 + i] = .{ .a = i + 1, .b = i + 17 };
+    break :blk edges;
+};
+const topology_chord_ring_32 = Topology{
+    .name = "32-node chord-ring",
+    .nodes = &chord_ring_32_nodes,
+    .edges = &chord_ring_32_edges,
 };
 
 // ---------------------------------------------------------------------------
@@ -279,7 +317,7 @@ const PacketQueue = std.PriorityQueue(QueuedPacket, void, comparePackets);
 
 /// The window exceeds every campaign's per-origin event count, so RVG2's
 /// greatest-W retirement never discards a legitimately delayed event here.
-const guard_config = replay_guard.Config{ .window_size = 64, .max_origins = 16 };
+const guard_config = replay_guard.Config{ .window_size = 64, .max_origins = 32 };
 const log_config = event_log_mod.Config{
     .max_rows = 256,
     .max_confirmed_nodes_per_row = 8,
@@ -291,7 +329,15 @@ const page_len: usize = 2;
 const default_start_ms: u64 = 1_700_000_000_000;
 const relay_target = "#dst-mesh";
 const nick_authority: state_mod.Authority = 10;
-const uid_texts = [max_nodes][]const u8{ "001AAAAAA", "002BBBBBB", "003CCCCCC", "004DDDDDD", "005EEEEEE" };
+const uid_texts = [max_nodes][]const u8{
+    "001AAAAAA", "002BBBBBB", "003CCCCCC", "004DDDDDD", "005EEEEEE",
+    "006NODE06", "007NODE07", "008NODE08", "009NODE09", "010NODE10",
+    "011NODE11", "012NODE12", "013NODE13", "014NODE14", "015NODE15",
+    "016NODE16", "017NODE17", "018NODE18", "019NODE19", "020NODE20",
+    "021NODE21", "022NODE22", "023NODE23", "024NODE24", "025NODE25",
+    "026NODE26", "027NODE27", "028NODE28", "029NODE29", "030NODE30",
+    "031NODE31", "032NODE32",
+};
 
 const Published = std.AutoArrayHashMapUnmanaged(RelayId, []u8);
 
@@ -2181,4 +2227,95 @@ test "M08 recovery DST: A-B-C partition/rejoin run is leak-free and transactiona
 
     _ = try mesh.settle(60);
     try testing.expectEqual(@as(usize, 1), try expectConverged(&mesh, true));
+}
+
+test "M11 8-node dual-quad bridge cut, crash/restore, and clock skew converge exact-once" {
+    const seed: u64 = 0x1108_0001;
+    const clock_specs = [_]ClockSpec{
+        .{ .offset_ms = -1_500, .drift_ppm = 150 },
+        .{ .offset_ms = 2_000, .drift_ppm = -120 },
+        .{ .offset_ms = 500, .steps = &.{.{ .at_round = 18, .delta_ms = -2_500 }} },
+        .{ .offset_ms = -800 },
+        .{ .offset_ms = 1_200, .drift_ppm = 200 },
+        .{ .offset_ms = -400 },
+        .{ .offset_ms = 900, .steps = &.{.{ .at_round = 22, .delta_ms = 1_800 }} },
+        .{ .offset_ms = 0 },
+    };
+    const script = [_]ScriptEntry{
+        .{ .at_round = 6, .action = .{ .cut = .{ 2, 5 } } },
+        .{ .at_round = 6, .action = .{ .cut = .{ 4, 7 } } },
+        .{ .at_round = 12, .action = .{ .crash = 3 } },
+        .{ .at_round = 20, .action = .{ .restore = 3 } },
+        .{ .at_round = 24, .action = .{ .heal = .{ 2, 5 } } },
+        .{ .at_round = 24, .action = .{ .heal = .{ 4, 7 } } },
+    };
+    const params = RunParams{
+        .rounds = 34,
+        .author_probability = 0.5,
+        .max_authored = 10,
+        .repair_every = 2,
+        .script = &script,
+    };
+    const opts = MeshOptions{ .clock_specs = &clock_specs };
+
+    var mesh_a = try Mesh.init(testing.allocator, seed, &topology_dual_quad_8, opts);
+    defer mesh_a.deinit();
+    try mesh_a.runRounds(params);
+    _ = try mesh_a.settle(800);
+    const count_a = try expectConverged(&mesh_a, true);
+    try testing.expect(count_a >= 6);
+    const trace_a = try mesh_a.finalDigest();
+
+    var mesh_b = try Mesh.init(testing.allocator, seed, &topology_dual_quad_8, opts);
+    defer mesh_b.deinit();
+    try mesh_b.runRounds(params);
+    _ = try mesh_b.settle(800);
+    try testing.expectEqual(count_a, try expectConverged(&mesh_b, true));
+    try testing.expectEqualSlices(u8, &trace_a, &(try mesh_b.finalDigest()));
+}
+
+test "M11 32-node chord-ring mesh converges exact-once under loss, partition cut, and heal" {
+    const seed: u64 = 0x1132_0001;
+    const script = [_]ScriptEntry{
+        .{ .at_round = 4, .action = .{ .cut = .{ 1, 2 } } },
+        .{ .at_round = 4, .action = .{ .cut = .{ 8, 9 } } },
+        .{ .at_round = 4, .action = .{ .cut = .{ 16, 17 } } },
+        .{ .at_round = 4, .action = .{ .cut = .{ 1, 17 } } },
+        .{ .at_round = 12, .action = .{ .heal = .{ 1, 2 } } },
+        .{ .at_round = 12, .action = .{ .heal = .{ 8, 9 } } },
+        .{ .at_round = 12, .action = .{ .heal = .{ 16, 17 } } },
+        .{ .at_round = 12, .action = .{ .heal = .{ 1, 17 } } },
+    };
+    const params = RunParams{
+        .rounds = 18,
+        .author_probability = 0.6,
+        .max_authored = 6,
+        .repair_every = 2,
+        .script = &script,
+    };
+    const opts = MeshOptions{
+        .fault = .{
+            .latency_ms = 1,
+            .jitter_ms = 2,
+            .drop_probability = 0.08,
+            .dup_probability = 0.05,
+            .reorder_probability = 0.10,
+            .reorder_extra_ms = 8,
+        },
+    };
+
+    var mesh_a = try Mesh.init(testing.allocator, seed, &topology_chord_ring_32, opts);
+    defer mesh_a.deinit();
+    try mesh_a.runRounds(params);
+    _ = try mesh_a.settle(600);
+    const count_a = try expectConverged(&mesh_a, true);
+    try testing.expect(count_a >= 4);
+    const trace_a = try mesh_a.finalDigest();
+
+    var mesh_b = try Mesh.init(testing.allocator, seed, &topology_chord_ring_32, opts);
+    defer mesh_b.deinit();
+    try mesh_b.runRounds(params);
+    _ = try mesh_b.settle(600);
+    try testing.expectEqual(count_a, try expectConverged(&mesh_b, true));
+    try testing.expectEqualSlices(u8, &trace_a, &(try mesh_b.finalDigest()));
 }
