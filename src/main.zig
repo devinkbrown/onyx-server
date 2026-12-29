@@ -1300,6 +1300,32 @@ fn runSetup(init: std.process.Init, base: onyx_server.daemon.server.Config, reso
         };
         return;
     }
+    if (opts.enroll_ticket) |ticket_path| {
+        const ticket_bytes = std.Io.Dir.cwd().readFileAlloc(init.io, ticket_path, allocator, .limited(onyx_server.proto.mesh_enrollment.max_ticket_len)) catch |err| {
+            std.debug.print("setup enroll-ticket ERROR reading {s}: {s}\n", .{ ticket_path, @errorName(err) });
+            std.process.exit(1);
+        };
+        defer {
+            std.crypto.secureZero(u8, ticket_bytes);
+            allocator.free(ticket_bytes);
+        }
+        const now_ms: u64 = @intCast(@max(0, onyx_server.substrate.platform.realtimeMillis()));
+        const rev = setup.enrollment.reviewTicketBytes(ticket_bytes, null, null, now_ms) catch |err| {
+            std.debug.print("setup enroll-ticket REFUSED: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        var out_buf: [1024]u8 = undefined;
+        const rendered = if (opts.json)
+            try setup.enrollment.formatReviewJson(&rev, &out_buf)
+        else
+            try setup.enrollment.formatReviewText(&rev, &out_buf);
+        var stdout_buf: [1024]u8 = undefined;
+        var stdout = std.Io.File.stdout().writer(init.io, &stdout_buf);
+        try stdout.interface.writeAll(rendered);
+        if (opts.json) try stdout.interface.writeByte('\n');
+        try stdout.interface.flush();
+        return;
+    }
     var input_arena = std.heap.ArenaAllocator.init(allocator);
     defer input_arena.deinit();
     var resumed: ?std.json.Parsed(setup.workflow.Draft) = null;
@@ -4904,8 +4930,8 @@ test "setup account allocation-sweep entry cold verifies real low-work-factor re
     scram.setLoader(service.scramLoader());
     const sha256_record = scram.resolve("alice") orelse return error.TestUnexpectedResult;
     const sha512_record = scram.resolve512("alice") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u32, 1), sha256_record.iterations);
-    try std.testing.expectEqual(@as(u32, 1), sha512_record.iterations);
+    try std.testing.expectEqual(onyx_server.daemon.scram_store.min_iterations, sha256_record.iterations);
+    try std.testing.expectEqual(onyx_server.daemon.scram_store.min_iterations, sha512_record.iterations);
     // Independently derive real keys from the cold records' metadata. Boolean
     // assertions avoid dumping verifier bytes on failure; intermediates wipe.
     var expected256 = try onyx_server.proto.sasl.deriveScramKeys("correct horse bootstrap secret", sha256_record.salt, sha256_record.iterations);

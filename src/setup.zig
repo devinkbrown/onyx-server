@@ -8,6 +8,8 @@ const std = @import("std");
 pub const workflow = @import("setup_workflow.zig");
 pub const media_assessment = @import("setup_media_assessment.zig");
 pub const network_assessment = @import("setup_network_assessment.zig");
+pub const enrollment = @import("setup_enrollment.zig");
+pub const maintenance_service = @import("setup_maintenance_service.zig");
 pub const usage =
     "usage: onyx-server setup --maintenance --interactive <config> --pid <pid> --target <binary> --backup <dir> --restore-into <new-private-dir> [--linear]\n" ++
     "           Existing local Linux foreground runtime, same UID; use absolute paths. Explicit reviewed apply only; no OpenRC/systemd maintenance adapter.\n" ++
@@ -20,6 +22,7 @@ pub const usage =
     "           [--hostname <dns-name>] [--listen <ip>] [--irc-port <port>] [--node-id <id>]\n" ++
     "           [--tls] [--tls-port <port>] [--max-clients <count>] [--media-port <port>]\n" ++
     "           [--bootstrap-account <name>] [--oper-privileges none|<comma-separated names>]\n" ++
+    "           [--memory-budget-mb <mb>] [--max-s2s-peers <n>] [--cpu-max-shards <n>] [--enroll-ticket <path>]\n" ++
     "           [--password-file <owner-private-file> | --password-fd <inherited-nonterminal-fd>]\n" ++
     "           Headless --bundle requires --json --review-stdin for prepublication review.\n" ++
     "       onyx-server setup --resume <private-draft.json> [--interactive] [--export <new.toml> | --draft <new.json> | --bundle <new-dir>] [--json]\n" ++
@@ -44,6 +47,7 @@ pub const Options = struct {
     draft: ?[]const u8 = null,
     export_path: ?[]const u8 = null,
     bundle_path: ?[]const u8 = null,
+    enroll_ticket: ?[]const u8 = null,
     settings: workflow.Settings = .{},
     password_file: ?[]const u8 = null,
     password_fd: ?i32 = null,
@@ -57,7 +61,7 @@ pub fn parse(args: []const []const u8) error{InvalidArguments}!Options {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        const setting_flags = [_][]const u8{ "--hostname", "--listen", "--irc-port", "--node-id", "--tls-port", "--max-clients", "--media-port", "--bootstrap-account", "--oper-privileges" };
+        const setting_flags = [_][]const u8{ "--hostname", "--listen", "--irc-port", "--node-id", "--tls-port", "--max-clients", "--media-port", "--bootstrap-account", "--oper-privileges", "--memory-budget-mb", "--max-s2s-peers", "--cpu-max-shards" };
         var matched_setting = false;
         for (setting_flags, 0..) |flag, bit| {
             if (!std.mem.eql(u8, arg, flag)) continue;
@@ -71,7 +75,11 @@ pub fn parse(args: []const []const u8) error{InvalidArguments}!Options {
             break;
         }
         if (matched_setting) continue;
-        if (std.mem.eql(u8, arg, "--maintenance") and !opts.maintenance) {
+        if (std.mem.eql(u8, arg, "--enroll-ticket") and opts.enroll_ticket == null) {
+            i += 1;
+            if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.InvalidArguments;
+            opts.enroll_ticket = args[i];
+        } else if (std.mem.eql(u8, arg, "--maintenance") and !opts.maintenance) {
             opts.maintenance = true;
         } else if (std.mem.eql(u8, arg, "--pid") and opts.maintenance_pid == null) {
             i += 1;
@@ -83,9 +91,9 @@ pub fn parse(args: []const []const u8) error{InvalidArguments}!Options {
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-' or value.* != null) return error.InvalidArguments;
             value.* = args[i];
-        } else if (std.mem.eql(u8, arg, "--tls") and settings_mask & 512 == 0) {
+        } else if (std.mem.eql(u8, arg, "--tls") and settings_mask & 4096 == 0) {
             opts.settings.tls_enabled = true;
-            settings_mask |= 512;
+            settings_mask |= 4096;
         } else if (std.mem.eql(u8, arg, "--password-file") and opts.password_file == null) {
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.InvalidArguments;
@@ -130,7 +138,7 @@ pub fn parse(args: []const []const u8) error{InvalidArguments}!Options {
         if (!opts.interactive or opts.config.len == 0 or opts.maintenance_pid == null or opts.maintenance_target == null or
             opts.maintenance_backup == null or opts.maintenance_restore == null or opts.json or opts.review_stdin or
             opts.new_install or opts.resume_path != null or seen_profile or settings_mask != 0 or opts.draft != null or
-            opts.export_path != null or opts.bundle_path != null or opts.password_file != null or opts.password_fd != null or
+            opts.export_path != null or opts.bundle_path != null or opts.enroll_ticket != null or opts.password_file != null or opts.password_fd != null or
             (opts.service != .auto and opts.service != .foreground)) return error.InvalidArguments;
         opts.profile = .existing;
         opts.service = .foreground;
@@ -674,4 +682,40 @@ test "maintenance setup grammar is explicit existing local runtime only" {
     @memcpy(extended[0..args.len], &args);
     extended[args.len] = "--new";
     try t.expectError(error.InvalidArguments, parse(&extended));
+}
+
+test "Wave 32: setup parses [resources] flags, enroll-ticket, and emits parseable TOML" {
+    const opts = try parse(&.{
+        "--new",
+        "--profile",
+        "community",
+        "--memory-budget-mb",
+        "256",
+        "--max-s2s-peers",
+        "6",
+        "--cpu-max-shards",
+        "2",
+        "--enroll-ticket",
+        "/tmp/enroll.bin",
+    });
+    try std.testing.expectEqual(@as(?u32, 256), opts.settings.memory_budget_mb);
+    try std.testing.expectEqual(@as(?u16, 6), opts.settings.net_max_s2s_peers);
+    try std.testing.expectEqual(@as(?u16, 2), opts.settings.cpu_max_shards);
+    try std.testing.expectEqualStrings("/tmp/enroll.bin", opts.enroll_ticket.?);
+
+    const candidate = try workflow.configuredCandidate(std.testing.allocator, opts.profile, opts.settings, null);
+    defer std.testing.allocator.free(candidate);
+    const config_format = @import("onyx_server").daemon.config_format;
+    var parsed = try config_format.parseToml(std.testing.allocator, candidate, .{});
+    defer parsed.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?u64, 256 * 1024 * 1024), parsed.resources.memory_budget_bytes);
+    try std.testing.expectEqual(@as(?u16, 2), parsed.resources.cpu_max_shards);
+    try std.testing.expectEqual(@as(?u32, 6), parsed.resources.net_max_s2s_peers);
+    _ = enrollment;
+    _ = maintenance_service;
+}
+
+test {
+    _ = enrollment;
+    _ = maintenance_service;
 }

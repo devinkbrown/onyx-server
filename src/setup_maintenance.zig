@@ -7,6 +7,7 @@ const types = @import("setup_maintenance_types.zig");
 const workflow = @import("setup_workflow.zig");
 const review_ui = @import("setup_review.zig");
 const maintenance_config = @import("setup_maintenance_config.zig");
+pub const service_plan = @import("setup_maintenance_service.zig");
 
 fn prepareReview(session: anytype) !types.Review {
     const binding = try session.bind();
@@ -421,6 +422,7 @@ test "maintenance config controller binds edits to live bytes previews saves and
 test {
     _ = types;
     _ = @import("setup_maintenance_config.zig");
+    _ = service_plan;
     _ = workflow;
     _ = review_ui;
     if (builtin.os.tag == .linux) _ = @import("setup_maintenance_linux.zig");

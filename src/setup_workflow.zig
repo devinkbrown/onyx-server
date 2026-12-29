@@ -22,6 +22,9 @@ pub const Settings = struct {
     tls_port: u16 = 6697,
     max_clients: ?u31 = null,
     media_port: u16 = 0,
+    memory_budget_mb: ?u32 = null,
+    net_max_s2s_peers: ?u16 = null,
+    cpu_max_shards: ?u16 = null,
     bootstrap: account.Intent = .{},
 
     pub fn validate(self: Settings) !void {
@@ -31,6 +34,9 @@ pub const Settings = struct {
         if (self.irc_port == 0 or self.node_id == 0 or self.node_id > std.math.maxInt(i64)) return error.InvalidSettings;
         if (self.tls_enabled and (self.tls_port == 0 or self.tls_port == self.irc_port)) return error.InvalidTlsPort;
         if (self.max_clients) |value| if (value == 0 or value > 32767) return error.InvalidCapacity;
+        if (self.memory_budget_mb) |mb| if (mb == 0 or mb > 1_048_576) return error.InvalidCapacity;
+        if (self.net_max_s2s_peers) |peers| if (peers == 0 or peers > 4096) return error.InvalidCapacity;
+        if (self.cpu_max_shards) |shards| if (shards == 0 or shards > 256) return error.InvalidCapacity;
     }
 
     /// Caller preserves the backing input; publish a changed choice only after
@@ -49,7 +55,7 @@ pub const Settings = struct {
             next.tls_enabled = true;
         } else if (std.mem.eql(u8, key, "tls")) {
             if (std.mem.eql(u8, value, "on")) next.tls_enabled = true else if (std.mem.eql(u8, value, "off")) next.tls_enabled = false else return error.InvalidSettings;
-        } else if (std.mem.eql(u8, key, "max-clients")) next.max_clients = try std.fmt.parseInt(u31, value, 10) else if (std.mem.eql(u8, key, "media-port")) next.media_port = try std.fmt.parseInt(u16, value, 10) else return error.UnknownSetting;
+        } else if (std.mem.eql(u8, key, "max-clients")) next.max_clients = try std.fmt.parseInt(u31, value, 10) else if (std.mem.eql(u8, key, "media-port")) next.media_port = try std.fmt.parseInt(u16, value, 10) else if (std.mem.eql(u8, key, "memory-budget-mb")) next.memory_budget_mb = try std.fmt.parseInt(u32, value, 10) else if (std.mem.eql(u8, key, "max-s2s-peers")) next.net_max_s2s_peers = try std.fmt.parseInt(u16, value, 10) else if (std.mem.eql(u8, key, "cpu-max-shards")) next.cpu_max_shards = try std.fmt.parseInt(u16, value, 10) else return error.UnknownSetting;
         self.* = next;
     }
 };
@@ -122,7 +128,63 @@ pub fn configuredCandidate(allocator: std.mem.Allocator, profile: Profile, setti
         defer allocator.free(cloak);
         out.writer.print("cert_path = {s}\nkey_path = {s}\n[cloak]\nsecret = {s}\n", .{ cert, key, cloak }) catch return error.OutOfMemory;
     }
+    if (settings.memory_budget_mb != null or settings.net_max_s2s_peers != null or settings.cpu_max_shards != null) {
+        out.writer.writeAll("[resources]\n# Conservative wizard limits (no live benchmark basis recorded).\n") catch return error.OutOfMemory;
+        if (settings.memory_budget_mb) |mb| {
+            const bytes: u64 = @as(u64, mb) * 1024 * 1024;
+            out.writer.print("memory_budget_bytes = {d}\nper_client_memory_bytes = 65536\n", .{bytes}) catch return error.OutOfMemory;
+        }
+        if (settings.cpu_max_shards) |shards| {
+            out.writer.print("cpu_max_shards = {d}\n", .{shards}) catch return error.OutOfMemory;
+        }
+        if (settings.net_max_s2s_peers) |peers| {
+            out.writer.print("net_max_s2s_peers = {d}\n", .{peers}) catch return error.OutOfMemory;
+        }
+    }
     return out.toOwnedSlice();
+}
+
+pub const ServiceGuidance = struct {
+    manager: []const u8,
+    service_path: []const u8,
+    config_path: []const u8,
+    preflight_cmd: []const u8,
+};
+
+/// Portable service/config path guidance for each supported OS (W10/W12).
+pub fn portableServiceGuidance(os_tag: std.Target.Os.Tag) ServiceGuidance {
+    return switch (os_tag) {
+        .openbsd => .{
+            .manager = "rcctl",
+            .service_path = "/etc/rc.d/onyx_server",
+            .config_path = "/etc/onyx-server/service.nscf",
+            .preflight_cmd = "doas rcctl check onyx_server",
+        },
+        .freebsd => .{
+            .manager = "rc.d",
+            .service_path = "/usr/local/etc/rc.d/onyx_server",
+            .config_path = "/usr/local/etc/onyx-server/onyx-server.toml",
+            .preflight_cmd = "service onyx_server configtest",
+        },
+        .macos => .{
+            .manager = "launchd",
+            .service_path = "/Library/LaunchDaemons/org.onyx.onyx-server.plist",
+            .config_path = "/usr/local/etc/onyx-server/onyx-server.toml",
+            .preflight_cmd = "onyx-server --check-config /usr/local/etc/onyx-server/onyx-server.toml",
+        },
+        .windows => .{
+            .manager = "scm",
+            .service_path = "Windows Service Control Manager (onyx-server)",
+            .config_path = "onyx-server.windows.toml",
+            .preflight_cmd = "onyx-server.exe --check-config onyx-server.windows.toml",
+        },
+        else => .{
+            .manager = "openrc/systemd",
+            .service_path = "/etc/init.d/onyx-server or /lib/systemd/system/onyx-server.service",
+            .config_path = "/etc/onyx-server/onyx-server.toml",
+            .preflight_cmd = "onyx-server --check-config /etc/onyx-server/onyx-server.toml",
+        },
+    };
 }
 
 /// Compare profile-controlled effective values with the SAME overrides on
@@ -517,4 +579,29 @@ test "maintenance wizard changes retained scratch only from choices" {
     try std.testing.expectEqual(MaintenanceWizard.Action.back, wizard.command("back"));
     try std.testing.expectEqual(MaintenanceWizard.Action.change_restore, wizard.command("set restore-into /another"));
     try std.testing.expect(maintenanceRestorePath("set restore-into /bad\x1bpath") == null);
+}
+
+test "Wave 32: setup_workflow emits [resources] limits and portable OS guidance" {
+    var settings: Settings = .{};
+    try settings.set("memory-budget-mb", "128");
+    try settings.set("max-s2s-peers", "8");
+    try settings.set("cpu-max-shards", "4");
+    const toml = try configuredCandidate(std.testing.allocator, .community, settings, null);
+    defer std.testing.allocator.free(toml);
+    try std.testing.expect(std.mem.indexOf(u8, toml, "[resources]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, toml, "memory_budget_bytes = 134217728") != null);
+    try std.testing.expect(std.mem.indexOf(u8, toml, "cpu_max_shards = 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, toml, "net_max_s2s_peers = 8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, toml, "Conservative wizard limits") != null);
+
+    var bad: Settings = .{};
+    try std.testing.expectError(error.InvalidCapacity, bad.set("memory-budget-mb", "0"));
+    try std.testing.expectError(error.InvalidCapacity, bad.set("max-s2s-peers", "0"));
+    try std.testing.expectError(error.InvalidCapacity, bad.set("cpu-max-shards", "0"));
+
+    try std.testing.expectEqualStrings("/etc/onyx-server/service.nscf", portableServiceGuidance(.openbsd).config_path);
+    try std.testing.expectEqualStrings("/usr/local/etc/rc.d/onyx_server", portableServiceGuidance(.freebsd).service_path);
+    try std.testing.expectEqualStrings("launchd", portableServiceGuidance(.macos).manager);
+    try std.testing.expectEqualStrings("scm", portableServiceGuidance(.windows).manager);
+    try std.testing.expectEqualStrings("openrc/systemd", portableServiceGuidance(.linux).manager);
 }

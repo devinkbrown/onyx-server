@@ -212,12 +212,13 @@ pub const ScramStore = struct {
     /// derivation; only the per-call PBKDF iteration count differs.
     pub const AllocationFailureSweep = if (@import("builtin").is_test) struct {
         pub fn deriveAndStore(self: *ScramStore, account: []const u8, password: []const u8) ScramStoreError!void {
-            return self.deriveAndStoreWithIterations(account, password, 1);
+            return self.deriveAndStoreWithIterations(account, password, min_iterations);
         }
     } else struct {};
 
     fn deriveAndStoreWithIterations(self: *ScramStore, account: []const u8, password: []const u8, comptime iterations: u32) ScramStoreError!void {
         if (comptime !@import("builtin").is_test and iterations != default_iterations) @compileError("reduced SCRAM derivation work is test-only");
+        if (comptime iterations < min_iterations) @compileError("SCRAM derivation iterations below RFC 7677 minimum");
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
 
