@@ -1151,6 +1151,22 @@ pub const S2sLink = struct {
         return self.peer.takeMemoPushes();
     }
 
+    pub fn sendMessageRedact(self: *S2sLink, ev: @import("../proto/message_mutation_relay.zig").Redact) !void {
+        try self.peer.sendMessageRedact(self.sink(), ev);
+    }
+
+    pub fn takeMessageRedacts(self: *S2sLink) ![][]u8 {
+        return self.peer.takeMessageRedacts();
+    }
+
+    pub fn sendMessageEdit(self: *S2sLink, ev: @import("../proto/message_mutation_relay.zig").Edit) !void {
+        try self.peer.sendMessageEdit(self.sink(), ev);
+    }
+
+    pub fn takeMessageEdits(self: *S2sLink) ![][]u8 {
+        return self.peer.takeMessageEdits();
+    }
+
     /// Emit a signed origin-only MEDIA_WS_DATAGRAM cascade for an already-
     /// validated browser Cadence WS media datagram. Peer driver no-ops for
     /// non-signing peers.

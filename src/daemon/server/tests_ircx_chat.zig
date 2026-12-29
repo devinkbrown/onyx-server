@@ -12040,6 +12040,148 @@ test "threaded server: EDIT updates own message history and rejects others" {
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "PRIVMSG #edit :before") == null);
 }
 
+test "threaded server: REDACT allows channel self-redaction and DM self-redaction while blocking others" {
+    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    const port = try server.boundPort();
+    var run = std.atomic.Value(bool).init(true);
+    var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ &server, &run });
+    defer {
+        run.store(false, .release);
+        if (connectLoopback(port)) |wfd| closeFd(wfd) else |_| {}
+        thr.join();
+    }
+
+    const fd_a = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd_a);
+    const fd_b = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd_b);
+    var a = LiveClient{ .fd = fd_a };
+    var b = LiveClient{ .fd = fd_b };
+    try writeAllFd(fd_a, "CAP REQ :draft/message-redaction message-tags echo-message standard-replies\r\nNICK A\r\nUSER alice 0 * :Alice\r\nCAP END\r\n");
+    try recvUntil(&a, " 001 A ", 200);
+    try writeAllFd(fd_b, "CAP REQ :draft/message-redaction message-tags echo-message standard-replies\r\nNICK B\r\nUSER bob 0 * :Bob\r\nCAP END\r\n");
+    try recvUntil(&b, " 001 B ", 200);
+    try writeAllFd(fd_a, "JOIN #selfr\r\n");
+    try recvUntil(&a, " 366 A #selfr ", 200);
+    try writeAllFd(fd_b, "JOIN #selfr\r\n");
+    try recvUntil(&b, " 366 B #selfr ", 200);
+
+    // Channel self-redaction by non-op B succeeds; non-op A cannot redact B's message.
+    b.reset();
+    try writeAllFd(fd_b, "PRIVMSG #selfr :b-own\r\n");
+    try recvUntil(&b, "PRIVMSG #selfr :b-own", 200);
+    const b_msgid = extractMsgid(b.written()) orelse return error.TestUnexpectedResult;
+    var b_id_buf: [msgid_mod.id_len]u8 = undefined;
+    @memcpy(b_id_buf[0..b_msgid.len], b_msgid);
+    const saved_b_id = b_id_buf[0..b_msgid.len];
+
+    try recvUntil(&a, "PRIVMSG #selfr :b-own", 200);
+    a.reset();
+    var line_buf: [256]u8 = undefined;
+    try writeAllFd(fd_a, "PRIVMSG #selfr :a-own\r\n");
+    try recvUntil(&a, "PRIVMSG #selfr :a-own", 200);
+    const a_msgid = extractMsgid(a.written()) orelse return error.TestUnexpectedResult;
+    var a_id_buf: [msgid_mod.id_len]u8 = undefined;
+    @memcpy(a_id_buf[0..a_msgid.len], a_msgid);
+    const saved_a_id = a_id_buf[0..a_msgid.len];
+
+    // Non-op B cannot redact A's message.
+    b.reset();
+    try writeAllFd(fd_b, std.fmt.bufPrint(&line_buf, "REDACT #selfr {s} :nope\r\n", .{saved_a_id}) catch unreachable);
+    try recvUntil(&b, " 482 B #selfr ", 200);
+
+    // Non-op B CAN redact their own message.
+    a.reset();
+    b.reset();
+    try writeAllFd(fd_b, std.fmt.bufPrint(&line_buf, "REDACT #selfr {s} :self\r\n", .{saved_b_id}) catch unreachable);
+    try recvUntil(&b, "REDACT #selfr ", 200);
+    try recvUntil(&a, "REDACT #selfr ", 200);
+
+    // DM self-redaction: A sends DM to B; B cannot redact it, A can.
+    a.reset();
+    b.reset();
+    try writeAllFd(fd_a, "PRIVMSG B :secret-dm\r\n");
+    try recvUntil(&a, "PRIVMSG B :secret-dm", 200);
+    try recvUntil(&b, "PRIVMSG B :secret-dm", 200);
+    const dm_msgid = extractMsgid(a.written()) orelse return error.TestUnexpectedResult;
+    var dm_id_buf: [msgid_mod.id_len]u8 = undefined;
+    @memcpy(dm_id_buf[0..dm_msgid.len], dm_msgid);
+    const saved_dm_id = dm_id_buf[0..dm_msgid.len];
+
+    b.reset();
+    try writeAllFd(fd_b, std.fmt.bufPrint(&line_buf, "REDACT A {s} :unauthorized\r\n", .{saved_dm_id}) catch unreachable);
+    try recvUntil(&b, "FAIL REDACT PERMISSION_DENIED", 200);
+
+    a.reset();
+    b.reset();
+    try writeAllFd(fd_a, std.fmt.bufPrint(&line_buf, "REDACT B {s} :oops\r\n", .{saved_dm_id}) catch unreachable);
+    try recvUntil(&a, "REDACT B ", 200);
+    try recvUntil(&b, "REDACT B ", 200);
+}
+
+test "threaded server: EDIT survives NICK change for authenticated account" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(alloc, std.testing.io, tmp.dir, "edit-acct.wal");
+    defer store.deinit();
+    var svc = services_mod.Services.init(&store, null);
+    svc.cfg.pbkdf2_rounds = 1;
+    var scratch: [1024]u8 = undefined;
+    _ = try svc.registerAccount("alice", "correct-horse-battery", &scratch);
+
+    const server = createTestServer(alloc, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .account_services = &svc,
+        .sasl_enabled = true,
+        .allow_plaintext_password_sasl = true,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.destroy(server);
+    defer server.deinit();
+    const port = try server.boundPort();
+    var run = std.atomic.Value(bool).init(true);
+    var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ server, &run });
+    defer {
+        run.store(false, .release);
+        if (connectLoopback(port)) |wfd| closeFd(wfd) else |_| {}
+        thr.join();
+    }
+
+    const fd_a = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd_a);
+    var a = LiveClient{ .fd = fd_a };
+    try writeAllFd(fd_a, "CAP REQ :draft/message-editing message-tags echo-message standard-replies\r\nNICK A1\r\nUSER alice 0 * :Alice\r\nCAP END\r\n");
+    try recvUntil(&a, " 001 A1 ", 200);
+    try writeAllFd(fd_a, "IDENTIFY alice correct-horse-battery\r\n");
+    try recvUntil(&a, "You are now identified as alice", 200);
+    try writeAllFd(fd_a, "JOIN #editnick\r\n");
+    try recvUntil(&a, " 366 A1 #editnick ", 200);
+
+    a.reset();
+    try writeAllFd(fd_a, "PRIVMSG #editnick :before-nick\r\n");
+    try recvUntil(&a, "PRIVMSG #editnick :before-nick", 200);
+    const msgid = extractMsgid(a.written()) orelse return error.TestUnexpectedResult;
+    var id_buf: [msgid_mod.id_len]u8 = undefined;
+    @memcpy(id_buf[0..msgid.len], msgid);
+    const saved_msgid = id_buf[0..msgid.len];
+
+    try writeAllFd(fd_a, "NICK A2\r\n");
+    try recvUntil(&a, " NICK :A2\r\n", 200);
+    a.reset();
+    var line_buf: [256]u8 = undefined;
+    try writeAllFd(fd_a, std.fmt.bufPrint(&line_buf, "EDIT #editnick {s} :after-nick\r\n", .{saved_msgid}) catch unreachable);
+    try recvUntil(&a, "+draft/edit=", 200);
+    try recvUntil(&a, "PRIVMSG #editnick :after-nick", 200);
+}
+
 test "threaded server: EDIT and REDACT notify only matching draft-cap recipients" {
     var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
         error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,

@@ -1725,6 +1725,28 @@ pub const SecuredLink = struct {
         return link.takeMemoPushes();
     }
 
+    pub fn sendMessageRedact(self: *SecuredLink, ev: @import("../proto/message_mutation_relay.zig").Redact) anyerror!void {
+        const link = self.inner orelse return;
+        try link.sendMessageRedact(ev);
+        try self.drainInner();
+    }
+
+    pub fn takeMessageRedacts(self: *SecuredLink) anyerror![][]u8 {
+        const link = self.inner orelse return &.{};
+        return link.takeMessageRedacts();
+    }
+
+    pub fn sendMessageEdit(self: *SecuredLink, ev: @import("../proto/message_mutation_relay.zig").Edit) anyerror!void {
+        const link = self.inner orelse return;
+        try link.sendMessageEdit(ev);
+        try self.drainInner();
+    }
+
+    pub fn takeMessageEdits(self: *SecuredLink) anyerror![][]u8 {
+        const link = self.inner orelse return &.{};
+        return link.takeMessageEdits();
+    }
+
     /// Emit a signed origin-only MEDIA_WS_DATAGRAM cascade over the encrypted
     /// S2S leg. The inner peer requires frame signing.
     pub fn sendMediaWsDatagram(self: *SecuredLink, channel: []const u8, datagram: []const u8) anyerror!void {

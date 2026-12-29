@@ -3604,6 +3604,84 @@ fn accessTestLinkConn(allocator: std.mem.Allocator, link: *secured_s2s_link.Secu
     return conn;
 }
 
+test "MESSAGE_REDACT and MESSAGE_EDIT relay across secured peers and update history and search index" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer server_mod.current_reactor = null;
+    const allocator = std.testing.allocator;
+    var pair = try SessionReplayTestPair.init(allocator);
+    defer pair.deinit();
+    pair.rebindIdentities();
+    pair.a.clearOutbound();
+    pair.b.clearOutbound();
+
+    const peer_a = (try accessTestServer(allocator, &pair.ida, "mut-a.test")) orelse return error.SkipZigTest;
+    defer accessTestServerFree(allocator, peer_a);
+    const peer_b = (try accessTestServer(allocator, &pair.idb, "mut-b.test")) orelse return error.SkipZigTest;
+    defer accessTestServerFree(allocator, peer_b);
+
+    _ = try peer_b.history.append("#room", .{
+        .msgid = "m-redact",
+        .sender = "alice!a@h",
+        .text = "secretword",
+        .timestamp = 1000,
+    });
+    peer_b.search_index.index("m-redact", "secretword") catch {};
+    _ = try peer_b.history.append("#room", .{
+        .msgid = "m-edit",
+        .sender = "alice!a@h",
+        .text = "oldphrase",
+        .timestamp = 1001,
+    });
+    peer_b.search_index.index("m-edit", "oldphrase") catch {};
+
+    const b_watcher = try addTestLocalClient(peer_b, "Watcher", null);
+    const b_conn_w = peer_b.connFor(b_watcher).?;
+    server_mod.current_reactor = &peer_b.reactors[0];
+    try peer_b.processLiveLine(b_watcher, b_conn_w, "CAP REQ :draft/message-redaction draft/message-editing message-tags");
+    try peer_b.world.restoreMember("#room", worldIdFromClient(b_watcher), world_model.MemberModes.empty());
+    b_conn_w.send_len = 0;
+
+    server_mod.current_reactor = &peer_a.reactors[0];
+    try pair.a.sendMessageRedact(.{
+        .origin_node = peer_a.config.node_id,
+        .hlc = 9001,
+        .channel = "#room",
+        .msgid = "m-redact",
+        .sender_prefix = "alice!a@h",
+        .reason = "oops",
+    });
+    try pair.a.sendMessageEdit(.{
+        .origin_node = peer_a.config.node_id,
+        .hlc = 9002,
+        .channel = "#room",
+        .msgid = "m-edit",
+        .sender_prefix = "alice!a@h",
+        .sender_account = "alice",
+        .text = "newphrase",
+    });
+    const wire = try allocator.dupe(u8, pair.a.outbound());
+    defer allocator.free(wire);
+    pair.a.clearOutbound();
+
+    server_mod.current_reactor = &peer_b.reactors[0];
+    var b_link = accessTestLinkConn(allocator, &pair.b);
+    defer b_link.s2s_secured = null;
+    try b_link.s2s_secured.?.feed(wire, 950);
+    peer_b.drainMessageRedacts(&b_link, b_link.s2s_secured.?);
+    peer_b.drainMessageEdits(&b_link, b_link.s2s_secured.?);
+
+    try std.testing.expect(peer_b.history.findMessage("#room", "m-redact") == null);
+    try std.testing.expectEqual(@as(usize, 0), peer_b.search_index.find("secretword").len);
+    const edited = peer_b.history.findMessage("#room", "m-edit").?;
+    try std.testing.expectEqualStrings("newphrase", edited.text);
+    try std.testing.expectEqual(@as(usize, 0), peer_b.search_index.find("oldphrase").len);
+    try std.testing.expectEqual(@as(usize, 1), peer_b.search_index.find("newphrase").len);
+    const got = b_conn_w.send_buf[0..b_conn_w.send_len];
+    try expectContains(got, "REDACT #room m-redact :oops");
+    try expectContains(got, "+draft/edit=m-edit");
+    try expectContains(got, "PRIVMSG #room :newphrase");
+}
+
 /// Burst `from` over `out` and drain the ciphertext into `to` over `in`.
 fn accessTestBurst(allocator: std.mem.Allocator, from: *Server, out: *ConnState, to: *Server, in: *ConnState, now_ms: u64) !void {
     server_mod.current_reactor = &from.reactors[0];

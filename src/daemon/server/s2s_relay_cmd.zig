@@ -2111,10 +2111,13 @@ pub fn deliverRelay(self: anytype, msg: s2s_link.RelayMessage) void {
         if (clean_msg.min_rank == 0 and speech != .opmoderate) {
             if (relay_tags.msgid) |rid| {
                 switch (clean_msg.verb) {
-                    .privmsg, .notice => if (stable_event_identity)
-                        self.recordHistoryRelayAt(clean_msg.target, clean_msg.source_prefix, rid, verb, eff_text, if (clean_msg.tags.len != 0) clean_msg.tags else null, mesh_clock_mod.MeshClock.physicalOf(clean_msg.hlc))
-                    else
-                        self.recordHistoryRelay(clean_msg.target, clean_msg.source_prefix, rid, verb, eff_text, if (clean_msg.tags.len != 0) clean_msg.tags else null),
+                    .privmsg, .notice => {
+                        if (stable_event_identity)
+                            self.recordHistoryRelayAt(clean_msg.target, clean_msg.source_prefix, rid, verb, eff_text, if (clean_msg.tags.len != 0) clean_msg.tags else null, mesh_clock_mod.MeshClock.physicalOf(clean_msg.hlc))
+                        else
+                            self.recordHistoryRelay(clean_msg.target, clean_msg.source_prefix, rid, verb, eff_text, if (clean_msg.tags.len != 0) clean_msg.tags else null);
+                        if (clean_msg.account.len != 0) self.recordHistoryAuthorAccount(rid, clean_msg.account);
+                    },
                     .tagmsg => if (tagmsgHistoryEligible(clean_msg.tags)) {
                         if (stable_event_identity)
                             self.recordHistoryRelayAt(clean_msg.target, clean_msg.source_prefix, rid, "TAGMSG", "", clean_msg.tags, mesh_clock_mod.MeshClock.physicalOf(clean_msg.hlc))

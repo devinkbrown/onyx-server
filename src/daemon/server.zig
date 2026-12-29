@@ -506,6 +506,7 @@ pub const memo_mod = @import("memo.zig");
 pub const raid_shield = @import("raid_shield.zig");
 pub const webpush_mod = @import("webpush.zig");
 pub const memo_push_relay = @import("../proto/memo_push_relay.zig");
+pub const message_mutation_relay = @import("../proto/message_mutation_relay.zig");
 const media_ws_relay = @import("../proto/media_ws_relay.zig");
 const transcript_mod = @import("transcript.zig");
 const announce_board_mod = @import("announce_board.zig");
@@ -5909,6 +5910,9 @@ pub const LinuxServer = struct {
     /// Last ACCESS expiry-reminder sweep (ms). Hourly cadence with a one-hour
     /// lookahead window, so an expiring rule reminds its issuer about once.
     last_access_expiry_reminder_ms: i64 = 0,
+    history_author_accounts: std.StringHashMapUnmanaged([]u8) = .empty,
+    history_author_ring: std.ArrayListUnmanaged([]u8) = .empty,
+    history_author_head: usize = 0,
     /// Last time live opered sessions' cross-mesh grants were re-minted (ms).
     /// Gates the periodic `rebroadcastLocalOpers` refresh so a grant is renewed
     /// well inside `oper_grant_ttl_ms` — without it, a link that stays up past
@@ -10130,6 +10134,15 @@ pub const LinuxServer = struct {
         }
         self.destroyLocalGuestBindings();
         self.history.deinit();
+        {
+            var ait = self.history_author_accounts.iterator();
+            while (ait.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                self.allocator.free(entry.value_ptr.*);
+            }
+            self.history_author_accounts.deinit(self.allocator);
+            self.history_author_ring.deinit(self.allocator);
+        }
         self.search_index.deinit();
         for (self.relay_v2_deferred[0..self.relay_v2_deferred_len]) |*pending|
             pending.deinit(self.allocator);
@@ -15672,6 +15685,10 @@ pub const LinuxServer = struct {
         self.drainKeyTransHeads(conn, link);
         if (!conn.ownsActiveMeshLink(link)) return;
         self.drainMemoPushes(conn, link);
+        if (!conn.ownsActiveMeshLink(link)) return;
+        self.drainMessageRedacts(conn, link);
+        if (!conn.ownsActiveMeshLink(link)) return;
+        self.drainMessageEdits(conn, link);
         if (!conn.ownsActiveMeshLink(link)) return;
         self.drainMediaWsDatagrams(conn, link);
         if (!conn.ownsActiveMeshLink(link)) return;
@@ -28820,7 +28837,69 @@ pub const LinuxServer = struct {
         // entry; `handleSearch` re-scopes a hit to a target's own history.
         // E2EE ciphertext stays in the ring and is not indexed as text.
         self.indexHistoryBody(msgid, text, client_tags);
+        if (conn.session.account()) |acct| self.recordHistoryAuthorAccount(msgid, acct);
         self.chanstatsMessage(store_target, sender, command, text);
+    }
+
+    pub const max_history_author_entries: usize = 8192;
+
+    pub fn recordHistoryAuthorAccount(self: *LinuxServer, msgid: []const u8, account: []const u8) void {
+        if (msgid.len == 0 or account.len == 0) return;
+        if (self.history_author_accounts.getEntry(msgid)) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing.value_ptr.*, account)) return;
+            const new_val = self.allocator.dupe(u8, account) catch return;
+            self.allocator.free(existing.value_ptr.*);
+            existing.value_ptr.* = new_val;
+            return;
+        }
+        const key_copy = self.allocator.dupe(u8, msgid) catch return;
+        errdefer self.allocator.free(key_copy);
+        const val_copy = self.allocator.dupe(u8, account) catch {
+            self.allocator.free(key_copy);
+            return;
+        };
+        errdefer self.allocator.free(val_copy);
+        if (self.history_author_ring.items.len < max_history_author_entries) {
+            self.history_author_ring.ensureUnusedCapacity(self.allocator, 1) catch {
+                self.allocator.free(key_copy);
+                self.allocator.free(val_copy);
+                return;
+            };
+            self.history_author_accounts.put(self.allocator, key_copy, val_copy) catch {
+                self.allocator.free(key_copy);
+                self.allocator.free(val_copy);
+                return;
+            };
+            self.history_author_ring.appendAssumeCapacity(key_copy);
+            return;
+        }
+        self.history_author_accounts.ensureUnusedCapacity(self.allocator, 1) catch {
+            self.allocator.free(key_copy);
+            self.allocator.free(val_copy);
+            return;
+        };
+        const evicted_key = self.history_author_ring.items[self.history_author_head];
+        if (self.history_author_accounts.fetchRemove(evicted_key)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value);
+        }
+        self.history_author_accounts.putAssumeCapacityNoClobber(key_copy, val_copy);
+        self.history_author_ring.items[self.history_author_head] = key_copy;
+        self.history_author_head = (self.history_author_head + 1) % max_history_author_entries;
+    }
+
+    pub fn historyAuthorAccount(self: *const LinuxServer, msgid: []const u8) ?[]const u8 {
+        return self.history_author_accounts.get(msgid);
+    }
+
+    pub fn isHistoryMessageAuthor(self: *const LinuxServer, conn: *const ConnState, original: lotus.Message) bool {
+        if (conn.session.account()) |acct| {
+            if (self.historyAuthorAccount(original.msgid)) |author_acct| {
+                if (std.ascii.eqlIgnoreCase(author_acct, acct)) return true;
+            }
+        }
+        var prefix_buf: ClientPrefixBuffer = undefined;
+        return std.mem.eql(u8, original.sender, clientPrefix(conn, &prefix_buf));
     }
 
     /// Only durable TAGMSG state (reactions and their removal) enters channel
@@ -46077,6 +46156,123 @@ pub const LinuxServer = struct {
         for (payloads) |p| {
             const ev = memo_push_relay.decode(p) catch continue;
             self.webpushNotify(ev.account, ev.from, ev.text);
+        }
+    }
+
+    pub fn meshBroadcastChannelRedact(
+        self: *LinuxServer,
+        channel: []const u8,
+        msgid: []const u8,
+        sender_prefix: []const u8,
+        reason: []const u8,
+    ) void {
+        const hlc = self.nextMeshHlc();
+        _ = self.relay_seen.observe(self.config.node_id, hlc);
+        self.forwardMessageRedact(.{
+            .origin_node = self.config.node_id,
+            .hlc = hlc,
+            .channel = channel,
+            .msgid = msgid,
+            .sender_prefix = sender_prefix,
+            .reason = reason,
+        }, null);
+    }
+
+    fn forwardMessageRedact(self: *LinuxServer, ev: message_mutation_relay.Redact, except_conn: ?*const ConnState) void {
+        for (self.reactors) |*reactor| {
+            for (reactor.clients.slots.items, 0..) |*slot, i| {
+                if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
+                if (except_conn) |skip| if (&slot.value == skip) continue;
+                const link = slot.value.s2s_secured orelse continue;
+                if (!link.established()) continue;
+                const pid = slotClientId(reactor, i, slot.gen);
+                link.sendMessageRedact(ev) catch continue;
+                _ = self.flushSecuredS2sOutboundTo(pid, link);
+            }
+        }
+    }
+
+    pub fn drainMessageRedacts(self: *LinuxServer, conn: *const ConnState, link: anytype) void {
+        if (!conn.ownsActiveMeshLink(link)) return;
+        const payloads = link.takeMessageRedacts() catch return;
+        defer {
+            for (payloads) |p| self.allocator.free(p);
+            self.allocator.free(payloads);
+        }
+        for (payloads) |p| {
+            const ev = message_mutation_relay.decodeRedact(p) catch continue;
+            if (self.relay_seen.observe(ev.origin_node, ev.hlc)) continue;
+            self.history.redact(ev.channel, ev.msgid) catch {};
+            _ = self.search_index.remove(ev.msgid);
+            const reason: ?[]const u8 = if (ev.reason.len != 0) ev.reason else null;
+            var msg_buf: [default_reply_bytes]u8 = undefined;
+            if (formatMessage(&msg_buf, ev.sender_prefix, "REDACT", &.{ ev.channel, ev.msgid }, reason)) |msg| {
+                self.broadcastChannelCap(ev.channel, msg, .message_redaction, null) catch {};
+            } else |_| {}
+            self.forwardMessageRedact(ev, conn);
+        }
+    }
+
+    pub fn meshBroadcastChannelEdit(
+        self: *LinuxServer,
+        channel: []const u8,
+        msgid: []const u8,
+        sender_prefix: []const u8,
+        sender_account: []const u8,
+        text: []const u8,
+    ) void {
+        const hlc = self.nextMeshHlc();
+        _ = self.relay_seen.observe(self.config.node_id, hlc);
+        self.forwardMessageEdit(.{
+            .origin_node = self.config.node_id,
+            .hlc = hlc,
+            .channel = channel,
+            .msgid = msgid,
+            .sender_prefix = sender_prefix,
+            .sender_account = sender_account,
+            .text = text,
+        }, null);
+    }
+
+    fn forwardMessageEdit(self: *LinuxServer, ev: message_mutation_relay.Edit, except_conn: ?*const ConnState) void {
+        for (self.reactors) |*reactor| {
+            for (reactor.clients.slots.items, 0..) |*slot, i| {
+                if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
+                if (except_conn) |skip| if (&slot.value == skip) continue;
+                const link = slot.value.s2s_secured orelse continue;
+                if (!link.established()) continue;
+                const pid = slotClientId(reactor, i, slot.gen);
+                link.sendMessageEdit(ev) catch continue;
+                _ = self.flushSecuredS2sOutboundTo(pid, link);
+            }
+        }
+    }
+
+    pub fn drainMessageEdits(self: *LinuxServer, conn: *const ConnState, link: anytype) void {
+        if (!conn.ownsActiveMeshLink(link)) return;
+        const payloads = link.takeMessageEdits() catch return;
+        defer {
+            for (payloads) |p| self.allocator.free(p);
+            self.allocator.free(payloads);
+        }
+        for (payloads) |p| {
+            const ev = message_mutation_relay.decodeEdit(p) catch continue;
+            if (self.relay_seen.observe(ev.origin_node, ev.hlc)) continue;
+            self.history.edit(ev.channel, ev.msgid, ev.text) catch {};
+            self.search_index.index(ev.msgid, ev.text) catch {};
+            var msg_buf: [default_reply_bytes]u8 = undefined;
+            const msg = formatMessage(&msg_buf, ev.sender_prefix, "PRIVMSG", &.{ev.channel}, ev.text) catch continue;
+            var edit_tags_buf: [msgid_mod.id_len + 64]u8 = undefined;
+            const edit_tags = std.fmt.bufPrint(&edit_tags_buf, "+draft/edit={s};+draft/revision=1", .{ev.msgid}) catch continue;
+            var time_buf: [40]u8 = undefined;
+            const tags = MsgTags{
+                .time_value = serverTimeValue(&time_buf),
+                .account = if (ev.sender_account.len != 0) ev.sender_account else null,
+                .client_tags = edit_tags,
+                .msgid = ev.msgid,
+            };
+            self.broadcastChannelTaggedCap(ev.channel, tags, msg, .message_editing, null) catch {};
+            self.forwardMessageEdit(ev, conn);
         }
     }
 

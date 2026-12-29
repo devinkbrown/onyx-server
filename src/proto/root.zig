@@ -197,6 +197,7 @@ pub const mesh_presence = @import("mesh_presence.zig");
 pub const mesh_report = @import("mesh_report.zig");
 pub const meshpass_props = @import("meshpass_props.zig");
 pub const meshpass = @import("meshpass.zig");
+pub const message_mutation_relay = @import("message_mutation_relay.zig");
 pub const message_tags_relay = @import("message_tags_relay.zig");
 pub const metadata_props = @import("metadata_props.zig");
 pub const metadata_store = @import("metadata_store.zig");
@@ -579,6 +580,7 @@ test {
     _ = mesh_report;
     _ = meshpass_props;
     _ = meshpass;
+    _ = message_mutation_relay;
     _ = message_tags_relay;
     _ = metadata_props;
     _ = metadata_store;

@@ -360,6 +360,7 @@ const user_metadata_event = @import("../../proto/user_metadata_event.zig");
 const observe_event = @import("../../proto/observe_event.zig");
 const kill_relay = @import("../../proto/kill_relay.zig");
 const memo_push_relay = @import("../../proto/memo_push_relay.zig");
+const message_mutation_relay = @import("../../proto/message_mutation_relay.zig");
 const media_ws_relay = @import("../../proto/media_ws_relay.zig");
 const channel_mode_flags_event = @import("../../proto/channel_mode_flags_event.zig");
 const channel_list_event = @import("../../proto/channel_list_event.zig");
@@ -970,6 +971,10 @@ pub const S2sPeer = struct {
     /// to decode and run local Web Push delivery. These are signing-required:
     /// legacy/plaintext peers are ignored so DM previews do not ride unsigned S2S.
     memo_pushes: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Verified MESSAGE_REDACT payloads awaiting daemon handling.
+    message_redacts: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Verified MESSAGE_EDIT payloads awaiting daemon handling.
+    message_edits: std.ArrayListUnmanaged([]u8) = .empty,
     /// Verified MEDIA_WS_DATAGRAM payloads received from this peer, awaiting the
     /// daemon to fan out to local WS call participants. Signing-required;
     /// receivers never re-mesh (origin-only emit is the loop guard).
@@ -1283,6 +1288,10 @@ pub const S2sPeer = struct {
         self.guest_frontiers.deinit(self.allocator);
         for (self.memo_pushes.items) |m| self.allocator.free(m);
         self.memo_pushes.deinit(self.allocator);
+        for (self.message_redacts.items) |m| self.allocator.free(m);
+        self.message_redacts.deinit(self.allocator);
+        for (self.message_edits.items) |m| self.allocator.free(m);
+        self.message_edits.deinit(self.allocator);
         for (self.media_ws_datagrams.items) |m| self.allocator.free(m);
         self.media_ws_datagrams.deinit(self.allocator);
         self.seen.deinit();
@@ -1754,6 +1763,8 @@ pub const S2sPeer = struct {
             .REPAIR_REQUEST => try self.recvRepairRequest(frame.payload, sink),
             .REPAIR_RESPONSE => try self.recvRepairResponse(frame.payload),
             .MEMO_PUSH => try self.recvMemoPush(frame.payload),
+            .MESSAGE_REDACT => try self.recvMessageRedact(frame.payload),
+            .MESSAGE_EDIT => try self.recvMessageEdit(frame.payload),
             .MEDIA_WS_DATAGRAM => try self.recvMediaWsDatagram(frame.payload),
         }
     }
@@ -2938,6 +2949,46 @@ pub const S2sPeer = struct {
         var buf: [memo_push_relay.max_encoded_len]u8 = undefined;
         const wire = try memo_push_relay.encode(.{ .account = account, .from = from, .text = text }, &buf);
         try self.emitSignable(sink, .MEMO_PUSH, wire);
+    }
+
+    fn recvMessageRedact(self: *S2sPeer, frame_payload: []const u8) !void {
+        if (!self.peer_supports_signing) return;
+        const payload = self.verifiedPayload(.MESSAGE_REDACT, frame_payload) orelse return;
+        _ = message_mutation_relay.decodeRedact(payload) catch return;
+        if (self.message_redacts.items.len >= 256) return;
+        const owned = self.allocator.dupe(u8, payload) catch return;
+        self.message_redacts.append(self.allocator, owned) catch self.allocator.free(owned);
+    }
+
+    pub fn takeMessageRedacts(self: *S2sPeer) ![][]u8 {
+        return self.message_redacts.toOwnedSlice(self.allocator);
+    }
+
+    pub fn sendMessageRedact(self: *S2sPeer, sink: ByteSink, ev: message_mutation_relay.Redact) !void {
+        if (!self.peer_supports_signing or self.signing_key == null) return;
+        var buf: [message_mutation_relay.max_redact_encoded_len]u8 = undefined;
+        const wire = try message_mutation_relay.encodeRedact(ev, &buf);
+        try self.emitSignable(sink, .MESSAGE_REDACT, wire);
+    }
+
+    fn recvMessageEdit(self: *S2sPeer, frame_payload: []const u8) !void {
+        if (!self.peer_supports_signing) return;
+        const payload = self.verifiedPayload(.MESSAGE_EDIT, frame_payload) orelse return;
+        _ = message_mutation_relay.decodeEdit(payload) catch return;
+        if (self.message_edits.items.len >= 256) return;
+        const owned = self.allocator.dupe(u8, payload) catch return;
+        self.message_edits.append(self.allocator, owned) catch self.allocator.free(owned);
+    }
+
+    pub fn takeMessageEdits(self: *S2sPeer) ![][]u8 {
+        return self.message_edits.toOwnedSlice(self.allocator);
+    }
+
+    pub fn sendMessageEdit(self: *S2sPeer, sink: ByteSink, ev: message_mutation_relay.Edit) !void {
+        if (!self.peer_supports_signing or self.signing_key == null) return;
+        var buf: [message_mutation_relay.max_edit_encoded_len]u8 = undefined;
+        const wire = try message_mutation_relay.encodeEdit(ev, &buf);
+        try self.emitSignable(sink, .MESSAGE_EDIT, wire);
     }
 
     /// Queue a verified inbound MEDIA_WS_DATAGRAM for daemon-side local WS
@@ -10733,6 +10784,76 @@ test "signing peers round-trip a signed WARD frame" {
     try std.testing.expectEqual(@as(u64, 0), b.takeRejectedOriginFrames());
 }
 
+test "signing peers round-trip signed MESSAGE_REDACT and MESSAGE_EDIT frames" {
+    const allocator = std.testing.allocator;
+    var tc = TestClock{ .now_ms = 10 };
+    var a_state = ChannelCrdt.init(allocator, 1);
+    defer a_state.deinit();
+    var b_state = ChannelCrdt.init(allocator, 2);
+    defer b_state.deinit();
+
+    const kp_a = try signingKeyFor(0x45);
+    const kp_b = try signingKeyFor(0x46);
+    const a_short = signed_frame.originShortId(kp_a.public_key);
+    const b_short = signed_frame.originShortId(kp_b.public_key);
+
+    var a = try newSigningPeer(allocator, &a_state, &tc, kp_a, b_short, 1000, "a.test");
+    defer a.deinit();
+    var b = try newSigningPeer(allocator, &b_state, &tc, kp_b, a_short, 2000, "b.test");
+    defer b.deinit();
+    var a_to_b = BufferSink{};
+    defer a_to_b.deinit(allocator);
+    var b_to_a = BufferSink{};
+    defer b_to_a.deinit(allocator);
+
+    try a.startHandshake(a_to_b.sink());
+    try b.startHandshake(b_to_a.sink());
+    try pump(&a, &b, &a_to_b, &b_to_a, tc.now_ms, 0x600);
+
+    try a.sendMessageRedact(a_to_b.sink(), .{
+        .origin_node = 1000,
+        .hlc = 55,
+        .channel = "#room",
+        .msgid = "m1",
+        .sender_prefix = "alice!a@h",
+        .reason = "typo",
+    });
+    try a.sendMessageEdit(a_to_b.sink(), .{
+        .origin_node = 1000,
+        .hlc = 56,
+        .channel = "#room",
+        .msgid = "m2",
+        .sender_prefix = "alice!a@h",
+        .sender_account = "alice",
+        .text = "fixed",
+    });
+    try pump(&a, &b, &a_to_b, &b_to_a, tc.now_ms, 0x601);
+
+    const redacts = try b.takeMessageRedacts();
+    defer {
+        for (redacts) |r| allocator.free(r);
+        allocator.free(redacts);
+    }
+    try std.testing.expectEqual(@as(usize, 1), redacts.len);
+    const rv = try message_mutation_relay.decodeRedact(redacts[0]);
+    try std.testing.expectEqualStrings("#room", rv.channel);
+    try std.testing.expectEqualStrings("m1", rv.msgid);
+    try std.testing.expectEqualStrings("typo", rv.reason);
+
+    const edits = try b.takeMessageEdits();
+    defer {
+        for (edits) |e| allocator.free(e);
+        allocator.free(edits);
+    }
+    try std.testing.expectEqual(@as(usize, 1), edits.len);
+    const ev = try message_mutation_relay.decodeEdit(edits[0]);
+    try std.testing.expectEqualStrings("#room", ev.channel);
+    try std.testing.expectEqualStrings("m2", ev.msgid);
+    try std.testing.expectEqualStrings("alice", ev.sender_account);
+    try std.testing.expectEqualStrings("fixed", ev.text);
+    try std.testing.expectEqual(@as(u64, 0), b.takeRejectedOriginFrames());
+}
+
 test "signing peers round-trip a signed MEMO_PUSH frame" {
     const allocator = std.testing.allocator;
     var tc = TestClock{ .now_ms = 10 };
@@ -11374,7 +11495,7 @@ test "exploit: s2s frame dispatch survives hostile payloads for every frame type
         .MESSAGE_V2_ACK,      .MEDIA_WS_DATAGRAM,      .E2EE_GROUP,               .E2EE_GROUP_ACK,                   .MEMBERSHIP_SYNC,
         .SEARCH_QUERY,        .SEARCH_REPLY,           .KEYTRANS_HEAD,            .GUEST_PRESENCE,                   .GUEST_DIRECT,
         .WHOIS_PROFILE,       .GUEST_FRONTIER,         .ACCESS_EVENT_V1,          .CONFIG_COMPAT,                    .DIGEST_OFFER,
-        .DIGEST_NEED,         .DIGEST_COMMIT,          .USER_METADATA,
+        .DIGEST_NEED,         .DIGEST_COMMIT,          .USER_METADATA,            .MESSAGE_REDACT,                   .MESSAGE_EDIT,
     };
 
     // Boundary payloads that target the integer-overflow / length-confusion bug

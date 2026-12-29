@@ -80,54 +80,97 @@ pub fn handleRedact(self: anytype, id: client_model.ClientId, conn: *ConnState, 
         try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"REDACT"}, "Not enough parameters");
         return;
     }
-    const channel = parsed.paramSlice()[0];
+    const target = parsed.paramSlice()[0];
     const msgid = parsed.paramSlice()[1];
     const reason = if (parsed.param_count >= 3) parsed.paramSlice()[2] else null;
-    if (self.channelConcealedOrMissing(id, channel, false)) {
-        try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{channel}, "No such channel");
+    if (world_model.isChannelName(target)) {
+        if (self.channelConcealedOrMissing(id, target, false)) {
+            try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{target}, "No such channel");
+            return;
+        }
+        const mm = self.world.memberModes(target, worldIdFromClient(id)) orelse {
+            try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{target}, "You're not on that channel");
+            return;
+        };
+        const original = self.historyMessageByMsgid(target, msgid) orelse {
+            try self.failReply(conn, "REDACT", "UNKNOWN_MSGID", "Unknown message id");
+            return;
+        };
+        if (!mm.isOperator() and !conn.session.isOper() and !self.isHistoryMessageAuthor(conn, original)) {
+            try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{target}, "You're not channel operator");
+            return;
+        }
+        self.history.redact(target, msgid) catch |err| switch (err) {
+            error.NotFound, error.InvalidTarget => {
+                try self.failReply(conn, "REDACT", "UNKNOWN_MSGID", "Unknown message id");
+                return;
+            },
+            else => return err,
+        };
+        _ = self.search_index.remove(msgid);
+        var proof_reason_buf: [default_reply_bytes]u8 = undefined;
+        var redaction_reason: ?[]const u8 = reason;
+        if (conn.session.isOper() or mm.isOperator()) {
+            var audit_target_buf: [320]u8 = undefined;
+            const audit_target = std.fmt.bufPrint(&audit_target_buf, "{s} {s}", .{ target, msgid }) catch target;
+            const audit_reason = reason orelse "REDACT";
+            const proof_id = self.recordOperAudit(conn.session.displayName(), .redact, audit_target, audit_reason);
+            var event_buf: [default_reply_bytes]u8 = undefined;
+            const event_note = if (proof_id) |pid|
+                std.fmt.bufPrint(&event_buf, "REDACT {s} {s} proof={s}", .{ target, msgid, pid[0..] }) catch return
+            else
+                std.fmt.bufPrint(&event_buf, "REDACT {s} {s}", .{ target, msgid }) catch return;
+            self.publishOperEvent(.oper_action, .notice, event_note) catch {};
+            if (proof_id) |pid| {
+                redaction_reason = if (reason) |r|
+                    std.fmt.bufPrint(&proof_reason_buf, "{s} proof={s}", .{ r, pid[0..] }) catch r
+                else
+                    std.fmt.bufPrint(&proof_reason_buf, "proof={s}", .{pid[0..]}) catch null;
+            }
+        }
+        var prefix_buf: ClientPrefixBuffer = undefined;
+        const sender_prefix = clientPrefix(conn, &prefix_buf);
+        var msg_buf: [default_reply_bytes]u8 = undefined;
+        const msg = try formatMessage(&msg_buf, sender_prefix, "REDACT", &.{ target, msgid }, redaction_reason);
+        try self.broadcastChannelCap(target, msg, .message_redaction, null);
+        self.meshBroadcastChannelRedact(target, msgid, sender_prefix, redaction_reason orelse "");
         return;
     }
-    const mm = self.world.memberModes(channel, worldIdFromClient(id)) orelse {
-        try queueNumeric(conn, .ERR_NOTONCHANNEL, &.{channel}, "You're not on that channel");
+
+    // DM target: only the original author may redact their direct message.
+    var key_buf: [320]u8 = undefined;
+    const store_target = self.historyKeyForTarget(conn, target, &key_buf);
+    const original = self.historyMessageByMsgid(store_target, msgid) orelse {
+        try self.failReply(conn, "REDACT", "UNKNOWN_MSGID", "Unknown message id");
         return;
     };
-    if (!mm.isOperator()) {
-        try queueNumeric(conn, .ERR_CHANOPRIVSNEEDED, &.{channel}, "You're not channel operator");
+    if (!self.isHistoryMessageAuthor(conn, original)) {
+        try self.failReply(conn, "REDACT", "PERMISSION_DENIED", "Only the original sender may redact a direct message");
         return;
     }
-    self.history.redact(channel, msgid) catch |err| switch (err) {
+    self.history.redact(store_target, msgid) catch |err| switch (err) {
         error.NotFound, error.InvalidTarget => {
             try self.failReply(conn, "REDACT", "UNKNOWN_MSGID", "Unknown message id");
             return;
         },
         else => return err,
     };
-    // Drop the redacted message from the draft/search index so SEARCH no
-    // longer surfaces it (the history slot is kept as a tombstone, but the
-    // inverted index has no tombstone concept — we evict the msgid outright).
     _ = self.search_index.remove(msgid);
-    var audit_target_buf: [320]u8 = undefined;
-    const audit_target = std.fmt.bufPrint(&audit_target_buf, "{s} {s}", .{ channel, msgid }) catch channel;
-    const audit_reason = reason orelse "REDACT";
-    const proof_id = self.recordOperAudit(conn.session.displayName(), .redact, audit_target, audit_reason);
-    var event_buf: [default_reply_bytes]u8 = undefined;
-    const event_note = if (proof_id) |pid|
-        std.fmt.bufPrint(&event_buf, "REDACT {s} {s} proof={s}", .{ channel, msgid, pid[0..] }) catch return
-    else
-        std.fmt.bufPrint(&event_buf, "REDACT {s} {s}", .{ channel, msgid }) catch return;
-    self.publishOperEvent(.oper_action, .notice, event_note) catch {};
-    var proof_reason_buf: [default_reply_bytes]u8 = undefined;
-    var redaction_reason: ?[]const u8 = reason;
-    if (proof_id) |pid| {
-        redaction_reason = if (reason) |r|
-            std.fmt.bufPrint(&proof_reason_buf, "{s} proof={s}", .{ r, pid[0..] }) catch r
-        else
-            std.fmt.bufPrint(&proof_reason_buf, "proof={s}", .{pid[0..]}) catch null;
-    }
     var prefix_buf: ClientPrefixBuffer = undefined;
+    const sender_prefix = clientPrefix(conn, &prefix_buf);
     var msg_buf: [default_reply_bytes]u8 = undefined;
-    const msg = try formatMessage(&msg_buf, clientPrefix(conn, &prefix_buf), "REDACT", &.{ channel, msgid }, redaction_reason);
-    try self.broadcastChannelCap(channel, msg, .message_redaction, null);
+    const msg = try formatMessage(&msg_buf, sender_prefix, "REDACT", &.{ target, msgid }, reason);
+    var tag_buf: [48]u8 = undefined;
+    const time_tag = server_mod.serverTimeTag(&tag_buf);
+    if (self.world.findNick(target)) |recipient| {
+        const rid = clientIdFromWorld(recipient);
+        if (!rid.eql(id)) {
+            if (self.connFor(rid)) |rconn| {
+                if (rconn.session.hasCap(.message_redaction)) self.deliverTimed(rid, time_tag, msg) catch {};
+            }
+        }
+    }
+    self.deliverTimed(id, time_tag, msg) catch {};
 }
 
 /// EDIT <target> <msgid> :text — draft/message-editing. Only the original
@@ -186,7 +229,7 @@ pub fn handleEdit(self: anytype, id: client_model.ClientId, conn: *ConnState, li
     };
     var current_prefix_buf: ClientPrefixBuffer = undefined;
     const current_prefix = clientPrefix(conn, &current_prefix_buf);
-    if (!std.mem.eql(u8, original.sender, current_prefix)) {
+    if (!self.isHistoryMessageAuthor(conn, original)) {
         try self.failReply(conn, "EDIT", "PERMISSION_DENIED", "Only the original sender may edit a message");
         return;
     }
@@ -212,6 +255,7 @@ pub fn handleEdit(self: anytype, id: client_model.ClientId, conn: *ConnState, li
     };
     if (world_model.isChannelName(edit.target)) {
         try self.broadcastChannelTaggedCap(edit.target, tags, msg, .message_editing, null);
+        self.meshBroadcastChannelEdit(edit.target, edit.msgid, current_prefix, conn.session.account() orelse "", edit.text);
     } else if (self.world.findNick(edit.target)) |recipient| {
         const rid = clientIdFromWorld(recipient);
         if (self.connFor(rid)) |rconn| {

@@ -219,6 +219,12 @@ pub const FrameType = enum(u8) {
     /// handshake capability byte is full; a peer that did not answer never
     /// receives it, and an older decoder skips the unknown tag.
     USER_METADATA = 0x35,
+    /// Secured-only multi-hop channel REDACT relay (`message_mutation_relay`).
+    /// Older decoders skip unknown frame tags cleanly.
+    MESSAGE_REDACT = 0x36,
+    /// Secured-only multi-hop channel EDIT relay (`message_mutation_relay`).
+    /// Older decoders skip unknown frame tags cleanly.
+    MESSAGE_EDIT = 0x37,
 
     pub fn tag(self: FrameType) u8 {
         return @backingInt(self);
@@ -279,6 +285,8 @@ pub const FrameType = enum(u8) {
             @backingInt(FrameType.DIGEST_NEED) => .DIGEST_NEED,
             @backingInt(FrameType.DIGEST_COMMIT) => .DIGEST_COMMIT,
             @backingInt(FrameType.USER_METADATA) => .USER_METADATA,
+            @backingInt(FrameType.MESSAGE_REDACT) => .MESSAGE_REDACT,
+            @backingInt(FrameType.MESSAGE_EDIT) => .MESSAGE_EDIT,
             else => null,
         };
     }
@@ -506,6 +514,8 @@ pub const frame_catalog = [_]FrameSpec{
     .{ .frame_type = .DIGEST_NEED, .token = "DIGEST_NEED", .family = .control, .auth = .secured_signed, .capability_mask = cap_event_spine_v2, .max_payload_len = max_digest_need_payload_len, .summary = "Single-hop M03 answer naming the burst families (and differing buckets) the receiver needs." },
     .{ .frame_type = .DIGEST_COMMIT, .token = "DIGEST_COMMIT", .family = .control, .auth = .secured_signed, .capability_mask = cap_event_spine_v2, .max_payload_len = max_digest_commit_payload_len, .summary = "Single-hop M03 digest of the burst records of one family, ordered after them." },
     .{ .frame_type = .USER_METADATA, .token = "USER_METADATA", .family = .membership, .auth = .signable, .summary = "Remote user public metadata-2 key change (LWW by revision). Gated by a PING extension like WHOIS_PROFILE." },
+    .{ .frame_type = .MESSAGE_REDACT, .token = "MESSAGE_REDACT", .family = .relay, .auth = .secured_signed, .max_payload_len = max_user_message_payload_len, .summary = "Secured multi-hop channel message redaction relay." },
+    .{ .frame_type = .MESSAGE_EDIT, .token = "MESSAGE_EDIT", .family = .relay, .auth = .secured_signed, .max_payload_len = max_user_message_payload_len, .summary = "Secured multi-hop channel message edit relay." },
 };
 
 pub fn frameSpec(frame_type: FrameType) FrameSpec {
@@ -1113,7 +1123,7 @@ test "M03 digest frames are single-hop secured control frames with bounded bodie
     try testing.expectEqual(FrameType.DIGEST_OFFER, FrameType.fromTag(0x32).?);
     try testing.expectEqual(FrameType.DIGEST_NEED, frameSpecByTag(0x33).?.frame_type);
     try testing.expectEqual(FrameType.DIGEST_COMMIT, frameSpecByToken("DIGEST_COMMIT").?.frame_type);
-    try testing.expect(FrameType.fromTag(0x36) == null);
+    try testing.expect(FrameType.fromTag(0x38) == null);
     inline for (.{ FrameType.DIGEST_OFFER, FrameType.DIGEST_NEED, FrameType.DIGEST_COMMIT }) |ft| {
         const spec = frameSpec(ft);
         // Not `.repair`: that family is the unsigned cap_repair_frames
@@ -1137,5 +1147,12 @@ test "USER_METADATA frame takes tag 0x35 and is signable like WHOIS_PROFILE" {
     try testing.expectEqual(whois.family, spec.family);
     try testing.expectEqual(whois.auth, spec.auth);
     try testing.expectEqual(whois.capability_mask, spec.capability_mask);
-    try testing.expect(FrameType.fromTag(0x36) == null);
+    try testing.expect(FrameType.fromTag(0x38) == null);
+}
+
+test "MESSAGE_REDACT and MESSAGE_EDIT frames take tags 0x36 and 0x37" {
+    try testing.expectEqual(FrameType.MESSAGE_REDACT, FrameType.fromTag(0x36).?);
+    try testing.expectEqual(FrameType.MESSAGE_EDIT, FrameType.fromTag(0x37).?);
+    try testing.expectEqual(FrameAuth.secured_signed, frameSpec(.MESSAGE_REDACT).auth);
+    try testing.expectEqual(FrameAuth.secured_signed, frameSpec(.MESSAGE_EDIT).auth);
 }
