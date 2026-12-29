@@ -1,0 +1,54 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+description="Onyx Server secured IRC/IRCX mesh daemon (guarded Alpine profile)"
+supervisor="supervise-daemon"
+extra_commands="checkconfig"
+extra_started_commands="reload"
+description_checkconfig="Validate custody, identity, and configuration without starting listeners"
+description_reload="Validate and request a Helix upgrade; verify completion separately"
+
+: "${command:=/usr/libexec/onyx-server/guarded-start}"
+: "${config:=/etc/onyx-server/onyx-server.toml}"
+: "${command_user:=onyx-server:onyx-server}"
+: "${directory:=/var/lib/onyx-server}"
+: "${retry:=TERM/30/KILL/5}"
+: "${no_new_privs:=yes}"
+: "${respawn_delay:=5}"
+: "${respawn_max:=3}"
+: "${respawn_period:=60}"
+: "${output_logger:=logger -t onyx-server -p daemon.info}"
+: "${error_logger:=logger -t onyx-server -p daemon.err}"
+: "${umask:=0077}"
+command_args="${config}"
+required_files="${config}"
+
+depend() {
+	need net
+	use dns logger
+}
+
+checkconfig() {
+	local runtime_user="${command_user%%:*}"
+	ebegin "Validating Onyx Server custody, identity, and configuration as ${command_user}"
+	/usr/libexec/onyx-server/identity-guard "${config}" "${runtime_user}" || { eend 1; return 1; }
+	env -u RC_SVCNAME start-stop-daemon --start --user "${command_user}" \
+		--chdir "${directory}" --exec /usr/libexec/onyx-server/runtime-preflight \
+		-- "${config}" || { eend 1; return 1; }
+	env -u RC_SVCNAME start-stop-daemon --start --user "${command_user}" \
+		--chdir "${directory}" --exec /usr/bin/onyx-server \
+		-- --check-config "${config}"
+	eend $?
+}
+
+start_pre() {
+	checkpath --directory --mode 0700 --owner "${command_user}" "${directory}" || return 1
+	checkconfig
+}
+
+reload() {
+	checkconfig || return 1
+	ebegin "Requesting Onyx Server Helix upgrade (completion must be verified)"
+	supervise-daemon "${RC_SVCNAME}" --signal USR2
+	eend $?
+}

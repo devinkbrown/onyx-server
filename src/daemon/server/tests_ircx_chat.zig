@@ -5424,19 +5424,118 @@ test "GAP-V2 TURN is cut and allocates no relay" {
     std.debug.print("GAP-V2 branch=TURN is cut and MEDIA TURN allocates nothing\n", .{});
 }
 
+const LiveTlsClient = struct {
+    const tls_client = @import("../../crypto/tls_client.zig");
+
+    alloc: std.mem.Allocator,
+    fd: linux.fd_t,
+    client: tls_client.Client,
+    cipher: std.ArrayList(u8) = .empty,
+    plain: std.ArrayList(u8) = .empty,
+
+    fn connect(alloc: std.mem.Allocator, port: u16, server_name_arg: []const u8, trust_anchors: []const []const u8) !LiveTlsClient {
+        const fd = try connectLoopback(port);
+        errdefer closeFd(fd);
+
+        var client = try tls_client.Client.init(alloc, .{
+            .server_name = server_name_arg,
+            .trust_anchors = trust_anchors,
+        });
+        errdefer client.deinit();
+
+        const ch = try client.start();
+        defer alloc.free(ch);
+        try writeAllFd(fd, ch);
+
+        var rbuf: [4096]u8 = undefined;
+        var guard: usize = 0;
+        while (!client.handshakeDone()) : (guard += 1) {
+            if (guard > 64) return error.TestUnexpectedResult;
+            var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+            const ready = posix.poll(&fds, 250) catch return error.Unexpected;
+            if (ready == 0 or (fds[0].revents & posix.POLL.IN) == 0) continue;
+            const n = try readFd(fd, &rbuf);
+            if (n == 0) return error.TestUnexpectedResult;
+            switch (try client.feed(rbuf[0..n])) {
+                .bytes_to_send => |b| {
+                    defer alloc.free(b);
+                    try writeAllFd(fd, b);
+                },
+                .need_more => {},
+            }
+        }
+        return .{ .alloc = alloc, .fd = fd, .client = client };
+    }
+
+    fn deinit(self: *LiveTlsClient) void {
+        self.plain.deinit(self.alloc);
+        self.cipher.deinit(self.alloc);
+        self.client.deinit();
+        closeFd(self.fd);
+    }
+
+    fn reset(self: *LiveTlsClient) void {
+        self.plain.clearRetainingCapacity();
+    }
+
+    fn written(self: *const LiveTlsClient) []const u8 {
+        return self.plain.items;
+    }
+
+    fn send(self: *LiveTlsClient, data: []const u8) !void {
+        const record = try self.client.encrypt(data);
+        defer self.alloc.free(record);
+        try writeAllFd(self.fd, record);
+    }
+
+    fn recvUntil(self: *LiveTlsClient, needle: []const u8, max_polls: usize) !void {
+        if (std.mem.indexOf(u8, self.plain.items, needle) != null) return;
+        var rbuf: [4096]u8 = undefined;
+        var polls: usize = 0;
+        while (polls < max_polls) : (polls += 1) {
+            var fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+            const ready = posix.poll(&fds, 25) catch return error.Unexpected;
+            if (ready == 0) continue;
+            if ((fds[0].revents & posix.POLL.IN) == 0) continue;
+            const n = try readFd(self.fd, &rbuf);
+            if (n == 0) return error.ConnectionReset;
+            try self.cipher.appendSlice(self.alloc, rbuf[0..n]);
+            while (self.cipher.items.len >= 5) {
+                const body_len = std.mem.readInt(u16, self.cipher.items[3..5], .big);
+                const wire_len = 5 + @as(usize, body_len);
+                if (self.cipher.items.len < wire_len) break;
+                switch (try self.client.decryptApp(self.cipher.items[0..wire_len])) {
+                    .application_data => |pt| {
+                        defer self.alloc.free(pt);
+                        try self.plain.appendSlice(self.alloc, pt);
+                    },
+                    .control => {},
+                }
+                std.mem.copyForwards(u8, self.cipher.items[0 .. self.cipher.items.len - wire_len], self.cipher.items[wire_len..]);
+                self.cipher.shrinkRetainingCapacity(self.cipher.items.len - wire_len);
+            }
+            if (std.mem.indexOf(u8, self.plain.items, needle) != null) return;
+        }
+        return error.TestExpectedEqual;
+    }
+};
+
 test "MEDIA WS OFFER suppresses unroutable NATIVE/TRANSPORT; non-WS still gets UDP candidates" {
     // Browser WS media is MACKEY + binary Cadence (E2EE ciphertext). OFFER must
     // not advertise loopback NATIVE/TRANSPORT candidates that the browser cannot
     // use, and must not seat the WS client on the native↔WebRTC bridge.
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
     defer server_mod.current_reactor = null;
+    const os_runtime = server_mod.os_runtime;
+    const alloc = std.testing.allocator;
 
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, .{
+    const server = try alloc.create(Server);
+    defer alloc.destroy(server);
+    server.initInPlace(alloc, .{
         .host = "127.0.0.1",
         .port = 0,
         .tls_port = 0,
+        .crypto_io = std.testing.io,
         .media_enabled = true,
         .media_host = "127.0.0.1",
         .ws_media_relay = true,
@@ -5446,7 +5545,7 @@ test "MEDIA WS OFFER suppresses unroutable NATIVE/TRANSPORT; non-WS still gets U
     };
     defer server.deinit();
     server.start();
-    if (server.media_plane.port == 0 or server.native_media.port == 0) return error.SkipZigTest;
+    try std.testing.expect(server.media_plane.port != 0 and server.native_media.port != 0);
     server_mod.current_reactor = &server.reactors[0];
 
     const ws_id = try addTestLocalClient(server, "Browser", "browser");
@@ -5457,8 +5556,29 @@ test "MEDIA WS OFFER suppresses unroutable NATIVE/TRANSPORT; non-WS still gets U
     native_conn.session.registration.registered = true;
     ws_conn.send_armed = true;
     native_conn.send_armed = true;
+    ws_conn.test_sendq_capture = true;
 
-    const ws_state = try std.testing.allocator.create(WsState);
+    const native_pair = try DaemonOutputTestPair.createSuite(.tls13, 0x1301);
+    defer native_pair.destroy();
+    const sockets = try server_mod.sameIPTestSocketPair();
+    var server_fd_owned = true;
+    errdefer if (server_fd_owned) closeFd(sockets[0]);
+    defer closeFd(sockets[1]);
+    try os_runtime.setNonblocking(sockets[0]);
+    var empty_adapter = try tls_conn.TlsConn.init(alloc, native_pair.tls.cfg13);
+    var empty_owned = true;
+    errdefer if (empty_owned) empty_adapter.deinit();
+    const owned_adapter = try alloc.create(tls_conn.TlsConn);
+    owned_adapter.* = native_pair.tls;
+    native_pair.tls = empty_adapter;
+    empty_owned = false;
+    native_conn.fd = sockets[0];
+    server_fd_owned = false;
+    native_conn.tls = owned_adapter;
+    native_conn.is_tls = true;
+    native_conn.test_sendq_capture = true;
+
+    const ws_state = try alloc.create(WsState);
     ws_state.* = .{ .phase = .open, .subprotocol = .onyx_irc_media };
     ws_conn.ws = ws_state;
 
@@ -5469,11 +5589,17 @@ test "MEDIA WS OFFER suppresses unroutable NATIVE/TRANSPORT; non-WS still gets U
 
     // WS browser OFFER without transport=webrtc: no TRANSPORT, no NATIVE, no bridge seat.
     resetTestSendQ(ws_conn);
-    try server.mediaOffer(ws_id, ws_conn, "#ws-offer", "cadencevox", &.{});
+    {
+        server.world.lockWrite();
+        defer server.world.unlockWrite();
+        try server.processLiveLine(ws_id, ws_conn, "MEDIA OFFER #ws-offer cadencevox");
+    }
     const ws_plain = ws_conn.send_buf[0..ws_conn.send_len];
     try std.testing.expect(std.mem.indexOf(u8, ws_plain, "OFFER-ACK") != null);
     try std.testing.expect(std.mem.indexOf(u8, ws_plain, " MEDIA TRANSPORT ") == null);
     try std.testing.expect(std.mem.indexOf(u8, ws_plain, " MEDIA NATIVE ") == null);
+    try std.testing.expectEqual(@as(usize, 0), server.media_plane.physical_rows.count());
+    try std.testing.expectEqual(@as(usize, 0), server.native_media.physical_endpoints.count());
     {
         lockSpin(&server.media_bridges_mu);
         defer server.media_bridges_mu.unlock();
@@ -5483,42 +5609,102 @@ test "MEDIA WS OFFER suppresses unroutable NATIVE/TRANSPORT; non-WS still gets U
     // Explicit transport=webrtc with loopback media_host is still suppressed
     // (unroutable from a remote browser).
     resetTestSendQ(ws_conn);
-    try server.mediaOffer(ws_id, ws_conn, "#ws-offer", "cadencevox", &.{"transport=webrtc"});
+    {
+        server.world.lockWrite();
+        defer server.world.unlockWrite();
+        try server.processLiveLine(ws_id, ws_conn, "MEDIA OFFER #ws-offer cadencevox transport=webrtc");
+    }
     const ws_webrtc = ws_conn.send_buf[0..ws_conn.send_len];
     try std.testing.expect(std.mem.indexOf(u8, ws_webrtc, " MEDIA TRANSPORT ") == null);
     try std.testing.expect(std.mem.indexOf(u8, ws_webrtc, " MEDIA NATIVE ") == null);
-
-    // Non-WS native client still receives TRANSPORT + NATIVE and is bridge-registered.
-    resetTestSendQ(native_conn);
-    try server.mediaOffer(native_id, native_conn, "#ws-offer", "cadencevox", &.{});
-    const native_out = native_conn.send_buf[0..native_conn.send_len];
-    try std.testing.expect(std.mem.indexOf(u8, native_out, " MEDIA TRANSPORT ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, native_out, " MEDIA NATIVE ") != null);
+    try std.testing.expectEqual(@as(usize, 0), server.media_plane.physical_rows.count());
+    try std.testing.expectEqual(@as(usize, 0), server.native_media.physical_endpoints.count());
     {
         lockSpin(&server.media_bridges_mu);
         defer server.media_bridges_mu.unlock();
-        const br = server.media_bridges.getPtr("#ws-offer");
-        try std.testing.expect(br != null);
-        try std.testing.expectEqual(@as(usize, 1), br.?.count());
+        try std.testing.expect(server.media_bridges.getPtr("#ws-offer") == null);
     }
+
+    // Non-WS native client over live TLS still receives TRANSPORT + NATIVE and is bridge-registered.
+    resetTestSendQ(native_conn);
+    {
+        server.world.lockWrite();
+        defer server.world.unlockWrite();
+        try server.processLiveLine(native_id, native_conn, "MEDIA OFFER #ws-offer cadencevox");
+    }
+    const native_wire = try daemonOutputQueued(alloc, native_conn);
+    defer alloc.free(native_wire);
+    const native_out = try native_pair.decode(native_wire);
+    defer alloc.free(native_out);
+    try std.testing.expect(std.mem.indexOf(u8, native_out, " MEDIA TRANSPORT ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, native_out, " MEDIA NATIVE ") != null);
+    try std.testing.expectEqual(@as(usize, 1), server.media_plane.physical_rows.count());
+    try std.testing.expectEqual(@as(usize, 1), server.native_media.physical_endpoints.count());
+    var native_it = server.native_media.physical_endpoints.iterator();
+    const native_row = native_it.next().?;
+    var webrtc_it = server.media_plane.physical_rows.iterator();
+    const webrtc_row = webrtc_it.next().?;
+    try std.testing.expect(native_row.key_ptr.client.eql(native_id));
+    try std.testing.expect(webrtc_row.key_ptr.client.eql(native_id));
+    try std.testing.expect(!native_row.key_ptr.client.eql(ws_id));
+    try std.testing.expect(!webrtc_row.key_ptr.client.eql(ws_id));
+    const domain = mediaRoutingBacking(server.media_routing_owner.?).domain;
+    const agreed = server.media_rooms.transportProfileOf("#ws-offer").?;
+    const CheckBridge = struct {
+        domain: *server_mod.media_routing.Domain,
+        native_ref: server_mod.media_routing.EndpointRef,
+        webrtc_ref: server_mod.media_routing.EndpointRef,
+        profile: server_mod.media_room.CallProfile,
+        fn run(scope: *server_mod.media_routing.Locked, ctx: @This()) !void {
+            try ctx.domain.requireBridgeNegotiationLocked(scope, ctx.native_ref, ctx.profile, 1);
+            try ctx.domain.requireBridgeNegotiationLocked(scope, ctx.webrtc_ref, ctx.profile, 1);
+        }
+    };
+    try domain.withLocked(CheckBridge{
+        .domain = domain,
+        .native_ref = native_row.value_ptr.identity.reference,
+        .webrtc_ref = webrtc_row.value_ptr.identity.reference,
+        .profile = agreed,
+    }, CheckBridge.run);
 }
 
 test "threaded server: MEDIA OFFER RFC 8122 DTLS signaling (fingerprint/setup vs legacy srtp)" {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const x509_selfsign = @import("../../proto/x509_selfsign.zig");
+    const alloc = std.testing.allocator;
+
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x74)));
+    var cert_buf: [1024]u8 = undefined;
+    const der = try x509_selfsign.buildSelfSigned(&cert_buf, .{
+        .common_name = "irc.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{ 0x74, 0x51 },
+        .key_pair = kp,
+        .dns_names = &.{"irc.test"},
+        .is_ca = true,
+    });
+    const chain = [_][]const u8{der};
+
     var cfg = multiOperTestConfig(0);
+    cfg.crypto_io = std.testing.io;
     cfg.media_enabled = true;
     cfg.media_dtls_srtp = true; // opt-in DTLS-SRTP keying on
-    const server = try std.testing.allocator.create(Server);
-    defer std.testing.allocator.destroy(server);
-    server.initInPlace(std.testing.allocator, cfg) catch |err| switch (err) {
+    cfg.tls_port = 0;
+    cfg.tls_cert_chain = &chain;
+    cfg.tls_signing_key = kp;
+    const server = try alloc.create(Server);
+    defer alloc.destroy(server);
+    server.initInPlace(alloc, cfg) catch |err| switch (err) {
         error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
         else => return err,
     };
     defer server.deinit();
     server.start(); // bring up the media plane + DTLS terminator
-    // Skip in sandboxes where the media UDP plane cannot bind (no terminator).
-    if (server.media_plane.port == 0) return error.SkipZigTest;
+    try std.testing.expect(server.media_plane.port != 0);
     const port = try server.boundPort();
+    const tls_port = try server.tlsBoundPort();
     var run = std.atomic.Value(bool).init(true);
     var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ server, &run });
     defer {
@@ -5527,14 +5713,17 @@ test "threaded server: MEDIA OFFER RFC 8122 DTLS signaling (fingerprint/setup vs
         thr.join();
     }
 
-    const fd_a = connectLoopback(port) catch return error.SkipZigTest;
-    defer closeFd(fd_a);
-    var a = LiveClient{ .fd = fd_a };
-    try saslPlainPrelude(fd_a, "admin", "onyx");
-    try writeAllFd(fd_a, "NICK A\r\nUSER alice 0 * :Alice\r\n");
-    try recvUntil(&a, " 381 A ", 200);
-    try writeAllFd(fd_a, "JOIN #media\r\n");
-    try recvUntil(&a, " 366 A #media ", 200);
+    var a = try LiveTlsClient.connect(alloc, tls_port, "irc.test", &chain);
+    defer a.deinit();
+    const cred_raw = "\x00admin\x00onyx";
+    var cred_enc: [32]u8 = undefined;
+    const cred_b64 = std.base64.standard.Encoder.encode(&cred_enc, cred_raw);
+    var prelude_buf: [256]u8 = undefined;
+    const prelude = try std.fmt.bufPrint(&prelude_buf, "CAP REQ :sasl\r\nAUTHENTICATE PLAIN\r\nAUTHENTICATE {s}\r\nCAP END\r\nNICK A\r\nUSER alice 0 * :Alice\r\n", .{cred_b64});
+    try a.send(prelude);
+    try a.recvUntil(" 381 A ", 200);
+    try a.send("JOIN #media\r\n");
+    try a.recvUntil(" 366 A #media ", 200);
 
     // Build a well-formed sha-256 fingerprint token (colon-joined single token).
     var fpbuf: [128]u8 = undefined;
@@ -5546,28 +5735,40 @@ test "threaded server: MEDIA OFFER RFC 8122 DTLS signaling (fingerprint/setup vs
     a.reset();
     var offer_buf: [256]u8 = undefined;
     const offer = try std.fmt.bufPrint(&offer_buf, "MEDIA OFFER #media cadencevox transport=webrtc fingerprint=sha-256:{s} setup=active\r\n", .{peer_hex});
-    try writeAllFd(fd_a, offer);
-    try recvUntil(&a, "EVENT A MEDIA TRANSPORT #media", 200);
-    // Drain a beat so the whole TRANSPORT line is buffered before we inspect it.
-    try recvUntil(&a, "setup=passive", 200);
+    try a.send(offer);
+    try a.recvUntil("EVENT A MEDIA TRANSPORT #media", 200);
+    try a.recvUntil("setup=passive", 200);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "fingerprint=sha-256 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "setup=passive") != null);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "srtp=") == null);
 
-    // (b) OFFER WITHOUT a fingerprint (feature on, not requested) → byte-identical
+    // (b) OFFER WITHOUT a fingerprint (feature on, not requested) over TLS →
     //     legacy srtp= group-key reply, no fingerprint/setup.
     a.reset();
-    try writeAllFd(fd_a, "MEDIA OFFER #media cadencevox transport=webrtc\r\n");
-    try recvUntil(&a, "EVENT A MEDIA TRANSPORT #media", 200);
-    try recvUntil(&a, "srtp=", 200);
+    try a.send("MEDIA OFFER #media cadencevox transport=webrtc\r\n");
+    try a.recvUntil("EVENT A MEDIA TRANSPORT #media", 200);
+    try a.recvUntil("srtp=", 200);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "srtp=") != null);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "fingerprint=") == null);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "setup=") == null);
 
     // (e) Malformed fingerprint → FAIL MEDIA BAD_FINGERPRINT, never a trap.
     a.reset();
-    try writeAllFd(fd_a, "MEDIA OFFER #media cadencevox transport=webrtc fingerprint=sha-256:00:11:22 setup=active\r\n");
-    try recvUntil(&a, "FAIL MEDIA BAD_FINGERPRINT", 200);
+    try a.send("MEDIA OFFER #media cadencevox transport=webrtc fingerprint=sha-256:00:11:22 setup=active\r\n");
+    try a.recvUntil("FAIL MEDIA BAD_FINGERPRINT", 200);
+
+    // (f) Plaintext signaling stays refused even with media_dtls_srtp enabled.
+    const fd_b = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd_b);
+    var b = LiveClient{ .fd = fd_b };
+    try writeAllFd(fd_b, "NICK B\r\nUSER bob 0 * :Bob\r\n");
+    try recvUntil(&b, " 001 B ", 200);
+    try writeAllFd(fd_b, "JOIN #media\r\n");
+    try recvUntil(&b, " 366 B #media ", 200);
+    b.reset();
+    try writeAllFd(fd_b, "MEDIA OFFER #media cadencevox transport=webrtc\r\n");
+    try recvUntil(&b, "FAIL MEDIA SECURE_SIGNALING_REQUIRED", 200);
+    try std.testing.expect(std.mem.indexOf(u8, b.written(), "srtp=") == null);
 }
 
 test "threaded server: MEDIA OFFER with DTLS off refuses plaintext credentials and fails closed on a fingerprint request" {
@@ -5624,16 +5825,38 @@ test "threaded server: MEDIA OFFER with DTLS off refuses plaintext credentials a
 
 test "threaded server: MEDIA ANSWER provisions transport and native leg" {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const x509_selfsign = @import("../../proto/x509_selfsign.zig");
+    const alloc = std.testing.allocator;
+
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x75)));
+    var cert_buf: [1024]u8 = undefined;
+    const der = try x509_selfsign.buildSelfSigned(&cert_buf, .{
+        .common_name = "irc.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{ 0x75, 0x52 },
+        .key_pair = kp,
+        .dns_names = &.{"irc.test"},
+        .is_ca = true,
+    });
+    const chain = [_][]const u8{der};
+
     var cfg = multiOperTestConfig(0);
+    cfg.crypto_io = std.testing.io;
     cfg.media_enabled = true;
-    var server = Server.init(std.testing.allocator, cfg) catch |err| switch (err) {
+    cfg.tls_port = 0;
+    cfg.tls_cert_chain = &chain;
+    cfg.tls_signing_key = kp;
+    var server = Server.init(alloc, cfg) catch |err| switch (err) {
         error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
         else => return err,
     };
     defer server.deinit();
     server.start();
-    if (server.media_plane.port == 0 or server.native_media.port == 0) return error.SkipZigTest;
+    try std.testing.expect(server.media_plane.port != 0 and server.native_media.port != 0);
     const port = try server.boundPort();
+    const tls_port = try server.tlsBoundPort();
     var run = std.atomic.Value(bool).init(true);
     var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ &server, &run });
     defer {
@@ -5642,75 +5865,73 @@ test "threaded server: MEDIA ANSWER provisions transport and native leg" {
         thr.join();
     }
 
-    const fd_a = connectLoopback(port) catch return error.SkipZigTest;
-    defer closeFd(fd_a);
-    const fd_b = connectLoopback(port) catch return error.SkipZigTest;
-    defer closeFd(fd_b);
-    var a = LiveClient{ .fd = fd_a };
-    var b = LiveClient{ .fd = fd_b };
+    var a = try LiveTlsClient.connect(alloc, tls_port, "irc.test", &chain);
+    defer a.deinit();
+    var b = try LiveTlsClient.connect(alloc, tls_port, "irc.test", &chain);
+    defer b.deinit();
 
-    try writeAllFd(fd_a, "NICK A\r\nUSER alice 0 * :Alice\r\n");
-    try writeAllFd(fd_b, "NICK B\r\nUSER bob 0 * :Bob\r\n");
-    try recvUntil(&a, " 001 A ", 200);
-    try recvUntil(&b, " 001 B ", 200);
-    try writeAllFd(fd_a, "JOIN #media\r\n");
-    try recvUntil(&a, " 366 A #media ", 200);
-    try writeAllFd(fd_b, "JOIN #media\r\n");
-    try recvUntil(&b, " 366 B #media ", 200);
-    try writeAllFd(fd_a, "IRCX\r\n");
-    try recvUntil(&a, " 800 A 1 0 ", 200);
-    try writeAllFd(fd_b, "IRCX\r\n");
-    try recvUntil(&b, " 800 B 1 0 ", 200);
+    try a.send("NICK A\r\nUSER alice 0 * :Alice\r\n");
+    try b.send("NICK B\r\nUSER bob 0 * :Bob\r\n");
+    try a.recvUntil(" 001 A ", 200);
+    try b.recvUntil(" 001 B ", 200);
+    try a.send("JOIN #media\r\n");
+    try a.recvUntil(" 366 A #media ", 200);
+    try b.send("JOIN #media\r\n");
+    try b.recvUntil(" 366 B #media ", 200);
+    try a.send("IRCX\r\n");
+    try a.recvUntil(" 800 A 1 0 ", 200);
+    try b.send("IRCX\r\n");
+    try b.recvUntil(" 800 B 1 0 ", 200);
     a.reset();
-    try writeAllFd(fd_a, "EVENT ADD MEDIA #media\r\n");
-    try recvUntil(&a, " 806 A MEDIA #media :Event added", 200);
+    try a.send("EVENT ADD MEDIA #media\r\n");
+    try a.recvUntil(" 806 A MEDIA #media :Event added", 200);
     b.reset();
-    try writeAllFd(fd_b, "EVENT ADD MEDIA #media\r\n");
-    try recvUntil(&b, " 806 B MEDIA #media :Event added", 200);
+    try b.send("EVENT ADD MEDIA #media\r\n");
+    try b.recvUntil(" 806 B MEDIA #media :Event added", 200);
 
     a.reset();
     b.reset();
-    try writeAllFd(fd_a, "MEDIA JOIN #media voice\r\n");
-    try recvUntil(&a, "MEDIA JOIN #media A voice", 200);
-    try recvUntil(&b, "MEDIA JOIN #media A voice", 200);
+    try a.send("MEDIA JOIN #media voice\r\n");
+    try a.recvUntil("MEDIA JOIN #media A voice", 200);
+    try b.recvUntil("MEDIA JOIN #media A voice", 200);
     a.reset();
     b.reset();
-    try writeAllFd(fd_b, "MEDIA JOIN #media voice\r\n");
-    try recvUntil(&a, "MEDIA JOIN #media B voice", 200);
-    try recvUntil(&b, "MEDIA JOIN #media B voice", 200);
+    try b.send("MEDIA JOIN #media voice\r\n");
+    try a.recvUntil("MEDIA JOIN #media B voice", 200);
+    try b.recvUntil("MEDIA JOIN #media B voice", 200);
 
     a.reset();
     b.reset();
-    try writeAllFd(fd_a, "MEDIA OFFER #media cadencevox\r\n");
-    try recvUntil(&b, "EVENT B MEDIA CAPS #media A codecs=cadencevox", 200);
-    try recvUntil(&a, "EVENT A MEDIA OFFER-ACK #media", 200);
-    try recvUntil(&a, "EVENT A MEDIA TRANSPORT #media", 200);
-    try recvUntil(&a, "EVENT A MEDIA NATIVE #media", 200);
+    try a.send("MEDIA OFFER #media cadencevox\r\n");
+    try b.recvUntil("EVENT B MEDIA CAPS #media A codecs=cadencevox", 200);
+    try a.recvUntil("EVENT A MEDIA OFFER-ACK #media", 200);
+    try a.recvUntil("EVENT A MEDIA TRANSPORT #media", 200);
+    try a.recvUntil("EVENT A MEDIA NATIVE #media", 200);
 
     b.reset();
-    try writeAllFd(fd_b, "MEDIA ANSWER #media cadencevox,cadencevis transport=webrtc\r\n");
-    try recvUntil(&a, "EVENT A MEDIA CAPS #media B codecs=cadencevox", 200);
-    try recvUntil(&b, "EVENT B MEDIA KIND-DENIED #media kind=video reason=no_common_codec", 200);
-    try recvUntil(&b, "EVENT B MEDIA ANSWER-ACK #media", 200);
-    try recvUntil(&b, "EVENT B MEDIA TRANSPORT #media", 200);
-    try recvUntil(&b, "srtp=", 200);
-    try recvUntil(&b, "EVENT B MEDIA NATIVE #media", 200);
+    try b.send("MEDIA ANSWER #media cadencevox,cadencevis transport=webrtc\r\n");
+    try a.recvUntil("EVENT A MEDIA CAPS #media B codecs=cadencevox", 200);
+    try b.recvUntil("EVENT B MEDIA KIND-DENIED #media kind=video reason=no_common_codec", 200);
+    try b.recvUntil("EVENT B MEDIA ANSWER-ACK #media", 200);
+    try b.recvUntil("EVENT B MEDIA TRANSPORT #media", 200);
+    try b.recvUntil("srtp=", 200);
+    try b.recvUntil("EVENT B MEDIA NATIVE #media", 200);
     try std.testing.expect(std.mem.indexOf(u8, b.written(), "ANSWER-ACK") != null);
     try std.testing.expect(std.mem.indexOf(u8, b.written(), "TRANSPORT #media ufrag=") != null);
     try std.testing.expect(std.mem.indexOf(u8, b.written(), "NATIVE #media candidate=") != null);
 
     b.reset();
-    try writeAllFd(fd_b, "MEDIA ABR #media 1200 400 10 60 25\r\n");
-    try recvUntil(&b, "EVENT B MEDIA ABR #media action=decrease", 200);
-    try recvUntil(&b, "spatial<=0 temporal<=0", 200);
+    try b.send("MEDIA ABR #media 1200 400 10 60 25\r\n");
+    try b.recvUntil("EVENT B MEDIA ABR #media action=decrease", 200);
+    try b.recvUntil("spatial<=0 temporal<=0", 200);
 
     b.reset();
-    try writeAllFd(fd_b, "MEDIA ABR #media 0 400 10 60\r\n");
-    try recvUntil(&b, "FAIL MEDIA BAD_ABR", 200);
+    try b.send("MEDIA ABR #media 0 400 10 60\r\n");
+    try b.recvUntil("FAIL MEDIA BAD_ABR", 200);
 
     a.reset();
-    try writeAllFd(fd_a, "MEDIA ROSTER #media\r\n");
-    try recvUntil(&a, "MEDIA ROSTER-END #media", 200);
+    try a.send("MEDIA ROSTER #media\r\n");
+    try a.recvUntil("MEDIA ROSTER-END #media", 200);
     try std.testing.expect(std.mem.indexOf(u8, a.written(), "EVENT A MEDIA ROSTER #media B voice main 0 0 - codecs=cadencevox,cadencevis fec=rs_block") != null);
 }
 
@@ -13079,16 +13300,15 @@ test "threaded server: SEARCH omits a redacted message from results" {
     defer closeFd(fd_a);
     var a = LiveClient{ .fd = fd_a };
     // A founds #x (channel operator), so it can REDACT its own message.
-    try writeAllFd(fd_a, "CAP REQ :draft/search batch draft/message-redaction\r\nNICK A\r\nUSER alice 0 * :Alice\r\nCAP END\r\n");
+    try writeAllFd(fd_a, "CAP REQ :draft/search batch draft/message-redaction echo-message message-tags\r\nNICK A\r\nUSER alice 0 * :Alice\r\nCAP END\r\n");
     try recvUntil(&a, " 001 A ", 200);
     try writeAllFd(fd_a, "JOIN #x\r\n");
     try recvUntil(&a, " 366 A #x ", 200);
 
     a.reset();
     try writeAllFd(fd_a, "PRIVMSG #x :erase target\r\n");
-    waitMillis(50);
-    try a.readAvailable();
-    const msgid = extractMsgid(a.written()) orelse return error.SkipZigTest;
+    try recvUntil(&a, "PRIVMSG #x :erase target", 200);
+    const msgid = extractMsgid(a.written()) orelse return error.TestUnexpectedResult;
     var redact_buf: [128]u8 = undefined;
     const redact_line = try std.fmt.bufPrint(&redact_buf, "REDACT #x {s} :cleanup\r\n", .{msgid});
     try writeAllFd(fd_a, redact_line);

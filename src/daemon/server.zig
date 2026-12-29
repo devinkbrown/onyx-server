@@ -9388,6 +9388,7 @@ pub const LinuxServer = struct {
         var media_off = LinuxServer.init(allocator, .{
             .host = "127.0.0.1",
             .port = 0,
+            .crypto_io = std.testing.io,
             .media_enabled = false,
         }) catch |err| switch (err) {
             error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
@@ -9401,6 +9402,7 @@ pub const LinuxServer = struct {
         var media_on = LinuxServer.init(allocator, .{
             .host = "127.0.0.1",
             .port = 0,
+            .crypto_io = std.testing.io,
             .media_enabled = true,
         }) catch |err| switch (err) {
             error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
@@ -9408,7 +9410,6 @@ pub const LinuxServer = struct {
         };
         defer media_on.deinit();
         media_on.start();
-        if (media_on.media_plane.port == 0 or media_on.native_media.port == 0) return error.SkipZigTest;
         try std.testing.expect(media_on.media_plane.port != 0);
         try std.testing.expect(media_on.native_media.port != 0);
     }

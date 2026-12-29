@@ -631,13 +631,18 @@ test "threaded server: MONITOR online fanout flushes beyond fixed sink size" {
 
 test "threaded server: live S2S listener completes a peer handshake" {
     if (comptime builtin.os.tag == .linux or builtin.os.tag == .openbsd) {
+        // `s2s_port = 0` disables the S2S listener; reserve a real loopback port.
+        const s2s_ports = reserveTwoLoopbackPorts() catch |err| switch (err) {
+            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+            else => return err,
+        };
         // Non-default mesh identity exercises the config-driven SID/node id path.
-        var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .s2s_port = 0, .node_id = 42, .num_shards = 2 }) catch |err| switch (err) {
+        var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0, .s2s_port = s2s_ports[0], .node_id = 42, .num_shards = 2 }) catch |err| switch (err) {
             error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
             else => return err,
         };
         defer server.deinit();
-        const s2s_port = server.s2sBoundPort() catch return error.SkipZigTest;
+        const s2s_port = try server.s2sBoundPort();
         var run = std.atomic.Value(bool).init(true);
         var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ &server, &run });
         defer {
@@ -656,7 +661,7 @@ test "threaded server: live S2S listener completes a peer handshake" {
         try peer.init(.{
             .allocator = alloc,
             .local_node_id = 2,
-            .remote_node_id = 1,
+            .remote_node_id = 42,
             .local_epoch_ms = 2000,
             .server_name = "peer.test",
         });
@@ -4898,22 +4903,30 @@ test "failed inherited TLS plus WebSocket adoption frees carried SendQ overflow"
 test "threaded server: [mesh].connect auto-links two nodes without an oper" {
     if (comptime builtin.os.tag == .linux or builtin.os.tag == .openbsd) {
         const alloc = std.testing.allocator;
+        // `s2s_port = 0` disables the S2S listener; reserve real loopback ports.
+        const s2s_ports = reserveTwoLoopbackPorts() catch |err| switch (err) {
+            error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+            else => return err,
+        };
 
-        // Node 2 (the dial target) boots first so its ephemeral S2S port is known
-        // before node 1's config is built.
+        // Node 2 (the dial target) boots first so its S2S port is known
+        // before node 1's config is built. Plaintext test fixture opts out of
+        // the default `require_signed_frames = true` so unsigned MEMBERSHIP and
+        // list frames are accepted on this loopback-only link.
         var node2 = Server.init(alloc, .{
             .host = "127.0.0.1",
             .port = 0,
-            .s2s_port = 0,
+            .s2s_port = s2s_ports[0],
             .node_id = 2,
             .server_name = "node2.test",
             .num_shards = 2,
+            .s2s_config = .{ .require_signed_frames = false },
         }) catch |err| switch (err) {
             error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
             else => return err,
         };
         defer node2.deinit();
-        const s2s_port = node2.s2sBoundPort() catch return error.SkipZigTest;
+        const s2s_port = try node2.s2sBoundPort();
         var run2 = std.atomic.Value(bool).init(true);
         var thr2 = try std.Thread.spawn(.{}, Server.runThreaded, .{ &node2, &run2 });
         defer {
@@ -4929,11 +4942,12 @@ test "threaded server: [mesh].connect auto-links two nodes without an oper" {
         var node1 = Server.init(alloc, .{
             .host = "127.0.0.1",
             .port = 0,
-            .s2s_port = 0,
+            .s2s_port = s2s_ports[1],
             .node_id = 1,
             .server_name = "node1.test",
             .mesh_connect = &peers,
             .num_shards = 2,
+            .s2s_config = .{ .require_signed_frames = false },
         }) catch |err| switch (err) {
             error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
             else => return err,
@@ -4968,8 +4982,8 @@ test "threaded server: [mesh].connect auto-links two nodes without an oper" {
 
         // Remote WHOIS via the mesh projection: D joins a channel on node 2; once
         // the membership gossip lands, node 1 answers WHOIS D from the converged
-        // roster — 311 with the placeholder identity (user "mesh", host = origin)
-        // and 312 naming D's actual home server, not the local one.
+        // roster — 311 with the propagated origin identity (username "dave",
+        // realname "Dave") and 312 naming D's actual home server, not the local one.
         const fd_d = connectLoopback(node2.boundPort() catch 0) catch return error.SkipZigTest;
         defer closeFd(fd_d);
         var d = LiveClient{ .fd = fd_d };
@@ -4983,15 +4997,14 @@ test "threaded server: [mesh].connect auto-links two nodes without an oper" {
         while (probes < 120 and !whois_seen) : (probes += 1) {
             c.reset();
             try writeAllFd(fd_c, "WHOIS D\r\n");
-            // " C D " arrives on BOTH outcomes (401 C D / 311 C D), so a miss
-            // cycles quickly instead of riding out the full recvUntil budget.
-            recvUntil(&c, " C D ", 200) catch {};
-            if (std.mem.indexOf(u8, c.written(), " 311 C D ") != null) {
-                recvUntil(&c, " 318 C D ", 200) catch {};
-                const got = c.written();
-                if (std.mem.indexOf(u8, got, " 311 C D mesh node2.test ") != null and
-                    std.mem.indexOf(u8, got, " 312 C D node2.test ") != null) whois_seen = true;
-            }
+            // Wait for the full terminator (318 arrives on both 401 and 311)
+            // so unread lines cannot pile up across probes.
+            recvUntil(&c, " 318 C D ", 200) catch {};
+            const got = c.written();
+            if (std.mem.indexOf(u8, got, " 311 C D dave ") != null and
+                std.mem.indexOf(u8, got, " :Dave") != null and
+                std.mem.indexOf(u8, got, " 312 C D node2.test ") != null) whois_seen = true;
+            if (!whois_seen) waitMillis(25);
         }
         try std.testing.expect(whois_seen);
 
@@ -5012,11 +5025,13 @@ test "threaded server: [mesh].connect auto-links two nodes without an oper" {
             c.reset();
             try writeAllFd(fd_c, "MODE #mesh +b\r\n");
             recvUntil(&c, " 368 C #mesh ", 200) catch {};
-            if (std.mem.indexOf(u8, c.written(), " 367 C #mesh *!*@banned.example") == null) continue;
-            c.reset();
-            try writeAllFd(fd_c, "MODE #mesh +e\r\n");
-            recvUntil(&c, " 349 C #mesh ", 200) catch {};
-            if (std.mem.indexOf(u8, c.written(), " 348 C #mesh *!*@exempt.example") != null) lists_seen = true;
+            if (std.mem.indexOf(u8, c.written(), " 367 C #mesh *!*@banned.example") != null) {
+                c.reset();
+                try writeAllFd(fd_c, "MODE #mesh +e\r\n");
+                recvUntil(&c, " 349 C #mesh ", 200) catch {};
+                if (std.mem.indexOf(u8, c.written(), " 348 C #mesh *!*@exempt.example") != null) lists_seen = true;
+            }
+            if (!lists_seen) waitMillis(25);
         }
         try std.testing.expect(lists_seen);
     } else return error.SkipZigTest;

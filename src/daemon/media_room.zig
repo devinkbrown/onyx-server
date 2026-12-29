@@ -1060,6 +1060,29 @@ pub const MediaRooms = struct {
         return self.physical_profiles.get(key);
     }
 
+    /// Look up the advertised codec/FEC profile for a live room participant.
+    /// When `call` is known, prefer physical-endpoint profiles bound to that
+    /// call and matching `display_nick` (checking `.webrtc` then `.native`),
+    /// falling back to legacy `participantProfileOf` for unit fixtures.
+    pub fn rosterProfileOf(
+        self: *const MediaRooms,
+        channel: []const u8,
+        call: ?routing.CallId,
+        display_nick: []const u8,
+    ) ?CallProfile {
+        if (call) |cid| {
+            var it = self.physical_members.iterator();
+            while (it.next()) |entry| {
+                if (!std.meta.eql(entry.key_ptr.call, cid)) continue;
+                if (!std.ascii.eqlIgnoreCase(entry.value_ptr.display.slice(), display_nick)) continue;
+                const client = entry.key_ptr.client;
+                if (self.physical_profiles.get(.{ .call = cid, .client = client, .leg = .webrtc })) |prof| return prof;
+                if (self.physical_profiles.get(.{ .call = cid, .client = client, .leg = .native })) |prof| return prof;
+            }
+        }
+        return self.participantProfileOf(channel, display_nick);
+    }
+
     /// Record the call's negotiated codec/FEC set for `channel` (overwrites any
     /// prior profile). `codecs` is copied inline (truncated to the cap).
     pub fn setProfile(self: *MediaRooms, channel: []const u8, codecs: []const sdp.Codec, fec: sdp.Fec) Error!void {

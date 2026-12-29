@@ -915,6 +915,17 @@ pub fn mediaQueue(self: anytype, conn: *ConnState, channel: []const u8) !void {
 }
 
 pub fn mediaRoster(self: anytype, conn: *ConnState, channel: []const u8) !void {
+    const call_id: ?media_routing.CallId = if (self.media_routing_owner) |owner| blk: {
+        const domain = mediaRoutingBacking(owner).domain;
+        const Lookup = struct {
+            domain: *media_routing.Domain,
+            channel: []const u8,
+            fn run(scope: *media_routing.Locked, ctx: @This()) !?media_routing.CallId {
+                return ctx.domain.callForChannelLocked(scope, ctx.channel);
+            }
+        };
+        break :blk domain.withLocked(Lookup{ .domain = domain, .channel = channel }, Lookup.run) catch null;
+    } else null;
     for (self.media_rooms.roster(channel)) |p| {
         var kinds_buf: [32]u8 = undefined;
         var n: usize = 0;
@@ -943,7 +954,7 @@ pub fn mediaRoster(self: anytype, conn: *ConnState, channel: []const u8) !void {
         const hand: []const u8 = if (self.media_rooms.handRaised(channel, p.id.slice())) "hand" else "-";
         var buf: [default_reply_bytes]u8 = undefined;
         const consent: u8 = if (self.media_rooms.hasConsent(channel, p.id.slice())) 1 else 0;
-        const detail = if (self.media_rooms.participantProfileOf(channel, p.id.slice())) |prof| blk: {
+        const detail = if (self.media_rooms.rosterProfileOf(channel, call_id, p.id.slice())) |prof| blk: {
             var caps_buf: [256]u8 = undefined;
             const caps = formatMediaCodecDetail(&caps_buf, prof.slice(), prof.fec) orelse break :blk std.fmt.bufPrint(&buf, "{s} {s} {s} {d} {d} {s} consent={d}", .{ p.id.slice(), kinds_buf[0..n], breakout, pos.x, pos.y, hand, consent }) catch continue;
             break :blk std.fmt.bufPrint(&buf, "{s} {s} {s} {d} {d} {s} {s} consent={d}", .{ p.id.slice(), kinds_buf[0..n], breakout, pos.x, pos.y, hand, caps, consent }) catch continue;
