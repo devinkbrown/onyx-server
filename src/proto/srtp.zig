@@ -20,6 +20,9 @@ pub const session_salt_len: usize = 14;
 pub const auth_key_len: usize = 20;
 /// HMAC-SHA1-80: the 160-bit MAC truncated to the leftmost 80 bits.
 pub const auth_tag_len: usize = 10;
+/// RFC 7714 AES-GCM authentication tag length and salt length.
+pub const gcm_tag_len: usize = 16;
+pub const gcm_salt_len: usize = 12;
 /// RTP fixed header length (no CSRCs / extensions).
 pub const rtp_header_len: usize = 12;
 
@@ -31,6 +34,136 @@ pub const SessionKeys = struct {
     salt: [session_salt_len]u8,
     auth: [auth_key_len]u8,
 };
+
+/// RFC 7714 AEAD_AES_128_GCM / AEAD_AES_256_GCM derived session keys for both
+/// SRTP (labels 0x00/0x02) and SRTCP (labels 0x03/0x05).
+pub const GcmSessionKeys = struct {
+    is_256: bool = false,
+    rtp_key: [32]u8 = @splat(0),
+    rtp_salt: [gcm_salt_len]u8 = @splat(0),
+    rtcp_key: [32]u8 = @splat(0),
+    rtcp_salt: [gcm_salt_len]u8 = @splat(0),
+};
+
+fn aesCmXor256(key: [32]u8, iv: [16]u8, buf: []u8) void {
+    const ctx = aes.Aes256.initEnc(key);
+    var counter = iv;
+    var ks: [16]u8 = undefined;
+    var i: usize = 0;
+    while (i < buf.len) : (i += 16) {
+        ctx.encrypt(&ks, &counter);
+        const n = @min(@as(usize, 16), buf.len - i);
+        for (0..n) |j| buf[i + j] ^= ks[j];
+        const c = std.mem.readInt(u16, counter[14..16], .big);
+        std.mem.writeInt(u16, counter[14..16], c +% 1, .big);
+    }
+}
+
+fn deriveOneGcm(is_256: bool, master_key: []const u8, master_salt: [gcm_salt_len]u8, label: u8, out: []u8) void {
+    var iv = @as([16]u8, @splat(0));
+    @memcpy(iv[0..gcm_salt_len], &master_salt);
+    iv[7] ^= label;
+    @memset(out, 0);
+    if (is_256) {
+        var k: [32]u8 = undefined;
+        @memcpy(&k, master_key[0..32]);
+        defer std.crypto.secureZero(u8, &k);
+        aesCmXor256(k, iv, out);
+    } else {
+        var k: [16]u8 = undefined;
+        @memcpy(&k, master_key[0..16]);
+        defer std.crypto.secureZero(u8, &k);
+        aesCmXor(k, iv, out);
+    }
+}
+
+pub fn deriveSessionKeysGcm128(master_key: [16]u8, master_salt: [gcm_salt_len]u8) GcmSessionKeys {
+    var keys: GcmSessionKeys = .{ .is_256 = false };
+    deriveOneGcm(false, &master_key, master_salt, 0x00, keys.rtp_key[0..16]);
+    deriveOneGcm(false, &master_key, master_salt, 0x02, &keys.rtp_salt);
+    deriveOneGcm(false, &master_key, master_salt, 0x03, keys.rtcp_key[0..16]);
+    deriveOneGcm(false, &master_key, master_salt, 0x05, &keys.rtcp_salt);
+    return keys;
+}
+
+pub fn deriveSessionKeysGcm256(master_key: [32]u8, master_salt: [gcm_salt_len]u8) GcmSessionKeys {
+    var keys: GcmSessionKeys = .{ .is_256 = true };
+    deriveOneGcm(true, &master_key, master_salt, 0x00, &keys.rtp_key);
+    deriveOneGcm(true, &master_key, master_salt, 0x02, &keys.rtp_salt);
+    deriveOneGcm(true, &master_key, master_salt, 0x03, &keys.rtcp_key);
+    deriveOneGcm(true, &master_key, master_salt, 0x05, &keys.rtcp_salt);
+    return keys;
+}
+
+/// Compute the full RTP header length including CSRCs and optional extension.
+pub fn rtpHeaderLen(rtp: []const u8) Error!usize {
+    if (rtp.len < rtp_header_len) return error.PacketTooShort;
+    const cc: usize = rtp[0] & 0x0f;
+    var hdr: usize = rtp_header_len + cc * 4;
+    if (rtp.len < hdr) return error.PacketTooShort;
+    if ((rtp[0] & 0x10) != 0) {
+        if (rtp.len < hdr + 4) return error.PacketTooShort;
+        const ext_words: usize = std.mem.readInt(u16, rtp[hdr + 2 ..][0..2], .big);
+        hdr += 4 + ext_words * 4;
+        if (rtp.len < hdr) return error.PacketTooShort;
+    }
+    return hdr;
+}
+
+fn srtpGcmIv(salt: [gcm_salt_len]u8, ssrc: u32, roc: u32, seq: u16) [gcm_salt_len]u8 {
+    var iv = salt;
+    var ssrc_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ssrc_be, ssrc, .big);
+    for (0..4) |i| iv[2 + i] ^= ssrc_be[i];
+    var roc_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &roc_be, roc, .big);
+    for (0..4) |i| iv[6 + i] ^= roc_be[i];
+    var seq_be: [2]u8 = undefined;
+    std.mem.writeInt(u16, &seq_be, seq, .big);
+    for (0..2) |i| iv[10 + i] ^= seq_be[i];
+    return iv;
+}
+
+/// RFC 7714 §8 protect: header stays clear as AAD; payload encrypted with 16-byte GCM tag.
+pub fn protectGcm(keys: GcmSessionKeys, roc: u32, rtp: []const u8, out: []u8) Error![]const u8 {
+    const hdr_len = try rtpHeaderLen(rtp);
+    if (out.len < rtp.len + gcm_tag_len) return error.BufferTooSmall;
+    @memcpy(out[0..hdr_len], rtp[0..hdr_len]);
+    const ssrc = std.mem.readInt(u32, rtp[8..12], .big);
+    const seq = std.mem.readInt(u16, rtp[2..4], .big);
+    const iv = srtpGcmIv(keys.rtp_salt, ssrc, roc, seq);
+    const pt = rtp[hdr_len..];
+    const ct = out[hdr_len..rtp.len];
+    var tag: [gcm_tag_len]u8 = undefined;
+    if (keys.is_256) {
+        std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(ct, &tag, pt, rtp[0..hdr_len], iv, keys.rtp_key);
+    } else {
+        std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(ct, &tag, pt, rtp[0..hdr_len], iv, keys.rtp_key[0..16].*);
+    }
+    @memcpy(out[rtp.len..][0..gcm_tag_len], &tag);
+    return out[0 .. rtp.len + gcm_tag_len];
+}
+
+/// RFC 7714 §8 unprotect: verifies 16-byte GCM tag before exposing plaintext.
+pub fn unprotectGcm(keys: GcmSessionKeys, roc: u32, srtp_pkt: []const u8, out: []u8) Error![]const u8 {
+    if (srtp_pkt.len < rtp_header_len + gcm_tag_len) return error.PacketTooShort;
+    const body_len = srtp_pkt.len - gcm_tag_len;
+    const hdr_len = try rtpHeaderLen(srtp_pkt[0..body_len]);
+    if (out.len < body_len) return error.BufferTooSmall;
+    const ssrc = std.mem.readInt(u32, srtp_pkt[8..12], .big);
+    const seq = std.mem.readInt(u16, srtp_pkt[2..4], .big);
+    const iv = srtpGcmIv(keys.rtp_salt, ssrc, roc, seq);
+    const ct = srtp_pkt[hdr_len..body_len];
+    const tag = srtp_pkt[body_len..][0..gcm_tag_len].*;
+    const pt = out[hdr_len..body_len];
+    if (keys.is_256) {
+        std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(pt, ct, tag, srtp_pkt[0..hdr_len], iv, keys.rtp_key) catch return error.AuthFailed;
+    } else {
+        std.crypto.aead.aes_gcm.Aes128Gcm.decrypt(pt, ct, tag, srtp_pkt[0..hdr_len], iv, keys.rtp_key[0..16].*) catch return error.AuthFailed;
+    }
+    @memcpy(out[0..hdr_len], srtp_pkt[0..hdr_len]);
+    return out[0..body_len];
+}
 
 /// XOR an AES-128 Counter-Mode keystream into `buf` in place, starting from
 /// block counter 0 (the low 16 bits of `iv`). Used for both the KDF (against a
@@ -187,4 +320,26 @@ test "unprotect rejects a tampered packet" {
     tampered[rtp_header_len] ^= 0x01; // flip a ciphertext bit
     var recovered: [rtp.len]u8 = undefined;
     try testing.expectError(error.AuthFailed, unprotect(keys, 0, &tampered, &recovered));
+}
+
+test "RFC 7714 AES-128-GCM and AES-256-GCM SRTP round-trip and reject tampering" {
+    const rtp = hexBytes("8060123400000064CAFEBABE") ++ "gcm-media-payload".*;
+    const salt12 = hexBytes("0EC675AD498AFEEBB6960B3A");
+    const k128 = deriveSessionKeysGcm128(hexBytes("E1F97A0D3E018BE0D64FA32C06DE4139"), salt12);
+    const k256 = deriveSessionKeysGcm256(hexBytes("E1F97A0D3E018BE0D64FA32C06DE413900112233445566778899AABBCCDDEEFF"), salt12);
+
+    inline for (.{ k128, k256 }) |keys| {
+        var prot: [rtp.len + gcm_tag_len]u8 = undefined;
+        const wire = try protectGcm(keys, 5, &rtp, &prot);
+        try testing.expectEqual(@as(usize, rtp.len + gcm_tag_len), wire.len);
+        var back: [rtp.len]u8 = undefined;
+        try testing.expectEqualSlices(u8, &rtp, try unprotectGcm(keys, 5, wire, &back));
+        // Wrong ROC fails auth.
+        try testing.expectError(error.AuthFailed, unprotectGcm(keys, 6, wire, &back));
+        // Tampered header AAD fails auth.
+        var bad: [rtp.len + gcm_tag_len]u8 = undefined;
+        @memcpy(&bad, wire);
+        bad[1] ^= 0x01;
+        try testing.expectError(error.AuthFailed, unprotectGcm(keys, 5, &bad, &back));
+    }
 }

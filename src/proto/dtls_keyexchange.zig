@@ -116,6 +116,32 @@ pub fn masterSecret(
     return out;
 }
 
+/// TLS 1.2 extended_master_secret derivation (RFC 7627 §4):
+/// PRF(pre_master, "extended master secret", session_hash).
+pub fn extendedMasterSecret(pre_master: []const u8, session_hash: [32]u8) [master_secret_length]u8 {
+    var out: [master_secret_length]u8 = undefined;
+    dtls_srtp.prfSha256(pre_master, "extended master secret", &session_hash, &out);
+    return out;
+}
+
+pub const X25519KeyPair = struct {
+    secret: [32]u8,
+    public: [32]u8,
+};
+
+pub fn generateX25519KeyPair(seed: [32]u8) X25519KeyPair {
+    const kp = std.crypto.dh.X25519.KeyPair.generateDeterministic(seed);
+    return .{ .secret = kp.secret_key, .public = kp.public_key };
+}
+
+pub fn x25519PublicFromSecret(secret: [32]u8) [32]u8 {
+    return std.crypto.dh.X25519.recoverPublicKey(secret);
+}
+
+pub fn computeX25519SharedSecret(my_secret: [32]u8, peer_public: [32]u8) Error![32]u8 {
+    return std.crypto.dh.X25519.scalarmult(my_secret, peer_public) catch error.InvalidPublicKey;
+}
+
 /// TLS 1.2 Finished verify_data:
 /// PRF(master_secret, finished_label, Hash(handshake_messages))[0..12].
 pub fn verifyData(

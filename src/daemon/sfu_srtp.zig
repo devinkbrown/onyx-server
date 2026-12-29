@@ -49,9 +49,9 @@ pub const TransportAddress = ice.TransportAddress;
 pub const ExportedKeys = dtls_srtp.ExportedKeys;
 
 /// Per-recipient SRTP overhead the pump must reserve on egress buffers.
-pub const rtp_overhead: usize = srtp.auth_tag_len;
+pub const rtp_overhead: usize = @max(srtp.auth_tag_len, srtp.gcm_tag_len);
 /// Per-recipient SRTCP overhead (index word + auth tag) on egress buffers.
-pub const rtcp_overhead: usize = srtcp.index_len + srtcp.auth_tag_len;
+pub const rtcp_overhead: usize = srtcp.index_len + @max(srtcp.auth_tag_len, srtcp.gcm_tag_len);
 
 /// Max simultaneous DTLS-SRTP peers with live crypto contexts. Must be >= the
 /// DTLS terminator's session cap so a peer with a LIVE key is never evicted —
@@ -123,6 +123,8 @@ const PeerCtx = struct {
     material: ExportedKeys = std.mem.zeroes(ExportedKeys),
     inbound: srtp.SessionKeys = std.mem.zeroes(srtp.SessionKeys),
     outbound: srtp.SessionKeys = std.mem.zeroes(srtp.SessionKeys),
+    inbound_gcm: srtp.GcmSessionKeys = .{},
+    outbound_gcm: srtp.GcmSessionKeys = .{},
     /// Monotonic SRTCP egress index (per recipient). Strictly increasing, never
     /// reset for a live key ⇒ the (ssrc, index) SRTCP nonce never repeats.
     /// u32 so 31-bit exhaustion fails closed rather than wrapping into reuse.
@@ -135,6 +137,8 @@ const PeerCtx = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(&self.material));
         std.crypto.secureZero(u8, std.mem.asBytes(&self.inbound));
         std.crypto.secureZero(u8, std.mem.asBytes(&self.outbound));
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.inbound_gcm));
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.outbound_gcm));
         self.* = .{};
     }
 };
@@ -165,6 +169,7 @@ const PendingIngress = struct {
     address: TransportAddress,
     material: ExportedKeys,
     inbound: srtp.SessionKeys,
+    inbound_gcm: srtp.GcmSessionKeys,
     old_peer_use: u64,
     owner: usize,
     old_owner: OwnerEntry,
@@ -271,7 +276,7 @@ pub const SfuSrtp = struct {
                     if (!std.meta.eql(peer, Peer{})) return error.InvalidSnapshot;
                     continue;
                 }
-                if (!validAddress(peer.addr) or peer.srtcp_out_index > @as(u32, std.math.maxInt(u31)) + 1) return error.InvalidSnapshot;
+                if (!validAddress(peer.addr) or !dtls_srtp.isSupportedProfile(peer.material.profile) or peer.srtcp_out_index > @as(u32, std.math.maxInt(u31)) + 1) return error.InvalidSnapshot;
                 for (peer.srtcp_in, 0..) |context, j| {
                     if (!context.active) {
                         if (!std.meta.eql(context, SrtcpIngress{})) return error.InvalidSnapshot;
@@ -335,11 +340,20 @@ pub const SfuSrtp = struct {
         for (peers) |*peer| peer.* = .{};
         for (self.peers, peers) |source, *dest| {
             if (source.active) {
-                var inbound = srtp.deriveSessionKeys(source.material.clientMaster(), source.material.clientSalt());
-                defer std.crypto.secureZero(u8, std.mem.asBytes(&inbound));
-                var outbound = srtp.deriveSessionKeys(source.material.serverMaster(), source.material.serverSalt());
-                defer std.crypto.secureZero(u8, std.mem.asBytes(&outbound));
-                if (!std.meta.eql(inbound, source.inbound) or !std.meta.eql(outbound, source.outbound)) return error.InvalidSnapshot;
+                if (!dtls_srtp.isSupportedProfile(source.material.profile)) return error.InvalidSnapshot;
+                if (isGcmProfile(source.material.profile)) {
+                    var in_g = derivePeerKeys(source.material, false).gcm;
+                    defer std.crypto.secureZero(u8, std.mem.asBytes(&in_g));
+                    var out_g = derivePeerKeys(source.material, true).gcm;
+                    defer std.crypto.secureZero(u8, std.mem.asBytes(&out_g));
+                    if (!std.meta.eql(in_g, source.inbound_gcm) or !std.meta.eql(out_g, source.outbound_gcm)) return error.InvalidSnapshot;
+                } else {
+                    var inbound = srtp.deriveSessionKeys(source.material.clientMaster(), source.material.clientSalt());
+                    defer std.crypto.secureZero(u8, std.mem.asBytes(&inbound));
+                    var outbound = srtp.deriveSessionKeys(source.material.serverMaster(), source.material.serverSalt());
+                    defer std.crypto.secureZero(u8, std.mem.asBytes(&outbound));
+                    if (!std.meta.eql(inbound, source.inbound) or !std.meta.eql(outbound, source.outbound)) return error.InvalidSnapshot;
+                }
             } else if (!std.meta.eql(source, PeerCtx{})) return error.InvalidSnapshot;
             dest.* = .{ .addr = source.addr, .active = source.active, .last_use = source.last_use, .material = source.material, .srtcp_out_index = source.srtcp_out_index, .srtcp_in = source.srtcp_in, .in_streams = source.in_streams, .out_streams = source.out_streams };
         }
@@ -355,8 +369,17 @@ pub const SfuSrtp = struct {
         for (peers, snapshot.peers) |*dest, source| {
             dest.* = .{ .addr = source.addr, .active = source.active, .last_use = source.last_use, .material = source.material, .srtcp_out_index = source.srtcp_out_index, .srtcp_in = source.srtcp_in, .in_streams = source.in_streams, .out_streams = source.out_streams };
             if (source.active) {
-                dest.inbound = srtp.deriveSessionKeys(source.material.clientMaster(), source.material.clientSalt());
-                dest.outbound = srtp.deriveSessionKeys(source.material.serverMaster(), source.material.serverSalt());
+                if (isGcmProfile(source.material.profile)) {
+                    dest.inbound = std.mem.zeroes(srtp.SessionKeys);
+                    dest.outbound = std.mem.zeroes(srtp.SessionKeys);
+                    dest.inbound_gcm = derivePeerKeys(source.material, false).gcm;
+                    dest.outbound_gcm = derivePeerKeys(source.material, true).gcm;
+                } else {
+                    dest.inbound = srtp.deriveSessionKeys(source.material.clientMaster(), source.material.clientSalt());
+                    dest.outbound = srtp.deriveSessionKeys(source.material.serverMaster(), source.material.serverSalt());
+                    dest.inbound_gcm = .{};
+                    dest.outbound_gcm = .{};
+                }
             }
         }
         candidate.peers = peers;
@@ -397,6 +420,32 @@ pub const SfuSrtp = struct {
         return true;
     }
 
+    fn derivePeerKeys(exported: ExportedKeys, is_server_write: bool) struct {
+        cm: srtp.SessionKeys,
+        gcm: srtp.GcmSessionKeys,
+    } {
+        const key_slice = if (is_server_write) exported.serverKeySlice() else exported.clientKeySlice();
+        const salt_slice = if (is_server_write) exported.serverSaltSlice() else exported.clientSaltSlice();
+        return switch (exported.profile) {
+            dtls_srtp.profile_aead_aes_128_gcm => .{
+                .cm = std.mem.zeroes(srtp.SessionKeys),
+                .gcm = srtp.deriveSessionKeysGcm128(key_slice[0..16].*, salt_slice[0..12].*),
+            },
+            dtls_srtp.profile_aead_aes_256_gcm => .{
+                .cm = std.mem.zeroes(srtp.SessionKeys),
+                .gcm = srtp.deriveSessionKeysGcm256(key_slice[0..32].*, salt_slice[0..12].*),
+            },
+            else => .{
+                .cm = srtp.deriveSessionKeys(exported.clientMaster(), exported.clientSalt()),
+                .gcm = .{},
+            },
+        };
+    }
+
+    fn isGcmProfile(profile: u16) bool {
+        return profile == dtls_srtp.profile_aead_aes_128_gcm or profile == dtls_srtp.profile_aead_aes_256_gcm;
+    }
+
     // -- peer table --------------------------------------------------------
 
     fn findPeer(self: *SfuSrtp, addr: TransportAddress) ?*PeerCtx {
@@ -417,6 +466,7 @@ pub const SfuSrtp = struct {
     /// fresh — safely reset — replay windows.
     pub fn noteEstablished(self: *SfuSrtp, addr: TransportAddress, exported: ExportedKeys) bool {
         if (self.pending_ingress != null) return false;
+        if (!dtls_srtp.isSupportedProfile(exported.profile)) return false;
         if (!self.ensurePeers()) return false;
         if (self.findPeer(addr)) |p| {
             if (materialEql(&p.material, &exported)) {
@@ -441,8 +491,17 @@ pub const SfuSrtp = struct {
     fn installPeer(self: *SfuSrtp, p: *PeerCtx, addr: TransportAddress, exported: ExportedKeys) void {
         p.addr = addr;
         p.material = exported;
-        p.inbound = srtp.deriveSessionKeys(exported.clientMaster(), exported.clientSalt());
-        p.outbound = srtp.deriveSessionKeys(exported.serverMaster(), exported.serverSalt());
+        if (isGcmProfile(exported.profile)) {
+            p.inbound = std.mem.zeroes(srtp.SessionKeys);
+            p.outbound = std.mem.zeroes(srtp.SessionKeys);
+            p.inbound_gcm = derivePeerKeys(exported, false).gcm;
+            p.outbound_gcm = derivePeerKeys(exported, true).gcm;
+        } else {
+            p.inbound = srtp.deriveSessionKeys(exported.clientMaster(), exported.clientSalt());
+            p.outbound = srtp.deriveSessionKeys(exported.serverMaster(), exported.serverSalt());
+            p.inbound_gcm = .{};
+            p.outbound_gcm = .{};
+        }
         p.srtcp_out_index = 0;
         p.srtcp_in = @splat(.{});
         for (&p.in_streams) |*s| s.* = .{};
@@ -622,7 +681,10 @@ pub const SfuSrtp = struct {
         if (!tentative.active) tentative.reset(ssrc, 0);
         const guessed = guess(&tentative, seq);
         if (isSeen(&tentative, guessed.index)) return null;
-        const plain = srtp.unprotect(p.inbound, guessed.roc, packet, out) catch return null;
+        const plain = (if (isGcmProfile(p.material.profile))
+            srtp.unprotectGcm(p.inbound_gcm, guessed.roc, packet, out)
+        else
+            srtp.unprotect(p.inbound, guessed.roc, packet, out)) catch return null;
         const identity = if (self.ingress_source != 0) self.ingress_source else ingressSourceIdentity() orelse return null;
         commit(&tentative, guessed, seq);
         tentative.last_use = self.clock +% 2;
@@ -644,10 +706,15 @@ pub const SfuSrtp = struct {
     pub fn prepareIngressRtcp(self: *SfuSrtp, addr: TransportAddress, packet: []const u8, out: []u8) ?PreparedIngress {
         if (self.pending_ingress != null or self.next_ingress == 0 or self.next_ingress == std.math.maxInt(u64)) return null;
         const p = self.findPeer(addr) orelse return null;
-        const plain = srtcp.unprotect(p.inbound, packet, out) catch return null;
+        const is_gcm = isGcmProfile(p.material.profile);
+        const plain = (if (is_gcm)
+            srtcp.unprotectGcm(p.inbound_gcm, packet, out)
+        else
+            srtcp.unprotect(p.inbound, packet, out)) catch return null;
         const ssrc = std.mem.readInt(u32, plain[4..8], .big);
         const owner = self.ownerSlot(ssrc, addr) orelse return null;
-        const index: u31 = @intCast(std.mem.readInt(u32, packet[plain.len..][0..srtcp.index_len], .big) & 0x7fff_ffff);
+        const idx_off = if (is_gcm) packet.len - srtcp.index_len else plain.len;
+        const index: u31 = @intCast(std.mem.readInt(u32, packet[idx_off..][0..srtcp.index_len], .big) & 0x7fff_ffff);
         var selected: ?*SrtcpIngress = null;
         var free: ?*SrtcpIngress = null;
         for (&p.srtcp_in) |*context| {
@@ -679,7 +746,7 @@ pub const SfuSrtp = struct {
         const receipt: IngressReceipt = @fromBackingInt(@intCast((@as(u128, identity) << 64) | self.next_ingress));
         self.ingress_source = identity;
         self.next_ingress += 1;
-        self.pending_ingress = .{ .issuer = self, .receipt = receipt, .peers_ptr = @intFromPtr(self.peers.ptr), .peers_len = self.peers.len, .peer = (@intFromPtr(p) - @intFromPtr(self.peers.ptr)) / @sizeOf(PeerCtx), .address = p.addr, .material = p.material, .inbound = p.inbound, .old_peer_use = p.last_use, .owner = (@intFromPtr(owner) - @intFromPtr(&self.owners[0])) / @sizeOf(OwnerEntry), .old_owner = owner.*, .next_owner = .{ .ssrc = ssrc, .addr = p.addr, .active = true, .last_use = self.clock +% 1 }, .clock = self.clock, .next_clock = self.clock +% ticks, .state = state, .plain = plain, .digest = ingressPlainDigest(plain) };
+        self.pending_ingress = .{ .issuer = self, .receipt = receipt, .peers_ptr = @intFromPtr(self.peers.ptr), .peers_len = self.peers.len, .peer = (@intFromPtr(p) - @intFromPtr(self.peers.ptr)) / @sizeOf(PeerCtx), .address = p.addr, .material = p.material, .inbound = p.inbound, .inbound_gcm = p.inbound_gcm, .old_peer_use = p.last_use, .owner = (@intFromPtr(owner) - @intFromPtr(&self.owners[0])) / @sizeOf(OwnerEntry), .old_owner = owner.*, .next_owner = .{ .ssrc = ssrc, .addr = p.addr, .active = true, .last_use = self.clock +% 1 }, .clock = self.clock, .next_clock = self.clock +% ticks, .state = state, .plain = plain, .digest = ingressPlainDigest(plain) };
         return .{ .receipt = receipt, .plain = plain };
     }
 
@@ -689,7 +756,7 @@ pub const SfuSrtp = struct {
         const pending = self.pending_ingress orelse return error.StaleIngress;
         if (pending.issuer != self or pending.receipt != receipt or pending.peers_ptr != @intFromPtr(self.peers.ptr) or pending.peers_len != self.peers.len or pending.peer >= self.peers.len or pending.owner >= self.owners.len or self.clock != pending.clock or !std.meta.eql(self.owners[pending.owner], pending.old_owner)) return error.StaleIngress;
         const peer = &self.peers[pending.peer];
-        if (!peer.active or !peer.addr.eql(pending.address) or !materialEql(&peer.material, &pending.material) or !std.meta.eql(peer.inbound, pending.inbound) or peer.last_use != pending.old_peer_use or !std.mem.eql(u8, &pending.digest, &ingressPlainDigest(pending.plain))) return error.StaleIngress;
+        if (!peer.active or !peer.addr.eql(pending.address) or !materialEql(&peer.material, &pending.material) or !std.meta.eql(peer.inbound, pending.inbound) or !std.meta.eql(peer.inbound_gcm, pending.inbound_gcm) or peer.last_use != pending.old_peer_use or !std.mem.eql(u8, &pending.digest, &ingressPlainDigest(pending.plain))) return error.StaleIngress;
         switch (pending.state) {
             .rtp => |state| if (state.slot >= peer.in_streams.len or !std.meta.eql(peer.in_streams[state.slot], state.old)) return error.StaleIngress,
             .rtcp => |state| if (state.slot >= peer.srtcp_in.len or !std.meta.eql(peer.srtcp_in[state.slot], state.old)) return error.StaleIngress,
@@ -740,7 +807,10 @@ pub const SfuSrtp = struct {
         const s = self.outStream(p, ssrc) orelse return null;
         const g = guess(s, seq);
         if (isSeen(s, g.index)) return null; // nonce already used ⇒ refuse (no two-time-pad)
-        const wire = srtp.protect(p.outbound, g.roc, plain, out) catch return null;
+        const wire = (if (isGcmProfile(p.material.profile))
+            srtp.protectGcm(p.outbound_gcm, g.roc, plain, out)
+        else
+            srtp.protect(p.outbound, g.roc, plain, out)) catch return null;
         commit(s, g, seq);
         p.last_use = self.tick();
         return wire;
@@ -755,7 +825,10 @@ pub const SfuSrtp = struct {
         const p = self.findPeer(addr) orelse return null;
         const idx = p.srtcp_out_index;
         if (idx > std.math.maxInt(u31)) return null; // exhausted
-        const wire = srtcp.protect(p.outbound, @intCast(idx), plain, out) catch return null;
+        const wire = (if (isGcmProfile(p.material.profile))
+            srtcp.protectGcm(p.outbound_gcm, @intCast(idx), plain, out)
+        else
+            srtcp.protect(p.outbound, @intCast(idx), plain, out)) catch return null;
         p.srtcp_out_index = idx + 1;
         p.last_use = self.tick();
         return wire;
@@ -783,6 +856,8 @@ pub const SfuSrtp = struct {
             std.crypto.secureZero(u8, std.mem.asBytes(&p.material));
             std.crypto.secureZero(u8, std.mem.asBytes(&p.inbound));
             std.crypto.secureZero(u8, std.mem.asBytes(&p.outbound));
+            std.crypto.secureZero(u8, std.mem.asBytes(&p.inbound_gcm));
+            std.crypto.secureZero(u8, std.mem.asBytes(&p.outbound_gcm));
         }
         if (self.peers.len != 0) self.allocator.free(self.peers);
         self.peers = &.{};
@@ -804,7 +879,7 @@ fn mkAddr(last: u8) TransportAddress {
 /// Synthetic per-peer exported keying material (as if from a distinct DTLS
 /// handshake): client-write and server-write differ, and each peer differs.
 fn mkKeys(seed: u8) ExportedKeys {
-    var e: ExportedKeys = undefined;
+    var e: ExportedKeys = .{};
     for (&e.client, 0..) |*b, i| b.* = @intCast((i *% 7 +% seed) & 0xff);
     for (&e.server, 0..) |*b, i| b.* = @intCast((i *% 13 +% seed +% 128) & 0xff);
     return e;
@@ -1899,4 +1974,65 @@ test "active media DTO SRTP restore rotates receipt issuer and retains ingress h
     snapshot.ingress_source = saved_source;
     snapshot.next_ingress = 0;
     try testing.expectError(error.InvalidSnapshot, snapshot.validate());
+}
+
+test "SFU AEAD-AES-128-GCM and AEAD-AES-256-GCM RTP/RTCP forward, snapshot round-trip, and unsupported profile fail-closed" {
+    inline for (.{ dtls_srtp.profile_aead_aes_128_gcm, dtls_srtp.profile_aead_aes_256_gcm }) |profile| {
+        var hub = SfuSrtp.init(testing.allocator);
+        defer hub.wipe();
+
+        // Unsupported profile fails closed on noteEstablished.
+        var bad = mkKeys(0x41);
+        bad.profile = 0x9999;
+        try testing.expect(!hub.noteEstablished(mkAddr(99), bad));
+
+        var kA = mkKeys(0x11);
+        kA.profile = profile;
+        var kB = mkKeys(0x22);
+        kB.profile = profile;
+        const aA = mkAddr(11);
+        const aB = mkAddr(12);
+        try testing.expect(hub.noteEstablished(aA, kA));
+        try testing.expect(hub.noteEstablished(aB, kB));
+
+        // RTP forward A -> B.
+        var rtp_buf: [64]u8 = undefined;
+        const rtp = rtpPacket(7, 0xABCD_1234, "gcm-voice", &rtp_buf);
+        const a_in = SfuSrtp.derivePeerKeys(kA, false).gcm;
+        var wire_buf: [128]u8 = undefined;
+        const wire_a = try srtp.protectGcm(a_in, 0, rtp, &wire_buf);
+        var plain_buf: [128]u8 = undefined;
+        const canonical = hub.unprotectRtp(aA, wire_a, &plain_buf) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualSlices(u8, rtp, canonical);
+        var to_b_buf: [128]u8 = undefined;
+        const to_b = hub.protectRtp(aB, canonical, &to_b_buf) orelse return error.TestUnexpectedResult;
+        const b_out = SfuSrtp.derivePeerKeys(kB, true).gcm;
+        var rec_buf: [128]u8 = undefined;
+        try testing.expectEqualSlices(u8, rtp, try srtp.unprotectGcm(b_out, 0, to_b, &rec_buf));
+
+        // RTCP forward A -> B.
+        const rtcp = [_]u8{ 0x80, 0xC8, 0x00, 0x06, 0xABCD >> 8, 0xCD, 0x12, 0x34 } ++ "gcm-rtcp-report!".*;
+        var rtcp_wire_buf: [128]u8 = undefined;
+        const rtcp_wire = try srtcp.protectGcm(a_in, 3, &rtcp, &rtcp_wire_buf);
+        var rtcp_plain_buf: [128]u8 = undefined;
+        const rtcp_plain = hub.unprotectRtcp(aA, rtcp_wire, &rtcp_plain_buf) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualSlices(u8, &rtcp, rtcp_plain);
+        var rtcp_to_b_buf: [128]u8 = undefined;
+        const rtcp_to_b = hub.protectRtcp(aB, rtcp_plain, &rtcp_to_b_buf) orelse return error.TestUnexpectedResult;
+        var rtcp_rec_buf: [128]u8 = undefined;
+        try testing.expectEqualSlices(u8, &rtcp, try srtcp.unprotectGcm(b_out, rtcp_to_b, &rtcp_rec_buf));
+
+        // Snapshot capture/restore preserves GCM keys and replay state; unsupported profile fails validation.
+        var snap = try hub.capture(testing.allocator);
+        defer snap.deinit();
+        var restored = try SfuSrtp.prepareRestore(testing.allocator, &snap);
+        defer restored.wipe();
+        try testing.expect(restored.unprotectRtp(aA, wire_a, &plain_buf) == null);
+        try testing.expect(restored.unprotectRtcp(aA, rtcp_wire, &rtcp_plain_buf) == null);
+
+        const saved_profile = snap.peers[0].material.profile;
+        snap.peers[0].material.profile = 0x9999;
+        try testing.expectError(error.InvalidSnapshot, snap.validate());
+        snap.peers[0].material.profile = saved_profile;
+    }
 }

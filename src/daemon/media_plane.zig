@@ -672,11 +672,13 @@ pub const MediaPlane = struct {
             if (self.srtp_hub.peers.len == 0) return .denied;
             var keys: ?sfu_srtp.ExportedKeys = null;
             if (self.dtls13) |term| if (term.owns(addr)) {
-                if (term.srtpProfile(addr) != @import("../proto/dtls_srtp.zig").profile_aes128_cm_sha1_80) return .denied;
+                const profile = term.srtpProfile(addr) orelse return .denied;
+                if (!@import("../proto/dtls_srtp.zig").isSupportedProfile(profile)) return .denied;
                 keys = term.exportedKeys(addr) orelse return .denied;
             };
             if (keys == null) if (self.dtls) |term| if (term.owns(addr)) {
-                if (term.srtpProfile(addr) != @import("../proto/dtls_srtp.zig").profile_aes128_cm_sha1_80) return .denied;
+                const profile = term.srtpProfile(addr) orelse return .denied;
+                if (!@import("../proto/dtls_srtp.zig").isSupportedProfile(profile)) return .denied;
                 keys = term.exportedKeys(addr) orelse return .denied;
             };
             if (keys == null or !self.srtp_hub.peerMaterialMatches(addr, keys.?)) return .denied;
@@ -2227,7 +2229,7 @@ pub const MediaPlane = struct {
         if (self.dtls13) |term| {
             if (term.owns(from) or dtls13_server.offersDtls13(bytes)) {
                 if (term.handleDatagram(from, bytes, now, &out)) |response| _ = socket.trySendTo(from, response);
-                if (term.srtpProfile(from) == @import("../proto/dtls_srtp.zig").profile_aes128_cm_sha1_80) if (term.exportedKeys(from)) |keys| {
+                if (term.srtpProfile(from)) |p13| if (@import("../proto/dtls_srtp.zig").isSupportedProfile(p13)) if (term.exportedKeys(from)) |keys| {
                     lockSpin(&self.mutex);
                     if (self.srtp_hub.noteEstablished(from, keys)) self.routing_crypto[actual.association] = .{ .live = true, .endpoint = actual.row.identity.stamp.endpoint, .binding_revision = actual.row.identity.stamp.binding_revision, .addr = from };
                     self.mutex.unlock();
@@ -2238,7 +2240,7 @@ pub const MediaPlane = struct {
         }
         if (self.dtls) |term| {
             if (term.handleDatagram(from, bytes, now, &out)) |response| _ = socket.trySendTo(from, response);
-            if (term.srtpProfile(from) == @import("../proto/dtls_srtp.zig").profile_aes128_cm_sha1_80) if (term.exportedKeys(from)) |keys| {
+            if (term.srtpProfile(from)) |p12| if (@import("../proto/dtls_srtp.zig").isSupportedProfile(p12)) if (term.exportedKeys(from)) |keys| {
                 lockSpin(&self.mutex);
                 if (self.srtp_hub.noteEstablished(from, keys)) self.routing_crypto[actual.association] = .{ .live = true, .endpoint = actual.row.identity.stamp.endpoint, .binding_revision = actual.row.identity.stamp.binding_revision, .addr = from };
                 self.mutex.unlock();
@@ -2275,12 +2277,14 @@ pub const MediaPlane = struct {
         if (self.dtls) |term| term.bindExpectedFingerprint(addr, row.expected_fp.?);
         if (self.dtls13) |term| term.bindExpectedFingerprint(addr, row.expected_fp.?);
         if (self.dtls13) |term| if (term.owns(addr)) {
-            if (term.srtpProfile(addr) != @import("../proto/dtls_srtp.zig").profile_aes128_cm_sha1_80) return null;
+            const p13 = term.srtpProfile(addr) orelse return null;
+            if (!@import("../proto/dtls_srtp.zig").isSupportedProfile(p13)) return null;
             const material = term.exportedKeys(addr) orelse return null;
             return if (self.srtp_hub.peerMaterialMatches(addr, material)) material else null;
         };
         if (self.dtls) |term| if (term.owns(addr)) {
-            if (term.srtpProfile(addr) != @import("../proto/dtls_srtp.zig").profile_aes128_cm_sha1_80) return null;
+            const p12 = term.srtpProfile(addr) orelse return null;
+            if (!@import("../proto/dtls_srtp.zig").isSupportedProfile(p12)) return null;
             const material = term.exportedKeys(addr) orelse return null;
             return if (self.srtp_hub.peerMaterialMatches(addr, material)) material else null;
         };
@@ -3122,7 +3126,7 @@ pub const MediaPlane = struct {
         if (self.dtls13) |term| {
             if (term.owns(addr)) {
                 const profile = term.srtpProfile(addr) orelse return .unavailable;
-                if (profile != @import("../proto/dtls_srtp.zig").profile_aes128_cm_sha1_80) return .unavailable;
+                if (!@import("../proto/dtls_srtp.zig").isSupportedProfile(profile)) return .unavailable;
                 const keys = term.exportedKeys(addr) orelse return .unavailable;
                 return if (self.srtp_hub.noteEstablished(addr, keys)) .ready else .unavailable;
             }
@@ -3130,7 +3134,7 @@ pub const MediaPlane = struct {
         if (self.dtls) |term| {
             if (term.owns(addr)) {
                 const profile = term.srtpProfile(addr) orelse return .unavailable;
-                if (profile != @import("../proto/dtls_srtp.zig").profile_aes128_cm_sha1_80) return .unavailable;
+                if (!@import("../proto/dtls_srtp.zig").isSupportedProfile(profile)) return .unavailable;
                 const keys = term.exportedKeys(addr) orelse return .unavailable;
                 return if (self.srtp_hub.noteEstablished(addr, keys)) .ready else .unavailable;
             }

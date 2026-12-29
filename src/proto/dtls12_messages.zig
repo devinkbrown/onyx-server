@@ -27,13 +27,20 @@ pub const ec_point_uncompressed: u8 = 0;
 pub const sig_scheme_ecdsa_secp256r1_sha256: u16 = 0x0403;
 /// SEC1 uncompressed P-256 point length (`0x04 || X32 || Y32`).
 pub const p256_point_len: usize = 65;
+pub const named_curve_x25519: u16 = 0x001d;
+pub const x25519_point_len: usize = 32;
+pub const scsv_empty_reneg_info: u16 = 0x00ff;
 
-// Extension type codes (RFC 8422 / RFC 5764 / RFC 8446).
+pub const NamedCurve = enum(u8) { secp256r1 = 1, x25519 = 2 };
+
+// Extension type codes (RFC 8422 / RFC 5764 / RFC 7627 / RFC 5746 / RFC 8446).
 pub const ext_supported_groups: u16 = 0x000a;
 pub const ext_ec_point_formats: u16 = 0x000b;
 pub const ext_signature_algorithms: u16 = 0x000d;
 pub const ext_use_srtp: u16 = 0x000e;
+pub const ext_extended_master_secret: u16 = 0x0017;
 pub const ext_supported_versions: u16 = 0x002b;
+pub const ext_renegotiation_info: u16 = 0xff01;
 
 /// DTLS version codes as they appear in the supported_versions extension and
 /// legacy record/ClientHello version fields.
@@ -157,6 +164,9 @@ pub const ClientHelloParams = struct {
     /// Versions to advertise in supported_versions (RFC 8446). Empty omits the
     /// extension (legacy: version negotiated from the 1.2 record/CH version).
     supported_versions: []const u16 = &.{},
+    offer_ems: bool = false,
+    offer_reneg_info: bool = false,
+    offer_x25519: bool = false,
 };
 
 /// Build a ClientHello body offering the ECDHE-ECDSA-AES128-GCM suite plus the
@@ -178,10 +188,15 @@ pub fn buildClientHello(out: []u8, params: ClientHelloParams) Error![]const u8 {
     // extensions
     var ext_buf: [256]u8 = undefined;
     var ext = Writer{ .buf = &ext_buf };
-    try writeSupportedGroups(&ext);
+    try writeSupportedGroupsEx(&ext, params.offer_x25519);
     try writeEcPointFormats(&ext);
     try writeSignatureAlgorithms(&ext);
     try writeUseSrtp(&ext, params.srtp_profiles);
+    if (params.offer_ems) try writeExtensionHeader(&ext, ext_extended_master_secret, 0);
+    if (params.offer_reneg_info) {
+        try writeExtensionHeader(&ext, ext_renegotiation_info, 1);
+        try ext.putU8(0);
+    }
     if (params.supported_versions.len != 0) try writeSupportedVersions(&ext, params.supported_versions);
     try w.putU16(@intCast(ext.pos));
     try w.put(ext.bytes());
@@ -199,10 +214,17 @@ fn writeExtensionHeader(w: *Writer, ext_type: u16, body_len: usize) Error!void {
     try w.putU16(@intCast(body_len));
 }
 
-fn writeSupportedGroups(w: *Writer) Error!void {
-    try writeExtensionHeader(w, ext_supported_groups, 4);
-    try w.putU16(2); // list length
-    try w.putU16(named_curve_secp256r1);
+fn writeSupportedGroupsEx(w: *Writer, offer_x25519: bool) Error!void {
+    if (offer_x25519) {
+        try writeExtensionHeader(w, ext_supported_groups, 6);
+        try w.putU16(4);
+        try w.putU16(named_curve_x25519);
+        try w.putU16(named_curve_secp256r1);
+    } else {
+        try writeExtensionHeader(w, ext_supported_groups, 4);
+        try w.putU16(2);
+        try w.putU16(named_curve_secp256r1);
+    }
 }
 
 fn writeEcPointFormats(w: *Writer) Error!void {
@@ -236,6 +258,10 @@ pub const ClientHelloView = struct {
     offers_dtls12: bool,
     /// Whether the peer offered DTLS 1.3 in supported_versions.
     offers_dtls13: bool,
+    offers_ems: bool = false,
+    offers_reneg_info: bool = false,
+    offers_x25519: bool = false,
+    offers_p256: bool = true,
 };
 
 /// Parse a ClientHello body. Fail-closed on any structural violation.
@@ -248,18 +274,46 @@ pub fn parseClientHello(body: []const u8) Error!ClientHelloView {
     const suites = try r.readVec16();
     if (suites.len % 2 != 0) return error.BadLength;
     var offers = false;
+    var offers_reneg_info = false;
     var i: usize = 0;
     while (i + 2 <= suites.len) : (i += 2) {
-        if (std.mem.readInt(u16, suites[i..][0..2], .big) == cipher_ecdhe_ecdsa_aes128_gcm_sha256) offers = true;
+        const cs = std.mem.readInt(u16, suites[i..][0..2], .big);
+        if (cs == cipher_ecdhe_ecdsa_aes128_gcm_sha256) offers = true;
+        if (cs == scsv_empty_reneg_info) offers_reneg_info = true;
     }
     _ = try r.readVec8(); // compression_methods
 
     var use_srtp_body: []const u8 = &.{};
     var offers_12 = version == dtls_version_12; // legacy default
     var offers_13 = false;
+    var offers_ems = false;
+    var offers_x25519 = false;
+    var offers_p256 = true;
     if (r.remaining() > 0) {
         const exts = try r.readVec16();
         use_srtp_body = try findExtension(exts, ext_use_srtp) orelse &.{};
+        if (try findExtension(exts, ext_extended_master_secret)) |ems_body| {
+            // RFC 7627 §5.1: extended_master_secret body MUST be empty.
+            if (ems_body.len != 0) return error.BadLength;
+            offers_ems = true;
+        }
+        if (try findExtension(exts, ext_renegotiation_info)) |ri_body| {
+            // RFC 5746 §3.2: initial ClientHello must carry empty renegotiated_connection [0x00].
+            if (ri_body.len != 1 or ri_body[0] != 0) return error.BadLength;
+            offers_reneg_info = true;
+        }
+        if (try findExtension(exts, ext_supported_groups)) |sg_body| {
+            var sgr = Reader{ .buf = sg_body };
+            const list = try sgr.readVec16();
+            if (list.len % 2 != 0) return error.BadLength;
+            offers_p256 = false;
+            var j: usize = 0;
+            while (j + 2 <= list.len) : (j += 2) {
+                const g = std.mem.readInt(u16, list[j..][0..2], .big);
+                if (g == named_curve_x25519) offers_x25519 = true;
+                if (g == named_curve_secp256r1) offers_p256 = true;
+            }
+        }
         if (try findExtension(exts, ext_supported_versions)) |sv| {
             const scan = try scanSupportedVersions(sv);
             offers_12 = scan.has_12;
@@ -275,6 +329,10 @@ pub fn parseClientHello(body: []const u8) Error!ClientHelloView {
         .use_srtp_body = use_srtp_body,
         .offers_dtls12 = offers_12,
         .offers_dtls13 = offers_13,
+        .offers_ems = offers_ems,
+        .offers_reneg_info = offers_reneg_info,
+        .offers_x25519 = offers_x25519,
+        .offers_p256 = offers_p256,
     };
     @memcpy(&out.random, rand[0..32]);
     return out;
@@ -312,19 +370,32 @@ fn findExtension(exts: []const u8, ext_type: u16) Error!?[]const u8 {
 // ServerHello
 // ---------------------------------------------------------------------------
 
+pub const ServerHelloOptions = struct {
+    ems: bool = false,
+    reneg_info: bool = false,
+};
+
 /// Build a ServerHello body selecting the target cipher and echoing exactly one
 /// SRTP profile in the use_srtp extension.
 pub fn buildServerHello(out: []u8, server_random: [32]u8, cipher_suite: u16, srtp_profile: u16) Error![]const u8 {
+    return buildServerHelloEx(out, server_random, cipher_suite, srtp_profile, .{});
+}
+
+pub fn buildServerHelloEx(out: []u8, server_random: [32]u8, cipher_suite: u16, srtp_profile: u16, opts: ServerHelloOptions) Error![]const u8 {
     var w = Writer{ .buf = out };
     try w.putU16(0xfefd); // server_version DTLS 1.2
     try w.put(&server_random);
     try w.putU8(0); // session_id: empty
     try w.putU16(cipher_suite);
     try w.putU8(0); // compression: null
-    // extensions: use_srtp only
-    var ext_buf: [64]u8 = undefined;
+    var ext_buf: [96]u8 = undefined;
     var ext = Writer{ .buf = &ext_buf };
     try writeUseSrtp(&ext, &.{srtp_profile});
+    if (opts.ems) try writeExtensionHeader(&ext, ext_extended_master_secret, 0);
+    if (opts.reneg_info) {
+        try writeExtensionHeader(&ext, ext_renegotiation_info, 1);
+        try ext.putU8(0);
+    }
     try w.putU16(@intCast(ext.pos));
     try w.put(ext.bytes());
     return w.bytes();
@@ -336,6 +407,8 @@ pub const ServerHelloView = struct {
     cipher_suite: u16,
     /// Selected SRTP profile from the use_srtp extension, or null if absent.
     srtp_profile: ?u16,
+    ems: bool = false,
+    reneg_info: bool = false,
 };
 
 pub fn parseServerHello(body: []const u8) Error!ServerHelloView {
@@ -347,12 +420,22 @@ pub fn parseServerHello(body: []const u8) Error!ServerHelloView {
     _ = try r.readU8(); // compression
 
     var profile: ?u16 = null;
+    var ems = false;
+    var reneg_info = false;
     if (r.remaining() > 0) {
         const exts = try r.readVec16();
         if (try findExtension(exts, ext_use_srtp)) |us| {
             var pr = Reader{ .buf = us };
             const profiles_bytes = try pr.readU16();
             if (profiles_bytes >= 2) profile = try pr.readU16();
+        }
+        if (try findExtension(exts, ext_extended_master_secret)) |ems_b| {
+            if (ems_b.len != 0) return error.BadLength;
+            ems = true;
+        }
+        if (try findExtension(exts, ext_renegotiation_info)) |ri_b| {
+            if (ri_b.len != 1 or ri_b[0] != 0) return error.BadLength;
+            reneg_info = true;
         }
     }
 
@@ -361,6 +444,8 @@ pub fn parseServerHello(body: []const u8) Error!ServerHelloView {
         .random = undefined,
         .cipher_suite = suite,
         .srtp_profile = profile,
+        .ems = ems,
+        .reneg_info = reneg_info,
     };
     @memcpy(&out.random, rand[0..32]);
     return out;
@@ -393,27 +478,44 @@ pub fn parseCertificate(body: []const u8) Error![]const u8 {
 // ServerKeyExchange (ECDHE, signed)
 // ---------------------------------------------------------------------------
 
-/// Build the ECDHE ServerKeyExchange params (curve_type || named_curve ||
-/// point) as signed and as wire-serialised. Returns the params slice.
-fn writeEcdheParams(w: *Writer, point: [p256_point_len]u8) Error!void {
-    try w.putU8(ec_curve_type_named);
-    try w.putU16(named_curve_secp256r1);
-    try w.putU8(@intCast(point.len));
-    try w.put(&point);
-}
-
 /// Serialise the bytes an ECDHE ServerKeyExchange signature covers:
 /// `client_random || server_random || ECParameters` (RFC 8422 §5.4).
+pub fn serverKeyExchangeSignedDataForCurve(
+    out: []u8,
+    client_random: [32]u8,
+    server_random: [32]u8,
+    curve: NamedCurve,
+    point: []const u8,
+) Error![]const u8 {
+    var w = Writer{ .buf = out };
+    try w.put(&client_random);
+    try w.put(&server_random);
+    try w.putU8(ec_curve_type_named);
+    try w.putU16(if (curve == .x25519) named_curve_x25519 else named_curve_secp256r1);
+    try w.putU8(@intCast(point.len));
+    try w.put(point);
+    return w.bytes();
+}
+
 pub fn serverKeyExchangeSignedData(
     out: []u8,
     client_random: [32]u8,
     server_random: [32]u8,
     point: [p256_point_len]u8,
 ) Error![]const u8 {
+    return serverKeyExchangeSignedDataForCurve(out, client_random, server_random, .secp256r1, &point);
+}
+
+/// Build a ServerKeyExchange body for either `secp256r1` or `x25519`.
+pub fn buildServerKeyExchangeForCurve(out: []u8, curve: NamedCurve, point: []const u8, sig_der: []const u8) Error![]const u8 {
     var w = Writer{ .buf = out };
-    try w.put(&client_random);
-    try w.put(&server_random);
-    try writeEcdheParams(&w, point);
+    try w.putU8(ec_curve_type_named);
+    try w.putU16(if (curve == .x25519) named_curve_x25519 else named_curve_secp256r1);
+    try w.putU8(@intCast(point.len));
+    try w.put(point);
+    try w.putU16(sig_scheme_ecdsa_secp256r1_sha256);
+    try w.putU16(@intCast(sig_der.len));
+    try w.put(sig_der);
     return w.bytes();
 }
 
@@ -421,12 +523,7 @@ pub fn serverKeyExchangeSignedData(
 /// ECDSA signature (`sig_der` produced by the caller over
 /// `serverKeyExchangeSignedData`).
 pub fn buildServerKeyExchange(out: []u8, point: [p256_point_len]u8, sig_der: []const u8) Error![]const u8 {
-    var w = Writer{ .buf = out };
-    try writeEcdheParams(&w, point);
-    try w.putU16(sig_scheme_ecdsa_secp256r1_sha256);
-    try w.putU16(@intCast(sig_der.len));
-    try w.put(sig_der);
-    return w.bytes();
+    return buildServerKeyExchangeForCurve(out, .secp256r1, &point, sig_der);
 }
 
 pub const ServerKeyExchangeView = struct {
@@ -459,11 +556,23 @@ pub fn parseServerKeyExchange(body: []const u8) Error!ServerKeyExchangeView {
 // ClientKeyExchange (ECDHE)
 // ---------------------------------------------------------------------------
 
-pub fn buildClientKeyExchange(out: []u8, point: [p256_point_len]u8) Error![]const u8 {
+pub fn parseClientKeyExchangeForCurve(body: []const u8, curve: NamedCurve) Error![]const u8 {
+    var r = Reader{ .buf = body };
+    const point = try r.readVec8();
+    const expected: usize = if (curve == .x25519) x25519_point_len else p256_point_len;
+    if (point.len != expected) return error.BadPoint;
+    return point;
+}
+
+pub fn buildClientKeyExchangeBytes(out: []u8, point: []const u8) Error![]const u8 {
     var w = Writer{ .buf = out };
     try w.putU8(@intCast(point.len));
-    try w.put(&point);
+    try w.put(point);
     return w.bytes();
+}
+
+pub fn buildClientKeyExchange(out: []u8, point: [p256_point_len]u8) Error![]const u8 {
+    return buildClientKeyExchangeBytes(out, &point);
 }
 
 pub fn parseClientKeyExchange(body: []const u8) Error![p256_point_len]u8 {

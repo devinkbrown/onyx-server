@@ -38,22 +38,15 @@
 //! (cookie, verify_data); hostile UDP input never traps.
 //!
 //! INTEROP CAVEAT — this engine is OPT-IN and DEFAULT-OFF (`[media].dtls13`).
-//! Two RFC 9147 transcript details are underspecified vs. real stacks and are
-//! validated here only by the same-library loopback, NOT against a browser:
-//!   1. Handshake-message transcript header form: this engine uses the DTLS
-//!      12-byte header (message_seq, fragment_offset=0, fragment_length=length),
-//!      matching the DTLS 1.2 sibling. A stack that normalises to the TLS 1.3
-//!      4-byte header would compute a different transcript.
-//!   2. The RFC 8446 §4.4.1 synthetic `message_hash` uses the same DTLS 12-byte
-//!      header form here.
-//! Both are self-consistent (client + server from this lib interoperate) and
-//! MUST be validated against a real DTLS 1.3 client before the flag is enabled
-//! in production.
+//! Transcript hashing now normalises handshake messages and synthetic
+//! `message_hash` entries to the 4-byte TLS 1.3 handshake header per
+//! RFC 9147 §5.2, independent of `message_seq`/fragmentation. However, the
+//! engine is still only validated in-library and MUST be verified against an
+//! unmodified browser before enabling `[media].dtls13` in production.
 
-/// GAP-V1 hold. The RFC 9147 transcript caveats above are not browser-proven.
-/// `[media].dtls13` stays default-off until an unmodified browser completes
-/// DTLS 1.3 and media flows. DTLS 1.2 is a separate engine and is not weakened
-/// by this hold. Do not clear this while the caveat stands.
+/// GAP-V1 hold. `[media].dtls13` stays default-off until an unmodified
+/// browser completes DTLS 1.3 and media flows. DTLS 1.2 is a separate engine
+/// and is not weakened by this hold. Do not clear this while the hold stands.
 pub const browser_interop_caveat_held = true;
 
 const std = @import("std");
@@ -270,7 +263,7 @@ pub const Terminator = struct {
         pub fn validate(self: *const SessionSnapshot) !void {
             if ((self.addr.ip_len != 4 and self.addr.ip_len != 16) or self.addr.port == 0 or
                 self.flight_len == 0 or self.flight_len > flight_cap or self.ack_len > ack_cap or !self.have_secrets or
-                self.epoch0_write_seq == 0 or self.server_epoch2_seq == 0 or self.srtp_profile != dtls_srtp.profile_aes128_cm_sha1_80) return error.InvalidSnapshot;
+                self.epoch0_write_seq == 0 or self.server_epoch2_seq == 0 or !dtls_srtp.isSupportedProfile(self.srtp_profile)) return error.InvalidSnapshot;
             for (self.addr.ip[self.addr.ip_len..]) |byte| if (byte != 0) return error.InvalidSnapshot;
             for (self.flight[self.flight_len..]) |byte| if (byte != 0) return error.InvalidSnapshot;
             for (self.ack[self.ack_len..]) |byte| if (byte != 0) return error.InvalidSnapshot;
@@ -281,7 +274,7 @@ pub const Terminator = struct {
             if (self.client_cert_verified and (!self.have_client_pubkey or !self.got_client_cv)) return error.InvalidSnapshot;
             if (self.state == .established) {
                 if (self.srtp_keys == null or !self.client_epoch2_seen) return error.InvalidSnapshot;
-                var exported = try dtls_srtp.exportSrtpKeysTls13(self.exporter_master);
+                var exported = try dtls_srtp.exportSrtpKeysTls13ForProfile(self.srtp_profile, self.exporter_master);
                 defer std.crypto.secureZero(u8, std.mem.asBytes(&exported));
                 if (!std.meta.eql(exported, self.srtp_keys.?)) return error.InvalidSnapshot;
             } else if (self.srtp_keys != null or self.ack_len != 0) return error.InvalidSnapshot;
@@ -1070,7 +1063,7 @@ pub const Terminator = struct {
         if (!std.crypto.timing_safe.eql([hash_len]u8, expected, fin_body[0..hash_len].*)) return null;
 
         // Handshake complete: derive + store the SRTP keying material.
-        s.srtp_keys = dtls_srtp.exportSrtpKeysTls13(s.exporter_master) catch return null;
+        s.srtp_keys = dtls_srtp.exportSrtpKeysTls13ForProfile(s.srtp_profile, s.exporter_master) catch return null;
         s.state = .established;
 
         // Acknowledge the client's Finished record (RFC 9147 §7).
@@ -1149,9 +1142,13 @@ fn profileOf(ch: msg13.ClientHello13View) u16 {
     return selectSrtpProfile(ch.use_srtp_body) orelse 0;
 }
 
-/// Choose the best SRTP profile we support (AES-128-CM-HMAC-SHA1-80).
+/// Choose the best SRTP profile we support (AEAD_AES_128_GCM > AEAD_AES_256_GCM > AES-128-CM-HMAC-SHA1-80).
 pub fn selectSrtpProfile(use_srtp_body: []const u8) ?u16 {
     if (use_srtp_body.len == 0) return null;
+    if (dtls_srtp.offersProfile(use_srtp_body, dtls_srtp.profile_aead_aes_128_gcm))
+        return dtls_srtp.profile_aead_aes_128_gcm;
+    if (dtls_srtp.offersProfile(use_srtp_body, dtls_srtp.profile_aead_aes_256_gcm))
+        return dtls_srtp.profile_aead_aes_256_gcm;
     if (dtls_srtp.offersProfile(use_srtp_body, dtls_srtp.profile_aes128_cm_sha1_80))
         return dtls_srtp.profile_aes128_cm_sha1_80;
     return null;
@@ -1182,37 +1179,27 @@ pub fn offersDtls13(datagram: []const u8) bool {
 // Transcript + framing helpers (shared by the server and the test client)
 // ---------------------------------------------------------------------------
 
-/// Feed one handshake message into a transcript hash using its DTLS-form
-/// single-fragment 12-byte header (fragment_offset=0, fragment_length=length),
-/// preserving message_seq (RFC 9147 §5.2).
+/// Feed one handshake message into a transcript hash using the normalized
+/// 4-byte TLS 1.3 handshake header (`msg_type || uint24 length`), ignoring
+/// `message_seq`/fragmentation per RFC 9147 §5.2.
 pub fn feedTranscript13(t: *Sha256, msg_type: dhs.HandshakeType, message_seq: u16, body: []const u8) void {
-    var hdr_buf: [dhs.handshake_header_len]u8 = undefined;
-    const hdr = dhs.Header{
-        .msg_type = msg_type,
-        .length = @intCast(body.len),
-        .message_seq = message_seq,
-        .fragment_offset = 0,
-        .fragment_length = @intCast(body.len),
+    _ = message_seq;
+    const len: u24 = @intCast(body.len);
+    const hdr = [_]u8{
+        @backingInt(msg_type),
+        @intCast(len >> 16),
+        @intCast((len >> 8) & 0xff),
+        @intCast(len & 0xff),
     };
-    const enc = hdr.encode(&hdr_buf) catch return; // 12-byte buf always fits
-    t.update(enc);
+    t.update(&hdr);
     t.update(body);
 }
 
-/// Feed the RFC 8446 §4.4.1 synthetic `message_hash` (type 254) replacing the
-/// first ClientHello, using the DTLS-form header (message_seq 0). Both endpoints
-/// use this identical convention.
+/// Feed the RFC 8446 §4.4.1 / RFC 9147 §5.2 synthetic `message_hash`
+/// (type 254) replacing ClientHello1, using the 4-byte TLS 1.3 header.
 pub fn feedSynthetic(t: *Sha256, ch1_hash: [hash_len]u8) void {
-    var hdr_buf: [dhs.handshake_header_len]u8 = undefined;
-    const hdr = dhs.Header{
-        .msg_type = @fromBackingInt(@intCast(254)), // message_hash
-        .length = hash_len,
-        .message_seq = 0,
-        .fragment_offset = 0,
-        .fragment_length = hash_len,
-    };
-    const enc = hdr.encode(&hdr_buf) catch return;
-    t.update(enc);
+    const hdr = [_]u8{ 254, 0, 0, hash_len };
+    t.update(&hdr);
     t.update(&ch1_hash);
 }
 
@@ -2634,4 +2621,55 @@ test "DTLS 1.3 PQ hybrid rejects malformed/truncated hybrid key_share without se
     var out: [flight_cap]u8 = undefined;
     try testing.expect(setup.term.handleDatagram(addr, dg[0..n], 100, &out) == null);
     try testing.expect(!setup.term.owns(addr));
+}
+
+test "DTLS 1.3 feedTranscript13 normalizes to 4-byte TLS 1.3 header independent of message_seq" {
+    try testing.expect(browser_interop_caveat_held);
+
+    const payload = "hello-dtls13-transcript";
+    var t0 = Sha256.init(.{});
+    var t7 = Sha256.init(.{});
+    var t42 = Sha256.init(.{});
+    var manual = Sha256.init(.{});
+
+    feedTranscript13(&t0, .client_hello, 0, payload);
+    feedTranscript13(&t7, .client_hello, 7, payload);
+    feedTranscript13(&t42, .client_hello, 42, payload);
+
+    const len: u24 = @intCast(payload.len);
+    const tls13_hdr = [_]u8{
+        @backingInt(dhs.HandshakeType.client_hello),
+        @intCast(len >> 16),
+        @intCast((len >> 8) & 0xff),
+        @intCast(len & 0xff),
+    };
+    manual.update(&tls13_hdr);
+    manual.update(payload);
+
+    const expected = manual.peek();
+    try testing.expectEqualSlices(u8, &expected, &t0.peek());
+    try testing.expectEqualSlices(u8, &expected, &t7.peek());
+    try testing.expectEqualSlices(u8, &expected, &t42.peek());
+
+    // Synthetic message_hash also uses normalized 4-byte header (type 254, len 32).
+    var syn = Sha256.init(.{});
+    var syn_manual = Sha256.init(.{});
+    feedSynthetic(&syn, expected);
+    syn_manual.update(&[_]u8{ 254, 0, 0, hash_len });
+    syn_manual.update(&expected);
+    try testing.expectEqualSlices(u8, &syn_manual.peek(), &syn.peek());
+
+    // SRTP profile preference: AEAD_AES_128_GCM > AEAD_AES_256_GCM > AES128_CM_SHA1_80.
+    var ext_buf: [32]u8 = undefined;
+    const all3 = try dtls_srtp.encodeUseSrtp(&.{
+        dtls_srtp.profile_aes128_cm_sha1_80,
+        dtls_srtp.profile_aead_aes_256_gcm,
+        dtls_srtp.profile_aead_aes_128_gcm,
+    }, "", &ext_buf);
+    try testing.expectEqual(@as(?u16, dtls_srtp.profile_aead_aes_128_gcm), selectSrtpProfile(all3));
+    const two = try dtls_srtp.encodeUseSrtp(&.{
+        dtls_srtp.profile_aes128_cm_sha1_80,
+        dtls_srtp.profile_aead_aes_256_gcm,
+    }, "", &ext_buf);
+    try testing.expectEqual(@as(?u16, dtls_srtp.profile_aead_aes_256_gcm), selectSrtpProfile(two));
 }

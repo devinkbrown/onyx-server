@@ -16,10 +16,34 @@ const hkdf_tls13 = @import("../crypto/hkdf_tls13.zig");
 
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 
-/// SRTP protection profiles (RFC 5764 §4.1.2). Onyx Server offers the SDES-equivalent
-/// AES-128-CM + HMAC-SHA1-80 profile that `srtp.zig` implements.
+/// SRTP protection profiles (RFC 5764 §4.1.2 / RFC 7714).
 pub const profile_aes128_cm_sha1_80: u16 = 0x0001;
 pub const profile_aes128_cm_sha1_32: u16 = 0x0002;
+pub const profile_aead_aes_128_gcm: u16 = 0x0007;
+pub const profile_aead_aes_256_gcm: u16 = 0x0008;
+
+pub const max_master_key_len: usize = 32;
+pub const max_master_salt_len: usize = 14;
+
+pub fn isSupportedProfile(profile: u16) bool {
+    return profile == profile_aes128_cm_sha1_80 or
+        profile == profile_aead_aes_128_gcm or
+        profile == profile_aead_aes_256_gcm;
+}
+
+pub fn profileKeyLen(profile: u16) usize {
+    return switch (profile) {
+        profile_aead_aes_256_gcm => 32,
+        else => 16,
+    };
+}
+
+pub fn profileSaltLen(profile: u16) usize {
+    return switch (profile) {
+        profile_aead_aes_128_gcm, profile_aead_aes_256_gcm => 12,
+        else => 14,
+    };
+}
 
 /// RFC 5764 §4.2 keying-material label for the TLS exporter.
 pub const exporter_label = "EXTRACTOR-dtls_srtp";
@@ -58,8 +82,9 @@ pub fn prfSha256(secret: []const u8, label: []const u8, seed: []const u8, out: [
 /// `srtp.deriveSessionKeys`. `client` protects the client→server stream and the
 /// server uses it to unprotect; `server` is the reverse.
 pub const ExportedKeys = struct {
-    client: [srtp.master_key_len + srtp.master_salt_len]u8,
-    server: [srtp.master_key_len + srtp.master_salt_len]u8,
+    profile: u16 = profile_aes128_cm_sha1_80,
+    client: [max_master_key_len + max_master_salt_len]u8 = @splat(0),
+    server: [max_master_key_len + max_master_salt_len]u8 = @splat(0),
 
     pub fn clientMaster(self: *const ExportedKeys) [srtp.master_key_len]u8 {
         return self.client[0..srtp.master_key_len].*;
@@ -73,12 +98,35 @@ pub const ExportedKeys = struct {
     pub fn serverSalt(self: *const ExportedKeys) [srtp.master_salt_len]u8 {
         return self.server[srtp.master_key_len..][0..srtp.master_salt_len].*;
     }
+    pub fn clientKeySlice(self: *const ExportedKeys) []const u8 {
+        return self.client[0..profileKeyLen(self.profile)];
+    }
+    pub fn clientSaltSlice(self: *const ExportedKeys) []const u8 {
+        const klen = profileKeyLen(self.profile);
+        return self.client[klen..][0..profileSaltLen(self.profile)];
+    }
+    pub fn serverKeySlice(self: *const ExportedKeys) []const u8 {
+        return self.server[0..profileKeyLen(self.profile)];
+    }
+    pub fn serverSaltSlice(self: *const ExportedKeys) []const u8 {
+        const klen = profileKeyLen(self.profile);
+        return self.server[klen..][0..profileSaltLen(self.profile)];
+    }
 };
 
 /// Extract SRTP keying material from the DTLS master secret (RFC 5764 §4.2):
 /// PRF(master_secret, "EXTRACTOR-dtls_srtp", client_random || server_random),
-/// split as client_key(16) || server_key(16) || client_salt(14) || server_salt(14).
+/// split as client_key || server_key || client_salt || server_salt.
 pub fn exportSrtpKeys(
+    master_secret: []const u8,
+    client_random: [32]u8,
+    server_random: [32]u8,
+) ExportedKeys {
+    return exportSrtpKeysForProfile(profile_aes128_cm_sha1_80, master_secret, client_random, server_random);
+}
+
+pub fn exportSrtpKeysForProfile(
+    profile: u16,
     master_secret: []const u8,
     client_random: [32]u8,
     server_random: [32]u8,
@@ -87,19 +135,22 @@ pub fn exportSrtpKeys(
     @memcpy(seed[0..32], &client_random);
     @memcpy(seed[32..64], &server_random);
 
-    var km: [2 * (srtp.master_key_len + srtp.master_salt_len)]u8 = undefined;
-    prfSha256(master_secret, exporter_label, &seed, &km);
-    return splitSrtpKeyMaterial(&km);
+    const klen = profileKeyLen(profile);
+    const slen = profileSaltLen(profile);
+    var km: [2 * (max_master_key_len + max_master_salt_len)]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &km);
+    prfSha256(master_secret, exporter_label, &seed, km[0 .. 2 * (klen + slen)]);
+    return splitSrtpKeyMaterialForProfile(profile, km[0 .. 2 * (klen + slen)]);
 }
 
 /// Split raw SRTP keying material
-/// (`client_key(16) || server_key(16) || client_salt(14) || server_salt(14)`)
+/// (`client_key || server_key || client_salt || server_salt`)
 /// into per-direction `ExportedKeys` (RFC 5764 §4.2 ordering). Shared by the
 /// 1.2 (PRF) and 1.3 (exporter) paths.
-fn splitSrtpKeyMaterial(km: *const [2 * (srtp.master_key_len + srtp.master_salt_len)]u8) ExportedKeys {
-    const klen = srtp.master_key_len;
-    const slen = srtp.master_salt_len;
-    var out: ExportedKeys = undefined;
+fn splitSrtpKeyMaterialForProfile(profile: u16, km: []const u8) ExportedKeys {
+    const klen = profileKeyLen(profile);
+    const slen = profileSaltLen(profile);
+    var out: ExportedKeys = .{ .profile = profile };
     @memcpy(out.client[0..klen], km[0..klen]);
     @memcpy(out.server[0..klen], km[klen .. 2 * klen]);
     @memcpy(out.client[klen..][0..slen], km[2 * klen ..][0..slen]);
@@ -109,19 +160,21 @@ fn splitSrtpKeyMaterial(km: *const [2 * (srtp.master_key_len + srtp.master_salt_
 
 /// Extract SRTP keying material from a DTLS 1.3 `exporter_master_secret`
 /// (RFC 9147 keys via the RFC 8446 §7.5 TLS-Exporter) using the RFC 5764 label
-/// "EXTRACTOR-dtls_srtp" with an empty context. The output split matches the 1.2
-/// path (`exportSrtpKeys`); only the derivation differs (TLS 1.3 exporter vs the
-/// 1.2 PRF over the two randoms). Hash is SHA-256 (the WebRTC DTLS 1.3 suite).
-/// Groundwork for the DTLS 1.3 handshake engine (a later increment); the 1.2
-/// termination path uses `exportSrtpKeys`.
+/// "EXTRACTOR-dtls_srtp" with an empty context.
 pub fn exportSrtpKeysTls13(exporter_master_secret: [32]u8) hkdf_tls13.Error!ExportedKeys {
+    return exportSrtpKeysTls13ForProfile(profile_aes128_cm_sha1_80, exporter_master_secret);
+}
+
+pub fn exportSrtpKeysTls13ForProfile(profile: u16, exporter_master_secret: [32]u8) hkdf_tls13.Error!ExportedKeys {
     const KS = hkdf_tls13.KeySchedule(.sha256);
     var ems = KS.SecretBytes.init(exporter_master_secret);
     defer ems.wipe();
-    var km: [2 * (srtp.master_key_len + srtp.master_salt_len)]u8 = undefined;
+    const klen = profileKeyLen(profile);
+    const slen = profileSaltLen(profile);
+    var km: [2 * (max_master_key_len + max_master_salt_len)]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &km);
-    try KS.exportKeyingMaterial(&ems, exporter_label, "", &km);
-    return splitSrtpKeyMaterial(&km);
+    try KS.exportKeyingMaterial(&ems, exporter_label, "", km[0 .. 2 * (klen + slen)]);
+    return splitSrtpKeyMaterialForProfile(profile, km[0 .. 2 * (klen + slen)]);
 }
 
 pub const UseSrtpError = error{ Truncated, BadLength };

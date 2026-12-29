@@ -696,7 +696,7 @@ fn webrtcCryptoFixture(allocator: std.mem.Allocator) !webrtc.PhysicalSnapshot {
     var hub = sfu_srtp.SfuSrtp.init(allocator);
     defer hub.wipe();
     const addr = try media_transport.TransportAddress.fromBytes(&.{ 127, 0, 0, 1 }, 9041);
-    if (!hub.noteEstablished(addr, std.mem.zeroes(sfu_srtp.ExportedKeys))) return error.Unexpected;
+    if (!hub.noteEstablished(addr, .{})) return error.Unexpected;
     var srtp = try hub.capture(allocator);
     errdefer srtp.deinit();
     var fp_buf: [128]u8 = @splat(0);

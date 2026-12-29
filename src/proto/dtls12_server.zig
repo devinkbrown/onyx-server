@@ -86,7 +86,11 @@ pub const Session = struct {
 
     client_random: [32]u8 = @splat(0),
     server_random: [32]u8 = @splat(0),
+    curve: msg.NamedCurve = .secp256r1,
     ecdhe: kx.KeyPair = undefined,
+    x25519: kx.X25519KeyPair = .{ .secret = @splat(0), .public = @splat(0) },
+    use_ems: bool = false,
+    use_reneg_info: bool = false,
     srtp_profile: u16 = 0,
 
     transcript: Sha256 = undefined,
@@ -141,6 +145,7 @@ pub const Session = struct {
         std.crypto.secureZero(u8, &self.master_secret);
         std.crypto.secureZero(u8, std.mem.asBytes(&self.key_block));
         std.crypto.secureZero(u8, &self.ecdhe.secret);
+        std.crypto.secureZero(u8, &self.x25519.secret);
         std.crypto.secureZero(u8, std.mem.asBytes(&self.srtp_keys));
         self.* = .{};
     }
@@ -173,8 +178,13 @@ pub const Terminator = struct {
         last_activity_ms: i64,
         client_random: [32]u8,
         server_random: [32]u8,
+        curve: msg.NamedCurve = .secp256r1,
         ecdhe_secret: [32]u8,
         ecdhe_public: [65]u8,
+        x25519_secret: [32]u8 = @splat(0),
+        x25519_public: [32]u8 = @splat(0),
+        use_ems: bool = false,
+        use_reneg_info: bool = false,
         srtp_profile: u16,
         transcript: peer_verify.TranscriptState,
         master_secret: [kx.master_secret_length]u8,
@@ -206,6 +216,9 @@ pub const Terminator = struct {
                 .last_activity_ms = source.last_activity_ms,
                 .client_random = source.client_random,
                 .server_random = source.server_random,
+                .curve = source.curve,
+                .use_ems = source.use_ems,
+                .use_reneg_info = source.use_reneg_info,
                 .srtp_profile = source.srtp_profile,
                 .master_secret = source.master_secret,
                 .have_keys = source.have_keys,
@@ -219,8 +232,10 @@ pub const Terminator = struct {
                 .have_client_pubkey = source.have_client_pubkey,
                 .client_cert_digest = source.client_cert_digest,
                 .epoch0_write_seq = source.epoch0_write_seq,
-                .ecdhe_secret = source.ecdhe.secret,
-                .ecdhe_public = source.ecdhe.public,
+                .ecdhe_secret = if (source.curve == .secp256r1) source.ecdhe.secret else @splat(0),
+                .ecdhe_public = if (source.curve == .secp256r1) source.ecdhe.public else @splat(0),
+                .x25519_secret = if (source.curve == .x25519) source.x25519.secret else @splat(0),
+                .x25519_public = if (source.curve == .x25519) source.x25519.public else @splat(0),
                 .transcript = transcript,
                 .key_block = if (source.have_keys) source.key_block else null,
                 .srtp_keys = if (source.state == .established) source.srtp_keys else null,
@@ -239,14 +254,22 @@ pub const Terminator = struct {
         pub fn validate(self: *const SessionSnapshot) !void {
             if ((self.addr.ip_len != 4 and self.addr.ip_len != 16) or self.addr.port == 0 or
                 self.flight4_len == 0 or self.flight4_len > flight4_cap or self.flight6_len > flight6_cap or
-                self.epoch0_write_seq == 0 or self.srtp_profile != dtls_srtp.profile_aes128_cm_sha1_80) return error.InvalidSnapshot;
+                self.epoch0_write_seq == 0 or !dtls_srtp.isSupportedProfile(self.srtp_profile)) return error.InvalidSnapshot;
             for (self.addr.ip[self.addr.ip_len..]) |byte| if (byte != 0) return error.InvalidSnapshot;
             for (self.flight4[self.flight4_len..]) |byte| if (byte != 0) return error.InvalidSnapshot;
             for (self.flight6[self.flight6_len..]) |byte| if (byte != 0) return error.InvalidSnapshot;
             try self.transcript.validate();
-            // Constant-time [d]G: the carried ECDHE scalar is secret.
-            const public = kx.publicFromSecret(self.ecdhe_secret) orelse return error.InvalidSnapshot;
-            if (!std.crypto.timing_safe.eql([65]u8, public, self.ecdhe_public)) return error.InvalidSnapshot;
+            switch (self.curve) {
+                .secp256r1 => {
+                    // Constant-time [d]G: the carried ECDHE scalar is secret.
+                    const public = kx.publicFromSecret(self.ecdhe_secret) orelse return error.InvalidSnapshot;
+                    if (!std.crypto.timing_safe.eql([65]u8, public, self.ecdhe_public)) return error.InvalidSnapshot;
+                },
+                .x25519 => {
+                    const public = kx.x25519PublicFromSecret(self.x25519_secret);
+                    if (!std.crypto.timing_safe.eql([32]u8, public, self.x25519_public)) return error.InvalidSnapshot;
+                },
+            }
             if (self.have_keys != self.got_cke or self.have_keys != (self.key_block != null) or self.have_client_pubkey != (self.client_public != null)) return error.InvalidSnapshot;
             if (self.client_public) |point| _ = try ecdsa_p256.parsePublicKeySec1(&point);
             if (self.client_cert_verified and (!self.have_client_pubkey or !self.got_client_cv)) return error.InvalidSnapshot;
@@ -259,7 +282,7 @@ pub const Terminator = struct {
             }
             if (self.state == .established) {
                 if (!self.have_keys or !self.got_ccs or self.srtp_keys == null) return error.InvalidSnapshot;
-                var exported = dtls_srtp.exportSrtpKeys(&self.master_secret, self.client_random, self.server_random);
+                var exported = dtls_srtp.exportSrtpKeysForProfile(self.srtp_profile, &self.master_secret, self.client_random, self.server_random);
                 defer std.crypto.secureZero(u8, std.mem.asBytes(&exported));
                 if (!std.meta.eql(exported, self.srtp_keys.?)) return error.InvalidSnapshot;
             } else if (self.srtp_keys != null or self.flight6_len != 0) return error.InvalidSnapshot;
@@ -275,6 +298,9 @@ pub const Terminator = struct {
             session.last_activity_ms = self.last_activity_ms;
             session.client_random = self.client_random;
             session.server_random = self.server_random;
+            session.curve = self.curve;
+            session.use_ems = self.use_ems;
+            session.use_reneg_info = self.use_reneg_info;
             session.srtp_profile = self.srtp_profile;
             session.master_secret = self.master_secret;
             session.have_keys = self.have_keys;
@@ -289,6 +315,7 @@ pub const Terminator = struct {
             session.client_cert_digest = self.client_cert_digest;
             session.epoch0_write_seq = self.epoch0_write_seq;
             session.ecdhe = .{ .secret = self.ecdhe_secret, .public = self.ecdhe_public };
+            session.x25519 = .{ .secret = self.x25519_secret, .public = self.x25519_public };
             session.transcript = try self.transcript.restore();
             if (self.key_block) |keys| session.key_block = keys;
             if (self.srtp_keys) |keys| session.srtp_keys = keys;
@@ -731,6 +758,9 @@ pub const Terminator = struct {
         s.state = .expect_client_finish;
         s.client_random = ch.random;
         s.srtp_profile = profile;
+        s.use_ems = ch.offers_ems;
+        s.use_reneg_info = ch.offers_reneg_info;
+        s.curve = if (ch.offers_x25519) .x25519 else if (ch.offers_p256) .secp256r1 else return null;
         s.epoch0_write_seq = 1;
         // Mutual auth (#64): request + possession-verify the peer's client cert
         // when this terminator is configured to AND a fingerprint is bound for
@@ -746,7 +776,16 @@ pub const Terminator = struct {
         var ecdhe_seed: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &ecdhe_seed);
         rng.bytes(&ecdhe_seed);
-        s.ecdhe = kx.generateKeyPair(ecdhe_seed);
+        switch (s.curve) {
+            .x25519 => {
+                s.x25519 = kx.generateX25519KeyPair(ecdhe_seed);
+                s.ecdhe = .{ .secret = @splat(0), .public = @splat(0) };
+            },
+            .secp256r1 => {
+                s.ecdhe = kx.generateKeyPair(ecdhe_seed);
+                s.x25519 = .{ .secret = @splat(0), .public = @splat(0) };
+            },
+        }
 
         s.transcript = Sha256.init(.{});
         // Transcript begins with the second ClientHello (cookie exchange excluded).
@@ -765,17 +804,22 @@ pub const Terminator = struct {
         const s = self.find(addr) orelse return null;
         if (s.state != .expect_client_finish) return null;
         if (s.got_cke or (s.mutual_auth and !s.got_client_cert)) return null;
-        const client_point = msg.parseClientKeyExchange(body) catch return null;
+        const client_point = msg.parseClientKeyExchangeForCurve(body, s.curve) catch return null;
 
-        var pre_master = kx.computeSharedSecret(s.ecdhe.secret, client_point) catch return null;
+        var pre_master: [32]u8 = switch (s.curve) {
+            .x25519 => kx.computeX25519SharedSecret(s.x25519.secret, client_point[0..32].*) catch return null,
+            .secp256r1 => kx.computeSharedSecret(s.ecdhe.secret, client_point[0..65].*) catch return null,
+        };
         defer std.crypto.secureZero(u8, &pre_master);
-        s.master_secret = kx.masterSecret(&pre_master, s.client_random, s.server_random);
+        feedTranscript(&s.transcript, .client_key_exchange, message_seq, body);
+        s.master_secret = if (s.use_ems)
+            kx.extendedMasterSecret(&pre_master, s.transcript.peek())
+        else
+            kx.masterSecret(&pre_master, s.client_random, s.server_random);
         s.key_block = msg.deriveKeyBlock(&s.master_secret, s.client_random, s.server_random);
         s.have_keys = true;
         s.got_cke = true;
         s.last_activity_ms = now_ms;
-
-        feedTranscript(&s.transcript, .client_key_exchange, message_seq, body);
         return null; // no response until Finished
     }
 
@@ -908,8 +952,8 @@ pub const Terminator = struct {
 
         const resp = self.emitFlight6(s, &server_vd, out) orelse return null;
 
-        // Derive + store the SRTP keying material (RFC 5764 §4.2).
-        s.srtp_keys = dtls_srtp.exportSrtpKeys(&s.master_secret, s.client_random, s.server_random);
+        // Derive + store the SRTP keying material (RFC 5764 §4.2 / RFC 7714).
+        s.srtp_keys = dtls_srtp.exportSrtpKeysForProfile(s.srtp_profile, &s.master_secret, s.client_random, s.server_random);
         s.state = .established;
         s.last_activity_ms = now_ms;
         return resp;
@@ -932,7 +976,10 @@ pub const Terminator = struct {
 
         // ServerHello (msg_seq 1)
         {
-            const sh = msg.buildServerHello(&body_buf, s.server_random, msg.cipher_ecdhe_ecdsa_aes128_gcm_sha256, s.srtp_profile) catch return null;
+            const sh = msg.buildServerHelloEx(&body_buf, s.server_random, msg.cipher_ecdhe_ecdsa_aes128_gcm_sha256, s.srtp_profile, .{
+                .ems = s.use_ems,
+                .reneg_info = s.use_reneg_info,
+            }) catch return null;
             feedTranscript(&s.transcript, .server_hello, server_hello_seq, sh);
             total += framePlaintextHandshake(out[total..], .server_hello, server_hello_seq, 0, s.epoch0_write_seq, sh) catch return null;
             s.epoch0_write_seq += 1;
@@ -946,15 +993,19 @@ pub const Terminator = struct {
         }
         // ServerKeyExchange (msg_seq 3)
         {
+            const pub_bytes: []const u8 = switch (s.curve) {
+                .x25519 => &s.x25519.public,
+                .secp256r1 => &s.ecdhe.public,
+            };
             var signed_buf: [160]u8 = undefined;
-            const signed = msg.serverKeyExchangeSignedData(&signed_buf, s.client_random, s.server_random, s.ecdhe.public) catch return null;
+            const signed = msg.serverKeyExchangeSignedDataForCurve(&signed_buf, s.client_random, s.server_random, s.curve, pub_bytes) catch return null;
             var hedge_noise: [ecdsa_p256.noise_length]u8 = undefined;
             self.csprng.random().bytes(&hedge_noise);
             defer std.crypto.secureZero(u8, &hedge_noise);
             const sig = ecdsa_p256.signHedged(signed, self.cert_key, hedge_noise) catch return null;
             var sig_der_buf: [ecdsa_p256.Signature.der_encoded_length_max]u8 = undefined;
             const sig_der = ecdsa_p256.signatureToDer(sig, &sig_der_buf) catch return null;
-            const ske = msg.buildServerKeyExchange(&body_buf, s.ecdhe.public, sig_der) catch return null;
+            const ske = msg.buildServerKeyExchangeForCurve(&body_buf, s.curve, pub_bytes, sig_der) catch return null;
             feedTranscript(&s.transcript, .server_key_exchange, server_hello_seq + 2, ske);
             total += framePlaintextHandshake(out[total..], .server_key_exchange, server_hello_seq + 2, 0, s.epoch0_write_seq, ske) catch return null;
             s.epoch0_write_seq += 1;
@@ -1015,10 +1066,14 @@ pub const Terminator = struct {
 };
 
 /// Choose the best SRTP profile we support from a use_srtp extension body.
-/// Prefers AES-128-CM-HMAC-SHA1-80 (the WebRTC-mandatory profile `srtp.zig`
-/// implements). Returns null if none offered / body absent.
+/// Prefers AEAD_AES_128_GCM (0x0007), then AEAD_AES_256_GCM (0x0008), then
+/// AES-128-CM-HMAC-SHA1-80 (0x0001). Returns null if none offered / absent.
 pub fn selectSrtpProfile(use_srtp_body: []const u8) ?u16 {
     if (use_srtp_body.len == 0) return null;
+    if (dtls_srtp.offersProfile(use_srtp_body, dtls_srtp.profile_aead_aes_128_gcm))
+        return dtls_srtp.profile_aead_aes_128_gcm;
+    if (dtls_srtp.offersProfile(use_srtp_body, dtls_srtp.profile_aead_aes_256_gcm))
+        return dtls_srtp.profile_aead_aes_256_gcm;
     if (dtls_srtp.offersProfile(use_srtp_body, dtls_srtp.profile_aes128_cm_sha1_80))
         return dtls_srtp.profile_aes128_cm_sha1_80;
     return null;
@@ -2217,4 +2272,201 @@ test "dtls12 security: epoch-0 Finished is rejected and acquire prefers evicting
     chosen.got_cke = true;
     try testing.expect(setup.term.handleDatagram(intruder, &epoch0_fin, 1001, &out_buf) == null);
     try testing.expectEqual(State.expect_client_finish, chosen.state);
+}
+
+test "DTLS 1.2 EMS + reneg_info + X25519 + AEAD_AES_128_GCM handshake and snapshot round-trip" {
+    var setup = try makeTerminator(0xB7);
+    defer testing.allocator.free(setup.sessions);
+    defer setup.term.deinit();
+    var term = &setup.term;
+    const addr = testAddr(42, 7442);
+
+    var client_random: [32]u8 = undefined;
+    for (&client_random, 0..) |*b, i| b.* = @truncate((i *% 11) +% 5);
+    const client_x = kx.generateX25519KeyPair(@splat(0x4e));
+    const offered_profiles = [_]u16{
+        dtls_srtp.profile_aead_aes_128_gcm,
+        dtls_srtp.profile_aes128_cm_sha1_80,
+    };
+
+    var out: [2048]u8 = undefined;
+    var ch1_body: [512]u8 = undefined;
+    const ch1b = try msg.buildClientHello(&ch1_body, .{
+        .random = client_random,
+        .srtp_profiles = &offered_profiles,
+        .offer_ems = true,
+        .offer_reneg_info = true,
+        .offer_x25519 = true,
+    });
+    var ch1_dg: [600]u8 = undefined;
+    const ch1_len = try framePlaintextHandshake(&ch1_dg, .client_hello, 0, 0, 0, ch1b);
+    const hvr_dg = term.handleDatagram(addr, ch1_dg[0..ch1_len], 200, &out) orelse return error.TestUnexpectedResult;
+    const hvr_rec = try record.RecordHeader.decode(hvr_dg);
+    const hvr_hh = try dhs.Header.decode(hvr_rec.fragment);
+    const cookie = try dhs.parseHelloVerifyRequest(hvr_rec.fragment[dhs.handshake_header_len..][0..hvr_hh.hdr.length]);
+
+    var ts = Sha256.init(.{});
+    var ch2_body: [512]u8 = undefined;
+    const ch2b = try msg.buildClientHello(&ch2_body, .{
+        .random = client_random,
+        .cookie = cookie,
+        .srtp_profiles = &offered_profiles,
+        .offer_ems = true,
+        .offer_reneg_info = true,
+        .offer_x25519 = true,
+    });
+    feedTranscript(&ts, .client_hello, 1, ch2b);
+    var ch2_dg: [700]u8 = undefined;
+    const ch2_len = try framePlaintextHandshake(&ch2_dg, .client_hello, 1, 0, 1, ch2b);
+    const flight4 = term.handleDatagram(addr, ch2_dg[0..ch2_len], 201, &out) orelse return error.TestUnexpectedResult;
+
+    var server_random: [32]u8 = @splat(0);
+    var server_x_pub: [32]u8 = @splat(0);
+    var off: usize = 0;
+    while (off < flight4.len) {
+        const rdec = try record.RecordHeader.decode(flight4[off..]);
+        off += rdec.consumed;
+        const hh = try dhs.Header.decode(rdec.fragment);
+        const mbody = rdec.fragment[dhs.handshake_header_len..][0..hh.hdr.length];
+        switch (hh.hdr.msg_type) {
+            .server_hello => {
+                const sh = try msg.parseServerHello(mbody);
+                try testing.expect(sh.ems);
+                try testing.expect(sh.reneg_info);
+                try testing.expectEqual(@as(?u16, dtls_srtp.profile_aead_aes_128_gcm), sh.srtp_profile);
+                server_random = sh.random;
+                feedTranscript(&ts, .server_hello, hh.hdr.message_seq, mbody);
+            },
+            .certificate => {
+                const cert_der = try msg.parseCertificate(mbody);
+                try testing.expectEqualSlices(u8, term.certDer(), cert_der);
+                feedTranscript(&ts, .certificate, hh.hdr.message_seq, mbody);
+            },
+            .server_key_exchange => {
+                try testing.expect(mbody.len > 4 + 32 + 4);
+                try testing.expectEqual(msg.ec_curve_type_named, mbody[0]);
+                try testing.expectEqual(msg.named_curve_x25519, std.mem.readInt(u16, mbody[1..3], .big));
+                try testing.expectEqual(@as(u8, msg.x25519_point_len), mbody[3]);
+                @memcpy(&server_x_pub, mbody[4..36]);
+                const sig_len = std.mem.readInt(u16, mbody[38..40], .big);
+                const sig_der = mbody[40..][0..sig_len];
+                var signed_buf: [160]u8 = undefined;
+                const signed = try msg.serverKeyExchangeSignedDataForCurve(&signed_buf, client_random, server_random, .x25519, &server_x_pub);
+                const sig = try ecdsa_p256.signatureFromDer(sig_der);
+                try testing.expect(ecdsa_p256.verify(sig, signed, term.certPublicKey()));
+                feedTranscript(&ts, .server_key_exchange, hh.hdr.message_seq, mbody);
+            },
+            .server_hello_done => {
+                feedTranscript(&ts, .server_hello_done, hh.hdr.message_seq, mbody);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    var cke_body: [64]u8 = undefined;
+    const cke = try msg.buildClientKeyExchangeBytes(&cke_body, &client_x.public);
+    // RFC 7627: CKE must be in the transcript BEFORE computing session_hash.
+    feedTranscript(&ts, .client_key_exchange, 2, cke);
+    const session_hash = ts.peek();
+    const pre_master = try kx.computeX25519SharedSecret(client_x.secret, server_x_pub);
+    const master_secret = kx.extendedMasterSecret(&pre_master, session_hash);
+    const key_block = msg.deriveKeyBlock(&master_secret, client_random, server_random);
+
+    var flight5: [1024]u8 = undefined;
+    var f5_len: usize = 0;
+    f5_len += try framePlaintextHandshake(flight5[f5_len..], .client_key_exchange, 2, 0, 2, cke);
+    f5_len += (try record.writePlaintext(.change_cipher_spec, 0, 3, &.{0x01}, flight5[f5_len..])).len;
+    const client_vd = kx.verifyData(&master_secret, "client finished", session_hash);
+    f5_len += try frameEncryptedHandshake(
+        flight5[f5_len..],
+        key_block.client_write_key,
+        key_block.client_write_iv,
+        1,
+        0,
+        .finished,
+        3,
+        &client_vd,
+    );
+    feedTranscript(&ts, .finished, 3, &client_vd);
+
+    const flight6 = term.handleDatagram(addr, flight5[0..f5_len], 202, &out) orelse return error.TestUnexpectedResult;
+    var f6_off: usize = 0;
+    var verified_server_fin = false;
+    while (f6_off < flight6.len) {
+        const rdec = try record.RecordHeader.decode(flight6[f6_off..]);
+        f6_off += rdec.consumed;
+        if (rdec.hdr.content_type == .handshake) {
+            var pt: [64]u8 = undefined;
+            const hs = try record.openGcm(key_block.server_write_key, key_block.server_write_iv, .handshake, rdec.hdr.seqNum(), rdec.fragment, &pt);
+            const hh = try dhs.Header.decode(hs);
+            try testing.expectEqual(dhs.HandshakeType.finished, hh.hdr.msg_type);
+            const expected_vd = kx.verifyData(&master_secret, "server finished", ts.peek());
+            try testing.expectEqualSlices(u8, &expected_vd, hs[dhs.handshake_header_len..][0..hh.hdr.length]);
+            verified_server_fin = true;
+        }
+    }
+    try testing.expect(verified_server_fin);
+
+    try testing.expect(term.established(addr));
+    try testing.expectEqual(@as(?u16, dtls_srtp.profile_aead_aes_128_gcm), term.srtpProfile(addr));
+    const expected_keys = dtls_srtp.exportSrtpKeysForProfile(dtls_srtp.profile_aead_aes_128_gcm, &master_secret, client_random, server_random);
+    const server_keys = term.exportedKeys(addr) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(dtls_srtp.profile_aead_aes_128_gcm, server_keys.profile);
+    try testing.expectEqualSlices(u8, expected_keys.clientKeySlice(), server_keys.clientKeySlice());
+    try testing.expectEqualSlices(u8, expected_keys.clientSaltSlice(), server_keys.clientSaltSlice());
+    try testing.expectEqualSlices(u8, expected_keys.serverKeySlice(), server_keys.serverKeySlice());
+    try testing.expectEqualSlices(u8, expected_keys.serverSaltSlice(), server_keys.serverSaltSlice());
+
+    // Capture + restore preserves EMS, reneg_info, X25519 curve, and AEAD-GCM keys.
+    var snap = try term.capture(testing.allocator);
+    defer snap.deinit();
+    var restored = try Terminator.prepareRestore(testing.allocator, &snap, .{
+        .cert_digest = peer_verify.certDigest(term.certDer()),
+        .session_capacity = term.sessions.len,
+        .request_client_cert = term.request_client_cert,
+    });
+    defer restored.deinit();
+    const rs = restored.term.find(addr) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(msg.NamedCurve.x25519, rs.curve);
+    try testing.expect(rs.use_ems);
+    try testing.expect(rs.use_reneg_info);
+    try testing.expectEqual(@as(?u16, dtls_srtp.profile_aead_aes_128_gcm), restored.term.srtpProfile(addr));
+    const rkeys = restored.term.exportedKeys(addr) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualSlices(u8, &expected_keys.client, &rkeys.client);
+    try testing.expectEqualSlices(u8, &expected_keys.server, &rkeys.server);
+}
+
+test "DTLS 1.2 rejects non-empty extended_master_secret and non-empty initial renegotiation_info" {
+    const buildWithExt = struct {
+        fn build(out: []u8, ext_type: u16, ext_body: []const u8) ![]const u8 {
+            var body: [512]u8 = undefined;
+            const base = try msg.buildClientHello(&body, .{
+                .random = @splat(0x21),
+                .srtp_profiles = &.{dtls_srtp.profile_aead_aes_128_gcm},
+            });
+            // Strip old extensions length (last block) and append one extension.
+            const ext_len_off = 2 + 32 + 1 + 1 + 2 + 2 + 1 + 1;
+            const old_ext_len = std.mem.readInt(u16, base[ext_len_off..][0..2], .big);
+            const new_ext_len: usize = old_ext_len + 4 + ext_body.len;
+            @memcpy(out[0..base.len], base);
+            std.mem.writeInt(u16, out[ext_len_off..][0..2], @intCast(new_ext_len), .big);
+            std.mem.writeInt(u16, out[base.len..][0..2], ext_type, .big);
+            std.mem.writeInt(u16, out[base.len + 2 ..][0..2], @intCast(ext_body.len), .big);
+            @memcpy(out[base.len + 4 ..][0..ext_body.len], ext_body);
+            return out[0 .. base.len + 4 + ext_body.len];
+        }
+    }.build;
+
+    var buf: [600]u8 = undefined;
+    // Non-empty extended_master_secret must fail closed.
+    const bad_ems = try buildWithExt(&buf, msg.ext_extended_master_secret, &.{0x00});
+    try testing.expectError(error.BadLength, msg.parseClientHello(bad_ems));
+
+    // Empty, non-zero, and oversized initial renegotiation_info must fail closed.
+    const bad_ri_empty = try buildWithExt(&buf, msg.ext_renegotiation_info, &.{});
+    try testing.expectError(error.BadLength, msg.parseClientHello(bad_ri_empty));
+    const bad_ri_nonzero = try buildWithExt(&buf, msg.ext_renegotiation_info, &.{0x01});
+    try testing.expectError(error.BadLength, msg.parseClientHello(bad_ri_nonzero));
+    const bad_ri_long = try buildWithExt(&buf, msg.ext_renegotiation_info, &.{ 0x00, 0x00 });
+    try testing.expectError(error.BadLength, msg.parseClientHello(bad_ri_long));
 }
