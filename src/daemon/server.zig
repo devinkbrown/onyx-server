@@ -168,7 +168,7 @@ pub const mode_lock_mod = @import("../proto/mode_lock.zig");
 pub const account_verify_mod = @import("account_verify.zig");
 pub const password_reset = @import("password_reset.zig");
 const dlog = @import("dlog.zig");
-const diagnostics_mod = @import("diagnostics.zig");
+pub const diagnostics_mod = @import("diagnostics.zig");
 const totp_auth = @import("totp_auth.zig");
 const wildcard_limit = @import("../proto/wildcard_limit.zig");
 pub const color_strip = @import("../proto/color_strip.zig");
@@ -229,7 +229,7 @@ const ircx_prop_providers = @import("../proto/ircx_prop_providers.zig");
 const ircx_access_store = @import("../proto/ircx_access_store.zig");
 const ircx_access_event = @import("../proto/ircx_access_event.zig");
 pub const chanmode_ext = @import("../proto/chanmode_ext.zig");
-const ircx_modex = @import("../proto/ircx_modex.zig");
+pub const ircx_modex = @import("../proto/ircx_modex.zig");
 pub const auditorium = @import("../proto/auditorium.zig");
 pub const s2s_link = @import("s2s_link.zig");
 pub const tracelog = @import("../substrate/trace.zig");
@@ -357,7 +357,7 @@ const dc_mint = @import("../crypto/dc_mint.zig");
 const acme_runner = @import("acme_runner.zig");
 const tls12_server = @import("../crypto/tls12_server.zig");
 const tls_resumption = @import("../crypto/tls_resumption.zig");
-const http_fetch = @import("http_fetch.zig");
+pub const http_fetch = @import("http_fetch.zig");
 const outbound_trust = @import("outbound_trust.zig");
 const unfurl = @import("unfurl.zig");
 const appeal = @import("appeal.zig");
@@ -520,6 +520,8 @@ const media_record_cmd = @import("server/media_record_cmd.zig");
 const status_json = @import("server/status_json.zig");
 const tls_reload = @import("server/tls_reload.zig");
 const names_projection = @import("server/names_projection.zig");
+const irc_helpers = @import("server/irc_helpers.zig");
+const net_helpers = @import("server/net_helpers.zig");
 const bot_registry_mod = @import("bot_registry.zig");
 pub const ircx_create_cmd = @import("../proto/ircx_create_cmd.zig");
 pub const ircx_auth = @import("../proto/ircx_auth.zig");
@@ -560,7 +562,7 @@ pub const deliver_handle = @import("deliver_handle.zig");
 pub const oper_mod = @import("oper.zig");
 pub const conn_class = @import("conn_class.zig");
 pub const flood_guard = @import("flood_guard.zig");
-const og_mod = @import("operator_groups.zig");
+pub const og_mod = @import("operator_groups.zig");
 pub const config_format = @import("config_format.zig");
 pub const delivery_authority = @import("delivery_authority.zig");
 pub const tls_certs = @import("tls_certs.zig");
@@ -1880,7 +1882,7 @@ pub const Numeric = enum(u16) {
     ERR_ALREADYONCHANNEL = 927,
 };
 
-fn formatNumericCode(code: Numeric, buf: []u8) []const u8 {
+pub fn formatNumericCode(code: Numeric, buf: []u8) []const u8 {
     if (buf.len < 3) return buf[0..0];
     const value: u16 = @backingInt(code);
     buf[0] = @as(u8, '0') + @as(u8, @intCast((value / 100) % 10));
@@ -6765,7 +6767,7 @@ pub const LinuxServer = struct {
     /// serializes. `[limits].num_shards` defaults to 1 (single reactor); operators
     /// opt into more. Finer-grained (Phase C / RCU lock-free reads) is future work
     /// (docs/planning/24-multithreading.md) — it improves throughput, not safety.
-    fn clampShards(config: Config) u12 {
+    pub fn clampShards(config: Config) u12 {
         const requested: usize = if (config.num_shards == 0) 1 else config.num_shards;
         const capped = @min(requested, shard_mod.max_shards);
         return @intCast(@max(@as(usize, 1), capped));
@@ -6774,7 +6776,7 @@ pub const LinuxServer = struct {
     /// Cert presence is the "TLS configured" signal (main.zig only supplies a
     /// chain when `[tls]` is enabled): a leaf chain plus any supported signing
     /// key. Shared by the implicit-TLS and wss listener gates.
-    fn certReady(config: Config) bool {
+    pub fn certReady(config: Config) bool {
         return config.tls_cert_chain.len != 0 and
             (config.tls_signing_key != null or config.tls_rsa_signing_key != null or config.tls_ecdsa_signing_key != null or config.tls_mldsa_signing_key != null);
     }
@@ -54986,795 +54988,53 @@ pub const gapA11ClearQueued = test_fixtures.gapA11ClearQueued;
 pub const gapA11RosterHas = test_fixtures.gapA11RosterHas;
 pub const m02QueuedLen = test_fixtures.m02QueuedLen;
 pub const gapA3Exchange = test_fixtures.gapA3Exchange;
-pub fn formatNumericLine(
-    line_buf: []u8,
-    nick: []const u8,
-    code: Numeric,
-    params: []const []const u8,
-    trailing: []const u8,
-) ServerError![]const u8 {
-    var out = Buf{ .storage = line_buf };
-    var code_buf: [3]u8 = undefined;
+pub const formatNumericLine = irc_helpers.formatNumericLine;
+pub const queueNumeric = irc_helpers.queueNumeric;
+pub const appendParamMode = irc_helpers.appendParamMode;
+pub const appendModeLetter = irc_helpers.appendModeLetter;
+pub const modexDirectExtFlag = irc_helpers.modexDirectExtFlag;
+pub const stripFormattingPreserveNonEmpty = irc_helpers.stripFormattingPreserveNonEmpty;
+pub const formatMessage = irc_helpers.formatMessage;
+pub const utf8PrefixWithin = irc_helpers.utf8PrefixWithin;
+pub const isValidNick = irc_helpers.isValidNick;
+pub const statusPrefixRank = irc_helpers.statusPrefixRank;
+pub const statusRankPrefix = irc_helpers.statusRankPrefix;
+pub const clientPrefixParts = irc_helpers.clientPrefixParts;
+pub const clientPrefix = irc_helpers.clientPrefix;
+const emitServerLine = irc_helpers.emitServerLine;
+const emitPing = irc_helpers.emitPing;
+pub const isAsciiDigits = irc_helpers.isAsciiDigits;
+pub const formatRelativeAge = irc_helpers.formatRelativeAge;
+pub const trustedOrigin = irc_helpers.trustedOrigin;
+pub const hasSep = irc_helpers.hasSep;
+pub const writeFileAbs = irc_helpers.writeFileAbs;
+const parseIp4 = irc_helpers.parseIp4;
+pub const banContextFor = irc_helpers.banContextFor;
+const ChannelLineKind = irc_helpers.ChannelLineKind;
+const channelLineKind = irc_helpers.channelLineKind;
+const commandTokenIs = irc_helpers.commandTokenIs;
+const containsIrcFormatting = irc_helpers.containsIrcFormatting;
+pub const rewriteDccOfferToSender = irc_helpers.rewriteDccOfferToSender;
+pub const isBlockableCtcp = irc_helpers.isBlockableCtcp;
+pub const buildGeoWhois = irc_helpers.buildGeoWhois;
+pub const hostOf = irc_helpers.hostOf;
+pub const buildOperBindingsFromConfig = irc_helpers.buildOperBindingsFromConfig;
 
-    try out.appendByte(':');
-    try out.append(protocol_inventory.currentServerName());
-    try out.appendByte(' ');
-    try out.append(formatNumericCode(code, &code_buf));
-    try out.appendByte(' ');
-    try out.append(nick);
-    for (params) |param| {
-        try out.appendByte(' ');
-        try out.append(param);
-    }
-    try out.append(" :");
-    try out.append(trailing);
-    try out.append("\r\n");
-    return out.written();
-}
-
-pub fn queueNumeric(
-    conn: *ConnState,
-    code: Numeric,
-    params: []const []const u8,
-    trailing: []const u8,
-) ServerError!void {
-    var line_buf: [default_reply_bytes]u8 = undefined;
-    const line = try formatNumericLine(&line_buf, conn.session.displayName(), code, params, trailing);
-    try appendToConn(conn, line);
-}
-
-/// Append a parameterised mode change (`+k key`, `+l 50`, `+b mask`) to the
-/// MODE echo accumulators: the letter goes into `applied` (with a sign flip when
-/// the run direction changes), the value into `targets` as ` <param>`. Buffers
-/// are generously sized; appends soft-fail rather than fault.
-pub fn appendParamMode(applied: *Buf, targets: *Buf, emitted_sign: *u8, sign: u8, letter: u8, param: []const u8) void {
-    appendModeLetter(applied, emitted_sign, sign, letter);
-    targets.appendByte(' ') catch return;
-    targets.append(param) catch return;
-}
-
-/// Append a bare mode letter (`-l`, `-k *`) to the MODE echo, flipping the sign
-/// prefix when the run direction changes.
-pub fn appendModeLetter(applied: *Buf, emitted_sign: *u8, sign: u8, letter: u8) void {
-    if (emitted_sign.* != sign) {
-        applied.appendByte(sign) catch return;
-        emitted_sign.* = sign;
-    }
-    applied.appendByte(letter) catch return;
-}
-
-pub fn modexDirectExtFlag(change: ircx_modex.ModeChange) ?chanmode_ext.ExtChannelFlag {
-    const letter = change.letter orelse return null;
-    const flag = chanmode_ext.nameToFlag(change.mode_name) orelse return null;
-    if (letter == 'f') return flag;
-    if (chanmode.specFromLetter(letter) == null) return flag;
-    return null;
-}
-
-/// Apply channel NOFORMAT without turning a non-empty IRC message body into an
-/// empty trailing parameter. Formatting-only bodies keep their original bytes.
-pub fn stripFormattingPreserveNonEmpty(input: []const u8, out: []u8) []const u8 {
-    const stripped = color_strip.stripFormattingWith(.{ .max_output_bytes = default_reply_bytes }, input, out) catch return input;
-    if (input.len != 0 and stripped.len == 0) return input;
-    return stripped;
-}
-
-pub fn formatMessage(
-    out_storage: []u8,
-    prefix: []const u8,
-    command: []const u8,
-    params: []const []const u8,
-    trailing: ?[]const u8,
-) ServerError![]const u8 {
-    var out = Buf{ .storage = out_storage };
-    try out.appendByte(':');
-    try out.append(prefix);
-    try out.appendByte(' ');
-    try out.append(command);
-    for (params) |param| {
-        try out.appendByte(' ');
-        try out.append(param);
-    }
-    if (trailing) |text| {
-        try out.append(" :");
-        try out.append(text);
-    }
-    try out.append("\r\n");
-    return out.written();
-}
-
-/// Return the longest prefix within the byte budget without ending inside a
-/// UTF-8 codepoint. Callers validate the whole text before this helper.
-pub fn utf8PrefixWithin(text: []const u8, max_bytes: usize) []const u8 {
-    var end = @min(text.len, max_bytes);
-    while (end < text.len and end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
-    return text[0..end];
-}
-
-/// RFC-ish nick validation: 1..64 bytes, no space/comma/'*'/'?'/'!'/'@'/'.' and
-/// not a channel-name lead char; first char not a digit or '-'.
-pub fn isValidNick(nick: []const u8) bool {
-    if (nick.len == 0 or nick.len > 64 or nick[0] == '=') return false;
-    if (ident_utf8.containsIdentifierSpoof(nick)) return false;
-    if (nick[0] == '-' or (nick[0] >= '0' and nick[0] <= '9')) return false;
-    for (nick) |ch| {
-        switch (ch) {
-            ' ', ',', '*', '?', '!', '@', '.', '#', '&', '+', '~' => return false,
-            else => if (ch <= 32) return false,
-        }
-    }
-    return true;
-}
-
-/// STATUSMSG prefix -> minimum member rank (founder 4 > owner 3 > op 2 > voice
-/// 1). 0 means the char is not a status prefix.
-pub fn statusPrefixRank(ch: u8) u8 {
-    return switch (ch) {
-        '!' => 4,
-        '.' => 3,
-        '@' => 2,
-        '+' => 1,
-        else => 0,
-    };
-}
-
-pub fn statusRankPrefix(rank: u8) ?u8 {
-    return switch (rank) {
-        4 => '!',
-        3 => '.',
-        2 => '@',
-        1 => '+',
-        else => null,
-    };
-}
-
-pub fn clientPrefixParts(nick: []const u8, user: []const u8, host: []const u8, storage: *ClientPrefixBuffer) []const u8 {
-    var end: usize = 0;
-    inline for (.{ nick, "!", user, "@", host }) |part| {
-        @memcpy(storage[end..][0..part.len], part);
-        end += part.len;
-    }
-    return storage[0..end];
-}
-
-pub fn clientPrefix(conn: *const ConnState, storage: *ClientPrefixBuffer) []const u8 {
-    return clientPrefixParts(conn.session.displayName(), conn.session.username(), hostOf(conn), storage);
-}
-
-/// Parse a dotted-quad IPv4 literal ("a.b.c.d") into 4 octets, or null if it is
-/// not a well-formed IPv4 address.
-/// Emit a server-prefixed control line `:<server_name> <rest>\r\n` to a
-/// connection (pre-disconnect ERROR lines, the revoke NOTICE, etc., which have
-/// no other reply context). Uses the configured per-node server name.
-fn emitServerLine(conn: *ConnState, comptime rest: []const u8) void {
-    var buf: [256]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, ":{s} " ++ rest ++ "\r\n", .{protocol_inventory.currentServerName()}) catch return;
-    appendToConn(conn, line) catch {};
-}
-
-/// Emit a keepalive `PING :<server_name>\r\n` from this node.
-fn emitPing(conn: *ConnState) void {
-    var buf: [128]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "PING :{s}\r\n", .{protocol_inventory.currentServerName()}) catch return;
-    appendToConn(conn, line) catch {};
-}
-
-/// True when `s` is non-empty and all ASCII digits (a count vs. category token
-/// discriminator for EVENT REPLAY).
-pub fn isAsciiDigits(s: []const u8) bool {
-    if (s.len == 0) return false;
-    for (s) |c| if (c < '0' or c > '9') return false;
-    return true;
-}
-
-/// Format a millisecond age as a compact relative string ("5s", "3m", "2h",
-/// "4d") into `buf`. Negative ages (clock skew) render as "0s".
-pub fn formatRelativeAge(buf: []u8, age_ms: i64) []const u8 {
-    const secs: u64 = @intCast(@max(@as(i64, 0), @divTrunc(age_ms, 1000)));
-    if (secs < 60) return std.fmt.bufPrint(buf, "{d}s", .{secs}) catch "?";
-    if (secs < 3600) return std.fmt.bufPrint(buf, "{d}m", .{secs / 60}) catch "?";
-    if (secs < 86400) return std.fmt.bufPrint(buf, "{d}h", .{secs / 3600}) catch "?";
-    return std.fmt.bufPrint(buf, "{d}d", .{secs / 86400}) catch "?";
-}
-
-/// Resolve the trustworthy origin-server name for a peer-drained kill/event.
-/// These frames are fanned DIRECTLY from origin to peer (single hop, never
-/// forwarded — see drainOperEvents/drainKills), so the origin IS the
-/// handshake-authenticated peer. Prefer that authenticated name over the wire
-/// `claimed` field (spoofable by a compromised peer); a disagreement is logged
-/// as a diagnostic but the authenticated name always wins. `link` is any peer
-/// link (plain/secured/substrate) exposing `remoteName()`.
-pub fn trustedOrigin(link: anytype, claimed: []const u8) []const u8 {
-    const authed = link.remoteName();
-    if (authed.len == 0) return claimed; // pre-handshake: nothing better to trust
-    if (claimed.len != 0 and !std.mem.eql(u8, claimed, authed)) {
-        var claimed_buf: [256]u8 = undefined;
-        var authed_buf: [256]u8 = undefined;
-        srvLog("s2s: event origin mismatch (claimed '{s}', authenticated peer '{s}'); using authenticated", .{
-            diagnostics_mod.escapeBounded(claimed, 64, &claimed_buf),
-            diagnostics_mod.escapeBounded(authed, 64, &authed_buf),
-        });
-    }
-    return authed;
-}
-
-/// True if `s` contains a tab, LF, or CR — any of which would corrupt the
-/// tab-separated, line-oriented grants file (loadGrants trims only line edges,
-/// so an embedded CR would round-trip into the field otherwise).
-pub fn hasSep(s: []const u8) bool {
-    return std.mem.indexOfAny(u8, s, "\t\n\r") != null;
-}
-
-/// Atomically-ish write `bytes` to `path` (O_CREAT|O_TRUNC, 0600) via raw
-/// syscalls. Best-effort: a failure is silently ignored (persistence is a
-/// convenience, never a correctness dependency).
-pub fn writeFileAbs(allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) void {
-    const zpath = allocator.dupeSentinel(u8, path, 0) catch return;
-    defer allocator.free(zpath);
-    if (comptime builtin.os.tag == .openbsd or builtin.os.tag == .windows) {
-        const fd = os_runtime.openTruncateZ(zpath, 0o600) catch return;
-        defer os_runtime.close(fd);
-        var off: usize = 0;
-        while (off < bytes.len) {
-            const n = os_runtime.write(fd, bytes[off..]) catch |err| switch (err) {
-                error.Interrupted => continue,
-                else => return,
-            };
-            if (n == 0) return;
-            off += n;
-        }
-        return;
-    }
-    const rc = linux.open(zpath, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
-    if (posix.errno(rc) != .SUCCESS) return;
-    const fd: linux.fd_t = @intCast(rc);
-    defer _ = linux.close(fd);
-    var off: usize = 0;
-    while (off < bytes.len) {
-        const w = linux.write(fd, bytes[off..].ptr, bytes.len - off);
-        switch (posix.errno(w)) {
-            .SUCCESS => {
-                const n: usize = @intCast(w);
-                if (n == 0) break;
-                off += n;
-            },
-            .INTR => {},
-            else => break,
-        }
-    }
-}
-
-fn parseIp4(s: []const u8) ?[4]u8 {
-    var out: [4]u8 = undefined;
-    var it = std.mem.splitScalar(u8, s, '.');
-    var i: usize = 0;
-    while (it.next()) |part| : (i += 1) {
-        if (i >= 4) return null;
-        out[i] = std.fmt.parseInt(u8, part, 10) catch return null;
-    }
-    return if (i == 4) out else null;
-}
-
-/// Build the extended-ban evaluation context for `conn`. `host_mask` is the full
-/// nick!user@host prefix (so plain +b masks still glob against it); `chan_buf`
-/// backs the client's current channel list (for `$c:` bans). The returned
-/// context borrows `host_mask` and `chan_buf`, so both must outlive its use.
-pub fn banContextFor(
-    self: *LinuxServer,
-    conn: *const ConnState,
-    wid: world_model.ClientId,
-    host_mask: []const u8,
-    chan_buf: [][]const u8,
-) world_model.World.BanContext {
-    const nchan = self.world.channelsOf(wid, chan_buf);
-    const country = self.metaValue(conn.session.displayName(), "country");
-    return .{
-        .account = conn.session.account(),
-        .realname = conn.session.realname(),
-        .host = host_mask,
-        .cloak_context = self.cloakMatchContext(conn),
-        .country = if (country.len == 0) null else country,
-        .channels = chan_buf[0..nchan],
-        .secure = conn.is_tls,
-        // `$z:<fp>` certfp ban: the session stores the presented client cert's
-        // SHA-256 fingerprint as the same lowercase hex an operator would paste
-        // (rendered via certfp.computeHex). Null for a non-TLS / no-cert client,
-        // which the matcher refuses to match against a patterned `$z`.
-        .certfp = conn.session.tls_certfp,
-        .is_oper = conn.session.isOper(),
-        // `$o:<class>` oper-class ban: empty when not an oper / class unknown.
-        .oper_class = conn.session.operClass(),
-    };
-}
-
-const ChannelLineKind = enum { privmsg, notice, tagmsg, other };
-
-fn channelLineKind(bytes: []const u8) ChannelLineKind {
-    var index: usize = 0;
-    if (index < bytes.len and bytes[index] == '@') {
-        while (index < bytes.len and bytes[index] != ' ') index += 1;
-        if (index < bytes.len and bytes[index] == ' ') index += 1;
-    }
-    if (index < bytes.len and bytes[index] == ':') {
-        while (index < bytes.len and bytes[index] != ' ') index += 1;
-        if (index < bytes.len and bytes[index] == ' ') index += 1;
-    }
-    const rest = bytes[index..];
-    if (commandTokenIs(rest, "PRIVMSG")) return .privmsg;
-    if (commandTokenIs(rest, "NOTICE")) return .notice;
-    if (commandTokenIs(rest, "TAGMSG")) return .tagmsg;
-    return .other;
-}
-
-fn commandTokenIs(rest: []const u8, word: []const u8) bool {
-    if (rest.len < word.len) return false;
-    if (!std.ascii.eqlIgnoreCase(rest[0..word.len], word)) return false;
-    if (rest.len == word.len) return true;
-    const next = rest[word.len];
-    return next == ' ' or next == '\r' or next == '\n';
-}
-
-/// Channel +c rejects these IRC formatting bytes, including hex colour.
-fn containsIrcFormatting(text: []const u8) bool {
-    for (text) |byte| {
-        switch (byte) {
-            0x02, 0x03, 0x04, 0x0f, 0x11, 0x16, 0x1d, 0x1e, 0x1f => return true,
-            else => {},
-        }
-    }
-    return false;
-}
-
-/// Rewrite every connectable DCC offer before origin signing. Replace only
-/// the address span, preserving filenames, passive offers, other CTCPs, and
-/// surrounding text. A rewrite that cannot fit must fail closed, not relay the
-/// original spoofed address or an incomplete prefix of a multi-offer message.
-pub fn rewriteDccOfferToSender(conn: *const ConnState, text: []const u8, out: []u8) error{OutputTooSmall}!?[]const u8 {
-    const ctcp = @import("../proto/ctcp.zig");
-    const sender = conn.peer_addr orelse return null;
-    var ip_buf: [64]u8 = undefined;
-    const ip = LinuxServer.addrText(sender, &ip_buf) orelse return null;
-    var addr_buf: [80]u8 = undefined;
-    const address = if (sender == .ipv6)
-        std.fmt.bufPrint(&addr_buf, "[{s}]", .{ip}) catch return error.OutputTooSmall
-    else
-        ip;
-    var iterator = ctcp.iterator(.privmsg, text);
-    var copied: usize = 0;
-    var used: usize = 0;
-    var changed = false;
-    while (iterator.cursor < text.len) {
-        const previous = iterator.cursor;
-        const view = (iterator.next() catch {
-            // A malformed complete segment cannot hide a later valid offer.
-            // An unterminated segment has no next boundary to resume at.
-            if (iterator.cursor <= previous) break;
-            continue;
-        }) orelse break;
-        if (view.id != .dcc) continue;
-        const offer = ctcp.parseDccView(view) catch continue;
-        if ((offer.kind != .send and offer.kind != .chat) or offer.passive) continue;
-        const advertised = offer.address orelse continue;
-        const already_sender = switch (advertised) {
-            .ipv4 => |octets| sender == .ipv4 and std.mem.eql(u8, &octets, &sender.ipv4),
-            .ipv4_u32 => |value| sender == .ipv4 and value == std.mem.readInt(u32, &sender.ipv4, .big),
-            .ipv6 => |literal| sender == .ipv6 and std.ascii.eqlIgnoreCase(literal, ip),
-            .host => false,
-        };
-        if (already_sender) continue;
-        const args = view.argOrEmpty();
-        var start: usize = if (offer.kind == .send) blk: {
-            const filename = offer.filename orelse continue;
-            break :blk @intFromPtr(filename.ptr) - @intFromPtr(text.ptr) + filename.len + @intFromBool(offer.filename_quoted);
-        } else blk: {
-            var words = std.mem.tokenizeScalar(u8, args, ' ');
-            _ = words.next(); // CHAT
-            _ = words.next(); // chat protocol
-            const token = words.next() orelse continue;
-            break :blk @intFromPtr(token.ptr) - @intFromPtr(text.ptr);
-        };
-        while (start < text.len and text[start] == ' ') : (start += 1) {}
-        var end = start;
-        while (end < text.len and text[end] != ' ' and text[end] != ctcp.delimiter) : (end += 1) {}
-        const prefix = text[copied..start];
-        if (prefix.len > out.len - used) return error.OutputTooSmall;
-        @memcpy(out[used..][0..prefix.len], prefix);
-        used += prefix.len;
-        if (address.len > out.len - used) return error.OutputTooSmall;
-        @memcpy(out[used..][0..address.len], address);
-        used += address.len;
-        copied = end;
-        changed = true;
-    }
-    if (!changed) return null;
-    const suffix = text[copied..];
-    if (suffix.len > out.len - used) return error.OutputTooSmall;
-    @memcpy(out[used..][0..suffix.len], suffix);
-    return out[0 .. used + suffix.len];
-}
-
-pub fn isBlockableCtcp(text: []const u8) bool {
-    const ctcp = @import("../proto/ctcp.zig");
-    var cursor: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, text, cursor, ctcp.delimiter)) |start| {
-        const end = std.mem.indexOfScalarPos(u8, text, start + 1, ctcp.delimiter) orelse return false;
-        const view = (ctcp.parseFirst(.privmsg, text[start .. end + 1]) catch return true) orelse return true;
-        if (view.id != .action) return true;
-        cursor = end + 1;
-    }
-    return false;
-}
-
-/// Compose the RPL_WHOISSPECIAL geo/ASN phrase from the resolved parts:
-/// `is connecting from <city>, <region>, <country> | AS<asn> <org>`. Omits any
-/// missing piece; returns null when neither a location nor an ASN resolved.
-pub fn buildGeoWhois(
-    buf: []u8,
-    city: ?[]const u8,
-    region: ?[]const u8,
-    country: ?[]const u8,
-    asn: ?u32,
-    asn_org: ?[]const u8,
-) ?[]const u8 {
-    const Appender = struct {
-        buf: []u8,
-        w: usize = 0,
-        fn put(self: *@This(), s: []const u8) void {
-            const n = @min(s.len, self.buf.len - self.w);
-            @memcpy(self.buf[self.w..][0..n], s[0..n]);
-            self.w += n;
-        }
-    };
-    const ne = struct {
-        fn f(o: ?[]const u8) []const u8 {
-            return o orelse "";
-        }
-    }.f;
-    const parts = [_][]const u8{ ne(city), ne(region), ne(country) };
-    var has_loc = false;
-    for (parts) |p| {
-        if (p.len != 0) has_loc = true;
-    }
-    if (!has_loc and asn == null) return null;
-
-    var a = Appender{ .buf = buf };
-    a.put("is connecting from ");
-    if (has_loc) {
-        var sep = false;
-        for (parts) |p| {
-            if (p.len == 0) continue;
-            if (sep) a.put(", ");
-            a.put(p);
-            sep = true;
-        }
-    } else {
-        a.put("an unknown location");
-    }
-    if (asn) |n| {
-        a.put(" | AS");
-        var nb: [12]u8 = undefined;
-        a.put(std.fmt.bufPrint(&nb, "{d}", .{n}) catch "?");
-        const org = ne(asn_org);
-        if (org.len != 0) {
-            a.put(" ");
-            a.put(org);
-        }
-    }
-    return buf[0..a.w];
-}
-
-/// The host to show for `conn`: its visible (cloaked/vhost) host, falling back
-/// to the placeholder when no peer address was captured (e.g. AF_UNIX tests).
-pub fn hostOf(conn: *const ConnState) []const u8 {
-    const h = conn.session.host();
-    return if (h.len == 0) default_host else h;
-}
-
-pub fn buildOperBindingsFromConfig(allocator: std.mem.Allocator, parsed: config_format.Config) std.mem.Allocator.Error![]oper_mod.OperBinding {
-    var groups = og_mod.Registry.init();
-    defer groups.deinit(allocator);
-    for (parsed.oper_groups) |g| {
-        var pbuf: [32]oper_mod.Privilege = undefined;
-        var pn: usize = 0;
-        for (g.privileges) |ps| {
-            if (std.meta.stringToEnum(oper_mod.Privilege, ps)) |p| {
-                if (pn < pbuf.len) {
-                    pbuf[pn] = p;
-                    pn += 1;
-                }
-            }
-        }
-        groups.add(allocator, g.name, oper_mod.OperPrivileges.initMany(pbuf[0..pn]), if (g.inherits.len > 0) g.inherits else null) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-    }
-
-    var bindings: std.ArrayList(oper_mod.OperBinding) = .empty;
-    errdefer bindings.deinit(allocator);
-    for (parsed.opers) |o| {
-        if (o.class.len == 0 or groups.get(o.class) == null) {
-            srvLog("onyx-server: skipping oper binding for account '{s}': unknown or empty class\n", .{o.account});
-            continue;
-        }
-        const privileges = groups.effectivePrivileges(o.class);
-        if (privileges.count() == 0) {
-            srvLog("onyx-server: skipping oper binding for account '{s}': class '{s}' has no privileges\n", .{ o.account, o.class });
-            continue;
-        }
-        try bindings.append(allocator, .{
-            .account_name = o.account,
-            .class_name = o.class,
-            .privileges = privileges,
-            .title = o.title,
-        });
-    }
-    return bindings.toOwnedSlice(allocator);
-}
-
-/// Format raw IPv6 bytes as eight colon-separated hex groups (matching the
-/// cloak module's IPv6 rendering style).
-/// True for an IPv4-mapped IPv6 address (::ffff:a.b.c.d) — the form a dual-stack
-/// AF_INET6 listener reports for an IPv4 peer.
-pub fn isV4Mapped(address: [16]u8) bool {
-    return std.mem.eql(u8, address[0..10], &(@as([10]u8, @splat(0)))) and address[10] == 0xff and address[11] == 0xff;
-}
-
-fn formatIp6(out: []u8, address: [16]u8) ![]const u8 {
-    var groups: [8]u16 = undefined;
-    for (&groups, 0..) |*g, i| g.* = std.mem.readInt(u16, address[i * 2 ..][0..2], .big);
-    return std.fmt.bufPrint(out, "{x}:{x}:{x}:{x}:{x}:{x}:{x}:{x}", .{
-        groups[0], groups[1], groups[2], groups[3],
-        groups[4], groups[5], groups[6], groups[7],
-    });
-}
-
-fn wildcardListenerHost(host: []const u8) bool {
-    return host.len == 0 or std.mem.eql(u8, host, "0.0.0.0") or std.mem.eql(u8, host, "::");
-}
-
-fn primaryListenerHost(host: []const u8) []const u8 {
-    return if (builtin.os.tag == .openbsd and wildcardListenerHost(host)) "0.0.0.0" else host;
-}
-
-pub fn nativeManifestListener(config: Config, shard: u12, kind: ListenerKind, companion: bool) ?linux.fd_t {
-    if (comptime builtin.os.tag != .openbsd and builtin.os.tag != .windows) return null;
-    if (builtin.os.tag == .windows and companion) return null;
-    const family: ListenerFamily = if (builtin.os.tag == .windows or companion or std.mem.indexOfScalar(u8, primaryListenerHost(config.host), ':') != null) .ipv6 else .ipv4;
-    for (config.native_listener_manifest) |row| {
-        if (row.shard == shard and row.kind == kind and row.family == family) return row.fd;
-    }
-    return null;
-}
-
-fn adoptNativeListener(config: Config, fd: linux.fd_t) !linux.fd_t {
-    if (comptime builtin.os.tag == .windows) {
-        _ = try io_backend.observeWindowsListeningTcpSocket(fd);
-        if (config.native_arena_bytes != null) {
-            const barrier = config.native_adopt_barrier orelse return error.InvalidInheritedListener;
-            const claim = barrier.claimInertListenerSocket orelse return error.InvalidInheritedListener;
-            claim(barrier.ctx, fd) catch return error.InvalidInheritedListener;
-        }
-        return fd;
-    }
-    try os_runtime.setCloexec(fd, true);
-    try os_runtime.setNonblocking(fd);
-    return fd;
-}
-
-fn nativeListenerEnabled(config: Config, shard: u12, kind: ListenerKind) bool {
-    if (builtin.os.tag == .windows and shard != 0) return false;
-    return switch (kind) {
-        .plain => true,
-        .s2s => config.s2s_port != 0 and shard == 0,
-        .tls => LinuxServer.certReady(config),
-        .ws => config.ws_enabled and (LinuxServer.certReady(config) or config.ws_allow_plain),
-    };
-}
-
-fn nativeListenerPort(config: Config, kind: ListenerKind) u16 {
-    return switch (kind) {
-        .plain => config.port,
-        .s2s => config.s2s_port,
-        .tls => config.tls_port,
-        .ws => config.ws_port,
-    };
-}
-
-pub fn validateNativeInheritedListenerClaims(config: Config) !void {
-    if (comptime builtin.os.tag != .openbsd and builtin.os.tag != .windows) return;
-    const rows = config.native_listener_manifest;
-    if (config.native_arena_bytes != null or config.native_adopt_barrier != null) {
-        if (config.native_arena_bytes == null or config.native_adopt_barrier == null or rows.len == 0 or
-            config.resume_arena_fd != null) return error.InvalidInheritedListener;
-    }
-    if (rows.len != 0) {
-        if (config.inherited_listener_fd != null or config.inherited_listener_fds.len != 0 or
-            config.inherited_listener_companion_fds.len != 0) return error.InvalidInheritedListener;
-        const shards = LinuxServer.clampShards(config);
-        const wildcard = wildcardListenerHost(config.host);
-        const primary_family: ListenerFamily = if (builtin.os.tag == .windows or std.mem.indexOfScalar(u8, primaryListenerHost(config.host), ':') != null) .ipv6 else .ipv4;
-        var expected: usize = 0;
-        for (0..shards) |shard| {
-            for (std.enums.values(ListenerKind)) |kind| {
-                if (nativeListenerEnabled(config, @intCast(shard), kind)) expected += if (wildcard and builtin.os.tag == .openbsd) @as(usize, 2) else 1;
-            }
-        }
-        if (rows.len != expected) return error.InvalidInheritedListener;
-        for (rows, 0..) |row, i| {
-            if (row.shard >= shards or row.fd < 0 or !nativeListenerEnabled(config, row.shard, row.kind) or
-                (!wildcard and row.family != primary_family)) return error.InvalidInheritedListener;
-            for (rows[0..i]) |prior| {
-                if (prior.fd == row.fd or (prior.shard == row.shard and prior.kind == row.kind and prior.family == row.family))
-                    return error.InvalidInheritedListener;
-                // A port0 configuration still carries one exact selected port
-                // for every shard/family of this role.
-                if (prior.kind == row.kind and (try socketPort(prior.fd)) != (try socketPort(row.fd)))
-                    return error.InvalidInheritedListener;
-            }
-            const host = if (wildcard) (if (row.family == .ipv4) "0.0.0.0" else "::") else config.host;
-            try validateNativeListenerAddress(row.fd, host, nativeListenerPort(config, row.kind));
-            for (config.inherited_state_fds) |fd| if (fd == row.fd) return error.InvalidInheritedListener;
-            if (config.resume_arena_fd) |fd| if (fd == row.fd) return error.InvalidInheritedListener;
-        }
-        // Complete cardinality plus unique valid keys proves every required
-        // role/shard/family is present; init may never fall back to binding.
-        return;
-    }
-    var singular: [1]linux.fd_t = undefined;
-    const primary = if (config.inherited_listener_fds.len != 0)
-        config.inherited_listener_fds
-    else if (config.inherited_listener_fd) |fd| blk: {
-        singular[0] = fd;
-        break :blk singular[0..];
-    } else &.{};
-    const companions = config.inherited_listener_companion_fds;
-    if (wildcardListenerHost(config.host)) {
-        if (primary.len != companions.len) return error.InvalidInheritedListener;
-    } else if (companions.len != 0) return error.InvalidInheritedListener;
-    if (config.inherited_listener_fds.len != 0) {
-        if (config.inherited_listener_fd) |fd| {
-            if (fd != config.inherited_listener_fds[0]) return error.InvalidInheritedListener;
-        }
-    }
-    for (primary, 0..) |fd, i| {
-        if (fd < 0) return error.InvalidInheritedListener;
-        for (primary[0..i]) |prior| if (fd == prior) return error.InvalidInheritedListener;
-    }
-    for (companions, 0..) |fd, i| {
-        if (fd < 0) return error.InvalidInheritedListener;
-        for (primary) |prior| if (fd == prior) return error.InvalidInheritedListener;
-        for (companions[0..i]) |prior| if (fd == prior) return error.InvalidInheritedListener;
-    }
-}
-
-fn validateNativeListenerAddress(fd: linux.fd_t, host: []const u8, port: u16) !void {
-    if (comptime builtin.os.tag == .windows) {
-        const observed = io_backend.observeWindowsListeningTcpSocket(fd) catch return error.InvalidInheritedListener;
-        const expected = sockaddrIn6(host, port) catch return error.InvalidInheritedListener;
-        if (!windowsNativeListenerAddressMatches(observed, expected, port))
-            return error.InvalidInheritedListener;
-        return;
-    }
-    if (comptime builtin.os.tag != .openbsd) return;
-    if (!os_runtime.fdValid(fd) or (os_runtime.socketType(fd) catch return error.InvalidInheritedListener) != posix.SOCK.STREAM)
-        return error.InvalidInheritedListener;
-    var listening: i32 = 0;
-    var option_len: posix.socklen_t = @sizeOf(i32);
-    const option_rc = posix.system.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ACCEPTCONN, @ptrCast(&listening), &option_len);
-    if (posix.errno(option_rc) != .SUCCESS or option_len != @sizeOf(i32) or listening == 0)
-        return error.InvalidInheritedListener;
-    var address: posix.sockaddr.storage = undefined;
-    var address_len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
-    if (posix.errno(posix.system.getsockname(fd, @ptrCast(&address), &address_len)) != .SUCCESS)
-        return error.InvalidInheritedListener;
-    if (std.mem.indexOfScalar(u8, host, ':') != null) {
-        if (address.family != posix.AF.INET6 or address_len < @sizeOf(posix.sockaddr.in6)) return error.InvalidInheritedListener;
-        const actual: *const posix.sockaddr.in6 = @ptrCast(@alignCast(&address));
-        const expected = try std.Io.net.Ip6Address.parse(host, port);
-        if (!std.mem.eql(u8, &actual.addr, &expected.bytes) or
-            actual.scope_id != expected.interface.index or (port != 0 and actual.port != std.mem.nativeToBig(u16, port)))
-            return error.InvalidInheritedListener;
-    } else {
-        if (address.family != posix.AF.INET or address_len < @sizeOf(posix.sockaddr.in)) return error.InvalidInheritedListener;
-        const actual: *const posix.sockaddr.in = @ptrCast(@alignCast(&address));
-        const expected = try std.Io.net.Ip4Address.parse(host, port);
-        if (actual.addr != @as(u32, @bitCast(expected.bytes)) or
-            (port != 0 and actual.port != std.mem.nativeToBig(u16, port))) return error.InvalidInheritedListener;
-    }
-}
-
-pub fn windowsNativeListenerAddressMatches(
-    observed: io_backend.WindowsListenerObservation,
-    expected: posix.sockaddr.in6,
-    requested_port: u16,
-) bool {
-    const actual = switch (observed.local.address) {
-        .ipv6 => |bytes| bytes,
-        .ipv4 => return false,
-    };
-    return std.mem.eql(u8, &actual, &expected.addr) and
-        observed.scope_id == expected.scope_id and
-        (requested_port == 0 or observed.local.port == requested_port);
-}
-
-fn stageListenerCompanion(
-    host: []const u8,
-    requested_port: u16,
-    primary: linux.fd_t,
-    backlog: u31,
-    reuse_port: bool,
-    inherited_primary: ?linux.fd_t,
-    inherited_companion: ?linux.fd_t,
-) !linux.fd_t {
-    if (comptime builtin.os.tag != .openbsd) return -1;
-    try validateNativeListenerAddress(primary, primaryListenerHost(host), requested_port);
-    if (!wildcardListenerHost(host)) {
-        if (inherited_companion != null) return error.InvalidInheritedListener;
-        return -1;
-    }
-    if (inherited_primary != null and inherited_companion == null) return error.InvalidInheritedListener;
-    if (inherited_companion == primary) return error.InvalidInheritedListener;
-    const port = try socketPort(primary);
-    const companion = inherited_companion orelse try reuseport.createOpenBsdListener("::", port, backlog, reuse_port);
-    errdefer closeFd(companion);
-    try validateNativeListenerAddress(companion, "::", port);
-    try os_runtime.setCloexec(companion, true);
-    try os_runtime.setNonblocking(companion);
-    return companion;
-}
-
-pub fn createListener(host: []const u8, port: u16, backlog: u31) ServerError!linux.fd_t {
-    if (comptime builtin.os.tag == .openbsd) return reuseport.createOpenBsdListener(host, port, backlog, false);
-    if (comptime builtin.os.tag == .windows)
-        return reuseport.createWindowsListener(host, port, backlog) catch return error.SocketUnavailable;
-    // Dual-stack: a single AF_INET6 socket accepts both IPv6 and IPv4 peers (the
-    // latter as IPv4-mapped ::ffff:a.b.c.d, normalized in captureClientHost).
-    // V6ONLY is disabled explicitly so this never depends on the host's
-    // net.ipv6.bindv6only sysctl. Used by the S2S listener and the single-shard
-    // TLS/WS listeners; the SO_REUSEPORT client listeners live in reuseport.zig.
-    const fd = try socketTcp6();
-    errdefer closeFd(fd);
-
-    var yes: u32 = 1;
-    try setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&yes));
-    var v6only: u32 = 0;
-    try setsockopt(fd, linux.IPPROTO.IPV6, linux.IPV6.V6ONLY, std.mem.asBytes(&v6only));
-
-    var addr = try sockaddrIn6(host, port);
-    try bindSocket6(fd, &addr);
-    try kernel_linux.applyListenerOptions(fd);
-    try listenSocket(fd, backlog);
-    return fd;
-}
-
-/// One parsed `[mesh].connect` peer spec. Slices borrow the input spec.
-pub const HostPort = struct { host: []const u8, port: u16 };
-
-/// Split a "host:port" peer spec. IPv6 hosts may be bracketed ("[::1]:6900");
-/// an unbracketed spec splits on the LAST colon so "::1:6900" also resolves to
-/// host "::1". Returns null for an empty host, a missing port separator, or a
-/// port outside 1..65535.
-pub fn parseHostPort(spec: []const u8) ?HostPort {
-    if (spec.len == 0) return null;
-    var host: []const u8 = undefined;
-    var port_text: []const u8 = undefined;
-    if (spec[0] == '[') {
-        const close = std.mem.indexOfScalar(u8, spec, ']') orelse return null;
-        if (close < 2) return null; // "[]" — empty host
-        if (close + 1 >= spec.len or spec[close + 1] != ':') return null;
-        host = spec[1..close];
-        port_text = spec[close + 2 ..];
-    } else {
-        const colon = std.mem.lastIndexOfScalar(u8, spec, ':') orelse return null;
-        if (colon == 0) return null;
-        host = spec[0..colon];
-        port_text = spec[colon + 1 ..];
-    }
-    const port = std.fmt.parseInt(u16, port_text, 10) catch return null;
-    if (port == 0) return null;
-    return .{ .host = host, .port = port };
-}
+pub const isV4Mapped = net_helpers.isV4Mapped;
+const formatIp6 = net_helpers.formatIp6;
+const wildcardListenerHost = net_helpers.wildcardListenerHost;
+const primaryListenerHost = net_helpers.primaryListenerHost;
+pub const nativeManifestListener = net_helpers.nativeManifestListener;
+const adoptNativeListener = net_helpers.adoptNativeListener;
+const nativeListenerEnabled = net_helpers.nativeListenerEnabled;
+const nativeListenerPort = net_helpers.nativeListenerPort;
+pub const validateNativeInheritedListenerClaims = net_helpers.validateNativeInheritedListenerClaims;
+const validateNativeListenerAddress = net_helpers.validateNativeListenerAddress;
+pub const windowsNativeListenerAddressMatches = net_helpers.windowsNativeListenerAddressMatches;
+const stageListenerCompanion = net_helpers.stageListenerCompanion;
+pub const createListener = net_helpers.createListener;
+pub const HostPort = net_helpers.HostPort;
+pub const parseHostPort = net_helpers.parseHostPort;
 
 fn decodeMeshTrustRoot(text: []const u8) ?[32]u8 {
     var out: [32]u8 = undefined;
@@ -55983,275 +55243,28 @@ pub const MeshDial = struct {
     retry_not_before_ms: i64 = 0,
 };
 
-pub fn sameSockaddrIn(a: posix.sockaddr.in6, b: posix.sockaddr.in6) bool {
-    return a.family == b.family and std.mem.eql(u8, &a.addr, &b.addr) and
-        a.port == b.port and a.scope_id == b.scope_id;
-}
-
-pub fn sockaddrIn(host: []const u8, port: u16) ServerError!posix.sockaddr.in {
-    const parsed = std.Io.net.Ip4Address.parse(host, port) catch return error.InvalidAddress;
-    return .{
-        .port = std.mem.nativeToBig(u16, parsed.port),
-        .addr = @bitCast(parsed.bytes),
-    };
-}
-
-pub fn meshDialTracks(dial: MeshDial, token: RingFdToken) bool {
-    if (dial.token) |tok| if (tok.slot == token.slot and tok.gen == token.gen) return true;
-    if (dial.alt_token) |tok| if (tok.slot == token.slot and tok.gen == token.gen) return true;
-    return false;
-}
-
-fn saturatingAddI64(now: i64, delay: i64) i64 {
-    if (delay > 0 and now > std.math.maxInt(i64) - delay) return std.math.maxInt(i64);
-    return now + delay;
-}
-
-pub const DialPlan = struct {
-    primary: posix.sockaddr.in6,
-    alt: ?posix.sockaddr.in6 = null,
-};
-
-/// One AAAA and one A, with IPv6 first when both exist. Neither answer is null.
-/// A missing family leaves `alt` empty so a v4-only or v6-only peer is dialed
-/// on that family alone.
-pub fn dialPlanFromAnswers(v6: ?[16]u8, v4: ?[4]u8, port: u16) ?DialPlan {
-    if (v6) |bytes| {
-        const primary = sockaddrIn6FromV6(.{
-            .bytes = bytes,
-            .port = port,
-            .interface = .{ .index = 0 },
-        }, port);
-        const alt = if (v4) |octets| sockaddrIn6FromV4(octets, port) else null;
-        return .{ .primary = primary, .alt = alt };
-    }
-    if (v4) |octets| return .{ .primary = sockaddrIn6FromV4(octets, port) };
-    return null;
-}
-
-pub fn dialPlanForHost(host: []const u8, port: u16, timeout_ms: u31) ServerError!DialPlan {
-    if (sockaddrIn6(host, port)) |addr| {
-        return .{ .primary = addr };
-    } else |err| {
-        if (std.mem.indexOfScalar(u8, host, '%') != null) return err;
-    }
-    const families = http_fetch.resolveHostFamilies(host, timeout_ms) catch return error.InvalidAddress;
-    return dialPlanFromAnswers(families.v6, families.v4, port) orelse error.InvalidAddress;
-}
-
-/// Resolve one address for oper `CONNECT` and other single-target callers.
-/// Literals parse directly (IPv4 as IPv4-mapped ::ffff:a.b.c.d). A hostname
-/// still prefers A, then AAAA: this path has no second socket to race, so a
-/// broken AAAA must not hide a working A. Auto-dial uses `dialPlanForHost`.
-/// Linux dials both through AF_INET6; OpenBSD translates the canonical mapped
-/// address and selects a native AF_INET socket for IPv4.
-pub fn sockaddrForHost(host: []const u8, port: u16, timeout_ms: u31) ServerError!posix.sockaddr.in6 {
-    if (sockaddrIn6(host, port)) |addr| return addr else |err| {
-        // A zone marker is a literal-only form. Reject malformed scope here
-        // instead of treating it as a hostname and waiting on DNS.
-        if (std.mem.indexOfScalar(u8, host, '%') != null) return err;
-    }
-    if (http_fetch.resolveHostA(host, port, timeout_ms)) |resolved| {
-        switch (resolved) {
-            .ip4 => |a4| return sockaddrIn6FromV4(a4.bytes, port),
-            .ip6 => |a6| return sockaddrIn6FromV6(a6, port),
-        }
-    } else |_| {}
-    const resolved6 = http_fetch.resolveHostAAAA(host, port, timeout_ms) catch return error.InvalidAddress;
-    switch (resolved6) {
-        .ip4 => |a4| return sockaddrIn6FromV4(a4.bytes, port),
-        .ip6 => |a6| return sockaddrIn6FromV6(a6, port),
-    }
-}
-
-pub fn sockaddrIn6FromV6(addr: std.Io.net.Ip6Address, port: u16) posix.sockaddr.in6 {
-    return .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = addr.bytes, .scope_id = addr.interface.index };
-}
-
-pub fn sockaddrIn6FromV4(addr4: [4]u8, port: u16) posix.sockaddr.in6 {
-    var a: [16]u8 = @splat(0);
-    a[10] = 0xff;
-    a[11] = 0xff;
-    @memcpy(a[12..16], &addr4);
-    return .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = a, .scope_id = 0 };
-}
-
-fn numericIpv6Scope(text: []const u8) ServerError!u32 {
-    if (text.len == 0 or text.len > 10) return error.InvalidAddress;
-    for (text) |digit| if (digit < '0' or digit > '9') return error.InvalidAddress;
-    const index = std.fmt.parseInt(u32, text, 10) catch return error.InvalidAddress;
-    if (index == 0) return error.InvalidAddress;
-    return index;
-}
-
-pub const socket_system = if (builtin.os.tag == .openbsd) posix.system else linux;
-
-pub fn socketTcp() ServerError!linux.fd_t {
-    if (comptime builtin.os.tag == .windows)
-        return io_backend.openWindowsTcpSocket(posix.AF.INET) catch return error.SocketUnavailable;
-    // Winsock has no CLOEXEC flag.
-    const flags = posix.SOCK.STREAM |
-        (if (comptime builtin.os.tag == .windows) 0 else posix.SOCK.CLOEXEC) |
-        (if (builtin.os.tag == .openbsd) posix.SOCK.NONBLOCK else 0);
-    const rc = socket_system.socket(posix.AF.INET, flags, posix.IPPROTO.TCP);
-    switch (posix.errno(rc)) {
-        .SUCCESS => return @intCast(rc),
-        .ACCES, .PERM => return error.PermissionDenied,
-        .MFILE, .NFILE, .NOBUFS, .NOMEM => return error.SocketUnavailable,
-        else => return error.Unexpected,
-    }
-}
-
-pub fn socketTcp6() ServerError!linux.fd_t {
-    if (comptime builtin.os.tag == .windows)
-        return io_backend.openWindowsTcpSocket(posix.AF.INET6) catch return error.SocketUnavailable;
-    // Winsock has no CLOEXEC flag.
-    const flags = posix.SOCK.STREAM |
-        (if (comptime builtin.os.tag == .windows) 0 else posix.SOCK.CLOEXEC) |
-        (if (builtin.os.tag == .openbsd) posix.SOCK.NONBLOCK else 0);
-    const rc = socket_system.socket(posix.AF.INET6, flags, posix.IPPROTO.TCP);
-    switch (posix.errno(rc)) {
-        .SUCCESS => return @intCast(rc),
-        .ACCES, .PERM => return error.PermissionDenied,
-        .MFILE, .NFILE, .NOBUFS, .NOMEM => return error.SocketUnavailable,
-        else => return error.Unexpected,
-    }
-}
-
-pub fn bindSocket(fd: linux.fd_t, addr: *const posix.sockaddr.in) ServerError!void {
-    const ptr: *const posix.sockaddr = @ptrCast(addr);
-    if (comptime builtin.os.tag == .windows)
-        return io_backend.bindWindowsSocket(fd, ptr, @sizeOf(posix.sockaddr.in)) catch return error.Unexpected;
-    const rc = socket_system.bind(fd, ptr, @sizeOf(posix.sockaddr.in));
-    switch (posix.errno(rc)) {
-        .SUCCESS => return,
-        .ACCES, .PERM => return error.PermissionDenied,
-        .ADDRINUSE => return error.AddressInUse,
-        else => return error.Unexpected,
-    }
-}
-
-/// Build a dual-stack IPv6 bind address. A wildcard host ("0.0.0.0", "::", or
-/// empty) binds in6addr_any; an IPv6 literal binds directly; an IPv4 literal
-/// binds as its IPv4-mapped form (::ffff:a.b.c.d). Anything else is rejected.
-pub fn sockaddrIn6(host: []const u8, port: u16) ServerError!posix.sockaddr.in6 {
-    var addr: [16]u8 = @splat(0); // in6addr_any (dual-stack wildcard)
-    var scope_id: u32 = 0;
-    if (host.len != 0 and !std.mem.eql(u8, host, "0.0.0.0") and !std.mem.eql(u8, host, "::")) {
-        if (std.mem.indexOfScalar(u8, host, '%')) |percent| {
-            const a6 = if (comptime builtin.os.tag == .windows)
-                windows_ipv6_scope.parseLiteral(host, port) catch return error.InvalidAddress
-            else
-                std.Io.net.Ip6Address.parse(host[0..percent], port) catch return error.InvalidAddress;
-            addr = a6.bytes;
-            scope_id = if (comptime builtin.os.tag == .windows) a6.interface.index else try numericIpv6Scope(host[percent + 1 ..]);
-        } else if (std.Io.net.Ip6Address.parse(host, port)) |a6| {
-            addr = a6.bytes;
-            scope_id = a6.interface.index;
-        } else |_| {
-            const a4 = std.Io.net.Ip4Address.parse(host, port) catch return error.InvalidAddress;
-            addr = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff } ++ a4.bytes;
-        }
-    }
-    return .{
-        .port = std.mem.nativeToBig(u16, port),
-        .flowinfo = 0,
-        .addr = addr,
-        .scope_id = scope_id,
-    };
-}
-
-fn bindSocket6(fd: linux.fd_t, addr: *const posix.sockaddr.in6) ServerError!void {
-    const ptr: *const posix.sockaddr = @ptrCast(addr);
-    if (comptime builtin.os.tag == .windows)
-        return io_backend.bindWindowsSocket(fd, ptr, @sizeOf(posix.sockaddr.in6)) catch return error.Unexpected;
-    const rc = socket_system.bind(fd, ptr, @sizeOf(posix.sockaddr.in6));
-    switch (posix.errno(rc)) {
-        .SUCCESS => return,
-        .ACCES, .PERM => return error.PermissionDenied,
-        .ADDRINUSE => return error.AddressInUse,
-        else => return error.Unexpected,
-    }
-}
-
-pub fn listenSocket(fd: linux.fd_t, backlog: u31) ServerError!void {
-    if (comptime builtin.os.tag == .windows)
-        return io_backend.listenWindowsSocket(fd, backlog) catch return error.Unexpected;
-    const rc = socket_system.listen(fd, @intCast(backlog));
-    switch (posix.errno(rc)) {
-        .SUCCESS => return,
-        .ADDRINUSE => return error.AddressInUse,
-        .ACCES, .PERM => return error.PermissionDenied,
-        else => return error.Unexpected,
-    }
-}
-
-pub fn setsockopt(fd: linux.fd_t, level: i32, optname: u32, opt: []const u8) ServerError!void {
-    if (comptime builtin.os.tag == .windows)
-        return io_backend.setWindowsSocketOption(fd, level, @intCast(optname), opt) catch return error.Unexpected;
-    const rc = socket_system.setsockopt(fd, level, @intCast(optname), opt.ptr, @intCast(opt.len));
-    switch (posix.errno(rc)) {
-        .SUCCESS => return,
-        .ACCES, .PERM => return error.PermissionDenied,
-        else => return error.Unexpected,
-    }
-}
-
-/// Enable TCP keepalive and NODELAY on accepted clients and outbound mesh
-/// sockets. Linux shares its idle/probe timings with the listener-inherited
-/// TCP_USER_TIMEOUT budget so that budget covers the configured probe window.
-/// Windows keeps its 30s idle, 3s interval and OS-controlled probe count.
-/// Responsive kernels answer probes without application traffic; a stalled
-/// path can still expire. Socket-option failures remain non-fatal, with the
-/// application PING timeout as a separate backstop.
-fn applyClientKeepalive(fd: linux.fd_t) void {
-    const on: u32 = 1;
-    const idle = client_socket_policy.keepalive_idle_seconds;
-    const intvl = client_socket_policy.keepalive_interval_seconds;
-    const cnt = client_socket_policy.keepalive_probes;
-    setsockopt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&on)) catch {};
-    if (builtin.os.tag == .linux) {
-        setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPIDLE, std.mem.asBytes(&idle)) catch {};
-        setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPINTVL, std.mem.asBytes(&intvl)) catch {};
-        setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.KEEPCNT, std.mem.asBytes(&cnt)) catch {};
-    } else if (builtin.os.tag == .windows) {
-        io_backend.setWindowsTcpKeepalive(fd, true, 30_000, 3_000) catch {
-            // Keep the default-timing SO_KEEPALIVE backstop if the IOCTL fails.
-            setsockopt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, std.mem.asBytes(&on)) catch {};
-        };
-    }
-    io_backend.setTcpNoDelay(fd);
-}
-
-/// Opt this socket into zero-copy send. io_uring still posts the buffer
-/// notification itself. A kernel that rejects the option leaves the caller
-/// on the copy path.
-fn enableSendZerocopy(fd: linux.fd_t) bool {
-    if (comptime builtin.os.tag != .linux) return false;
-    const enable: u32 = 1;
-    return posix.errno(linux.setsockopt(fd, posix.SOL.SOCKET, linux.SO.ZEROCOPY, std.mem.asBytes(&enable), @sizeOf(u32))) == .SUCCESS;
-}
-
-pub fn socketPort(fd: linux.fd_t) ServerError!u16 {
-    if (comptime builtin.os.tag == .windows)
-        return io_backend.socketPort(fd) catch return error.Unexpected;
-    var storage: posix.sockaddr.storage = undefined;
-    var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
-    const rc = socket_system.getsockname(fd, @ptrCast(&storage), &len);
-    switch (posix.errno(rc)) {
-        .SUCCESS => {},
-        else => return error.Unexpected,
-    }
-    if (storage.family == posix.AF.INET and len >= @sizeOf(posix.sockaddr.in)) {
-        const addr: *const posix.sockaddr.in = @ptrCast(@alignCast(&storage));
-        return std.mem.bigToNative(u16, addr.port);
-    }
-    if (storage.family == posix.AF.INET6 and len >= @sizeOf(posix.sockaddr.in6)) {
-        const addr: *const posix.sockaddr.in6 = @ptrCast(@alignCast(&storage));
-        return std.mem.bigToNative(u16, addr.port);
-    }
-    return error.Unexpected;
-}
+pub const sameSockaddrIn = net_helpers.sameSockaddrIn;
+pub const sockaddrIn = net_helpers.sockaddrIn;
+pub const meshDialTracks = net_helpers.meshDialTracks;
+const saturatingAddI64 = net_helpers.saturatingAddI64;
+pub const DialPlan = net_helpers.DialPlan;
+pub const dialPlanFromAnswers = net_helpers.dialPlanFromAnswers;
+pub const dialPlanForHost = net_helpers.dialPlanForHost;
+pub const sockaddrForHost = net_helpers.sockaddrForHost;
+pub const sockaddrIn6FromV6 = net_helpers.sockaddrIn6FromV6;
+pub const sockaddrIn6FromV4 = net_helpers.sockaddrIn6FromV4;
+const numericIpv6Scope = net_helpers.numericIpv6Scope;
+pub const socket_system = net_helpers.socket_system;
+pub const socketTcp = net_helpers.socketTcp;
+pub const socketTcp6 = net_helpers.socketTcp6;
+pub const bindSocket = net_helpers.bindSocket;
+pub const sockaddrIn6 = net_helpers.sockaddrIn6;
+const bindSocket6 = net_helpers.bindSocket6;
+pub const listenSocket = net_helpers.listenSocket;
+pub const setsockopt = net_helpers.setsockopt;
+const applyClientKeepalive = net_helpers.applyClientKeepalive;
+const enableSendZerocopy = net_helpers.enableSendZerocopy;
+pub const socketPort = net_helpers.socketPort;
 
 // --- SASL-oper test fixtures (oper is SASL-only) ---------------------------
 
