@@ -4796,9 +4796,10 @@ test "current Helix adoption resumes a fragmented binary WebSocket message" {
     const conn = entry.value;
     const ws = conn.ws orelse return error.TestUnexpectedResult;
     try std.testing.expect(ws.binary_message_active);
-    try std.testing.expect(ws.deframer.fragmented and ws.deframer.msg_binary);
+    try std.testing.expect(ws.isFragmented() and ws.isMsgBinary());
     try std.testing.expectEqual(websocket.Subprotocol.onyx_irc_media, ws.subprotocol.?);
-    try std.testing.expectEqualStrings(opening_payload, ws.binary_message_buf[0..ws.binary_message_len]);
+    try std.testing.expect(ws.media != null);
+    try std.testing.expectEqualStrings(opening_payload, ws.media.?.binary_message_buf[0..ws.binary_message_len]);
 
     const tail = "-final-continuation";
     var final_buf: [128]u8 = undefined;
@@ -4808,9 +4809,9 @@ test "current Helix adoption resumes a fragmented binary WebSocket message" {
     }, tail, &final_buf);
     try server.driveWs(entry.id, conn, final);
     try std.testing.expect(!conn.closing);
-    try std.testing.expect(!ws.binary_message_active and !ws.deframer.fragmented);
+    try std.testing.expect(!ws.binary_message_active and !ws.isFragmented());
     try std.testing.expectEqual(@as(usize, 0), ws.binary_message_len);
-    try std.testing.expectEqualStrings(opening_payload ++ tail, ws.binary_message_buf[0 .. opening_payload.len + tail.len]);
+    try std.testing.expectEqualStrings(opening_payload ++ tail, ws.media.?.binary_message_buf[0 .. opening_payload.len + tail.len]);
 }
 
 test "failed inherited TLS plus WebSocket adoption frees carried SendQ overflow" {
@@ -10024,11 +10025,16 @@ test "threaded server: WHISPER and DATA relay to a remote-shard channel co-membe
 
 test "wsCarryable: any open adapter carries, incl. mid-frame; handshake/pending never" {
     const alloc = std.testing.allocator;
-    const ws = try alloc.create(WsState); // heap: WsState holds MiB-sized buffers
+    const ws = try alloc.create(WsState);
     defer alloc.destroy(ws);
+
+    // Compact pre-auth/text footprint: must never embed 4 MiB media buffers.
+    try std.testing.expect(@sizeOf(WsState) < 64 * 1024);
 
     // A fresh adapter is still in the HTTP Upgrade handshake — never carried.
     ws.* = .{};
+    defer ws.deinit(alloc);
+    try std.testing.expect(ws.media == null);
     try std.testing.expect(!wsCarryable(ws));
 
     // Open, with nothing buffered in either direction: carried.
@@ -10039,7 +10045,7 @@ test "wsCarryable: any open adapter carries, incl. mid-frame; handshake/pending 
     // serialized into the v2 capsule and restored verbatim by the successor
     // (the v1 clean-boundary gate dropped exactly this, i.e. every busy client).
     ws.* = .{ .phase = .open };
-    ws.deframer.len = 3;
+    ws.text_deframer.len = 3;
     try std.testing.expect(wsCarryable(ws));
 
     // A partial outbound line in the tx accumulator is carried too.
@@ -10049,31 +10055,98 @@ test "wsCarryable: any open adapter carries, incl. mid-frame; handshake/pending 
 
     // An open fragmented message carries with its fragmentation flags.
     ws.* = .{ .phase = .open };
-    ws.deframer.fragmented = true;
+    ws.text_deframer.fragmented = true;
     try std.testing.expect(wsCarryable(ws));
 
     // Binary fragmentation carries only when the decoded application-message
     // accumulator and Deframer flags describe the same in-flight message.
     ws.* = .{ .phase = .open };
-    ws.deframer.fragmented = true;
-    ws.deframer.msg_binary = true;
+    const media = try ws.ensureMedia(alloc);
+    media.deframer.fragmented = true;
+    media.deframer.msg_binary = true;
     ws.binary_message_active = true;
     ws.binary_message_len = 3;
-    @memcpy(ws.binary_message_buf[0..3], "abc");
+    @memcpy(media.binary_message_buf[0..3], "abc");
     try std.testing.expect(wsCarryable(ws));
     ws.binary_message_active = false;
     try std.testing.expect(!wsCarryable(ws));
+    ws.deinit(alloc);
 
     // A popped-but-unconsumed deframed event cannot exist between reactor turns;
     // a mid-turn seal that sees one still refuses to carry (fail-safe).
     ws.* = .{ .phase = .open };
-    ws.deframer.pending = .pong;
+    ws.text_deframer.pending = .pong;
     try std.testing.expect(!wsCarryable(ws));
 
     // Same for a latent deframe error awaiting its next() surface.
     ws.* = .{ .phase = .open };
-    ws.deframer.pending_error = error.BufferFull;
+    ws.text_deframer.pending_error = error.BufferFull;
     try std.testing.expect(!wsCarryable(ws));
+}
+
+test "WsState allocates media buffers lazily only for registered media-capable clients" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const server = try alloc.create(Server);
+    defer alloc.destroy(server);
+    server.initInPlace(alloc, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+
+    // Pre-auth handshake never allocates media buffers.
+    const hs_ws = try alloc.create(WsState);
+    defer alloc.destroy(hs_ws);
+    hs_ws.* = .{};
+    defer hs_ws.deinit(alloc);
+    try std.testing.expect(hs_ws.media == null);
+
+    // text.ircv3.net stays compact even when registered.
+    const txt_ws = try alloc.create(WsState);
+    defer alloc.destroy(txt_ws);
+    txt_ws.* = .{ .phase = .open, .subprotocol = .ircv3_text };
+    defer txt_ws.deinit(alloc);
+    var txt_conn = ConnState{};
+    txt_conn.session.registration.registered = true;
+    txt_conn.ws = txt_ws;
+    var ping_buf: [32]u8 = undefined;
+    const ping = try websocket.encodeFrame(125, .{ .opcode = .ping, .mask_key = .{ 1, 2, 3, 4 } }, "hi", &ping_buf);
+    try server.driveWs(.none, &txt_conn, ping);
+    try std.testing.expect(txt_ws.media == null);
+
+    // Unregistered onyx.irc-media.v1 binary non-FIN frame does NOT allocate media buffers.
+    const unauth_ws = try alloc.create(WsState);
+    defer alloc.destroy(unauth_ws);
+    unauth_ws.* = .{ .phase = .open, .subprotocol = .onyx_irc_media };
+    defer unauth_ws.deinit(alloc);
+    var unauth_conn = ConnState{};
+    unauth_conn.ws = unauth_ws;
+    var frag_buf: [64]u8 = undefined;
+    const frag = try websocket.encodeFrame(125, .{ .fin = false, .opcode = .binary, .mask_key = .{ 2, 3, 4, 5 } }, "x", &frag_buf);
+    try server.driveWs(.none, &unauth_conn, frag);
+    try std.testing.expect(unauth_ws.media == null);
+    try std.testing.expect(unauth_conn.closing);
+
+    // Registered onyx.irc-media.v1 lazily allocates media buffers on a >8 KiB binary frame.
+    const reg_ws = try alloc.create(WsState);
+    defer alloc.destroy(reg_ws);
+    reg_ws.* = .{ .phase = .open, .subprotocol = .onyx_irc_media };
+    defer reg_ws.deinit(alloc);
+    var reg_conn = ConnState{};
+    reg_conn.session.registration.registered = true;
+    reg_conn.ws = reg_ws;
+    const big_payload = try alloc.alloc(u8, WsState.max_frame + 1024);
+    defer alloc.free(big_payload);
+    @memset(big_payload, 0x42);
+    const big_frame_buf = try alloc.alloc(u8, big_payload.len + 14);
+    defer alloc.free(big_frame_buf);
+    const big_frame = try websocket.encodeFrame(WsState.max_media_frame, .{ .fin = false, .opcode = .binary, .mask_key = .{ 3, 4, 5, 6 } }, big_payload, big_frame_buf);
+    try server.driveWs(.none, &reg_conn, big_frame);
+    try std.testing.expect(!reg_conn.closing);
+    try std.testing.expect(reg_ws.media != null);
+    try std.testing.expect(reg_ws.binary_message_active);
+    try std.testing.expectEqual(big_payload.len, reg_ws.binary_message_len);
 }
 
 fn appendEmptyUpgradeClientSidecarsForTest(

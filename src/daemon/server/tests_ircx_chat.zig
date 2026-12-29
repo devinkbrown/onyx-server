@@ -968,11 +968,14 @@ test "fragmented binary aggregate over 4 MiB closes 1009 without routing" {
     const ws = try std.testing.allocator.create(WsState);
     defer std.testing.allocator.destroy(ws);
     ws.* = .{ .phase = .open, .subprotocol = .onyx_irc_media };
-    ws.deframer.fragmented = true;
-    ws.deframer.msg_binary = true;
+    defer ws.deinit(std.testing.allocator);
+    const media = try ws.ensureMedia(std.testing.allocator);
+    media.deframer.fragmented = true;
+    media.deframer.msg_binary = true;
     ws.binary_message_active = true;
     ws.binary_message_len = WsState.max_media_frame;
     var conn = ConnState{};
+    conn.session.registration.registered = true;
     conn.ws = ws;
     var frame_buf: [64]u8 = undefined;
     const frame = try websocket.encodeFrame(
@@ -1002,7 +1005,9 @@ test "single binary frame declaring over 4 MiB closes 1009 from its header" {
     const ws = try std.testing.allocator.create(WsState);
     defer std.testing.allocator.destroy(ws);
     ws.* = .{ .phase = .open, .subprotocol = .onyx_irc_media };
+    defer ws.deinit(std.testing.allocator);
     var conn = ConnState{};
+    conn.session.registration.registered = true;
     conn.ws = ws;
 
     // A complete payload is unnecessary: RFC 6455's extended-length header is
@@ -1034,7 +1039,10 @@ test "coalesced Deframer buffer overflow closes 1009 instead of abnormally" {
     const ws = try allocator.create(WsState);
     defer allocator.destroy(ws);
     ws.* = .{ .phase = .open, .subprotocol = .onyx_irc_media };
+    defer ws.deinit(allocator);
+    const media = try ws.ensureMedia(allocator);
     var conn = ConnState{};
+    conn.session.registration.registered = true;
     conn.ws = ws;
 
     var first_buf: [64]u8 = undefined;
@@ -1045,7 +1053,7 @@ test "coalesced Deframer buffer overflow closes 1009 instead of abnormally" {
     // feed() fills its wire buffer, drains `first` into PendingEvent, then sees
     // more bytes than the freed prefix can hold while that event is pending.
     // This exercises driveWs's feed-error path rather than next().
-    const coalesced = try allocator.alloc(u8, ws.deframer.buf.len + first.len + 1);
+    const coalesced = try allocator.alloc(u8, media.deframer.buf.len + first.len + 1);
     defer allocator.free(coalesced);
     @memset(coalesced, 0);
     @memcpy(coalesced[0..first.len], first);
@@ -1096,7 +1104,9 @@ test "custom and legacy empty binary opening fragments begin reassembly" {
         const ws = try std.testing.allocator.create(WsState);
         defer std.testing.allocator.destroy(ws);
         ws.* = .{ .phase = .open, .subprotocol = protocol };
+        defer ws.deinit(std.testing.allocator);
         var conn = ConnState{};
+        conn.session.registration.registered = true;
         conn.ws = ws;
         var frame_buf: [64]u8 = undefined;
         const frame = try websocket.encodeFrame(
@@ -1108,7 +1118,7 @@ test "custom and legacy empty binary opening fragments begin reassembly" {
         try server.driveWs(.none, &conn, frame);
 
         try std.testing.expect(!conn.closing);
-        try std.testing.expect(ws.deframer.fragmented);
+        try std.testing.expect(ws.isFragmented());
         try std.testing.expect(ws.binary_message_active);
         try std.testing.expectEqual(@as(usize, 0), ws.binary_message_len);
         try std.testing.expectEqual(@as(usize, 0), conn.send_len);
@@ -1129,7 +1139,9 @@ test "coalesced feed preserves pending binary opening-frame identity" {
     const ws = try allocator.create(WsState);
     defer allocator.destroy(ws);
     ws.* = .{ .phase = .open, .subprotocol = .onyx_irc_media };
+    defer ws.deinit(allocator);
     var conn = ConnState{};
+    conn.session.registration.registered = true;
     conn.ws = ws;
 
     const opening_payload = "open";
@@ -1156,14 +1168,15 @@ test "coalesced feed preserves pending binary opening-frame identity" {
     defer allocator.free(coalesced);
     @memcpy(coalesced[0..opening.len], opening);
     @memcpy(coalesced[opening.len..], final);
-    try std.testing.expect(coalesced.len > ws.deframer.buf.len);
+    try std.testing.expect(coalesced.len > WsState.max_media_frame + 14);
 
     try server.driveWs(.none, &conn, coalesced);
     try std.testing.expect(!conn.closing);
-    try std.testing.expect(!ws.binary_message_active and !ws.deframer.fragmented);
+    try std.testing.expect(!ws.binary_message_active and !ws.isFragmented());
     try std.testing.expectEqual(@as(usize, 0), ws.binary_message_len);
-    try std.testing.expectEqualStrings(opening_payload, ws.binary_message_buf[0..opening_payload.len]);
-    try std.testing.expectEqual(@as(u8, 0xa5), ws.binary_message_buf[WsState.max_media_frame - 1]);
+    try std.testing.expect(ws.media != null);
+    try std.testing.expectEqualStrings(opening_payload, ws.media.?.binary_message_buf[0..opening_payload.len]);
+    try std.testing.expectEqual(@as(u8, 0xa5), ws.media.?.binary_message_buf[WsState.max_media_frame - 1]);
 }
 
 test "coalesced feed preserves pending final-continuation identity" {
@@ -1180,13 +1193,16 @@ test "coalesced feed preserves pending final-continuation identity" {
     const ws = try allocator.create(WsState);
     defer allocator.destroy(ws);
     ws.* = .{ .phase = .open, .subprotocol = .onyx_irc_media };
-    ws.deframer.fragmented = true;
-    ws.deframer.msg_binary = true;
+    defer ws.deinit(allocator);
+    const media = try ws.ensureMedia(allocator);
+    media.deframer.fragmented = true;
+    media.deframer.msg_binary = true;
     ws.binary_message_active = true;
     const opening_payload = "opening-";
-    @memcpy(ws.binary_message_buf[0..opening_payload.len], opening_payload);
+    @memcpy(media.binary_message_buf[0..opening_payload.len], opening_payload);
     ws.binary_message_len = opening_payload.len;
     var conn = ConnState{};
+    conn.session.registration.registered = true;
     conn.ws = ws;
 
     const tail = "tail";
@@ -1212,13 +1228,13 @@ test "coalesced feed preserves pending final-continuation identity" {
     defer allocator.free(coalesced);
     @memcpy(coalesced[0..final.len], final);
     @memcpy(coalesced[final.len..], next);
-    try std.testing.expect(coalesced.len > ws.deframer.buf.len);
+    try std.testing.expect(coalesced.len > media.deframer.buf.len);
 
     try server.driveWs(.none, &conn, coalesced);
     try std.testing.expect(!conn.closing);
-    try std.testing.expect(!ws.binary_message_active and !ws.deframer.fragmented);
+    try std.testing.expect(!ws.binary_message_active and !ws.isFragmented());
     try std.testing.expectEqual(@as(usize, 0), ws.binary_message_len);
-    try std.testing.expectEqualStrings(opening_payload ++ tail, ws.binary_message_buf[0 .. opening_payload.len + tail.len]);
+    try std.testing.expectEqualStrings(opening_payload ++ tail, media.binary_message_buf[0 .. opening_payload.len + tail.len]);
 }
 
 test "text.ircv3.net rejects CRLF batched text before routing a line" {
@@ -5151,7 +5167,8 @@ test "WS media admission binds a valid participant MAC to its own stream and act
         try std.testing.expect(!sender.closing);
         try std.testing.expect(!sender_ws.binary_message_active);
         try std.testing.expectEqual(@as(usize, 0), sender_ws.binary_message_len);
-        try std.testing.expectEqualSlices(u8, accepted_good, sender_ws.binary_message_buf[0..accepted_good.len]);
+        try std.testing.expect(sender_ws.media != null);
+        try std.testing.expectEqualSlices(u8, accepted_good, sender_ws.media.?.binary_message_buf[0..accepted_good.len]);
         try std.testing.expect(receiver.send_len != 0);
         const local_fragmented = try websocket.decodeFrame(WsState.max_media_frame, .server_to_client, receiver.send_buf[0..receiver.send_len], &.{});
         try std.testing.expectEqual(websocket.Opcode.binary, local_fragmented.frame.opcode);

@@ -2950,6 +2950,18 @@ pub const MultilineState = struct {
 /// boundaries and wrapped one-line-per-text-frame (the IRCv3 WebSocket
 /// convention — no trailing CRLF inside a frame). Heap-owned (the reassembly
 /// buffers are large); freed in closeConn/deinit, exactly like `tls`.
+/// Large media-frame reassembly storage, allocated lazily on `WsState` only
+/// after an authenticated binary-capable WebSocket connection actually needs
+/// frames beyond `WsState.max_frame`. Keeps idle/pre-auth and text-only
+/// WebSocket connections around ~27 KiB instead of ~12.6 MiB.
+pub const WsMediaBuffers = struct {
+    /// Incremental RFC 6455 client-to-server frame decoder (media-sized).
+    deframer: websocket.Deframer(WsState.max_media_frame) = .{},
+    /// Decoded payload from completed fragments of an in-flight binary
+    /// application message.
+    binary_message_buf: [WsState.max_media_frame]u8 = undefined,
+};
+
 pub const WsState = struct {
     /// Largest outbound TEXT frame this connection builds (one tagged IRC line);
     /// browser IRC clients send one line per frame. Kept small — it sizes stack
@@ -2959,11 +2971,9 @@ pub const WsState = struct {
     /// carries both IRC text lines AND binary browser-media datagrams (a 1080p
     /// video keyframe is ~1.3 MB), so the deframer must admit the larger of the
     /// two or it rejects the media frame from the header alone and tears the
-    /// session down. Sized for media; heap-owned (WsState is `*WsState`), so the
-    /// large reassembly buffers never touch the connection's stack. 4 MiB gives
-    /// real-camera headroom: a low-detail fake-camera 1080p keyframe already
-    /// measured ~1.3 MB, and a real high-entropy 1080p keyframe runs larger —
-    /// exceeding this would re-trigger the fatal drop, so keep ample slack.
+    /// session down. 4 MiB gives real-camera headroom; allocated lazily in
+    /// `WsMediaBuffers` so pre-auth and `text.ircv3.net` connections never pay
+    /// for it.
     pub const max_media_frame = ws_snapshot.max_frame_payload;
     pub const Phase = enum { handshake, open };
 
@@ -2977,12 +2987,14 @@ pub const WsState = struct {
     /// HTTP Upgrade request head accumulator (request line + headers only).
     http_buf: [2048]u8 = undefined,
     http_len: usize = 0,
-    /// Incremental RFC 6455 client-to-server frame decoder (media-sized).
-    deframer: websocket.Deframer(max_media_frame) = .{},
-    /// Decoded payload from completed fragments of an in-flight binary
-    /// application message. `binary_message_active` distinguishes an empty
-    /// opening fragment from no fragmented message. Heap-owned with WsState.
-    binary_message_buf: [max_media_frame]u8 = undefined,
+    /// Compact RFC 6455 deframer used for all pre-auth, `text.ircv3.net`, and
+    /// small-frame connections. Migrated into `media.deframer` on demand.
+    text_deframer: websocket.Deframer(max_frame) = .{},
+    /// Lazily allocated 4 MiB media frame + binary reassembly buffers.
+    media: ?*WsMediaBuffers = null,
+    /// Length/state of an in-flight fragmented binary application message
+    /// stored in `media.binary_message_buf`. `binary_message_active`
+    /// distinguishes an empty opening fragment from no fragmented message.
     binary_message_len: usize = 0,
     binary_message_active: bool = false,
     /// Outbound line accumulator: a single IRC line may arrive at the send seam
@@ -2990,7 +3002,74 @@ pub const WsState = struct {
     /// CRLF boundaries here rather than per append.
     tx_buf: [ws_snapshot.max_tx_bytes]u8 = undefined,
     tx_len: usize = 0,
+
+    pub fn deinit(self: *WsState, allocator: std.mem.Allocator) void {
+        if (self.media) |m| {
+            allocator.destroy(m);
+            self.media = null;
+        }
+    }
+
+    pub fn ensureMedia(self: *WsState, allocator: std.mem.Allocator) std.mem.Allocator.Error!*WsMediaBuffers {
+        if (self.media) |m| return m;
+        const m = try allocator.create(WsMediaBuffers);
+        m.* = .{};
+        @memcpy(m.deframer.buf[0..self.text_deframer.len], self.text_deframer.buf[0..self.text_deframer.len]);
+        m.deframer.len = self.text_deframer.len;
+        m.deframer.fragmented = self.text_deframer.fragmented;
+        m.deframer.msg_binary = self.text_deframer.msg_binary;
+        m.deframer.pending_error = self.text_deframer.pending_error;
+        if (self.text_deframer.pending) |p| {
+            switch (p) {
+                .data => |d| {
+                    @memcpy(m.deframer.payload_buf[0..d.len], self.text_deframer.payload_buf[0..d.len]);
+                    m.deframer.pending = .{ .data = d };
+                },
+                .ping => |len| {
+                    @memcpy(m.deframer.payload_buf[0..len], self.text_deframer.payload_buf[0..len]);
+                    m.deframer.pending = .{ .ping = len };
+                },
+                .pong => m.deframer.pending = .pong,
+                .close => |len| {
+                    @memcpy(m.deframer.payload_buf[0..len], self.text_deframer.payload_buf[0..len]);
+                    m.deframer.pending = .{ .close = len };
+                },
+            }
+        }
+        self.text_deframer = .{};
+        self.media = m;
+        return m;
+    }
+
+    pub fn deframerBytes(self: *const WsState) []const u8 {
+        return if (self.media) |m| m.deframer.buf[0..m.deframer.len] else self.text_deframer.buf[0..self.text_deframer.len];
+    }
+
+    pub fn binaryMessageSlice(self: *const WsState) []const u8 {
+        return if (self.media) |m| m.binary_message_buf[0..self.binary_message_len] else &.{};
+    }
+
+    pub fn isFragmented(self: *const WsState) bool {
+        return if (self.media) |m| m.deframer.fragmented else self.text_deframer.fragmented;
+    }
+
+    pub fn isMsgBinary(self: *const WsState) bool {
+        return if (self.media) |m| m.deframer.msg_binary else self.text_deframer.msg_binary;
+    }
+
+    pub fn hasPending(self: *const WsState) bool {
+        return if (self.media) |m| m.deframer.pending != null else self.text_deframer.pending != null;
+    }
+
+    pub fn hasPendingError(self: *const WsState) bool {
+        return if (self.media) |m| m.deframer.pending_error != null else self.text_deframer.pending_error != null;
+    }
 };
+
+fn destroyWsState(allocator: std.mem.Allocator, ws: *WsState) void {
+    ws.deinit(allocator);
+    allocator.destroy(ws);
+}
 
 /// Whether a WebSocket adapter can be carried across a Helix UPGRADE. The
 /// handshake must be complete (phase=open) and the deframer must hold no
@@ -3008,11 +3087,15 @@ pub const WsState = struct {
 /// A handshake-phase adapter makes the exact seal incomplete, so UPGRADE is
 /// refused before exec and the predecessor keeps serving it.
 pub fn wsCarryable(ws: *const WsState) bool {
+    const bin_ok = if (ws.media) |m|
+        ws.binary_message_len <= m.binary_message_buf.len
+    else
+        ws.binary_message_len == 0 and !ws.binary_message_active;
     return ws.phase == .open and
-        ws.deframer.pending == null and
-        ws.deframer.pending_error == null and
-        ws.binary_message_len <= ws.binary_message_buf.len and
-        ws.binary_message_active == (ws.deframer.fragmented and ws.deframer.msg_binary);
+        !ws.hasPending() and
+        !ws.hasPendingError() and
+        bin_ok and
+        ws.binary_message_active == (ws.isFragmented() and ws.isMsgBinary());
 }
 
 /// Ceiling on MONITOR targets carried per client across a Helix UPGRADE. The
@@ -10010,7 +10093,7 @@ pub const LinuxServer = struct {
                         slot.value.tls = null;
                     }
                     if (slot.value.ws) |w| {
-                        self.allocator.destroy(w);
+                        destroyWsState(self.allocator, w);
                         slot.value.ws = null;
                     }
                     if (slot.value.pending_join_publication) |pending| {
@@ -14698,7 +14781,7 @@ pub const LinuxServer = struct {
             conn.tls = null;
         }
         if (conn.ws) |ws| {
-            self.allocator.destroy(ws);
+            destroyWsState(self.allocator, ws);
             conn.ws = null;
         }
         if (conn.clone_counted) {
@@ -14764,7 +14847,7 @@ pub const LinuxServer = struct {
         ws.* = .{};
         errdefer {
             conn.ws = null;
-            self.allocator.destroy(ws);
+            destroyWsState(self.allocator, ws);
         }
         conn.ws = ws;
         if (certReady(self.config)) {
@@ -19798,7 +19881,7 @@ pub const LinuxServer = struct {
             }
             // And the WebSocket adapter, if any.
             if (conn.ws) |w| {
-                self.allocator.destroy(w);
+                destroyWsState(self.allocator, w);
                 conn.ws = null;
             }
             // Release this connection's clone-limiter slot (only if it was counted;
@@ -20352,16 +20435,43 @@ pub const LinuxServer = struct {
             if (ws.phase != .open) return; // request head still incomplete
         }
         if (rest.len == 0) return;
-        ws.deframer.feed(rest) catch |err| {
-            wsDeframeError(conn, err);
-            return;
-        };
+        const can_media = wsAdmitsBinaryApplication(ws) and conn.session.registration.registered;
+        if (ws.media == null and can_media and rest.len > ws.text_deframer.buf.len - ws.text_deframer.len) {
+            _ = ws.ensureMedia(self.allocator) catch {
+                wsDeframeError(conn, error.BufferFull);
+                return;
+            };
+        }
+        if (ws.media) |m| {
+            m.deframer.feed(rest) catch |err| {
+                wsDeframeError(conn, err);
+                return;
+            };
+        } else {
+            ws.text_deframer.feed(rest) catch |err| {
+                wsDeframeError(conn, err);
+                return;
+            };
+        }
         while (true) {
             if (conn.delivery_gap.load(.acquire)) {
                 self.beginDeliveryGapAbort(conn);
                 return;
             }
-            const event = ws.deframer.next() catch |err| {
+            const event = (if (ws.media) |m|
+                m.deframer.next()
+            else
+                ws.text_deframer.next() catch |err| blk: {
+                    if (err == error.PayloadTooLarge and can_media) {
+                        const m = ws.ensureMedia(self.allocator) catch {
+                            wsDeframeError(conn, err);
+                            return;
+                        };
+                        break :blk m.deframer.next();
+                    }
+                    wsDeframeError(conn, err);
+                    return;
+                }) catch |err| {
                 wsDeframeError(conn, err);
                 return;
             } orelse break;
@@ -20384,11 +20494,19 @@ pub const LinuxServer = struct {
                                 self.handleWsMediaDatagram(id, conn, d.payload);
                                 if (conn.closing) return;
                             } else {
-                                if (d.payload.len > ws.binary_message_buf.len) {
+                                if (!conn.session.registration.registered) {
+                                    wsProtocolError(conn);
+                                    return;
+                                }
+                                const m = ws.ensureMedia(self.allocator) catch {
+                                    wsMessageTooBig(conn);
+                                    return;
+                                };
+                                if (d.payload.len > m.binary_message_buf.len) {
                                     wsMessageTooBig(conn);
                                     return;
                                 }
-                                @memcpy(ws.binary_message_buf[0..d.payload.len], d.payload);
+                                @memcpy(m.binary_message_buf[0..d.payload.len], d.payload);
                                 ws.binary_message_len = d.payload.len;
                                 ws.binary_message_active = true;
                             }
@@ -20396,8 +20514,12 @@ pub const LinuxServer = struct {
                             // A continuation is never independently routable.
                             // Append it to the opening message and route exactly
                             // once only after the FIN continuation completes it.
+                            const m = ws.media orelse {
+                                wsProtocolError(conn);
+                                return;
+                            };
                             if (!ws.binary_message_active or
-                                d.payload.len > ws.binary_message_buf.len - ws.binary_message_len)
+                                d.payload.len > m.binary_message_buf.len - ws.binary_message_len)
                             {
                                 if (!ws.binary_message_active) {
                                     wsProtocolError(conn);
@@ -20406,10 +20528,10 @@ pub const LinuxServer = struct {
                                 }
                                 return;
                             }
-                            @memcpy(ws.binary_message_buf[ws.binary_message_len..][0..d.payload.len], d.payload);
+                            @memcpy(m.binary_message_buf[ws.binary_message_len..][0..d.payload.len], d.payload);
                             ws.binary_message_len += d.payload.len;
                             if (d.fin) {
-                                const message = ws.binary_message_buf[0..ws.binary_message_len];
+                                const message = m.binary_message_buf[0..ws.binary_message_len];
                                 ws.binary_message_active = false;
                                 ws.binary_message_len = 0;
                                 self.handleWsMediaDatagram(id, conn, message);
@@ -32970,16 +33092,16 @@ pub const LinuxServer = struct {
                 const wb = ws_snapshot.encode(self.allocator, .{
                     .fd = e.value.fd,
                     .phase_open = true,
-                    .fragmented = wsst.deframer.fragmented,
-                    .msg_binary = wsst.deframer.msg_binary,
+                    .fragmented = wsst.isFragmented(),
+                    .msg_binary = wsst.isMsgBinary(),
                     // Partial framing state (introduced in v2): the buffered partial inbound
                     // frame's wire bytes + the partial outbound line, restored
                     // verbatim by the successor so no byte is lost mid-frame.
-                    .deframer = wsst.deframer.buf[0..wsst.deframer.len],
+                    .deframer = wsst.deframerBytes(),
                     .tx = wsst.tx_buf[0..wsst.tx_len],
                     .subprotocol = wsst.subprotocol,
                     .binary_message_active = wsst.binary_message_active,
-                    .binary_message = wsst.binary_message_buf[0..wsst.binary_message_len],
+                    .binary_message = wsst.binaryMessageSlice(),
                 }) catch {
                     self.allocator.free(blob);
                     continue;
@@ -39242,7 +39364,7 @@ pub const LinuxServer = struct {
                 conn.tls = null;
             }
             if (conn.ws) |w| {
-                self.allocator.destroy(w);
+                destroyWsState(self.allocator, w);
                 conn.ws = null;
             }
             self.clearDeferredSessionMeshParts(conn);
@@ -39281,7 +39403,7 @@ pub const LinuxServer = struct {
             conn.tls = null;
         }
         if (conn.ws) |w| {
-            self.allocator.destroy(w);
+            destroyWsState(self.allocator, w);
             conn.ws = null;
         }
         _ = self.rx().clients.free(id);
@@ -39569,18 +39691,37 @@ pub const LinuxServer = struct {
                 const ws_ok = blk: {
                     const ws = self.allocator.create(WsState) catch break :blk false;
                     ws.* = .{ .phase = .open };
-                    if (wsv.deframer.len > ws.deframer.buf.len or wsv.tx.len > ws.tx_buf.len or
-                        wsv.binary_message.len > ws.binary_message_buf.len)
+                    if (wsv.deframer.len > WsState.max_media_frame + 14 or wsv.tx.len > ws.tx_buf.len or
+                        wsv.binary_message.len > WsState.max_media_frame)
                     {
-                        self.allocator.destroy(ws);
+                        destroyWsState(self.allocator, ws);
                         break :blk false;
                     }
-                    @memcpy(ws.deframer.buf[0..wsv.deframer.len], wsv.deframer);
-                    ws.deframer.len = wsv.deframer.len;
-                    ws.deframer.fragmented = wsv.fragmented;
-                    ws.deframer.msg_binary = wsv.msg_binary;
+                    const needs_media = wsv.deframer.len > ws.text_deframer.buf.len or
+                        wsv.binary_message.len != 0 or
+                        wsv.binary_message_active or
+                        wsv.msg_binary;
+                    if (needs_media) {
+                        const m = ws.ensureMedia(self.allocator) catch {
+                            destroyWsState(self.allocator, ws);
+                            break :blk false;
+                        };
+                        if (wsv.deframer.len > m.deframer.buf.len or wsv.binary_message.len > m.binary_message_buf.len) {
+                            destroyWsState(self.allocator, ws);
+                            break :blk false;
+                        }
+                        @memcpy(m.deframer.buf[0..wsv.deframer.len], wsv.deframer);
+                        m.deframer.len = wsv.deframer.len;
+                        m.deframer.fragmented = wsv.fragmented;
+                        m.deframer.msg_binary = wsv.msg_binary;
+                        @memcpy(m.binary_message_buf[0..wsv.binary_message.len], wsv.binary_message);
+                    } else {
+                        @memcpy(ws.text_deframer.buf[0..wsv.deframer.len], wsv.deframer);
+                        ws.text_deframer.len = wsv.deframer.len;
+                        ws.text_deframer.fragmented = wsv.fragmented;
+                        ws.text_deframer.msg_binary = wsv.msg_binary;
+                    }
                     ws.subprotocol = wsv.subprotocol;
-                    @memcpy(ws.binary_message_buf[0..wsv.binary_message.len], wsv.binary_message);
                     ws.binary_message_len = wsv.binary_message.len;
                     ws.binary_message_active = wsv.binary_message_active;
                     @memcpy(ws.tx_buf[0..wsv.tx.len], wsv.tx);
