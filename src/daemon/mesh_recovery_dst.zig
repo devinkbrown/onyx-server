@@ -109,7 +109,8 @@ fn hashU64(h: *Blake3, value: u64) void {
 // Topology: explicit non-clique node/edge graphs.
 // ---------------------------------------------------------------------------
 
-const max_nodes: usize = 32;
+const max_nodes: usize = 128;
+const max_degree: usize = 16;
 
 const Edge = struct { a: u64, b: u64 };
 
@@ -126,10 +127,11 @@ const Topology = struct {
         return null;
     }
 
-    fn neighborsInto(self: *const Topology, node: u64, buf: *[max_nodes]u64) []const u64 {
+    fn neighborsInto(self: *const Topology, node: u64, buf: *[max_degree]u64) []const u64 {
         var n: usize = 0;
         for (self.edges) |e| {
             const other = if (e.a == node) e.b else if (e.b == node) e.a else continue;
+            std.debug.assert(n < max_degree);
             buf[n] = other;
             n += 1;
         }
@@ -202,6 +204,25 @@ const topology_chord_ring_32 = Topology{
     .name = "32-node chord-ring",
     .nodes = &chord_ring_32_nodes,
     .edges = &chord_ring_32_edges,
+};
+
+/// 128-node chord-ring topology: ring edges plus 64 diametric chords (i <-> i+64),
+/// so every node has exact degree 3 (`required.len == 4 <= 8`).
+const chord_ring_128_nodes = blk: {
+    var nodes: [128]u64 = undefined;
+    for (0..128) |i| nodes[i] = i + 1;
+    break :blk nodes;
+};
+const chord_ring_128_edges = blk: {
+    var edges: [192]Edge = undefined;
+    for (0..128) |i| edges[i] = .{ .a = i + 1, .b = ((i + 1) % 128) + 1 };
+    for (0..64) |i| edges[128 + i] = .{ .a = i + 1, .b = i + 65 };
+    break :blk edges;
+};
+const topology_chord_ring_128 = Topology{
+    .name = "128-node chord-ring",
+    .nodes = &chord_ring_128_nodes,
+    .edges = &chord_ring_128_edges,
 };
 
 // ---------------------------------------------------------------------------
@@ -317,7 +338,7 @@ const PacketQueue = std.PriorityQueue(QueuedPacket, void, comparePackets);
 
 /// The window exceeds every campaign's per-origin event count, so RVG2's
 /// greatest-W retirement never discards a legitimately delayed event here.
-const guard_config = replay_guard.Config{ .window_size = 64, .max_origins = 32 };
+const guard_config = replay_guard.Config{ .window_size = 64, .max_origins = 128 };
 const log_config = event_log_mod.Config{
     .max_rows = 256,
     .max_confirmed_nodes_per_row = 8,
@@ -329,14 +350,33 @@ const page_len: usize = 2;
 const default_start_ms: u64 = 1_700_000_000_000;
 const relay_target = "#dst-mesh";
 const nick_authority: state_mod.Authority = 10;
-const uid_texts = [max_nodes][]const u8{
-    "001AAAAAA", "002BBBBBB", "003CCCCCC", "004DDDDDD", "005EEEEEE",
-    "006NODE06", "007NODE07", "008NODE08", "009NODE09", "010NODE10",
-    "011NODE11", "012NODE12", "013NODE13", "014NODE14", "015NODE15",
-    "016NODE16", "017NODE17", "018NODE18", "019NODE19", "020NODE20",
-    "021NODE21", "022NODE22", "023NODE23", "024NODE24", "025NODE25",
-    "026NODE26", "027NODE27", "028NODE28", "029NODE29", "030NODE30",
-    "031NODE31", "032NODE32",
+const uid_texts = blk: {
+    var out: [max_nodes][9]u8 = undefined;
+    const pinned = [_][9]u8{
+        "001AAAAAA".*,
+        "002BBBBBB".*,
+        "003CCCCCC".*,
+        "004DDDDDD".*,
+        "005EEEEEE".*,
+    };
+    for (0..pinned.len) |i| out[i] = pinned[i];
+    for (pinned.len..max_nodes) |i| {
+        const id = i + 1;
+        out[i][0] = '0' + @as(u8, @intCast(id / 100));
+        out[i][1] = '0' + @as(u8, @intCast((id / 10) % 10));
+        out[i][2] = '0' + @as(u8, @intCast(id % 10));
+        if (id < 100) {
+            out[i][3..7].* = "NODE".*;
+            out[i][7] = '0' + @as(u8, @intCast((id / 10) % 10));
+            out[i][8] = '0' + @as(u8, @intCast(id % 10));
+        } else {
+            out[i][3..6].* = "NDE".*;
+            out[i][6] = '0' + @as(u8, @intCast(id / 100));
+            out[i][7] = '0' + @as(u8, @intCast((id / 10) % 10));
+            out[i][8] = '0' + @as(u8, @intCast(id % 10));
+        }
+    }
+    break :blk out;
 };
 
 const Published = std.AutoArrayHashMapUnmanaged(RelayId, []u8);
@@ -407,7 +447,7 @@ const Node = struct {
     pending: std.ArrayList(PendingRelease) = .empty,
     /// Sorted RVL2 required-membership snapshot: self plus configured direct
     /// neighbours, minus explicitly retired nodes.
-    required_buf: [max_nodes]u64 = undefined,
+    required_buf: [max_degree + 1]u64 = undefined,
     required_len: usize = 0,
     alive: bool = true,
     lost: bool = false,
@@ -589,9 +629,9 @@ const Mesh = struct {
             .state = state_mod.NetworkState.init(allocator, id, id),
             .flushed = .{ .guard = guard_bytes, .log = log_bytes, .mesh_high_water = 0, .crdt_hlc = .{} },
         };
-        var neighbor_buf: [max_nodes]u64 = undefined;
+        var neighbor_buf: [max_degree]u64 = undefined;
         const neighbors = topo.neighborsInto(id, &neighbor_buf);
-        std.debug.assert(neighbors.len + 1 <= max_nodes);
+        std.debug.assert(neighbors.len + 1 <= node.required_buf.len);
         node.required_buf[0] = id;
         @memcpy(node.required_buf[1..][0..neighbors.len], neighbors);
         node.required_len = neighbors.len + 1;
@@ -648,7 +688,7 @@ const Mesh = struct {
     /// Queue slots one admission may need: each neighbour flood plus one ACK,
     /// each possibly duplicated by the fault model.
     fn sendSlots(self: *const Mesh, node_id: u64) usize {
-        var buf: [max_nodes]u64 = undefined;
+        var buf: [max_degree]u64 = undefined;
         return (self.topo.neighborsInto(node_id, &buf).len + 1) * 2;
     }
 
@@ -703,7 +743,7 @@ const Mesh = struct {
     }
 
     fn floodReserved(self: *Mesh, from: *const Node, except: ?u64, relay_id: RelayId, wire: []const u8) void {
-        var buf: [max_nodes]u64 = undefined;
+        var buf: [max_degree]u64 = undefined;
         for (self.topo.neighborsInto(from.id, &buf)) |peer| {
             if (except) |skip| if (peer == skip) continue;
             self.sendReserved(from, peer, .relay, relay_id, wire);
@@ -967,7 +1007,7 @@ const Mesh = struct {
             // Repair runs after the round's flush: an unflushed row is never
             // paged out.
             std.debug.assert(node.pending.items.len == 0);
-            var neighbor_buf: [max_nodes]u64 = undefined;
+            var neighbor_buf: [max_degree]u64 = undefined;
             for (self.topo.neighborsInto(node.id, &neighbor_buf)) |peer| {
                 if (!self.isEdgeLive(node.id, peer) or !self.nodeById(peer).alive) continue;
                 if (!node.requires(peer)) continue;
@@ -1007,7 +1047,7 @@ const Mesh = struct {
         var staged = node.clock.hlc;
         const stamp = try staged.now(node.clock.nowMs());
         if (Hlc.compare(node.last_crdt_hlc, stamp) != .lt) return error.ClockRegression;
-        const uid = try state_mod.Uid.init(uid_texts[index]);
+        const uid = try state_mod.Uid.init(&uid_texts[index]);
         switch (kind) {
             .topic => {
                 var text_buf: [48]u8 = undefined;
@@ -1550,7 +1590,7 @@ test "M08 recovery DST: diamond A-{B,C}-D arm cut, then D isolated, then rejoin;
         defer mesh.deinit();
 
         const chan = try crdtChannel();
-        const setter = try state_mod.Uid.init(uid_texts[0]);
+        const setter = try state_mod.Uid.init(&uid_texts[0]);
         const ghost = try state_mod.Uid.init("009GHOST");
         const a = mesh.nodeById(1);
         const d = mesh.nodeById(4);
@@ -1574,7 +1614,7 @@ test "M08 recovery DST: diamond A-{B,C}-D arm cut, then D isolated, then rejoin;
         // concurrently adds a different ban; both sides author relay events.
         try a.state.removeBan(chan, .ban, "*!*@STALE.example");
         try a.state.setPresence(ghost, .{ .tombstoned = true }, try a.clock.hlc.now(a.clock.nowMs()));
-        try d.state.addBan(chan, .ban, "*!*@fresh.example", .{ .setter = try state_mod.Uid.init(uid_texts[3]) }, try d.clock.hlc.now(d.clock.nowMs()));
+        try d.state.addBan(chan, .ban, "*!*@fresh.example", .{ .setter = try state_mod.Uid.init(&uid_texts[3]) }, try d.clock.hlc.now(d.clock.nowMs()));
         const a_id = try mesh.authorAt(mesh.nodeIndexOf(1), "while-d-isolated");
         const d_id = try mesh.authorAt(mesh.nodeIndexOf(4), "from-isolated-d");
         try mesh.runRounds(.{ .rounds = 20 });
@@ -1694,12 +1734,12 @@ test "M08 recovery DST: per-node clock offset/drift/step-back keeps LWW winners 
         try expectTopicWinner(&mesh, topic_winner);
         const nick_winner = referenceWinner(&mesh, .nick).?;
         const nick = try contestedNick();
-        const winner_uid = try state_mod.Uid.init(uid_texts[nick_winner.node_index]);
+        const winner_uid = try state_mod.Uid.init(&uid_texts[nick_winner.node_index]);
         for (mesh.nodes) |*node| {
             try testing.expectEqual(state_mod.NickOutcome.keep_nick, node.state.resolveNick(nick, winner_uid).outcome);
             for (mesh.crdt_writes.items) |write| {
                 if (write.kind != .nick or write.node_index == nick_winner.node_index) continue;
-                const loser = try state_mod.Uid.init(uid_texts[write.node_index]);
+                const loser = try state_mod.Uid.init(&uid_texts[write.node_index]);
                 try testing.expectEqual(state_mod.NickOutcome.rename_to_uid, node.state.resolveNick(nick, loser).outcome);
             }
         }
@@ -2068,7 +2108,7 @@ fn runFullProgram(allocator: Allocator, seed: u64, topo: *const Topology) !Progr
     };
     try mesh.runRounds(.{ .rounds = 50, .max_authored = 10, .crdt_probability = 0.3, .script = &script });
     _ = try mesh.settle(800);
-    var neighbor_buf: [max_nodes]u64 = undefined;
+    var neighbor_buf: [max_degree]u64 = undefined;
     const first = topo.nodes[0];
     try expectHostileRejected(&mesh, first, topo.neighborsInto(first, &neighbor_buf)[0]);
     _ = try mesh.settle(200);
@@ -2316,6 +2356,52 @@ test "M11 32-node chord-ring mesh converges exact-once under loss, partition cut
     defer mesh_b.deinit();
     try mesh_b.runRounds(params);
     _ = try mesh_b.settle(600);
+    try testing.expectEqual(count_a, try expectConverged(&mesh_b, true));
+    try testing.expectEqualSlices(u8, &trace_a, &(try mesh_b.finalDigest()));
+}
+
+test "M11 128-node chord-ring mesh converges exact-once under loss, partition cut, and heal" {
+    const seed: u64 = 0x1180_0001;
+    const script = [_]ScriptEntry{
+        .{ .at_round = 3, .action = .{ .cut = .{ 1, 2 } } },
+        .{ .at_round = 3, .action = .{ .cut = .{ 32, 33 } } },
+        .{ .at_round = 3, .action = .{ .cut = .{ 64, 65 } } },
+        .{ .at_round = 3, .action = .{ .cut = .{ 1, 65 } } },
+        .{ .at_round = 9, .action = .{ .heal = .{ 1, 2 } } },
+        .{ .at_round = 9, .action = .{ .heal = .{ 32, 33 } } },
+        .{ .at_round = 9, .action = .{ .heal = .{ 64, 65 } } },
+        .{ .at_round = 9, .action = .{ .heal = .{ 1, 65 } } },
+    };
+    const params = RunParams{
+        .rounds = 14,
+        .author_probability = 0.5,
+        .max_authored = 4,
+        .repair_every = 2,
+        .script = &script,
+    };
+    const opts = MeshOptions{
+        .fault = .{
+            .latency_ms = 1,
+            .jitter_ms = 2,
+            .drop_probability = 0.06,
+            .dup_probability = 0.04,
+            .reorder_probability = 0.08,
+            .reorder_extra_ms = 6,
+        },
+    };
+
+    var mesh_a = try Mesh.init(testing.allocator, seed, &topology_chord_ring_128, opts);
+    defer mesh_a.deinit();
+    try mesh_a.runRounds(params);
+    _ = try mesh_a.settle(400);
+    const count_a = try expectConverged(&mesh_a, true);
+    try testing.expect(count_a >= 3);
+    const trace_a = try mesh_a.finalDigest();
+
+    var mesh_b = try Mesh.init(testing.allocator, seed, &topology_chord_ring_128, opts);
+    defer mesh_b.deinit();
+    try mesh_b.runRounds(params);
+    _ = try mesh_b.settle(400);
     try testing.expectEqual(count_a, try expectConverged(&mesh_b, true));
     try testing.expectEqualSlices(u8, &trace_a, &(try mesh_b.finalDigest()));
 }
