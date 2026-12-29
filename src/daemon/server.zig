@@ -528,6 +528,8 @@ pub const metrics_http = @import("metrics_http.zig");
 pub const history_http = @import("history_http.zig");
 pub const webhook_mod = @import("webhook.zig");
 const webhook_http = @import("webhook_http.zig");
+pub const filehost_http = @import("filehost_http.zig");
+pub const filehost_store = @import("filehost_store.zig");
 pub const activity = @import("../proto/activity.zig");
 const activity_subscriptions = @import("activity_subscriptions.zig");
 pub const node_identity = @import("node_identity.zig");
@@ -1935,12 +1937,13 @@ pub fn buildIsupportTokens(allocator: std.mem.Allocator, cfg: Config) ![]const [
     // more for the optional NETWORKICON token when a network icon URL is set.
     const has_icon = cfg.network_icon_url.len != 0;
     const has_vapid = cfg.webpush_vapid_pub.len != 0;
+    const has_filehost = cfg.filehost_enabled and cfg.filehost_public_url_base.len != 0;
     // Residence-proof support (Design C): advertised only when this node has a
     // mesh identity, carrying the local node shortId the client must sign into
     // its `IDENTITY RESIDENCE` binding. Absent ⇒ 005 is byte-identical (the
     // default-off ⇒ byte-identical gate) and clients never publish proofs.
     const has_residence = cfg.node_identity != null;
-    const out = try allocator.alloc([]const u8, base.len + 3 + @as(usize, @intFromBool(has_icon)) + @as(usize, @intFromBool(has_vapid)) + @as(usize, @intFromBool(has_residence)));
+    const out = try allocator.alloc([]const u8, base.len + 3 + @as(usize, @intFromBool(has_icon)) + @as(usize, @intFromBool(has_vapid)) + @as(usize, @intFromBool(has_filehost)) + @as(usize, @intFromBool(has_residence)));
     // Every slot is either borrowed static data or a completed owned token,
     // including when a later dynamic replacement or optional token fails.
     @memset(out, base[0]);
@@ -1992,11 +1995,15 @@ pub fn buildIsupportTokens(allocator: std.mem.Allocator, cfg: Config) ![]const [
     if (has_vapid) {
         out[base.len + 3 + @as(usize, @intFromBool(has_icon))] = try isupport.encodeTokenAlloc(allocator, .{ .key = "VAPID", .value = cfg.webpush_vapid_pub });
     }
+    if (has_filehost) {
+        out[base.len + 3 + @as(usize, @intFromBool(has_icon)) + @as(usize, @intFromBool(has_vapid))] =
+            try allocator.dupe(u8, "FILEHOST");
+    }
     // ACCOUNTRESIDENCE=<16-hex node shortId>: "this server accepts IDENTITY
     // RESIDENCE, and this is the node id your proof must bind" — the ISUPPORT
     // discovery surface onyx keys off before ever signing a residence proof.
     if (has_residence) {
-        out[base.len + 3 + @as(usize, @intFromBool(has_icon)) + @as(usize, @intFromBool(has_vapid))] =
+        out[base.len + 3 + @as(usize, @intFromBool(has_icon)) + @as(usize, @intFromBool(has_vapid)) + @as(usize, @intFromBool(has_filehost))] =
             try std.fmt.allocPrint(allocator, "ACCOUNTRESIDENCE={x:0>16}", .{cfg.node_identity.?.shortId()});
     }
     // Registration uses this exact configured prefix and any valid nickname up
@@ -2331,6 +2338,16 @@ pub const Config = struct {
     /// When false, outbound webhooks refuse loopback and link-local targets.
     /// The inbound listener is unchanged.
     webhook_allow_private: bool = false,
+    /// Comic Chat custom art host (`[filehost]`). OFF by default.
+    filehost_enabled: bool = false,
+    filehost_port: u16 = 0,
+    filehost_bind_addr: u32 = 0x7f00_0001,
+    filehost_dir: []const u8 = "",
+    filehost_public_url_base: []const u8 = "",
+    filehost_max_body: u32 = 512 * 1024,
+    filehost_account_quota_bytes: u64 = 8 * 1024 * 1024,
+    filehost_total_quota_bytes: u64 = 1024 * 1024 * 1024,
+    filehost_ticket_ttl_secs: u32 = 120,
     /// UDP port for the media (SFU) transport plane; 0 = ephemeral. Bound on boot.
     media_port: u16 = 0,
     /// Host/IP advertised to native/WebRTC clients as the server's media (ICE)
@@ -6217,6 +6234,11 @@ pub const LinuxServer = struct {
     /// `start()` when `webhook_enabled` and `webhook_port != 0`; joined in
     /// `deinit()`. Re-created on the new process across a USR2 hot-upgrade.
     webhook_server: ?webhook_http.WebhookServer = null,
+    /// Optional Comic Chat custom art host (`[filehost]`, POSIX only).
+    /// Heap-allocated ticket store only when started so disabled builds pay zero.
+    filehost_tickets: ?*filehost_store.TicketStore = null,
+    filehost_blobs: ?filehost_store.BlobDir = null,
+    filehost_listener: ?filehost_http.Listener = null,
     /// Oper-registered outbound subscriptions. Not the inbound webhook store.
     outbound_webhooks: [outbound_webhook_slots]?OutboundWebhook = @splat(null),
     outbound_webhook_attempts: std.atomic.Value(u64) = .init(0),
@@ -10075,6 +10097,7 @@ pub const LinuxServer = struct {
             self.webhook_server = null;
         }
         self.webhook_lifecycle_gate.unlock();
+        self.shutdownFilehost();
         // Module teardown may still read config and service snapshots. Reactor
         // and companion invocations have joined; keep these borrows valid.
         self.module_runtime.stop(self);
@@ -45829,6 +45852,64 @@ pub const LinuxServer = struct {
 
     pub fn handleWebpush(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
         return channel_util_cmd.handleWebpush(self, conn, parsed);
+    }
+
+    const filehost_cmd = @import("server/filehost_cmd.zig");
+
+    pub fn handleFilehost(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
+        return filehost_cmd.handleFilehost(self, conn, parsed);
+    }
+
+    pub fn startFilehost(self: *LinuxServer, io: std.Io) !void {
+        if (comptime builtin.os.tag == .windows) return error.Unsupported;
+        if (!self.config.filehost_enabled) return;
+        if (self.filehost_listener != null) return;
+        const tickets = try self.allocator.create(filehost_store.TicketStore);
+        tickets.* = filehost_store.TicketStore.init(self.config.filehost_ticket_ttl_secs);
+        self.filehost_tickets = tickets;
+        errdefer {
+            self.allocator.destroy(tickets);
+            self.filehost_tickets = null;
+        }
+        self.filehost_blobs = try filehost_store.BlobDir.openPath(self.allocator, io, self.config.filehost_dir, .{
+            .account_quota_bytes = self.config.filehost_account_quota_bytes,
+            .total_quota_bytes = self.config.filehost_total_quota_bytes,
+        });
+        errdefer {
+            self.filehost_blobs.?.deinit();
+            self.filehost_blobs = null;
+        }
+        self.filehost_listener = try filehost_http.Listener.init(
+            self.allocator,
+            self.filehost_tickets.?,
+            &self.filehost_blobs.?,
+            self.config.filehost_port,
+            self.config.filehost_public_url_base,
+            .{
+                .bind_addr = self.config.filehost_bind_addr,
+                .max_body = self.config.filehost_max_body,
+            },
+        );
+        errdefer {
+            self.filehost_listener.?.shutdown();
+            self.filehost_listener = null;
+        }
+        try self.filehost_listener.?.spawn();
+    }
+
+    pub fn shutdownFilehost(self: *LinuxServer) void {
+        if (self.filehost_listener) |*l| {
+            l.shutdown();
+            self.filehost_listener = null;
+        }
+        if (self.filehost_blobs) |*b| {
+            b.deinit();
+            self.filehost_blobs = null;
+        }
+        if (self.filehost_tickets) |t| {
+            self.allocator.destroy(t);
+            self.filehost_tickets = null;
+        }
     }
 
     pub fn webpushLoad(self: *LinuxServer, svc: *services_mod.Services, account: []const u8) []webpush_mod.Subscription {

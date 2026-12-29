@@ -386,6 +386,14 @@ pub const help_topics = [_]HelpTopic{
         },
     },
     .{
+        .topic = "FILEHOST",
+        .lines = &[_][]const u8{
+            "FILEHOST TICKET <avb|bgb>",
+            "Mints a single-use upload ticket over TLS for Comic Chat custom art (.avb or .bgb).",
+            "Use FILEHOST STATUS to view your account quota, global quota, and max body size.",
+        },
+    },
+    .{
         .topic = "HELPOP",
         .lines = &[_][]const u8{
             "HELPOP [topic]",

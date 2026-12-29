@@ -387,6 +387,13 @@ fn findCommand(text: []const u8, from: usize) ?Span {
                 const e = scanUntilLineEnd(text, start);
                 if (e > start) return .{ .start = start, .end = e, .resume_at = e };
             }
+        } else if (std.ascii.eqlIgnoreCase(word, "FILEHOST")) {
+            const sub_end = scanUntilFieldEnd(text, param);
+            if (std.ascii.eqlIgnoreCase(text[param..sub_end], "TICKET")) {
+                const start = skipBlanks(text, sub_end);
+                const e = scanUntilLineEnd(text, start);
+                if (e > start) return .{ .start = start, .end = e, .resume_at = e };
+            }
         } else if (eqlAnyIgnoreCase(word, &remainder_verbs) and isCommandPosition(text, p)) {
             const e = scanUntilLineEnd(text, param);
             // Every command nested in this remainder ends by the same line
@@ -664,6 +671,7 @@ test "credential_redaction: PASS and OPER <name> <pass> are redacted; SESSIONTOK
     try expectRedacted("NS IDENTIFY alice hunter2", &.{"hunter2"}, "NS IDENTIFY <redacted>");
     try expectRedacted("PRIVMSG NickServ :REGISTER pw1 a@b.c", &.{"pw1"}, "PRIVMSG NickServ :REGISTER <redacted>");
     try expectRedacted("WEBPUSH REGISTER https://push.example/cap/Zq9 p256dh=AAA;auth=Bq7", &.{ "Zq9", "Bq7" }, "WEBPUSH REGISTER <redacted>");
+    try expectRedacted("NOTE FILEHOST TICKET avb https://art.example/upload?kind=avb 120 524288 :deadbeef01234567", &.{"deadbeef01234567"}, "NOTE FILEHOST TICKET <redacted>");
 
     const canary = "sst_00112233445566778899aabbccddeeff";
     try expectRedacted(":srv NOTICE alice :SESSIONTOKEN alice " ++ canary ++ " expires=1999999999", &.{canary}, ":srv NOTICE alice :SESSIONTOKEN alice <redacted> expires=1999999999");

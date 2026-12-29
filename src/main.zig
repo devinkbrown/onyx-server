@@ -4560,6 +4560,15 @@ pub fn main(init: std.process.Init) !void {
     if (comptime builtin.os.tag == .windows) if (windows_transfer != null) if (wt_listener) |*owner|
         std.debug.print("onyx-server: WebTransport inherited UDP :{d} (QUIC/HTTP3 → loopback IRC :{d})\n", .{ owner.port, owner.irc_port });
 
+    if (comptime builtin.os.tag != .windows) {
+        if (srv_cfg.filehost_enabled) {
+            try srv.startFilehost(init.io);
+            if (srv.filehost_listener) |*fl| {
+                std.debug.print("onyx-server: [filehost] listening on TCP :{d} (base={s})\n", .{ fl.port, fl.publicBase() });
+            }
+        }
+    }
+
     const reactor = switch (comptime builtin.os.tag) {
         .windows => "IOCP",
         .freebsd, .openbsd, .netbsd, .dragonfly => "kqueue",

@@ -381,6 +381,7 @@ pub fn parseHead(bytes: []const u8, head_end: usize) ?Head {
     if (parts.next() != null or !std.mem.startsWith(u8, version, "HTTP/1.")) return null;
     var head: Head = .{ .method = method, .target = target };
     var saw_length = false;
+    var saw_auth = false;
     while (lines.next()) |h| {
         const colon = std.mem.indexOfScalar(u8, h, ':') orelse return null;
         const key = h[0..colon];
@@ -391,6 +392,8 @@ pub fn parseHead(bytes: []const u8, head_end: usize) ?Head {
             for (val) |b| if (b < '0' or b > '9') return null;
             head.content_length = std.fmt.parseInt(usize, val, 10) catch return null;
         } else if (std.ascii.eqlIgnoreCase(key, "authorization")) {
+            if (saw_auth) return null;
+            saw_auth = true;
             head.authorization = val;
         } else if (std.ascii.eqlIgnoreCase(key, "transfer-encoding")) {
             head.chunked = true;
@@ -609,6 +612,9 @@ test "filehost route and head parsing" {
 
     const dup = "POST /upload?kind=avb HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n";
     try testing.expect(parseHead(dup, std.mem.indexOf(u8, dup, "\r\n\r\n").?) == null);
+
+    const dup_auth = "POST /upload?kind=avb HTTP/1.1\r\nAuthorization: Bearer aaa\r\nAuthorization: Bearer bbb\r\n\r\n";
+    try testing.expect(parseHead(dup_auth, std.mem.indexOf(u8, dup_auth, "\r\n\r\n").?) == null);
 
     const name = "0123456789abcdef0123456789abcdef.avb";
     try testing.expect(route(.{ .method = "GET", .target = "/f/" ++ name }) == .file);

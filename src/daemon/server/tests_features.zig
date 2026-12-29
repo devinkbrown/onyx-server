@@ -519,3 +519,161 @@ test "MEDIA STAGE opt-in moderation enforces chanop, promotion, demotion, and of
     try server.handleMedia(spk_id, spk_conn, &speak_on);
     try std.testing.expect(std.mem.indexOf(u8, spk_conn.send_buf[0..spk_conn.send_len], "FAIL") == null);
 }
+
+test "FILEHOST end-to-end: TLS/account gates, ticket upload, replay 401, download headers, STATUS, and ISUPPORT" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    // ISUPPORT advertises FILEHOST iff enabled with non-empty public URL base.
+    const off_tokens = try srv.buildIsupportTokens(allocator, .{ .port = 0 });
+    defer srv.freeIsupportTokens(allocator, off_tokens);
+    var saw_off = false;
+    for (off_tokens) |tok| {
+        if (std.mem.eql(u8, tok, "FILEHOST")) saw_off = true;
+    }
+    try std.testing.expect(!saw_off);
+
+    const on_tokens = try srv.buildIsupportTokens(allocator, .{
+        .port = 0,
+        .filehost_enabled = true,
+        .filehost_public_url_base = "https://art.example.net",
+    });
+    defer srv.freeIsupportTokens(allocator, on_tokens);
+    var saw_on = false;
+    for (on_tokens) |tok| {
+        if (std.mem.eql(u8, tok, "FILEHOST")) saw_on = true;
+    }
+    try std.testing.expect(saw_on);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fh_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/filehost", .{tmp.sub_path});
+    defer allocator.free(fh_dir);
+
+    const server = ts.createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .filehost_enabled = true,
+        .filehost_port = 0,
+        .filehost_dir = fh_dir,
+        .filehost_public_url_base = "https://art.example.net",
+        .filehost_max_body = 4096,
+        .filehost_account_quota_bytes = 8192,
+        .filehost_total_quota_bytes = 16384,
+        .filehost_ticket_ttl_secs = 120,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    try server.startFilehost(std.testing.io);
+    defer server.shutdownFilehost();
+    const fh_port = server.filehost_listener.?.port;
+
+    const anon_id = try ts.addTestLocalClient(server, "Anon", null);
+    const anon_conn = server.connFor(anon_id).?;
+    anon_conn.send_armed = true;
+    anon_conn.session.addCap(.standard_replies);
+
+    const ticket_cmd = try irc_line.parseLine("FILEHOST TICKET avb");
+    anon_conn.send_len = 0;
+    try server.handleFilehost(anon_conn, &ticket_cmd);
+    try ts.expectContains(anon_conn.send_buf[0..anon_conn.send_len], "FAIL FILEHOST TLS_REQUIRED");
+
+    anon_conn.is_tls = true;
+    anon_conn.send_len = 0;
+    try server.handleFilehost(anon_conn, &ticket_cmd);
+    try ts.expectContains(anon_conn.send_buf[0..anon_conn.send_len], "FAIL FILEHOST ACCOUNT_REQUIRED");
+
+    const alice_id = try ts.addTestLocalClient(server, "Alice", "alice");
+    const alice_conn = server.connFor(alice_id).?;
+    alice_conn.send_armed = true;
+    alice_conn.is_tls = true;
+    alice_conn.session.addCap(.standard_replies);
+
+    alice_conn.send_len = 0;
+    try server.handleFilehost(alice_conn, &ticket_cmd);
+    const reply = alice_conn.send_buf[0..alice_conn.send_len];
+    try ts.expectContains(reply, "NOTE FILEHOST TICKET avb https://art.example.net/upload?kind=avb 120 4096 :");
+    const colon = std.mem.lastIndexOfScalar(u8, reply, ':') orelse return error.TestUnexpectedResult;
+    const ticket = std.mem.trimEnd(u8, reply[colon + 1 ..], "\r\n");
+    try std.testing.expectEqual(@as(usize, 64), ticket.len);
+
+    const httpRoundTrip = struct {
+        fn call(port: u16, parts: []const []const u8, out: []u8) ![]const u8 {
+            const sys = std.posix.system;
+            const posix = std.posix;
+            const rc_sock = sys.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
+            if (posix.errno(rc_sock) != .SUCCESS) return error.SocketUnavailable;
+            const fd: posix.fd_t = @intCast(rc_sock);
+            defer _ = sys.close(fd);
+            const tv: sys.timeval = .{ .sec = 3, .usec = 0 };
+            _ = sys.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(sys.timeval));
+            _ = sys.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv), @sizeOf(sys.timeval));
+            var addr = sys.sockaddr.in{
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = std.mem.nativeToBig(u32, 0x7f00_0001),
+            };
+            if (posix.errno(sys.connect(fd, @ptrCast(&addr), @sizeOf(sys.sockaddr.in))) != .SUCCESS) return error.ConnectFailed;
+            for (parts) |part| {
+                var off: usize = 0;
+                while (off < part.len) {
+                    const rc_w = sys.write(fd, part[off..].ptr, part.len - off);
+                    if (posix.errno(rc_w) != .SUCCESS) break;
+                    off += @intCast(rc_w);
+                }
+                if (off < part.len) break;
+            }
+            var total: usize = 0;
+            while (total < out.len) {
+                const rc_r = sys.read(fd, out[total..].ptr, out.len - total);
+                if (posix.errno(rc_r) != .SUCCESS or rc_r == 0) break;
+                total += @intCast(rc_r);
+            }
+            return out[0..total];
+        }
+    }.call;
+
+    var payload: [64]u8 = @splat(0x5a);
+    payload[0] = 0x00;
+    var req_buf: [512]u8 = undefined;
+    const upload_req = try std.fmt.bufPrint(
+        &req_buf,
+        "POST /upload?kind=avb HTTP/1.1\r\nHost: art.example.net\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n",
+        .{ ticket, payload.len },
+    );
+
+    var resp_buf: [4096]u8 = undefined;
+    const r201 = try httpRoundTrip(fh_port, &.{ upload_req, &payload }, &resp_buf);
+    try std.testing.expect(std.mem.startsWith(u8, r201, "HTTP/1.1 201 Created\r\n"));
+    const body_start = (std.mem.indexOf(u8, r201, "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4;
+    const url = std.mem.trimEnd(u8, r201[body_start..], "\n");
+    try std.testing.expect(std.mem.startsWith(u8, url, "https://art.example.net/f/"));
+    try std.testing.expect(std.mem.endsWith(u8, url, ".avb"));
+    const fname = url["https://art.example.net/f/".len..];
+
+    var replay_buf: [4096]u8 = undefined;
+    const r401 = try httpRoundTrip(fh_port, &.{ upload_req, &payload }, &replay_buf);
+    try std.testing.expect(std.mem.startsWith(u8, r401, "HTTP/1.1 401 Unauthorized\r\n"));
+
+    var get_buf: [256]u8 = undefined;
+    const get_req = try std.fmt.bufPrint(&get_buf, "GET /f/{s} HTTP/1.1\r\nHost: art.example.net\r\n\r\n", .{fname});
+    var dl_buf: [4096]u8 = undefined;
+    const r200 = try httpRoundTrip(fh_port, &.{get_req}, &dl_buf);
+    try std.testing.expect(std.mem.startsWith(u8, r200, "HTTP/1.1 200 OK\r\n"));
+    const hdr_end = std.mem.indexOf(u8, r200, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+    try ts.expectContains(r200[0..hdr_end], "X-Content-Type-Options: nosniff\r\n");
+    try ts.expectContains(r200[0..hdr_end], "Content-Security-Policy: default-src 'none'; sandbox\r\n");
+    try std.testing.expectEqualSlices(u8, &payload, r200[hdr_end + 4 ..]);
+
+    alice_conn.send_len = 0;
+    const status_cmd = try irc_line.parseLine("FILEHOST STATUS");
+    try server.handleFilehost(alice_conn, &status_cmd);
+    const status_reply = alice_conn.send_buf[0..alice_conn.send_len];
+    try ts.expectContains(status_reply, "NOTE FILEHOST STATUS ");
+    try ts.expectContains(status_reply, "used=64 ");
+    try ts.expectContains(status_reply, "total_used=64 ");
+}

@@ -80,6 +80,10 @@ fn webpushCmd(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
     try x.server.handleWebpush(x.conn, x.parsed);
 }
+fn filehostCmd(c: *anyopaque, _: I) anyerror!void {
+    const x = Core.from(c);
+    try x.server.handleFilehost(x.conn, x.parsed);
+}
 fn activity(c: *anyopaque, _: I) anyerror!void {
     const x = Core.from(c);
     try x.server.handleActivity(x.id, x.conn, x.parsed);
@@ -120,6 +124,7 @@ pub const module = registry.Module{
         .{ .name = "MEMO", .handler = memoCmd },
         .{ .name = "REPORT", .min_params = 1, .access = .registered, .handler = communityReportCmd, .summary = "Private community report intake and authorized review" },
         .{ .name = "WEBPUSH", .handler = webpushCmd, .summary = "Browser push subscriptions (VAPID/SUBSCRIBE/UNSUBSCRIBE/LIST)" },
+        .{ .name = "FILEHOST", .access = .registered, .handler = filehostCmd, .summary = "Comic Chat art filehost upload tickets and quota status (TICKET/STATUS)" },
         .{ .name = "ACTIVITY", .handler = activity },
         .{ .name = "GEOIP", .min_params = 1, .access = .oper, .handler = geoipCmd, .summary = "GeoIP lookup of an IP (oper)" },
         .{ .name = "SUMMON", .min_params = 2, .access = .oper, .handler = summon },

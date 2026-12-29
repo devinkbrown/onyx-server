@@ -1095,6 +1095,22 @@ rate_burst = 10
 # public_url_base = "https://irc.example.org"
 
 
+# --- [filehost] — Comic Chat custom art host (.avb / .bgb) -------------------
+# Off by default. When enabled on POSIX, starts a loopback HTTP listener and
+# advertises FILEHOST in RPL_ISUPPORT (005). Clients run FILEHOST TICKET
+# <avb|bgb> over TLS to mint a single-use upload ticket, then POST /upload.
+# [filehost]
+# enabled = false
+# listen = 0
+# bind = "127.0.0.1"
+# dir = "/var/lib/onyx-server/filehost"
+# public_url_base = "https://art.example.org"
+# max_body = 524288
+# account_quota_bytes = 8388608
+# total_quota_bytes = 1073741824
+# ticket_ttl_secs = 120
+
+
 # --- [geoip] — GeoIP enrichment ----------------------------------------------
 [geoip]
 # Path to a MaxMind .mmdb database. Empty = GeoIP disabled.

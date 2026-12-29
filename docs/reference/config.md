@@ -881,9 +881,12 @@ The listener accepts sanitized JSON payloads with `content`, `embeds`, Discord-s
 
 ## `[filehost]`
 
-Source: struct `Filehost` in `src/daemon/config_format.zig`, boot projection `FilehostBootConfig` / `filehostConfigError` in `src/daemon/config_boot.zig`, HTTP listener in `src/daemon/filehost_http.zig`, tickets and storage in `src/daemon/filehost_store.zig`.
+Source: struct `Filehost` in `src/daemon/config_format.zig`, boot projection `FilehostBootConfig` / `filehostConfigError` in `src/daemon/config_boot.zig`, HTTP listener in `src/daemon/filehost_http.zig`, tickets and storage in `src/daemon/filehost_store.zig`, IRC command handler in `src/daemon/server/filehost_cmd.zig`.
 
-> **Status (0.13.0):** the store and HTTP modules ship and are tested, but the daemon does not start the listener or issue upload tickets yet. Setting `enabled = true` is validated and has no runtime effect.
+When `enabled = true` on POSIX, the daemon opens `dir`, binds the HTTP listener, spawns its accept thread, and advertises the bare `FILEHOST` token in `RPL_ISUPPORT` (005). Authenticated clients use:
+
+- `FILEHOST TICKET <avb|bgb>` — TLS and logged-in account required (`TLS_REQUIRED` / `ACCOUNT_REQUIRED`). Pre-checks account and global quotas, mints a single-use ticket, zeroes scratch buffers, and replies privately with `NOTE FILEHOST TICKET <kind> <upload_url> <ttl_secs> <max_body> :<ticket>`.
+- `FILEHOST STATUS` — replies privately with the account's current usage, quotas, `max_body`, `ttl`, and `base` URL.
 
 Authenticated hosting for Microsoft Comic Chat custom art — character `.avb` and backdrop `.bgb` files — so a room can share art by URL. Off by default. A logged-in account obtains a short-lived, single-use upload ticket from the IRC server for one kind, then uploads over HTTP:
 

@@ -356,6 +356,18 @@ pub fn mapToServerConfig(cfg: config_format.Config, base: server.Config) server.
     out.webhook_rate_burst = cfg.webhook.rate_burst;
     if (cfg.webhook.public_url_base) |u| out.webhook_public_base = u;
     out.webhook_allow_private = cfg.webhook.allow_private_targets;
+    // [filehost] — Comic Chat custom art host. Fully gated by `enabled`.
+    out.filehost_enabled = cfg.filehost.enabled;
+    out.filehost_port = cfg.filehost.listen;
+    if (cfg.filehost.bind) |b| {
+        if (parseIp4Host(b)) |addr| out.filehost_bind_addr = addr;
+    }
+    if (cfg.filehost.dir) |d| out.filehost_dir = d;
+    if (cfg.filehost.public_url_base) |u| out.filehost_public_url_base = u;
+    out.filehost_max_body = cfg.filehost.max_body;
+    out.filehost_account_quota_bytes = cfg.filehost.account_quota_bytes;
+    out.filehost_total_quota_bytes = cfg.filehost.total_quota_bytes;
+    out.filehost_ticket_ttl_secs = cfg.filehost.ticket_ttl_secs;
     if (cfg.geoip.database.len != 0) out.geoip_db_path = cfg.geoip.database;
     if (cfg.geoip.asn_database.len != 0) out.geoip_asn_db_path = cfg.geoip.asn_database;
     out.backlog = cfg.limits.backlog;
