@@ -2076,14 +2076,7 @@ pub fn main(init: std.process.Init) !void {
             };
             std.debug.print("guest issuer initialized\n", .{});
             return;
-        } else
-        // `onyx-server --check-config <path> [--against <running.toml>]` parses a
-        // config and reports OK/ERROR WITHOUT booting (no ports bound, no mesh
-        // dialed) — safe pre-deploy validation. Exits 0 on success, 1 on any
-        // read/parse error. `--against` compares configured listeners with the
-        // file the running daemon booted, and refuses an add, removal, or port
-        // move before the operator sends SIGUSR2.
-        if (std.mem.eql(u8, first, "--diag-bundle")) {
+        } else if (std.mem.eql(u8, first, "--diag-bundle")) {
             const path = args.next() orelse {
                 std.debug.print("usage: onyx-server --diag-bundle <config.toml>\n", .{});
                 std.process.exit(2);
@@ -2130,7 +2123,13 @@ pub fn main(init: std.process.Init) !void {
             try stdout.interface.writeByte('\n');
             try stdout.interface.flush();
             return;
-        }
+        } else
+        // `onyx-server --check-config <path> [--against <running.toml>]` parses a
+        // config and reports OK/ERROR WITHOUT booting (no ports bound, no mesh
+        // dialed) — safe pre-deploy validation. Exits 0 on success, 1 on any
+        // read/parse error. `--against` compares configured listeners with the
+        // file the running daemon booted, and refuses an add, removal, or port
+        // move before the operator sends SIGUSR2.
         if (std.mem.eql(u8, first, "--check-config")) {
             const path = args.next() orelse {
                 std.debug.print("usage: onyx-server --check-config <path> [--against <running.toml>]\n", .{});
