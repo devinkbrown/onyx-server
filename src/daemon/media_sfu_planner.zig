@@ -254,11 +254,15 @@ pub fn planRecovery(req: RecoveryRequest) RecoveryPlan {
 
 pub const StageAction = enum {
     summary,
+    on,
+    off,
     raise,
     promote,
     demote,
 
     pub fn parse(raw: []const u8) ?StageAction {
+        if (std.ascii.eqlIgnoreCase(raw, "on")) return .on;
+        if (std.ascii.eqlIgnoreCase(raw, "off")) return .off;
         if (std.ascii.eqlIgnoreCase(raw, "raise")) return .raise;
         if (std.ascii.eqlIgnoreCase(raw, "promote")) return .promote;
         if (std.ascii.eqlIgnoreCase(raw, "demote")) return .demote;
@@ -425,7 +429,7 @@ pub fn handleSubcommand(
 
     if (std.ascii.eqlIgnoreCase(sub, "STAGE")) {
         const action: StageAction = if (trailing.len >= 1) (StageAction.parse(trailing[0]) orelse {
-            try self.failReply(conn, "MEDIA", "INVALID_STAGE", "Stage action must be raise, promote, or demote");
+            try self.failReply(conn, "MEDIA", "INVALID_STAGE", "Stage action must be on, off, raise, promote, or demote");
             return true;
         }) else .summary;
 

@@ -213,6 +213,14 @@ pub const PriorityPacer = struct {
         return null;
     }
 
+    /// Update only the video bucket rate (leaving audio and control untouched).
+    /// Refills accrued video tokens at the old rate before switching so past
+    /// elapsed time is accounted honestly.
+    pub fn setVideoRateBps(self: *PriorityPacer, video_bps: u64, now_us: i64) void {
+        self.video.refill(now_us);
+        self.video.setTarget(video_bps);
+    }
+
     pub fn videoDebtBytes(self: *const PriorityPacer) u64 {
         if (self.video.budget_bytes >= 0) return 0;
         return @intCast(-self.video.budget_bytes);
@@ -343,4 +351,13 @@ test "media pacer: refill caps at max burst" {
 
     try testing.expect(pacer.tryConsume(100, 1_000_000));
     try testing.expectEqual(@as(i64, 800), pacer.budget_bytes);
+}
+
+test "media pacer priority: setVideoRateBps updates video only" {
+    var pp = PriorityPacer.init(800_000, 400_000, 4_000_000, 1_000, 1_000, 1_000, 1_000, 200, 0);
+    pp.setVideoRateBps(1_000_000, 50_000);
+    try testing.expectEqual(@as(u64, 800_000), pp.audio.target_bps);
+    try testing.expectEqual(@as(u64, 400_000), pp.control.target_bps);
+    try testing.expectEqual(@as(u64, 1_000_000), pp.video.target_bps);
+    try testing.expectEqual(@as(i64, 50_000), pp.video.last_us);
 }

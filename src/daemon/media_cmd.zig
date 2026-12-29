@@ -120,6 +120,100 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
     if (try media_quality_advisor.handleSubcommand(self, conn, channel, sub, parsed.paramSlice())) {
         return;
     }
+    if (std.ascii.eqlIgnoreCase(sub, "STAGE") and parsed.param_count >= 3) {
+        const action = media_sfu_planner.StageAction.parse(parsed.paramSlice()[2]) orelse {
+            try self.failReply(conn, "MEDIA", "INVALID_STAGE", "Stage action must be on, off, raise, promote, or demote");
+            return;
+        };
+        if (action != .summary) {
+            if (action == .on or action == .off or action == .promote or action == .demote) {
+                if (!self.canModerateChannel(id, conn, channel)) {
+                    try self.failReply(conn, "MEDIA", "CHANOP_REQUIRED", "Channel operator privileges required to moderate stage");
+                    return;
+                }
+            }
+            switch (action) {
+                .on => {
+                    self.media_rooms.setStageModerated(channel, true) catch {
+                        try self.failReply(conn, "MEDIA", "STAGE_FAILED", "Could not enable stage moderation");
+                        return;
+                    };
+                    try self.broadcastMediaEvent(channel, "STAGE", nick, "moderated=on");
+                    try self.sendMediaEventReply(conn, "STAGE", channel, "action=on moderated=true");
+                    return;
+                },
+                .off => {
+                    self.media_rooms.setStageModerated(channel, false) catch {
+                        try self.failReply(conn, "MEDIA", "STAGE_FAILED", "Could not disable stage moderation");
+                        return;
+                    };
+                    try self.broadcastMediaEvent(channel, "STAGE", nick, "moderated=off");
+                    try self.sendMediaEventReply(conn, "STAGE", channel, "action=off moderated=false");
+                    return;
+                },
+                .raise => {
+                    if (!self.media_rooms.isParticipant(channel, nick)) {
+                        try self.failReply(conn, "MEDIA", "NOT_IN_CALL", "Join the call before raising your hand");
+                        return;
+                    }
+                    self.media_rooms.setHand(channel, nick, true) catch {
+                        try self.failReply(conn, "MEDIA", "HAND_FAILED", "Could not update hand");
+                        return;
+                    };
+                    try self.broadcastMediaEvent(channel, "HAND", nick, "up");
+                    try self.sendMediaEventReply(conn, "STAGE", channel, "action=raise");
+                    return;
+                },
+                .promote => {
+                    var qbuf: [media_sfu_planner.max_stage_queue][]const u8 = undefined;
+                    const qlen = self.media_rooms.copySpeakQueue(channel, &qbuf);
+                    const raw_target = if (parsed.param_count >= 4 and parsed.paramSlice()[3].len > 0)
+                        parsed.paramSlice()[3]
+                    else if (qlen > 0)
+                        qbuf[0]
+                    else {
+                        try self.failReply(conn, "MEDIA", "STAGE_EMPTY", "No queued speaker to promote");
+                        return;
+                    };
+                    // Copy target out before promoteStageSpeaker clears the hand/queue entry that qbuf[0] borrows.
+                    var target_buf: [client_model.MAX_NICK_BYTES]u8 = undefined;
+                    if (raw_target.len > target_buf.len) {
+                        try self.failReply(conn, "MEDIA", "NOT_IN_CALL", "Target is not in the call");
+                        return;
+                    }
+                    @memcpy(target_buf[0..raw_target.len], raw_target);
+                    const target = target_buf[0..raw_target.len];
+                    const ok = self.media_rooms.promoteStageSpeaker(channel, target) catch {
+                        try self.failReply(conn, "MEDIA", "STAGE_FAILED", "Could not promote speaker");
+                        return;
+                    };
+                    if (!ok) {
+                        try self.failReply(conn, "MEDIA", "NOT_IN_CALL", "Target is not in the call");
+                        return;
+                    }
+                    try self.broadcastMediaEvent(channel, "STAGE", target, "promoted");
+                    var detail_buf: [128]u8 = undefined;
+                    const detail = std.fmt.bufPrint(&detail_buf, "action=promote target={s}", .{target}) catch return;
+                    try self.sendMediaEventReply(conn, "STAGE", channel, detail);
+                    return;
+                },
+                .demote => {
+                    if (parsed.param_count < 4 or parsed.paramSlice()[3].len == 0) {
+                        try self.replyNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"MEDIA"}, "Usage: MEDIA STAGE <#chan> demote <nick>");
+                        return;
+                    }
+                    const target = parsed.paramSlice()[3];
+                    _ = self.media_rooms.demoteStageSpeaker(channel, target);
+                    try self.broadcastMediaEvent(channel, "STAGE", target, "demoted");
+                    var detail_buf: [128]u8 = undefined;
+                    const detail = std.fmt.bufPrint(&detail_buf, "action=demote target={s}", .{target}) catch return;
+                    try self.sendMediaEventReply(conn, "STAGE", channel, detail);
+                    return;
+                },
+                .summary => unreachable,
+            }
+        }
+    }
     if (try media_sfu_planner.handleSubcommand(self, conn, channel, sub, parsed.paramSlice())) {
         return;
     }
@@ -277,6 +371,7 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
         self.native_media.setSelection(channel, nick, .{ .max_spatial = selected.spatial, .max_temporal = @intCast(selected.temporal) });
         _ = self.media_plane.setReceiverSpatial(channel, nick, selected.spatial);
         self.setMediaPhysicalSelection(channel, id, selected.spatial, @intCast(selected.temporal));
+        _ = self.media_plane.adaptEgressPacing(hint.target_bitrate_kbps, loss_pct, rtt_ms);
         const stored = self.media_rooms.setQuality(channel, nick, .{
             .loss_pct = loss_pct,
             .rtt_ms = rtt_ms,
@@ -578,6 +673,13 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
         }
         const on = parsed.param_count >= 4 and
             (std.ascii.eqlIgnoreCase(parsed.paramSlice()[3], "on") or std.ascii.eqlIgnoreCase(parsed.paramSlice()[3], "1"));
+        if (on and self.media_rooms.isStageModerated(channel) and
+            !self.media_rooms.isStageSpeaker(channel, nick) and
+            !self.canModerateChannel(id, conn, channel))
+        {
+            try self.failReply(conn, "MEDIA", "STAGE_NOT_PROMOTED", "Stage is moderated; wait for a moderator to promote you");
+            return;
+        }
         if (self.media_rooms.setSpeaking(channel, nick, kind, on))
             try self.broadcastMediaEvent(channel, if (on) "SPEAKING" else "SILENT", nick, kname)
         else

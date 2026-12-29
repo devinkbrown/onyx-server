@@ -71,8 +71,61 @@ pub const TapEvent = struct {
     timestamp: ?u64 = null,
     sequence: ?u32 = null,
     keyframe: ?bool = null,
+    width: u32 = 0,
+    height: u32 = 0,
     payload: []const u8,
 };
+
+pub const VideoDimensions = struct {
+    width: u32,
+    height: u32,
+};
+
+/// Probe VP8 keyframe dimensions (RFC 6386 §9.1), optionally stripping the
+/// RFC 7741 §4.2 RTP VP8 payload descriptor first. Returns null on interframes,
+/// invalid sync code, zero dimensions, or truncated bytes (fail-closed).
+pub fn probeVp8KeyframeDimensions(payload: []const u8, rtp_wrapped: bool) ?VideoDimensions {
+    var pos: usize = 0;
+    if (rtp_wrapped) {
+        if (payload.len < 1) return null;
+        const b0 = payload[0];
+        const x = (b0 & 0x80) != 0;
+        const s = (b0 & 0x10) != 0;
+        const pid = b0 & 0x07;
+        // Require start of VP8 partition 0 for frame header.
+        if (!s or pid != 0) return null;
+        pos = 1;
+        if (x) {
+            if (pos >= payload.len) return null;
+            const ext = payload[pos];
+            pos += 1;
+            const i_bit = (ext & 0x80) != 0;
+            const l_bit = (ext & 0x40) != 0;
+            const t_bit = (ext & 0x20) != 0;
+            const k_bit = (ext & 0x10) != 0;
+            if (i_bit) {
+                if (pos >= payload.len) return null;
+                const m_bit = (payload[pos] & 0x80) != 0;
+                pos += if (m_bit) @as(usize, 2) else 1;
+            }
+            if (l_bit) pos += 1;
+            if (t_bit or k_bit) pos += 1;
+        }
+        if (pos >= payload.len) return null;
+    }
+    const frame_bytes = payload[pos..];
+    if (frame_bytes.len < 10) return null;
+    // Frame tag bit 0: 0 = keyframe, 1 = interframe.
+    if ((frame_bytes[0] & 0x01) != 0) return null;
+    // Start code: 0x9d 0x01 0x2a.
+    if (frame_bytes[3] != 0x9d or frame_bytes[4] != 0x01 or frame_bytes[5] != 0x2a) return null;
+    const raw_w = std.mem.readInt(u16, frame_bytes[6..8], .little);
+    const raw_h = std.mem.readInt(u16, frame_bytes[8..10], .little);
+    const w: u32 = raw_w & 0x3fff;
+    const h: u32 = raw_h & 0x3fff;
+    if (w == 0 or h == 0) return null;
+    return .{ .width = w, .height = h };
+}
 
 /// Optional, default-off observation hook for forwarded media packets.
 ///
@@ -824,4 +877,41 @@ test "null media tap (default and after clearing) changes no forwarding behavior
     for (out_a[0..na], out_b[0..nb]) |a, b| try testing.expect(a.eql(b));
     try testing.expectEqual(@as(usize, 0), probe.calls);
     try testing.expectEqualDeep(try plain.capture(), try cleared.capture());
+}
+
+test "probeVp8KeyframeDimensions parses raw and RFC 7741 RTP-wrapped keyframes and fails closed" {
+    // Raw 1280x720 VP8 keyframe header (scale bits set in high 2 bits to verify masking).
+    const raw_kf = [_]u8{ 0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x00, 0x45, 0xd0, 0x82 };
+    const d1 = probeVp8KeyframeDimensions(&raw_kf, false) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1280), d1.width);
+    try testing.expectEqual(@as(u32, 720), d1.height);
+
+    // RTP-wrapped with X=1, S=1, PID=0, I=1(M=1 => 2 bytes), L=1, T=1, K=1.
+    const rtp_kf = [_]u8{ 0x90, 0xf0, 0x81, 0x23, 0x04, 0x55 } ++ raw_kf;
+    const d2 = probeVp8KeyframeDimensions(&rtp_kf, true) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 1280), d2.width);
+    try testing.expectEqual(@as(u32, 720), d2.height);
+
+    // Interframe rejected.
+    var inter = raw_kf;
+    inter[0] = 0x11;
+    try testing.expect(probeVp8KeyframeDimensions(&inter, false) == null);
+
+    // Bad sync code rejected.
+    var bad_sync = raw_kf;
+    bad_sync[5] = 0x2b;
+    try testing.expect(probeVp8KeyframeDimensions(&bad_sync, false) == null);
+
+    // Truncated raw and RTP-wrapped payloads rejected.
+    try testing.expect(probeVp8KeyframeDimensions(raw_kf[0..9], false) == null);
+    try testing.expect(probeVp8KeyframeDimensions(&[_]u8{ 0x90, 0x80 }, true) == null);
+    // Zero dimension rejected.
+    var zero_dim = raw_kf;
+    zero_dim[6] = 0;
+    zero_dim[7] = 0;
+    try testing.expect(probeVp8KeyframeDimensions(&zero_dim, false) == null);
+    // Non-start RTP packet rejected.
+    var cont = rtp_kf;
+    cont[0] = 0x80; // S=0
+    try testing.expect(probeVp8KeyframeDimensions(&cont, true) == null);
 }

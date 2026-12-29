@@ -367,3 +367,155 @@ test "threaded server: CONFIG and DIAG enforce operator privileges on module dis
     try ts.writeAllFd(fd_op, "MESH REHEARSE TOPOLOGY\r\n");
     try ts.recvUntil(op, "MESH REHEARSE TOPOLOGY", 300);
 }
+
+test "mediaRecordTap records real VP8 keyframe dimensions instead of 16x16" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer ts.clearCurrentReactor();
+    const allocator = std.testing.allocator;
+    const server = ts.createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    ts.setCurrentReactor(&server.reactors[0]);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rec_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/vp8rec", .{tmp.sub_path});
+    defer allocator.free(rec_dir);
+    server.config.crypto_io = std.testing.io;
+    server.config.media_recording_enabled = true;
+    server.config.media_recording_dir = rec_dir;
+    server.config.media_recording_max_total_bytes = 64 * 1024;
+    try std.testing.expect(server.startMediaRecorder("#vp8"));
+    const active = server.media_recorders.get("#vp8").?;
+
+    // RFC 7741 descriptor (X=1, S=1, PID=0, I=1(M=0)) + RFC 6386 1280x720 VP8 keyframe.
+    const rtp_vp8_kf = [_]u8{ 0x90, 0x80, 0x11, 0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x00, 0x05, 0xd0, 0x02 };
+    const tap = (@import("../native_media_link.zig")).TapEvent{
+        .transport = .webrtc_rtp,
+        .channel = "#vp8",
+        .participant = "alice",
+        .kind = .video,
+        .codec = .vp8,
+        .timestamp = 90000,
+        .payload = &rtp_vp8_kf,
+    };
+    srv.LinuxServer.mediaRecordTap(server, tap);
+    server.drainMediaRecorders();
+    try std.testing.expectEqual(@as(usize, 1), active.track_count);
+    try std.testing.expectEqual(@as(u32, 1280), active.tracks[0].width);
+    try std.testing.expectEqual(@as(u32, 720), active.tracks[0].height);
+    try std.testing.expect(server.stopMediaRecorder("#vp8"));
+    server.drainMediaRecorders();
+}
+
+test "WS media datagram BLAKE3 ring deduplicates loops and wraps cleanly past 256 entries" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const server = ts.createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+
+    try std.testing.expect(server.markMediaWsDatagramSeen("#room", "frame-1"));
+    // Repeated delivery (e.g. A->B->C->A triangle loop) is suppressed.
+    try std.testing.expect(!server.markMediaWsDatagramSeen("#room", "frame-1"));
+    // Distinct channel or payload is admitted.
+    try std.testing.expect(server.markMediaWsDatagramSeen("#other", "frame-1"));
+    try std.testing.expect(server.markMediaWsDatagramSeen("#room", "frame-2"));
+    // Insert 254 more unique items (total 257 > ring cap 256) to evict frame-1.
+    var pbuf: [24]u8 = undefined;
+    for (0..254) |i| {
+        const p = try std.fmt.bufPrint(&pbuf, "evict-{d}", .{i});
+        try std.testing.expect(server.markMediaWsDatagramSeen("#room", p));
+    }
+    try std.testing.expect(server.markMediaWsDatagramSeen("#room", "frame-1"));
+}
+
+test "MEDIA STAGE opt-in moderation enforces chanop, promotion, demotion, and off toggle" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer ts.clearCurrentReactor();
+    const allocator = std.testing.allocator;
+    const server = ts.createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    ts.setCurrentReactor(&server.reactors[0]);
+    server.start();
+
+    const mod_id = try ts.addTestLocalClient(server, "Mod", null);
+    const spk_id = try ts.addTestLocalClient(server, "Speaker", null);
+    _ = try server.world.join("#stage", srv.worldIdFromClient(mod_id));
+    _ = try server.world.join("#stage", srv.worldIdFromClient(spk_id));
+    // First joiner is chanop; verify non-op cannot toggle stage moderation.
+    const mod_conn = server.connFor(mod_id).?;
+    const spk_conn = server.connFor(spk_id).?;
+    mod_conn.send_armed = true;
+    spk_conn.send_armed = true;
+    try ts.joinTestMedia(server, mod_id, mod_conn, "MEDIA JOIN #stage voice");
+    try ts.joinTestMedia(server, spk_id, spk_conn, "MEDIA JOIN #stage voice");
+
+    spk_conn.send_len = 0;
+    const denied = try irc_line.parseLine("MEDIA STAGE #stage on");
+    try server.handleMedia(spk_id, spk_conn, &denied);
+    try ts.expectContains(spk_conn.send_buf[0..spk_conn.send_len], "CHANOP_REQUIRED");
+
+    mod_conn.send_len = 0;
+    const on = try irc_line.parseLine("MEDIA STAGE #stage on");
+    try server.handleMedia(mod_id, mod_conn, &on);
+    try ts.expectContains(mod_conn.send_buf[0..mod_conn.send_len], "action=on moderated=true");
+
+    // Unpromoted participant is blocked on SPEAKING on.
+    spk_conn.send_len = 0;
+    const speak_on = try irc_line.parseLine("MEDIA SPEAKING #stage voice on");
+    try server.handleMedia(spk_id, spk_conn, &speak_on);
+    try ts.expectContains(spk_conn.send_buf[0..spk_conn.send_len], "STAGE_NOT_PROMOTED");
+
+    // Raise + promote unlocks SPEAKING on.
+    spk_conn.send_len = 0;
+    const raise = try irc_line.parseLine("MEDIA STAGE #stage raise");
+    try server.handleMedia(spk_id, spk_conn, &raise);
+    try ts.expectContains(spk_conn.send_buf[0..spk_conn.send_len], "action=raise");
+
+    mod_conn.send_len = 0;
+    const promote = try irc_line.parseLine("MEDIA STAGE #stage promote");
+    try server.handleMedia(mod_id, mod_conn, &promote);
+    try ts.expectContains(mod_conn.send_buf[0..mod_conn.send_len], "action=promote target=Speaker");
+
+    spk_conn.send_len = 0;
+    try server.handleMedia(spk_id, spk_conn, &speak_on);
+    try std.testing.expect(std.mem.indexOf(u8, spk_conn.send_buf[0..spk_conn.send_len], "FAIL") == null);
+
+    // Demote clears speaking and blocks subsequent SPEAKING on.
+    mod_conn.send_len = 0;
+    const demote = try irc_line.parseLine("MEDIA STAGE #stage demote Speaker");
+    try server.handleMedia(mod_id, mod_conn, &demote);
+    try ts.expectContains(mod_conn.send_buf[0..mod_conn.send_len], "action=demote target=Speaker");
+    for (server.media_rooms.roster("#stage")) |p| {
+        if (std.mem.eql(u8, p.id.slice(), "Speaker")) try std.testing.expect(!p.speaking.any());
+    }
+    spk_conn.send_len = 0;
+    try server.handleMedia(spk_id, spk_conn, &speak_on);
+    try ts.expectContains(spk_conn.send_buf[0..spk_conn.send_len], "STAGE_NOT_PROMOTED");
+
+    // Off restores open speaking.
+    mod_conn.send_len = 0;
+    const off = try irc_line.parseLine("MEDIA STAGE #stage off");
+    try server.handleMedia(mod_id, mod_conn, &off);
+    try ts.expectContains(mod_conn.send_buf[0..mod_conn.send_len], "action=off moderated=false");
+    spk_conn.send_len = 0;
+    try server.handleMedia(spk_id, spk_conn, &speak_on);
+    try std.testing.expect(std.mem.indexOf(u8, spk_conn.send_buf[0..spk_conn.send_len], "FAIL") == null);
+}

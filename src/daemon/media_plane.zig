@@ -283,6 +283,7 @@ fn routingEgressClass(kind: routing.PacketKind, wire: RoutingWireKind, bytes: []
 const routing_pacer_audio_bps: u64 = 800_000;
 const routing_pacer_control_bps: u64 = 800_000;
 const routing_pacer_video_bps: u64 = 8_000_000;
+const routing_pacer_min_video_bps: u64 = 150_000;
 const routing_pacer_burst_bytes: u32 = 256 * 1024;
 const routing_pacer_video_debt_bytes: u32 = 256 * 1024;
 const routing_pacer_audio_quantum_bytes: u32 = 200;
@@ -3696,6 +3697,28 @@ pub const MediaPlane = struct {
         defer self.mutex.unlock();
         if (self.pump_failed.load(.acquire)) return false;
         return self.transport.setReceiverSpatial(channel, participant, max_spatial);
+    }
+
+    /// Adapt the routing egress video pacing rate using ABR feedback while
+    /// leaving audio and control buckets untouched. Returns the clamped video
+    /// rate in bps.
+    pub fn adaptEgressPacing(self: *MediaPlane, target_video_kbps: u32, loss_pct: u8, rtt_ms: u16) u64 {
+        var target_bps: u64 = @as(u64, target_video_kbps) *| 1_000;
+        if (loss_pct >= 10) {
+            target_bps = (target_bps * 3) / 4;
+        } else if (loss_pct >= 5 or rtt_ms >= 250) {
+            target_bps = (target_bps * 17) / 20;
+        }
+        const clamped = std.math.clamp(target_bps, routing_pacer_min_video_bps, routing_pacer_video_bps);
+        lockSpin(&self.mutex);
+        const maybe_q = self.routing_egress;
+        self.mutex.unlock();
+        if (maybe_q) |q| {
+            lockSpin(&q.mutex);
+            defer q.mutex.unlock();
+            q.pacer.setVideoRateBps(clamped, routingPacerNowUs());
+        }
+        return clamped;
     }
 
     /// Allocate (or rotate) the ICE credentials for a call participant and return
@@ -8730,4 +8753,30 @@ test "standalone handleNack rejects unbound and cross-channel requesters" {
     var buf: [64]u8 = undefined;
     const got = charlie_sock.recvFrom(&buf) orelse return error.TestUnexpectedResult;
     try testing.expectEqualSlices(u8, &rtp, got.data);
+}
+
+test "MediaPlane adaptEgressPacing clamps rate, applies loss/RTT backoff, and updates live pacer" {
+    var plane = try MediaPlane.initFallible(testing.allocator);
+    defer plane.deinit();
+
+    // Without an attached routing_egress queue, still returns the clamped bps.
+    try testing.expectEqual(routing_pacer_min_video_bps, plane.adaptEgressPacing(50, 0, 10));
+    try testing.expectEqual(routing_pacer_video_bps, plane.adaptEgressPacing(50_000, 0, 10));
+    // 1000 kbps with 10% loss => 750 kbps; with 5% loss or 250ms RTT => 850 kbps.
+    try testing.expectEqual(@as(u64, 750_000), plane.adaptEgressPacing(1_000, 10, 20));
+    try testing.expectEqual(@as(u64, 850_000), plane.adaptEgressPacing(1_000, 5, 20));
+    try testing.expectEqual(@as(u64, 850_000), plane.adaptEgressPacing(1_000, 0, 250));
+
+    // Attach a minimal RoutingEgressQueue and verify only video rate changes.
+    var rows: [1]RoutingEgressRow = undefined;
+    var payloads: [64]u8 = undefined;
+    var queue: RoutingEgressQueue = .{ .rows = &rows, .payloads = &payloads, .payload_limit = payloads.len };
+    plane.routing_egress = &queue;
+    defer plane.routing_egress = null;
+
+    const applied = plane.adaptEgressPacing(2_000, 12, 40);
+    try testing.expectEqual(@as(u64, 1_500_000), applied);
+    try testing.expectEqual(@as(u64, 1_500_000), queue.pacer.video.target_bps);
+    try testing.expectEqual(routing_pacer_audio_bps, queue.pacer.audio.target_bps);
+    try testing.expectEqual(routing_pacer_control_bps, queue.pacer.control.target_bps);
 }

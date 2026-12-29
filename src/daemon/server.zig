@@ -6430,6 +6430,12 @@ pub const LinuxServer = struct {
     /// reusable-session attachments may share one rendered nick; first/last
     /// transitions alone mutate externally visible nick presence.
     media_physical_attachments: std.ArrayList(MediaPhysicalAttachment) = .empty,
+    /// Bounded 256-entry 128-bit BLAKE3 ring cache for multi-hop WS media
+    /// datagram loop suppression (exact-once forward across mesh triangles).
+    media_ws_seen: [256][16]u8 = @splat(@splat(0)),
+    media_ws_seen_cursor: usize = 0,
+    media_ws_seen_count: usize = 0,
+    media_ws_seen_mu: std.atomic.Mutex = .unlocked,
     /// Volatile command-time publication budget; pending credits carry excess
     /// work. Not authority and never serialized. Maintenance has its own one-
     /// head-per-channel selection bounded to32 and disables immediate attempts.
@@ -12030,7 +12036,15 @@ pub const LinuxServer = struct {
         // packets (decoders resync at the next IDR) instead of gate-dropping
         // the whole track. Native cadence reports real keyframe flags.
         const keyframe = event.keyframe orelse (event.transport == .webrtc_rtp);
-        self.recordMediaPacket(event.channel, event.participant, kind, codec, clock_rate, 0, 0, pts_us, 0, keyframe, event.payload);
+        var width: u32 = event.width;
+        var height: u32 = event.height;
+        if (event.codec == .vp8 and (width == 0 or height == 0)) {
+            if (native_media_link.probeVp8KeyframeDimensions(event.payload, event.transport == .webrtc_rtp)) |dims| {
+                width = dims.width;
+                height = dims.height;
+            }
+        }
+        self.recordMediaPacket(event.channel, event.participant, kind, codec, clock_rate, width, height, pts_us, 0, keyframe, event.payload);
     }
 
     /// Maintenance is the only writer consumer. Keep recorder lifetimes until
@@ -46389,16 +46403,38 @@ pub const LinuxServer = struct {
         }
     }
 
-    /// Fan an already-validated browser Cadence datagram to every established
-    /// secured mesh peer. Origin-only: receivers never re-mesh (see
-    /// `drainMediaWsDatagrams`). Best-effort — a peer that rejects oversize or
-    /// is not signing-capable is skipped without affecting local delivery.
-    pub fn meshBroadcastMediaWsDatagram(self: *LinuxServer, channel: []const u8, datagram: []const u8) void {
+    /// Insert `(channel, datagram)` into the 256-entry BLAKE3 ring cache.
+    /// Returns true if newly inserted, false if already seen (duplicate/loop).
+    pub fn markMediaWsDatagramSeen(self: *LinuxServer, channel: []const u8, datagram: []const u8) bool {
+        var digest: [16]u8 = undefined;
+        var hasher = std.crypto.hash.Blake3.init(.{});
+        hasher.update(channel);
+        hasher.update(&.{0});
+        hasher.update(datagram);
+        hasher.final(&digest);
+
+        lockSpin(&self.media_ws_seen_mu);
+        defer self.media_ws_seen_mu.unlock();
+        for (self.media_ws_seen[0..self.media_ws_seen_count]) |entry| {
+            if (std.mem.eql(u8, &entry, &digest)) return false;
+        }
+        self.media_ws_seen[self.media_ws_seen_cursor] = digest;
+        self.media_ws_seen_cursor = (self.media_ws_seen_cursor + 1) % self.media_ws_seen.len;
+        if (self.media_ws_seen_count < self.media_ws_seen.len) self.media_ws_seen_count += 1;
+        return true;
+    }
+
+    /// Forward an already-validated browser Cadence datagram to every
+    /// established secured mesh peer except `exclude_peer` (ingress hop).
+    pub fn forwardMediaWsDatagram(self: *LinuxServer, channel: []const u8, datagram: []const u8, exclude_peer: ?*const ConnState) void {
         if (datagram.len == 0 or datagram.len > media_ws_relay.max_datagram_len) return;
         if (channel.len == 0 or channel.len > media_ws_relay.max_channel_len) return;
         for (self.reactors) |*reactor| {
             for (reactor.clients.slots.items, 0..) |*slot, i| {
                 if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
+                if (exclude_peer) |ex| {
+                    if (&slot.value == ex) continue;
+                }
                 const link = slot.value.s2s_secured orelse continue;
                 if (!link.established()) continue;
                 const pid = slotClientId(reactor, i, slot.gen);
@@ -46408,10 +46444,18 @@ pub const LinuxServer = struct {
         }
     }
 
-    /// Decode inbound secured MEDIA_WS_DATAGRAM cascades and fan out locally to
-    /// WS call participants. Never re-meshes: the origin node is the sole mesh
-    /// emitter (loop prevention). Browser MAC is not re-verified — the origin
-    /// already admitted the opaque E2EE datagram.
+    /// Fan an already-validated browser Cadence datagram to every established
+    /// secured mesh peer, recording it in the loop-suppression ring first.
+    pub fn meshBroadcastMediaWsDatagram(self: *LinuxServer, channel: []const u8, datagram: []const u8) void {
+        if (datagram.len == 0 or datagram.len > media_ws_relay.max_datagram_len) return;
+        if (channel.len == 0 or channel.len > media_ws_relay.max_channel_len) return;
+        _ = self.markMediaWsDatagramSeen(channel, datagram);
+        self.forwardMediaWsDatagram(channel, datagram, null);
+    }
+
+    /// Decode inbound secured MEDIA_WS_DATAGRAM cascades, deduplicate via the
+    /// BLAKE3 ring cache, fan out locally to WS call participants, and forward
+    /// to other established mesh peers (excluding the ingress link).
     pub fn drainMediaWsDatagrams(self: *LinuxServer, conn: *const ConnState, link: anytype) void {
         if (!conn.ownsActiveMeshLink(link)) return;
         const payloads = link.takeMediaWsDatagrams() catch return;
@@ -46421,9 +46465,11 @@ pub const LinuxServer = struct {
         }
         for (payloads) |p| {
             const ev = media_ws_relay.decode(p) catch continue;
+            if (!self.markMediaWsDatagramSeen(ev.channel, ev.datagram)) continue;
             // Local-only fanout: pass a null sender so no local client is
-            // excluded as "self", and skip the mesh publish path.
+            // excluded as "self".
             self.fanoutWsMediaDatagramLocal(null, ev.channel, ev.datagram);
+            self.forwardMediaWsDatagram(ev.channel, ev.datagram, conn);
         }
     }
 

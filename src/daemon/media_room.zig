@@ -207,8 +207,12 @@ pub const Snapshot = struct {
     recordings: []StringRow(Recording),
     qualities: []StringRow(Quality),
     queues: []QueueRow,
+    stage_moderated: []StringRow(void) = &.{},
+    stage_speakers: []StringRow(void) = &.{},
 
     pub fn deinit(self: *Snapshot) void {
+        freeStringRows(void, self.allocator, self.stage_speakers);
+        freeStringRows(void, self.allocator, self.stage_moderated);
         freeQueueRows(self.allocator, self.queues);
         freeStringRows(Quality, self.allocator, self.qualities);
         freeStringRows(Recording, self.allocator, self.recordings);
@@ -233,7 +237,8 @@ pub const Snapshot = struct {
             self.positions.len > max_snapshot_rows or self.hands.len > max_snapshot_rows or
             self.profiles.len > max_snapshot_rows or self.participant_profiles.len > max_snapshot_rows or
             self.consents.len > max_snapshot_rows or self.recordings.len > max_snapshot_rows or
-            self.qualities.len > max_snapshot_rows or self.queues.len > max_snapshot_rows) return error.InvalidSnapshot;
+            self.qualities.len > max_snapshot_rows or self.queues.len > max_snapshot_rows or
+            self.stage_moderated.len > max_snapshot_rows or self.stage_speakers.len > max_snapshot_rows) return error.InvalidSnapshot;
         for (self.physical_profiles, 0..) |row, i| {
             if (row.key.client.isNone() or row.key.call.domain.serial == 0 or row.key.call.serial == 0 or !profileCanonical(row.profile)) return error.InvalidSnapshot;
             for (self.physical_profiles[0..i]) |prior| if (std.meta.eql(prior.key, row.key)) return error.InvalidSnapshot;
@@ -258,6 +263,8 @@ pub const Snapshot = struct {
         try validateStringRows(void, self.consents, .composite);
         try validateStringRows(Recording, self.recordings, .channel);
         try validateStringRows(Quality, self.qualities, .composite);
+        try validateStringRows(void, self.stage_moderated, .channel);
+        try validateStringRows(void, self.stage_speakers, .composite);
         for (self.queues, 0..) |queue, i| {
             if (!validChannelKey(queue.key) or queue.items.len == 0 or queue.items.len > max_participants) return error.InvalidSnapshot;
             for (self.queues[0..i]) |prior| if (std.ascii.eqlIgnoreCase(prior.key, queue.key)) return error.InvalidSnapshot;
@@ -608,6 +615,10 @@ pub const MediaRooms = struct {
     /// Raised-hand order per channel. Index 0 is the head. The daemon lists
     /// this queue and does not refuse speech from a member who is not at the head.
     queues: ChannelMap(std.ArrayList([]u8)),
+    /// Opt-in moderated stage channels. Absent = unmoderated (default).
+    stage_moderated: ChannelMap(void),
+    /// Promoted speakers on a moderated stage ("channel\x00participant").
+    stage_speakers: ParticipantMap(void),
 
     pub fn init(allocator: std.mem.Allocator) MediaRooms {
         return initConfig(allocator, .{});
@@ -629,6 +640,8 @@ pub const MediaRooms = struct {
             .recordings = ChannelMap(Recording).init(allocator),
             .qualities = ParticipantMap(Quality).init(allocator),
             .queues = ChannelMap(std.ArrayList([]u8)).init(allocator),
+            .stage_moderated = ChannelMap(void).init(allocator),
+            .stage_speakers = ParticipantMap(void).init(allocator),
         };
     }
 
@@ -675,6 +688,12 @@ pub const MediaRooms = struct {
             entry.value_ptr.deinit(self.allocator);
         }
         self.queues.deinit();
+        var smit = self.stage_moderated.keyIterator();
+        while (smit.next()) |key| self.allocator.free(key.*);
+        self.stage_moderated.deinit();
+        var ssit = self.stage_speakers.keyIterator();
+        while (ssit.next()) |key| self.allocator.free(key.*);
+        self.stage_speakers.deinit();
         self.* = undefined;
     }
 
@@ -697,7 +716,9 @@ pub const MediaRooms = struct {
             self.consents.count() == 0 and
             self.recordings.count() == 0 and
             self.qualities.count() == 0 and
-            self.queues.count() == 0;
+            self.queues.count() == 0 and
+            self.stage_moderated.count() == 0 and
+            self.stage_speakers.count() == 0;
     }
 
     /// Caller holds the World write lock across this whole copy, excluding
@@ -708,7 +729,8 @@ pub const MediaRooms = struct {
             self.positions.count() > max_snapshot_rows or self.hands.count() > max_snapshot_rows or
             self.profiles.count() > max_snapshot_rows or self.participant_profiles.count() > max_snapshot_rows or
             self.consents.count() > max_snapshot_rows or self.recordings.count() > max_snapshot_rows or
-            self.qualities.count() > max_snapshot_rows or self.queues.count() > max_snapshot_rows) return error.InvalidSnapshot;
+            self.qualities.count() > max_snapshot_rows or self.queues.count() > max_snapshot_rows or
+            self.stage_moderated.count() > max_snapshot_rows or self.stage_speakers.count() > max_snapshot_rows) return error.InvalidSnapshot;
         const a = self.allocator;
         const physical_profiles = try capturePhysicalProfiles(a, &self.physical_profiles);
         errdefer a.free(physical_profiles);
@@ -737,6 +759,10 @@ pub const MediaRooms = struct {
         errdefer freeStringRows(Quality, a, qualities);
         const queues = try captureQueues(a, &self.queues);
         errdefer freeQueueRows(a, queues);
+        const stage_moderated = try captureStringRows(void, a, &self.stage_moderated);
+        errdefer freeStringRows(void, a, stage_moderated);
+        const stage_speakers = try captureStringRows(void, a, &self.stage_speakers);
+        errdefer freeStringRows(void, a, stage_speakers);
         const snapshot = Snapshot{
             .allocator = a,
             .config = self.config,
@@ -753,6 +779,8 @@ pub const MediaRooms = struct {
             .recordings = recordings,
             .qualities = qualities,
             .queues = queues,
+            .stage_moderated = stage_moderated,
+            .stage_speakers = stage_speakers,
         };
         try snapshot.validate();
         return snapshot;
@@ -794,6 +822,8 @@ pub const MediaRooms = struct {
         for (snapshot.recordings) |row| try putStringRow(Recording, allocator, &result.recordings, row);
         for (snapshot.qualities) |row| try putStringRow(Quality, allocator, &result.qualities, row);
         for (snapshot.queues) |row| try putQueueRow(&result, row);
+        for (snapshot.stage_moderated) |row| try putStringRow(void, allocator, &result.stage_moderated, row);
+        for (snapshot.stage_speakers) |row| try putStringRow(void, allocator, &result.stage_speakers, row);
         return result;
     }
 
@@ -1323,9 +1353,13 @@ pub const MediaRooms = struct {
             plan.participant_profile = captureStored(CallProfile, self.participant_profiles, lookup);
             plan.consent = captureStored(void, self.consents, lookup);
             plan.quality = captureStored(Quality, self.qualities, lookup);
+            plan.stage_speaker = captureStored(void, self.stage_speakers, lookup);
         }
         plan.queue = captureStored(std.ArrayList([]u8), self.queues, channel);
-        if (plan.drop_room) plan.recording = captureStored(Recording, self.recordings, channel);
+        if (plan.drop_room) {
+            plan.recording = captureStored(Recording, self.recordings, channel);
+            plan.stage_moderated = captureStored(void, self.stage_moderated, channel);
+        }
         if (plan.clear_shared) plan.shared = captureStored(CallProfile, self.profiles, channel);
         return @ptrCast(plan);
     }
@@ -1371,8 +1405,86 @@ pub const MediaRooms = struct {
         self.clearParticipantProfile(channel, pid);
         self.clearConsent(channel, pid);
         self.clearQuality(channel, pid);
+        _ = self.clearStageSpeaker(channel, pid);
         if (entry.value_ptr.*.count() == 0) self.dropRoom(entry);
         return true;
+    }
+
+    pub fn isStageModerated(self: *const MediaRooms, channel: []const u8) bool {
+        return self.stage_moderated.contains(channel);
+    }
+
+    pub fn setStageModerated(self: *MediaRooms, channel: []const u8, on: bool) Error!void {
+        if (on) {
+            const gop = try self.stage_moderated.getOrPut(channel);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = self.allocator.dupe(u8, channel) catch |e| {
+                    _ = self.stage_moderated.remove(channel);
+                    return e;
+                };
+            }
+        } else {
+            if (self.stage_moderated.fetchRemove(channel)) |kv| self.allocator.free(kv.key);
+            self.clearStageSpeakersForChannel(channel);
+        }
+    }
+
+    pub fn isStageSpeaker(self: *const MediaRooms, channel: []const u8, pid: []const u8) bool {
+        var kb: [256]u8 = undefined;
+        const k = breakoutKey(&kb, channel, pid) orelse return false;
+        return self.stage_speakers.contains(k);
+    }
+
+    pub fn promoteStageSpeaker(self: *MediaRooms, channel: []const u8, pid: []const u8) Error!bool {
+        if (!self.isParticipant(channel, pid)) return false;
+        var kb: [256]u8 = undefined;
+        const k = breakoutKey(&kb, channel, pid) orelse return false;
+        const gop = try self.stage_speakers.getOrPut(k);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = self.allocator.dupe(u8, k) catch |e| {
+                _ = self.stage_speakers.remove(k);
+                return e;
+            };
+        }
+        self.clearHand(channel, pid);
+        return true;
+    }
+
+    pub fn demoteStageSpeaker(self: *MediaRooms, channel: []const u8, pid: []const u8) bool {
+        const had_speaker = self.clearStageSpeaker(channel, pid);
+        const r = self.rooms.get(channel) orelse return had_speaker;
+        const id = media.ParticipantId.init(pid) catch return had_speaker;
+        var cleared_speaking = false;
+        for ([_]MediaKind{ .voice, .video, .screen }) |kind| {
+            r.setSpeaking(id, kind, false) catch continue;
+            cleared_speaking = true;
+        }
+        return had_speaker or cleared_speaking;
+    }
+
+    fn clearStageSpeaker(self: *MediaRooms, channel: []const u8, pid: []const u8) bool {
+        var kb: [256]u8 = undefined;
+        const k = breakoutKey(&kb, channel, pid) orelse return false;
+        if (self.stage_speakers.fetchRemove(k)) |kv| {
+            self.allocator.free(kv.key);
+            return true;
+        }
+        return false;
+    }
+
+    fn clearStageSpeakersForChannel(self: *MediaRooms, channel: []const u8) void {
+        var doomed: std.ArrayList([]const u8) = .empty;
+        defer doomed.deinit(self.allocator);
+        var it = self.stage_speakers.keyIterator();
+        while (it.next()) |key| {
+            const sep = std.mem.indexOfScalar(u8, key.*, 0) orelse continue;
+            if (std.ascii.eqlIgnoreCase(key.*[0..sep], channel)) {
+                doomed.append(self.allocator, key.*) catch break;
+            }
+        }
+        for (doomed.items) |k| {
+            if (self.stage_speakers.fetchRemove(k)) |kv| self.allocator.free(kv.key);
+        }
     }
 
     pub fn setMuted(self: *MediaRooms, channel: []const u8, pid: []const u8, kind: MediaKind, muted: bool) bool {
@@ -1526,6 +1638,8 @@ pub const MediaRooms = struct {
         self.clearProfile(key);
         self.clearRecording(key);
         self.clearQueue(key);
+        self.clearStageSpeakersForChannel(key);
+        if (self.stage_moderated.fetchRemove(key)) |kv| self.allocator.free(kv.key);
         self.rooms.removeByPtr(entry.key_ptr);
         self.allocator.free(key);
         self.allocator.destroy(r);
@@ -2436,8 +2550,10 @@ const RoomDeparturePlan = struct {
     participant_profile: ?Stored(CallProfile) = null,
     consent: ?Stored(void) = null,
     quality: ?Stored(Quality) = null,
+    stage_speaker: ?Stored(void) = null,
     shared: ?Stored(CallProfile) = null,
     recording: ?Stored(Recording) = null,
+    stage_moderated: ?Stored(void) = null,
     queue: ?Stored(std.ArrayList([]u8)) = null,
     retired_speaker: ?[]u8 = null,
     queue_removed: bool = false,
@@ -2493,10 +2609,10 @@ pub const PreparedRoomDeparture = opaque {
         for ([_]routing.Leg{ .native, .webrtc }, 0..) |leg, n| if (!profileEqual(plan.old_profiles[n], owner.physical_profiles.get(.{ .call = plan.key.call, .client = plan.key.client, .leg = leg }))) return error.StaleCandidate;
         if (plan.clear_shared != (departure.removesCall() and plan.final_room_empty)) return error.StaleCandidate;
         if (plan.clear_display) {
-            if (!validateStored([]u8, owner.breakouts, plan.member_lookup, plan.breakout) or !validateStored(Position, owner.positions, plan.member_lookup, plan.position) or !validateStored(void, owner.hands, plan.member_lookup, plan.hand) or !validateStored(CallProfile, owner.participant_profiles, plan.member_lookup, plan.participant_profile) or !validateStored(void, owner.consents, plan.member_lookup, plan.consent) or !validateStored(Quality, owner.qualities, plan.member_lookup, plan.quality)) return error.StaleCandidate;
+            if (!validateStored([]u8, owner.breakouts, plan.member_lookup, plan.breakout) or !validateStored(Position, owner.positions, plan.member_lookup, plan.position) or !validateStored(void, owner.hands, plan.member_lookup, plan.hand) or !validateStored(CallProfile, owner.participant_profiles, plan.member_lookup, plan.participant_profile) or !validateStored(void, owner.consents, plan.member_lookup, plan.consent) or !validateStored(Quality, owner.qualities, plan.member_lookup, plan.quality) or !validateStored(void, owner.stage_speakers, plan.member_lookup, plan.stage_speaker)) return error.StaleCandidate;
         }
         if (!validateStored(std.ArrayList([]u8), owner.queues, plan.channel, plan.queue)) return error.StaleCandidate;
-        if (plan.drop_room and !validateStored(Recording, owner.recordings, plan.channel, plan.recording)) return error.StaleCandidate;
+        if (plan.drop_room and (!validateStored(Recording, owner.recordings, plan.channel, plan.recording) or !validateStored(void, owner.stage_moderated, plan.channel, plan.stage_moderated))) return error.StaleCandidate;
         if (plan.clear_shared and !validateStored(CallProfile, owner.profiles, plan.channel, plan.shared)) return error.StaleCandidate;
         plan.validated_domain = domain;
         plan.validated_scope = serial;
@@ -2519,12 +2635,13 @@ pub const PreparedRoomDeparture = opaque {
                     a.free(row.value);
                     a.free(row.key);
                 }
-                inline for (.{ plan.position, plan.hand, plan.participant_profile, plan.consent, plan.quality }) |old| if (old) |row| a.free(row.key);
+                inline for (.{ plan.position, plan.hand, plan.participant_profile, plan.consent, plan.quality, plan.stage_speaker }) |old| if (old) |row| a.free(row.key);
             }
             if (plan.clear_shared) if (plan.shared) |row| a.free(row.key);
             if (plan.drop_room) {
                 if (plan.old_room_key) |key| a.free(key);
                 if (plan.recording) |row| a.free(row.key);
+                if (plan.stage_moderated) |row| a.free(row.key);
             }
             if (plan.queue_removed) if (plan.queue) |row| {
                 for (row.value.items) |name| a.free(name);
@@ -2695,10 +2812,12 @@ fn applyRoomDeparture(plan: *RoomDeparturePlan) void {
         _ = owner.participant_profiles.remove(plan.member_lookup);
         _ = owner.consents.remove(plan.member_lookup);
         _ = owner.qualities.remove(plan.member_lookup);
+        _ = owner.stage_speakers.remove(plan.member_lookup);
     }
     if (plan.clear_shared) _ = owner.profiles.remove(plan.channel);
     if (plan.drop_room) {
         _ = owner.recordings.remove(plan.channel);
+        _ = owner.stage_moderated.remove(plan.channel);
         _ = owner.queues.remove(plan.channel);
         plan.queue_removed = plan.queue != null;
     } else if (plan.clear_display) {
@@ -3634,4 +3753,38 @@ test "media room clearProfile restores upgradeContinuityReady and prepareSharedP
     rooms.clearProfile("#cap-0");
     const new_plan = try rooms.prepareSharedProfile("#overflow", profile);
     new_plan.deinit();
+}
+
+test "media room opt-in stage moderation snapshot round-trip and cleanup" {
+    var rooms = MediaRooms.init(testing.allocator);
+    defer rooms.deinit();
+
+    try rooms.join("#stage", "alice", .voice);
+    try rooms.join("#stage", "bob", .voice);
+    try testing.expect(!rooms.isStageModerated("#stage"));
+    try rooms.setStageModerated("#stage", true);
+    try testing.expect(rooms.isStageModerated("#stage"));
+    try testing.expect(try rooms.promoteStageSpeaker("#stage", "alice"));
+    try testing.expect(rooms.isStageSpeaker("#stage", "alice"));
+    try testing.expect(!rooms.isStageSpeaker("#stage", "bob"));
+    try testing.expect(rooms.setSpeaking("#stage", "alice", .voice, true));
+
+    var snap = try rooms.capture();
+    defer snap.deinit();
+    var restored = try MediaRooms.prepareRestore(testing.allocator, &snap, &.{});
+    defer restored.deinit();
+    try testing.expect(restored.isStageModerated("#stage"));
+    try testing.expect(restored.isStageSpeaker("#stage", "alice"));
+    try testing.expect(!restored.isStageSpeaker("#stage", "bob"));
+
+    try testing.expect(restored.demoteStageSpeaker("#stage", "alice"));
+    try testing.expect(!restored.isStageSpeaker("#stage", "alice"));
+    for (restored.roster("#stage")) |p| {
+        if (std.mem.eql(u8, p.id.slice(), "alice")) try testing.expect(!p.speaking.any());
+    }
+
+    try testing.expect(restored.leaveAll("#stage", "alice"));
+    try testing.expect(restored.leaveAll("#stage", "bob"));
+    try testing.expect(!restored.isStageModerated("#stage"));
+    try testing.expect(restored.upgradeContinuityReady());
 }
