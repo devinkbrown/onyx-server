@@ -517,6 +517,9 @@ const media_ws_relay = @import("../proto/media_ws_relay.zig");
 const transcript_mod = @import("transcript.zig");
 const metrics_prom = @import("server/metrics_prom.zig");
 const media_record_cmd = @import("server/media_record_cmd.zig");
+const status_json = @import("server/status_json.zig");
+const tls_reload = @import("server/tls_reload.zig");
+const names_projection = @import("server/names_projection.zig");
 const bot_registry_mod = @import("bot_registry.zig");
 pub const ircx_create_cmd = @import("../proto/ircx_create_cmd.zig");
 pub const ircx_auth = @import("../proto/ircx_auth.zig");
@@ -5173,7 +5176,7 @@ const ws_alpn_protocols = [_][]const u8{"http/1.1"};
 /// with a restart.
 pub const tls_sni_ech_hot_reload = builtin.os.tag != .windows;
 
-const RetiredTlsGeneration = struct {
+pub const RetiredTlsGeneration = struct {
     primary: ?tls_certs.Loaded = null,
     side: ?tls_certs.Tls12 = null,
     sni: ?TlsSniGeneration = null,
@@ -5193,7 +5196,7 @@ const RetiredTlsGeneration = struct {
 /// entries borrow both. Nothing here borrows the parsed config, which REHASH
 /// frees on its next commit. A TLS engine borrows `certs` until its handshake
 /// finishes.
-const TlsSniGeneration = struct {
+pub const TlsSniGeneration = struct {
     loaded: std.ArrayList(tls_certs.Loaded) = .empty,
     certs: []tls_server.SniCert = &.{},
     /// Every entry's server names, concatenated; `names` slices into it.
@@ -6782,7 +6785,7 @@ pub const LinuxServer = struct {
     /// self-signed root, and an intermediate may use a key type the server does
     /// not sign with). A rejected leaf leaves the live certs untouched (the error
     /// propagates to the REHASH caller).
-    fn validateReloadedChain(chain: []const []const u8) !void {
+    pub fn validateReloadedChain(chain: []const []const u8) !void {
         if (chain.len == 0) return error.EmptyCertificateChain;
         const now_unix: i64 = @divTrunc(platform.realtimeMillis(), 1000);
         try x509_verify.validateServerChainAt(chain, now_unix);
@@ -9524,7 +9527,7 @@ pub const LinuxServer = struct {
         try self.linux_webtransport.register(slot);
     }
 
-    fn linuxWebTransportOwner(self: *LinuxServer) ?*managed_wt.WebTransportListener {
+    pub fn linuxWebTransportOwner(self: *LinuxServer) ?*managed_wt.WebTransportListener {
         return self.linux_webtransport.owner();
     }
 
@@ -11797,175 +11800,18 @@ pub const LinuxServer = struct {
     }
 
     pub fn directoryRankScore(public_activity: chanstats_mod.ChanStats.PublicSummary) u64 {
-        return public_activity.messages +| (public_activity.active_channels_24h *| 100) +| (public_activity.channels *| 10);
+        return status_json.directoryRankScore(public_activity);
     }
 
     pub fn meshAdmissionMode(self: *const LinuxServer) []const u8 {
-        if (self.meshpass_roots.len != 0) return "signed";
-        if (self.config.mesh_pass.len != 0) return "shared-secret";
-        return "open";
+        return status_json.meshAdmissionMode(self);
     }
 
     /// Pure builder for `status.json` (see `writeStatusJson`). Returns the JSON
     /// slice backed by `buf`; on overflow returns whatever was written so far
     /// (best-effort, never fails). Separated so it is testable without file I/O.
     pub fn buildStatusJson(self: *LinuxServer, buf: []u8) []const u8 {
-        var w = std.Io.Writer.fixed(buf);
-        const now_unix = @divTrunc(platform.realtimeMillis(), 1000);
-        const uptime: i64 = @max(0, now_unix - self.boot_unix);
-        const now_mono: u64 = @intCast(@max(@as(i64, 0), self.nowMs()));
-
-        w.writeAll("{\"generated_at\":") catch return w.buffered();
-        w.print("{d}", .{now_unix}) catch return w.buffered();
-        w.writeAll(",\"network\":") catch return w.buffered();
-        writeJsonEscaped(&w, self.config.network_name) catch return w.buffered();
-        w.writeAll(",\"node\":") catch return w.buffered();
-        writeJsonEscaped(&w, self.serverName()) catch return w.buffered();
-        w.writeAll(",\"description\":") catch return w.buffered();
-        writeJsonEscaped(&w, self.config.server_description) catch return w.buffered();
-        w.writeAll(",\"icon_url\":") catch return w.buffered();
-        if (self.config.network_icon_url.len != 0) {
-            writeJsonEscaped(&w, self.config.network_icon_url) catch return w.buffered();
-        } else {
-            w.writeAll("null") catch return w.buffered();
-        }
-        w.print(",\"discoverable\":{s}", .{if (self.config.network_discoverable) "true" else "false"}) catch return w.buffered();
-        w.print(",\"uptime_seconds\":{d}", .{uptime}) catch return w.buffered();
-        w.print(",\"users_online\":{d}", .{self.meshUserCount()}) catch return w.buffered();
-        const public_activity = self.chanstats.publicSummary(platform.realtimeMillis());
-        w.print(",\"activity\":{{\"channels\":{d},\"messages\":{d},\"active_channels_24h\":{d},\"last_active\":", .{
-            public_activity.channels,
-            public_activity.messages,
-            public_activity.active_channels_24h,
-        }) catch return w.buffered();
-        if (public_activity.last_active_ms) |last| {
-            w.print("{d}", .{@divFloor(last, 1000)}) catch return w.buffered();
-        } else {
-            w.writeAll("null") catch return w.buffered();
-        }
-        w.writeAll(",\"heatline\":[") catch return w.buffered();
-        for (public_activity.heatline[0..public_activity.heatline_len], 0..) |messages, i| {
-            if (i != 0) w.writeAll(",") catch return w.buffered();
-            w.print("{d}", .{messages}) catch return w.buffered();
-        }
-        w.writeAll("]") catch return w.buffered();
-        w.writeAll("}") catch return w.buffered();
-        w.print(",\"directory\":{{\"listed\":{s},\"rank_score\":{d},\"last_active\":", .{
-            if (self.config.network_discoverable) "true" else "false",
-            directoryRankScore(public_activity),
-        }) catch return w.buffered();
-        if (public_activity.last_active_ms) |last| {
-            w.print("{d}", .{@divFloor(last, 1000)}) catch return w.buffered();
-        } else {
-            w.writeAll("null") catch return w.buffered();
-        }
-        w.writeAll(",\"entry\":{\"network\":") catch return w.buffered();
-        writeJsonEscaped(&w, self.config.network_name) catch return w.buffered();
-        w.writeAll(",\"node\":") catch return w.buffered();
-        writeJsonEscaped(&w, self.serverName()) catch return w.buffered();
-        w.writeAll(",\"description\":") catch return w.buffered();
-        writeJsonEscaped(&w, self.config.server_description) catch return w.buffered();
-        w.print(",\"users_online\":{d},\"channels\":{d},\"messages\":{d},\"active_channels_24h\":{d}}}}}", .{
-            self.meshUserCount(),
-            public_activity.channels,
-            public_activity.messages,
-            public_activity.active_channels_24h,
-        }) catch return w.buffered();
-        w.print(",\"features\":{{\"s2s\":{s},\"websocket\":{s},\"webtransport\":{s},\"proxy_protocol\":{s},\"media\":{s},\"webpush\":{s},\"webauthn\":{s},\"webhook\":{s},\"metrics\":{s},\"sts\":{s},\"raw_public_key\":{s},\"orowasm\":{s},\"geo\":{s},\"connection_throttle\":{s},\"mesh_clone_limit\":{s},\"reputation_gate\":{s},\"dnsbl\":{s}}}", .{
-            if (self.config.s2s_port != 0 or self.config.mesh_connect.len != 0) "true" else "false",
-            if (self.config.ws_enabled) "true" else "false",
-            if (self.config.webtransport_port != 0) "true" else "false",
-            if (self.config.proxy_protocol_enabled and self.config.trusted_proxies.len != 0) "true" else "false",
-            if (self.config.media_enabled) "true" else "false",
-            if (self.config.webpush_vapid_pub.len != 0) "true" else "false",
-            if (self.config.webauthn_rp_id != null and self.config.webauthn_origins.len != 0) "true" else "false",
-            if (self.config.webhook_enabled) "true" else "false",
-            if (self.config.metrics_port != 0) "true" else "false",
-            if (self.config.sts_value != null) "true" else "false",
-            if (self.config.tls_raw_public_key) "true" else "false",
-            if (self.config.wasm_plugin_dir.len != 0) "true" else "false",
-            if (self.config.geo_enabled) "true" else "false",
-            if (self.config.throttle_connects != 0) "true" else "false",
-            if (self.config.max_clones_per_ip_net != 0) "true" else "false",
-            if (self.config.reputation_refuse_threshold != 0) "true" else "false",
-            if (self.config.dnsbl != null) "true" else "false",
-        }) catch return w.buffered();
-        w.print(",\"mesh\":{{\"quorum\":{s},\"partitioned\":{s},\"components\":{d}}}", .{
-            if (self.partition_quorum) "true" else "false",
-            if (self.partition_split) "true" else "false",
-            self.partition_components,
-        }) catch return w.buffered();
-        const relay_v2_roster_digest = std.fmt.bytesToHex(
-            self.relay_v2_activation_state.roster_digest,
-            .lower,
-        );
-        w.print(",\"relay_v2\":{{\"bridge_implemented\":true,\"authoring\":\"{s}\",\"authoring_eligible\":{s},\"activation_epoch\":{d},\"roster_count\":{d},\"roster_digest\":", .{
-            @tagName(self.relay_v2_activation_state.mode),
-            if (self.authoredRelayV2Configured()) "true" else "false",
-            self.relay_v2_activation_state.activation_epoch,
-            self.config.relay_v2_roster.len,
-        }) catch return w.buffered();
-        if (self.relay_v2_activation_state.activation_epoch == 0) {
-            w.writeAll("null") catch return w.buffered();
-        } else {
-            w.print("\"{s}\"", .{&relay_v2_roster_digest}) catch return w.buffered();
-        }
-        w.writeAll("}") catch return w.buffered();
-        w.writeAll(",\"mesh_admission\":{\"mode\":") catch return w.buffered();
-        writeJsonEscaped(&w, self.meshAdmissionMode()) catch return w.buffered();
-        w.print(",\"secured_s2s\":{s},\"require_secured\":{s},\"require_signed_frames\":{s},\"roots\":{d},\"token_present\":{s},\"min_revocation_epoch\":{d}}}", .{
-            if (self.s2sSecured()) "true" else "false",
-            if (self.config.require_secured) "true" else "false",
-            if (self.config.s2s_config.require_signed_frames) "true" else "false",
-            self.meshpass_roots.len,
-            if (self.mesh_admission_token.len != 0) "true" else "false",
-            self.config.mesh_admission_min_revocation_epoch,
-        }) catch return w.buffered();
-        const kt_status = if (self.account_services) |svc|
-            svc.keyTransparencyStatus()
-        else
-            services_mod.Services.KeyTransparencyStatus{ .enabled = false };
-        w.writeAll(",\"accounts\":{\"key_transparency\":{\"enabled\":") catch return w.buffered();
-        w.writeAll(if (kt_status.enabled) "true" else "false") catch return w.buffered();
-        w.writeAll(",\"available\":") catch return w.buffered();
-        w.writeAll(if (kt_status.available) "true" else "false") catch return w.buffered();
-        w.writeAll(",\"semantics\":\"observational\",\"scope\":\"node-local\"") catch return w.buffered();
-        w.print(",\"entries\":{d},\"root\":", .{kt_status.entries}) catch return w.buffered();
-        if (kt_status.enabled and kt_status.available) {
-            const root_hex = std.fmt.bytesToHex(kt_status.root, .lower);
-            w.print("\"{s}\"", .{&root_hex}) catch return w.buffered();
-        } else {
-            w.writeAll("null") catch return w.buffered();
-        }
-        w.writeAll("}}") catch return w.buffered();
-        const history_root_hex = std.fmt.bytesToHex(self.history.root(), .lower);
-        w.print(",\"history\":{{\"targets\":{d},\"entries\":{d},\"tombstones\":{d},\"root\":\"{s}\"}}", .{
-            self.history.targetCount(),
-            self.history.totalStoredCount(),
-            self.history.tombstoneCount(),
-            &history_root_hex,
-        }) catch return w.buffered();
-
-        w.writeAll(",\"peers\":[") catch return w.buffered();
-        var first = true;
-        for (self.peer_health.entries.items) |*slot| {
-            const h = &slot.health;
-            if (!first) w.writeAll(",") catch return w.buffered();
-            first = false;
-            w.writeAll("{\"name\":") catch return w.buffered();
-            writeJsonEscaped(&w, slot.name()) catch return w.buffered();
-            w.print(",\"state\":\"{s}\"", .{peerStatusString(h.state)}) catch return w.buffered();
-            w.print(",\"up\":{s}", .{if (h.state == .established) "true" else "false"}) catch return w.buffered();
-            if (h.ewma_rtt_ms) |rtt| {
-                w.print(",\"rtt_ms\":{d}", .{@as(u64, @intFromFloat(@max(0, rtt)))}) catch return w.buffered();
-            } else {
-                w.writeAll(",\"rtt_ms\":null") catch return w.buffered();
-            }
-            w.print(",\"since_seconds\":{d}", .{@divTrunc(h.since(now_mono), 1000)}) catch return w.buffered();
-            w.writeAll("}") catch return w.buffered();
-        }
-        w.writeAll("]}") catch return w.buffered();
-        return w.buffered();
+        return status_json.buildStatusJson(self, buf);
     }
 
     pub fn writeStatsFileAtomic(io: anytype, dir: []const u8, name: []const u8, data: []const u8) void {
@@ -26658,7 +26504,7 @@ pub const LinuxServer = struct {
         return self.flushSecuredS2sOutboundStatus(id, link) == .drained;
     }
 
-    const NamesRosterEntry = struct {
+    pub const NamesRosterEntry = struct {
         prefixes: chanmode.PrefixList,
         nick: []const u8,
         user: []const u8,
@@ -26666,7 +26512,7 @@ pub const LinuxServer = struct {
         origin_node: u64 = 0,
         roster_hlc: u64 = 0,
 
-        fn asMember(self: *const NamesRosterEntry) names_reply.Member {
+        pub fn asMember(self: *const NamesRosterEntry) names_reply.Member {
             return .{
                 .prefixes = self.prefixes.asSlice(),
                 .nick = self.nick,
@@ -26691,7 +26537,7 @@ pub const LinuxServer = struct {
         }
     };
 
-    const NamesNickSet = std.HashMapUnmanaged(
+    pub const NamesNickSet = std.HashMapUnmanaged(
         []const u8,
         void,
         NamesNickContext,
@@ -26705,7 +26551,7 @@ pub const LinuxServer = struct {
     /// before the SendQ/capture ceiling anyway. Any invalid identity aborts the
     /// still-private roster build: silently skipping an admitted mesh row and
     /// then emitting 366 would falsely certify a complete channel image.
-    fn appendNamesRosterEntry(
+    pub fn appendNamesRosterEntry(
         self: *LinuxServer,
         entries: *std.ArrayListUnmanaged(NamesRosterEntry),
         seen: *NamesNickSet,
@@ -26739,7 +26585,7 @@ pub const LinuxServer = struct {
     /// type. Each member renders with its PROPAGATED real username + visible
     /// (cloaked) host; only a roster entry whose origin never supplied identity
     /// falls back to the `mesh@<server>` placeholder.
-    fn addRemoteMembers(
+    pub fn addRemoteMembers(
         self: *LinuxServer,
         entries: *std.ArrayListUnmanaged(NamesRosterEntry),
         seen: *NamesNickSet,
@@ -49898,7 +49744,7 @@ pub const LinuxServer = struct {
     /// Read the exact serving TLS generations under the World lock. The
     /// candidate may have loaded different bytes from disk after ACME wrote a
     /// renewal or may have minted a different TLS 1.2 side certificate.
-    fn windowsServingTlsSnapshot(self: *LinuxServer) !native_windows_tls_material.Snapshot {
+    pub fn windowsServingTlsSnapshot(self: *LinuxServer) !native_windows_tls_material.Snapshot {
         if (self.config.tls_cert_chain.len == 0) return error.InvalidRuntime;
         const default = native_windows_tls_proof.Material{
             .cert_chain = self.config.tls_cert_chain,
@@ -50259,7 +50105,7 @@ pub const LinuxServer = struct {
         return self.reloadTlsCertsLocked(io, tls, unchanged_tls_proven, .with_sni_ech);
     }
 
-    const TlsReloadScope = enum {
+    pub const TlsReloadScope = enum {
         /// ACME renewal: the default certificate only.
         default_only,
         /// Operator REHASH: the default certificate plus SNI and ECH.
@@ -50269,7 +50115,7 @@ pub const LinuxServer = struct {
     /// The caller holds the accepted-event boundary. A TLS engine keeps its
     /// certificate config until its handshake finishes, so reload cadence is
     /// never a safe proxy for the lifetime of a borrowed chain or RSA key.
-    fn tlsGenerationBorrowed(self: *LinuxServer, generation: *const RetiredTlsGeneration) bool {
+    pub fn tlsGenerationBorrowed(self: *LinuxServer, generation: *const RetiredTlsGeneration) bool {
         if (self.history_https) |*history| {
             if (generation.primary) |loaded| {
                 if (history.tls_config.cert_chain.ptr == loaded.cert_chain.ptr) return true;
@@ -50319,7 +50165,7 @@ pub const LinuxServer = struct {
     /// Load `[[tls.sni]]` into a fresh server-owned generation. Each chain is
     /// validated like the default leaf and each key must match its leaf. An
     /// empty list yields an empty generation (SNI selection off).
-    fn loadTlsSniGeneration(self: *LinuxServer, io: std.Io, tls: *const config_format.Config.Tls) !TlsSniGeneration {
+    pub fn loadTlsSniGeneration(self: *LinuxServer, io: std.Io, tls: *const config_format.Config.Tls) !TlsSniGeneration {
         var generation = TlsSniGeneration{};
         errdefer generation.deinit(self.allocator);
         if (tls.sni.len == 0) return generation;
@@ -50340,252 +50186,11 @@ pub const LinuxServer = struct {
     }
 
     pub fn pruneRetiredTlsGenerations(self: *LinuxServer) void {
-        var index: usize = 0;
-        while (index < self.reload_tls_retired.items.len) {
-            if (self.tlsGenerationBorrowed(&self.reload_tls_retired.items[index])) {
-                index += 1;
-            } else {
-                var retired = self.reload_tls_retired.orderedRemove(index);
-                retired.deinit(self.allocator);
-            }
-        }
+        tls_reload.pruneRetiredTlsGenerations(self);
     }
 
     fn reloadTlsCertsLocked(self: *LinuxServer, io: std.Io, tls: *const config_format.Config.Tls, unchanged_tls_proven: bool, scope: TlsReloadScope) !TlsReloadOutcome {
-        // Mirror the boot gate in main.zig: only [tls] enabled nodes load certs.
-        if (!tls.enabled or self.config.tls_cert_chain.len == 0) return .not_configured;
-
-        // Load + validate the new material BEFORE touching any live field, so a
-        // failure cannot leave the listener half-swapped.
-        const tls_options: tls_certs.Options = .{
-            .enabled = true,
-            .cert_path = tls.cert_path,
-            .key_path = tls.key_path,
-            .dns_name = tls.dns_name,
-        };
-        var loaded = if (builtin.os.tag == .windows and self.config.webtransport_port != 0)
-            try tls_certs.loadOrBootstrapWebTransport(self.allocator, io, tls_options)
-        else
-            try tls_certs.loadOrBootstrap(self.allocator, io, tls_options);
-        errdefer loaded.deinit(self.allocator);
-        try validateReloadedChain(loaded.cert_chain);
-        try native_windows_tls_proof.validateIdentity(native_windows_tls_proof.fromLoaded(&loaded));
-
-        // A REHASH that only changes live limits must not rotate the TLS
-        // generation just because it re-read the same on-disk certificate.
-        // Active QUIC streams cannot release WebTransport's old generation;
-        // exact material equality lets them continue without a pause or swap.
-        // Do this before minting an unrelated TLS 1.2 side leaf, and retain
-        // the existing OCSP view and all server-owned generation custody.
-        if (builtin.os.tag == .windows and self.config.webtransport_port != 0 and
-            tls.cert_path != null and tls.key_path != null)
-        {
-            const serving = try self.windowsServingTlsSnapshot();
-            const disk_digest = try native_windows_tls_proof.digestLoaded(&loaded);
-            const serving_digest = try native_windows_tls_proof.digest(serving.default);
-            if (native_windows_tls_proof.equal(disk_digest, serving_digest)) {
-                loaded.deinit(self.allocator);
-                return .unchanged;
-            }
-        }
-
-        // Resolve the hardened TLS 1.2 leg the same way main.zig does at boot:
-        // an ECDSA-P256 or RSA leaf serves 1.2 natively (reusing the 1.3 chain);
-        // an Ed25519 leaf needs a freshly-minted ECDSA-P256 leaf for the 1.2 leg.
-        // Only mint the side leaf when the node already had a 1.2 leg configured.
-        const want_tls12 = self.config.tls12_cert_chain.len != 0;
-        var new_tls12: ?tls_certs.Tls12 = null;
-        errdefer if (new_tls12) |*t| t.deinit(self.allocator);
-        var tls12_chain: []const []const u8 = &.{};
-        var tls12_key: ?ecdsa_p256.KeyPair = null;
-        if (want_tls12) {
-            switch (loaded.key_kind) {
-                .ecdsa_p256 => {
-                    tls12_chain = loaded.cert_chain;
-                    tls12_key = loaded.ecdsa_p256_signing_key;
-                },
-                .rsa => {
-                    tls12_chain = loaded.cert_chain;
-                    // 1.2 RSA leg signs with the shared tls_rsa_signing_key (set below).
-                },
-                .ed25519, .mldsa => {
-                    new_tls12 = try tls_certs.bootstrapTls12(self.allocator, io, tls.dns_name);
-                    tls12_chain = new_tls12.?.cert_chain;
-                    tls12_key = new_tls12.?.key;
-                },
-            }
-        }
-
-        // `[[tls.sni]]` and `[[tls.ech_keys]]` reload in the same transaction as
-        // the default leaf: every entry is loaded and the complete candidate is
-        // proven by constructing a TLS engine from it before anything is
-        // published, so one bad file keeps the whole current set serving.
-        // Native Windows keeps them as static Helix-proof inputs (restart).
-        // A default-only (ACME) reload keeps the serving SNI/ECH generations
-        // and proves the new default certificate against them.
-        const swap_sni_ech = tls_sni_ech_hot_reload and scope == .with_sni_ech;
-        var new_sni: ?TlsSniGeneration = null;
-        errdefer if (new_sni) |*g| g.deinit(self.allocator);
-        var new_ech: ?tls_ech_load.Loaded = null;
-        errdefer if (new_ech) |*e| e.deinit(self.allocator);
-        if (swap_sni_ech) {
-            new_sni = self.loadTlsSniGeneration(io, tls) catch |err| {
-                srvLog("onyx-server: TLS reload: [[tls.sni]] failed to load ({s}); keeping current certificates\n", .{@errorName(err)});
-                return err;
-            };
-            new_ech = tls_ech_load.load(self.allocator, io, tls.ech_keys) catch |err| {
-                srvLog("onyx-server: TLS reload: [[tls.ech_keys]] failed to load ({s}); keeping current certificates\n", .{@errorName(err)});
-                return err;
-            };
-        }
-        if (comptime tls_sni_ech_hot_reload) {
-            var probe = try tls_server.Server.init(self.allocator, .{
-                .cert_chain = loaded.cert_chain,
-                .signing_key = loaded.signing_key,
-                .ecdsa_p256_signing_key = loaded.ecdsa_p256_signing_key,
-                .rsa_signing_key = loaded.rsa_signing_key,
-                .sni_certs = if (new_sni) |g| g.certs else self.config.tls_sni_certs,
-                .ech_keys = if (new_ech) |e| e.keys else self.config.tls_ech_keys,
-                .ech_retry_config_list = if (new_ech) |e| e.retry_config_list else self.config.tls_ech_retry_config_list,
-            });
-            probe.deinit();
-        }
-
-        const still_servable_expiry: ?i64 = if (self.ocsp_staple_owned) |der|
-            managed_ocsp.stapleValidUntilForChain(
-                der,
-                loaded.cert_chain,
-                @divFloor(platform.realtimeMillis(), 1000),
-                @import("../crypto/ocsp.zig").default_staple_skew_seconds,
-            )
-        else
-            null;
-        const still_servable_staple: ?[]u8 = if (still_servable_expiry != null) self.ocsp_staple_owned else null;
-
-        self.pruneRetiredTlsGenerations();
-        const retiring = RetiredTlsGeneration{
-            .primary = self.reload_tls_prev,
-            .side = self.reload_tls12_prev,
-            .sni = if (swap_sni_ech) self.reload_sni_prev else null,
-            .ech = if (swap_sni_ech) self.reload_ech_prev else null,
-        };
-        const retain_retiring = self.tlsGenerationBorrowed(&retiring);
-        if (retain_retiring) try self.reload_tls_retired.ensureUnusedCapacity(self.allocator, 1);
-
-        // WebTransport owns its own QUIC TLS view. Park its pump and require
-        // that no connection still borrows the old certificate before changing
-        // the serving generation. A busy listener retries the reload later;
-        // the ordinary TLS and QUIC views never diverge after publication.
-        const windows_wt_owner: ?*managed_wt.WebTransportListener =
-            if (builtin.os.tag == .windows and self.config.webtransport_port != 0)
-                self.windows_webtransport_owner orelse return error.InvalidRuntime
-            else
-                null;
-        var windows_wt_pause: ?@import("runtime_pause.zig").Token = null;
-        defer if (windows_wt_owner) |owner| {
-            if (windows_wt_pause) |token|
-                owner.resumePaused(token) catch @panic("WebTransport TLS reload pause could not resume");
-        };
-        if (windows_wt_owner) |owner| {
-            const epoch = std.math.add(u64, self.windows_webtransport_pause_epoch, 1) catch return error.InvalidRuntime;
-            const token = try owner.requestPause(epoch);
-            self.windows_webtransport_pause_epoch = epoch;
-            windows_wt_pause = token;
-            try owner.awaitPaused(token, std.Io.Clock.Timestamp.fromNow(io, .{
-                .clock = .awake,
-                .raw = .fromMilliseconds(2_000),
-            }));
-            const signing_key: @TypeOf(owner.tls.signing_key) =
-                if (loaded.ecdsa_p256_signing_key) |key| .{ .ecdsa_p256 = key } else if (loaded.signing_key) |key| .{ .ed25519 = key } else if (loaded.rsa_signing_key) |key| .{ .rsa = key } else return error.InvalidRuntime;
-            owner.replaceTlsPausedIdle(token, .{ .cert_chain = loaded.cert_chain, .signing_key = signing_key }) catch |err| {
-                // Pathless WebTransport bootstrap mints a fresh leaf on every
-                // reload. A proven cap-only REHASH has no TLS rotation intent:
-                // if active QUIC still borrows the old view, keep it and the
-                // generated TLS 1.2/OCSP generations exactly as they serve.
-                // Other callers and all explicit disk material changes keep
-                // the normal busy-owner refusal.
-                if (err == error.ActiveQuicContinuityUnsupported and unchanged_tls_proven and
-                    tls.cert_path == null and tls.key_path == null)
-                {
-                    if (new_ech) |*e| e.deinit(self.allocator);
-                    if (new_sni) |*g| g.deinit(self.allocator);
-                    if (new_tls12) |*side| side.deinit(self.allocator);
-                    loaded.deinit(self.allocator);
-                    return .unchanged;
-                }
-                return err;
-            };
-        }
-
-        if (comptime builtin.os.tag == .linux) {
-            if (self.linuxWebTransportOwner() != null) {
-                const wt_signing_key: @TypeOf(self.linuxWebTransportOwner().?.tls.signing_key) = switch (loaded.key_kind) {
-                    .ecdsa_p256 => .{ .ecdsa_p256 = loaded.ecdsa_p256_signing_key orelse return error.InvalidRuntime },
-                    .ed25519 => .{ .ed25519 = loaded.signing_key orelse return error.InvalidRuntime },
-                    .rsa => .{ .rsa = loaded.rsa_signing_key orelse return error.InvalidRuntime },
-                    .mldsa => .{ .mldsa = loaded.mldsa_signing_key orelse return error.InvalidRuntime },
-                };
-                const wt_candidate: managed_wt.TlsConfig = .{ .cert_chain = loaded.cert_chain, .signing_key = wt_signing_key };
-                if (!(try self.linux_webtransport.tlsMatches(wt_candidate))) {
-                    self.linux_webtransport.rotateTls(self.allocator, io, wt_candidate) catch |err| {
-                        if (err == error.ActiveQuicContinuityUnsupported and unchanged_tls_proven and
-                            tls.cert_path == null and tls.key_path == null)
-                        {
-                            if (new_ech) |*e| e.deinit(self.allocator);
-                            if (new_sni) |*g| g.deinit(self.allocator);
-                            if (new_tls12) |*side| side.deinit(self.allocator);
-                            loaded.deinit(self.allocator);
-                            return .unchanged;
-                        }
-                        return err;
-                    };
-                }
-            }
-        }
-
-        // Commit the live config after reserving any retired-generation custody.
-        // The boot generation is main-owned and never freed here.
-        self.config.tls_cert_chain = loaded.cert_chain;
-        self.config.tls_signing_key = loaded.signing_key;
-        self.config.tls_ecdsa_signing_key = loaded.ecdsa_p256_signing_key;
-        self.config.tls_rsa_signing_key = loaded.rsa_signing_key;
-        if (want_tls12) {
-            self.config.tls12_cert_chain = tls12_chain;
-            self.config.tls12_signing_key = tls12_key;
-        }
-        if (swap_sni_ech) {
-            self.config.tls_sni_certs = new_sni.?.certs;
-            self.config.tls_ech_keys = new_ech.?.keys;
-            self.config.tls_ech_retry_config_list = new_ech.?.retry_config_list;
-            self.reload_sni_prev = self.reload_sni;
-            self.reload_ech_prev = self.reload_ech;
-            self.reload_sni = new_sni;
-            self.reload_ech = new_ech;
-        }
-
-        // Keep a generation older than `*_prev` for as long as any unfinished
-        // TLS handshake still borrows it. The retired-list reservation above
-        // makes this ownership transfer allocation-free after publication.
-        if (retain_retiring) {
-            self.reload_tls_retired.appendAssumeCapacity(retiring);
-        } else {
-            var unused = retiring;
-            unused.deinit(self.allocator);
-        }
-        self.reload_tls_prev = self.reload_tls;
-        self.reload_tls12_prev = self.reload_tls12;
-        self.reload_tls = loaded;
-        self.reload_tls12 = new_tls12;
-
-        // An unchanged leaf can keep its still-valid response. A rotated or
-        // expired leaf clears the active view and wakes the worker's retry lane;
-        // it must not wait out the former certificate's refresh deadline.
-        self.config.tls_ocsp_staple = still_servable_staple;
-        self.ocsp_staple_valid_until_unix = still_servable_expiry orelse 0;
-        self.ocsp_staple_validated_at_unix = std.math.minInt(i64);
-        if (self.ocsp_worker != null and still_servable_staple == null)
-            self.ocsp_staple_rejected.store(true, .release);
-        return .reloaded;
+        return tls_reload.reloadTlsCertsLocked(self, io, tls, unchanged_tls_proven, scope);
     }
 
     pub fn handleChanstats(self: *LinuxServer, conn: *ConnState, parsed: *const irc_line.LineView) !void {
@@ -52037,285 +51642,7 @@ pub const LinuxServer = struct {
         channel: []const u8,
         projection: ?ResumeNamesProjection,
     ) !void {
-        // Render NAMES via the names_reply module: each member carries its status
-        // prefixes (all of them when the requester negotiated multi-prefix, else
-        // only the highest) and optionally nick!user@host (userhost-in-names).
-        //
-        // Bound collection by the exact plaintext room remaining in the current
-        // destination. A NAMES entry has a non-empty nick and consumes at least a
-        // token byte plus a separator; accepting more unique identities than
-        // this two-byte bound could never produce a complete burst. Unlike the
-        // old fixed 512 stack array, this scales to every roster that can actually
-        // fit the caller's configured SendQ or transactional reply capture.
-        const plaintext_budget = if (conn.reply_capture) |capture|
-            capture.buf.len - capture.len
-        else budget: {
-            const inline_queued = conn.send_len - conn.send_offset;
-            const queued = std.math.add(usize, inline_queued, conn.send_overflow.items.len) catch
-                return error.OutputTooSmall;
-            if (queued >= conn.sendq_cap) return error.OutputTooSmall;
-            break :budget conn.sendq_cap - queued;
-        };
-        if (plaintext_budget == 0) return error.OutputTooSmall;
-
-        const caps = names_reply.RequesterCaps{
-            .multi_prefix = conn.session.hasCap(.multi_prefix) or conn.ircx,
-            .userhost_in_names = conn.session.hasCap(.userhost_in_names),
-        };
-        const srv = self.serverName();
-        const requester = conn.session.displayName();
-        const end_text = "End of /NAMES list";
-        const minimum_end_len = std.math.add(
-            usize,
-            1 + srv.len + 1 + 3 + 1 + requester.len + 1 + channel.len + 2 + end_text.len,
-            2,
-        ) catch return error.OutputTooSmall;
-        if (minimum_end_len > plaintext_budget) return error.OutputTooSmall;
-
-        // Exact current-topology candidate bound: local physical rows, every
-        // established peer's retained channel roster, and at most one synthetic
-        // resume claimant. The dedupe index collapses physical/mesh aliases, but
-        // its allocation can never grow beyond this authoritative source image.
-        var topology_upper = self.world.memberCount(channel);
-        if (projection != null)
-            topology_upper = std.math.add(usize, topology_upper, 1) catch
-                return error.OutputTooSmall;
-        for (self.reactors) |*reactor| {
-            for (reactor.clients.slots.items) |*slot| {
-                if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
-                const remote_count = if (slot.value.s2s_secured) |link|
-                    if (link.established()) link.channelMembers(channel).len else 0
-                else if (slot.value.s2s) |link|
-                    if (link.established()) link.channelMembers(channel).len else 0
-                else
-                    0;
-                topology_upper = std.math.add(usize, topology_upper, remote_count) catch
-                    return error.OutputTooSmall;
-            }
-        }
-        // Each emitted identity costs at least its non-empty nick plus either a
-        // separator or a strictly-larger 353 header. Reserve the complete 366
-        // first, then use the checked two-byte minimum to constrain heap growth.
-        const output_member_limit = (plaintext_budget - minimum_end_len) / 2;
-        const max_entries = @min(topology_upper, output_member_limit);
-        var roster: std.ArrayListUnmanaged(NamesRosterEntry) = .empty;
-        defer roster.deinit(self.allocator);
-        var seen: NamesNickSet = .empty;
-        defer seen.deinit(self.allocator);
-
-        // +x AUDITORIUM: regular members are hidden from each other; only ops and
-        // voiced members are visible (plus the viewer always sees themselves).
-        const is_auditorium = self.world.channelHasExtFlag(channel, .auditorium);
-        const viewer_wid = self.world.findNick(conn.session.displayName());
-        const viewer_rank = if (projection) |projected|
-            auditoriumRank(projected.modes)
-        else if (viewer_wid) |vw|
-            auditoriumRank(self.world.memberModes(channel, vw) orelse world_model.MemberModes.empty())
-        else
-            auditorium.Rank.regular;
-
-        var projected_member_seen = false;
-        if (self.world.memberIterator(channel)) |members_src| {
-            var it = members_src;
-            while (it.next()) |member| {
-                const projected = if (projection) |image| image.contains(member.*) else false;
-                const nick = if (projected)
-                    projection.?.nick
-                else
-                    self.world.nickOf(member.*) orelse continue;
-                const modes = if (projected)
-                    projection.?.modes
-                else
-                    self.world.memberModes(channel, member.*) orelse world_model.MemberModes.empty();
-                if (is_auditorium) {
-                    const is_self = projected or if (viewer_wid) |vw| member.*.eql(vw) else false;
-                    if (!is_self and !auditorium.visibleTo(viewer_rank, auditoriumRank(modes))) continue;
-                }
-                // Multiple sockets attached to one logical session are distinct
-                // delivery endpoints but one IRC identity. Keep every endpoint in
-                // World for fan-out/participation, while rendering the nick once in
-                // NAMES so clients do not manufacture duplicate users.
-                const added = try self.appendNamesRosterEntry(
-                    &roster,
-                    &seen,
-                    max_entries,
-                    nick,
-                    if (projected) projection.?.user else usernameOf(self, member.*),
-                    default_host,
-                    modes,
-                    (projected and projection.?.is_override_oper) or self.isOverrideOper(nick),
-                );
-                if (projected and (added or seen.contains(nick)))
-                    projected_member_seen = true;
-            }
-        }
-
-        // A fresh/detached claimant is absent from the pre-commit World. Seat one
-        // logical rendering of its prepared final identity; the real commit may
-        // add several physical exact-token rows, which ordinary NAMES dedupes by
-        // nick in the same way.
-        if (projection) |projected| synthetic: {
-            if (projected_member_seen or seen.contains(projected.nick)) break :synthetic;
-            _ = try self.appendNamesRosterEntry(
-                &roster,
-                &seen,
-                max_entries,
-                projected.nick,
-                projected.user,
-                default_host,
-                projected.modes,
-                projected.is_override_oper or self.isOverrideOper(projected.nick),
-            );
-        }
-
-        // World projection (#6): merge remote members announced by established S2S
-        // peers for this channel. Deduped against already-listed nicks; the stored
-        // u4 status IS the MemberModes bitset, so prefixes/auditorium rank apply
-        // uniformly. Host is the origin server name (placeholder user).
-        //
-        // Iterate ALL reactors, not just the requester's shard: S2S peer links live
-        // only on reactor 0, so a `self.rx()` scan would show remote members only to
-        // shard-0 clients (the multi-shard NAMES gap). The whole completion runs
-        // under `world.lockWrite`, so this cross-reactor read is race-free — the
-        // same pattern `findRemoteWhois`/`relayToPeers` already rely on.
-        for (self.reactors) |*reactor| {
-            for (reactor.clients.slots.items) |*slot| {
-                if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
-                if (slot.value.s2s_secured) |link| {
-                    if (link.established()) try self.addRemoteMembers(&roster, &seen, max_entries, is_auditorium, viewer_rank, link.remoteName(), link.channelMembers(channel));
-                } else if (slot.value.s2s) |link| {
-                    if (link.established()) try self.addRemoteMembers(&roster, &seen, max_entries, is_auditorium, viewer_rank, link.remoteName(), link.channelMembers(channel));
-                }
-            }
-        }
-
-        // 353 visibility symbol: '@' for secret (+s), '=' otherwise.
-        const channel_status: u8 = if (self.world.channelHasFlag(channel, .secret) or self.remoteChannelSecret(channel)) '@' else '=';
-
-        // Render the WHOLE burst into isolated bounded storage before touching
-        // the live socket/capture. This prevents a SendQ limit or allocation
-        // failure after an early 353 from leaving a client with a partial roster.
-        // The pessimistic size assumes every member needs its own 353 line; the
-        // actual writer folds multiple tokens per standards-compliant line.
-        const header_len = 1 + srv.len + 1 + 3 + 1 + requester.len + 3 + channel.len + 2;
-        var storage_upper = minimum_end_len;
-        for (roster.items) |*entry| {
-            const member = entry.asMember();
-            var token_len = (if (member.prefixes.len == 0) @as(usize, 0) else if (caps.multi_prefix) member.prefixes.len else 1) + member.nick.len;
-            if (caps.userhost_in_names) {
-                token_len = std.math.add(usize, token_len, 1 + member.user.len + 1 + member.host.len) catch
-                    return error.OutputTooSmall;
-            }
-            if (header_len > names_reply.DEFAULT_MAX_LINE_BYTES or
-                token_len > names_reply.DEFAULT_MAX_LINE_BYTES - header_len)
-                return error.OutputTooSmall;
-            const line_upper = std.math.add(usize, header_len + 2, token_len) catch
-                return error.OutputTooSmall;
-            storage_upper = std.math.add(usize, storage_upper, line_upper) catch
-                return error.OutputTooSmall;
-        }
-        const burst_storage = try self.allocator.alloc(u8, @min(storage_upper, plaintext_budget));
-        defer self.allocator.free(burst_storage);
-        var burst = ReplyCapture{ .buf = burst_storage };
-
-        // Render 353 lines in fixed-size view pages. The owned roster itself is
-        // dynamically complete; only this scratch view remains stack-bounded.
-        // Binary shrinking handles worst-case userhost-in-names tokens or the
-        // line-sink bound without truncating the next page.
-        var out_buf: [default_reply_bytes]u8 = undefined;
-        var lines_buf: [64]names_reply.NamesLine = undefined;
-        var page_buf: [128]names_reply.Member = undefined;
-        var offset: usize = 0;
-        while (offset < roster.items.len) {
-            const page_len = @min(page_buf.len, roster.items.len - offset);
-            for (roster.items[offset .. offset + page_len], 0..) |*entry, i|
-                page_buf[i] = entry.asMember();
-            var end = page_len;
-            var progressed = false;
-            while (end > 0) {
-                var sink = names_reply.NamesLineSink{ .lines = &lines_buf };
-                if (names_reply.writeNamReplyLines(
-                    &out_buf,
-                    srv,
-                    requester,
-                    channel,
-                    channel_status,
-                    page_buf[0..end],
-                    caps,
-                    &sink,
-                )) |_| {
-                    for (sink.slice()) |line| {
-                        burst.append(line.bytes);
-                        burst.append("\r\n");
-                    }
-                    if (burst.overflowed) return error.OutputTooSmall;
-                    offset += end;
-                    progressed = true;
-                    break;
-                } else |err| switch (err) {
-                    error.OutputTooSmall, error.TooManyRecipients => {
-                        const mid = end / 2;
-                        if (mid == 0) return error.OutputTooSmall;
-                        end = mid;
-                    },
-                    else => return error.OutputTooSmall,
-                }
-            }
-            if (!progressed) break;
-        }
-
-        var end_buf: [default_reply_bytes]u8 = undefined;
-        const end_line = names_reply.buildEndOfNamesLine(&end_buf, srv, requester, channel, end_text) catch {
-            return error.OutputTooSmall;
-        };
-        burst.append(end_line);
-        burst.append("\r\n");
-        if (burst.overflowed) return error.OutputTooSmall;
-
-        var introductions: std.ArrayList(PreparedRemoteHostIntroduction) = .empty;
-        defer {
-            for (introductions.items) |*introduction| introduction.deinit();
-            introductions.deinit(self.allocator);
-        }
-        if (conn.reply_capture == null) {
-            // Reserve the complete new-key population before preparing any
-            // per-subject ticket; no committed map growth remains fallible.
-            var missing_introductions: usize = 0;
-            for (roster.items) |entry| {
-                if (entry.origin_node != 0 and !self.remote_visible_identities.contains(.{ .node = entry.origin_node, .nick = entry.nick })) missing_introductions += 1;
-            }
-            const projection_limit = try self.remoteVisibleProjectionLimit();
-            if (try std.math.add(usize, self.remote_visible_identities.count(), missing_introductions) > projection_limit) return error.CapacityExceeded;
-            try self.remote_visible_identities.ensureUnusedCapacity(self.allocator, @intCast(missing_introductions));
-            try introductions.ensureTotalCapacity(self.allocator, roster.items.len);
-            for (roster.items) |entry| {
-                if (entry.origin_node == 0) continue;
-                var introduction = try self.prepareRemoteHostIntroduction(conn, .{ .nick = entry.nick, .username = entry.user, .host = entry.host, .realname = "", .server = "", .server_info = null, .account = "", .real_host = "", .certfp = "", .origin_node = entry.origin_node, .roster_hlc = entry.roster_hlc }, if (caps.userhost_in_names) .public_host else .names_nick_only);
-                introductions.append(self.allocator, introduction) catch |err| {
-                    introduction.deinit();
-                    return err;
-                };
-            }
-            const raw_bound = resumeBootstrapRawBound(conn, burst.captured()) orelse
-                return error.OutputTooSmall;
-            try reserveRawAppendToConn(conn, raw_bound);
-            appendToConn(conn, burst.captured()) catch |err| {
-                // Raw capacity is reserved, but userspace TLS/WS framing can
-                // still fail after producing an earlier record. JOIN ignores a
-                // NAMES error, so make that unexpected partial stream terminal.
-                self.poisonOwnedDelivery(conn);
-                return err;
-            };
-            for (introductions.items) |*introduction| introduction.commit();
-            return;
-        }
-        if (conn.reply_capture.?.remote_introductions) |captured| {
-            for (roster.items) |entry| {
-                if (entry.origin_node == 0) continue;
-                try captured.prepare(.{ .nick = entry.nick, .username = entry.user, .host = entry.host, .realname = "", .server = "", .server_info = null, .account = "", .real_host = "", .certfp = "", .origin_node = entry.origin_node, .roster_hlc = entry.roster_hlc }, if (caps.userhost_in_names) .public_host else .names_nick_only);
-            }
-        }
-        try appendToConn(conn, burst.captured());
+        return names_projection.sendNamesWithProjection(self, conn, channel, projection);
     }
 };
 
