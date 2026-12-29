@@ -1519,6 +1519,7 @@ fn rehashFromConnWithClassAllocator(
     self.oper_registry = new_registry;
 
     self.module_runtime.commitReload() catch unreachable;
+    config_boot.applyTlsProcessKnobs(config_boot.mapTlsBootConfig(self.reload_parsed.?));
 
     // Cert hot-reload: re-read the cert/key material from the reloaded paths
     // and atomically swap the live `config.tls_*` fields so NEW TLS handshakes

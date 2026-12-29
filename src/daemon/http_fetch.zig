@@ -9,6 +9,7 @@ pub const Url = @import("http_fetch/url.zig").Url;
 pub const parseUrl = @import("http_fetch/url.zig").parseUrl;
 pub const Options = @import("http_fetch/contracts.zig").Options;
 pub const PinnedStream = @import("http_fetch/native_io.zig").PinnedStream;
+pub const isDisallowedEgressAddr = @import("http_fetch/egress_policy.zig").isDisallowedEgressAddr;
 
 pub const get = @import("http_fetch/client.zig").get;
 pub const getAtAddress = @import("http_fetch/client.zig").getAtAddress;

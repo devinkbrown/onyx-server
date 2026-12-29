@@ -72,6 +72,8 @@ pub const Options = struct {
     /// full coverage of all feeds regardless of the clean-room TLS reach.
     news_cache_dir: []const u8 = "",
     max_headlines: u8 = 3,
+    /// Test-only loopback opt-in; production builds always reject private/loopback IPs.
+    allow_private_ips_for_test: bool = false,
 };
 
 /// Chance and sun times live in this process only. The Helix geo day slot does
@@ -768,9 +770,17 @@ pub const Service = struct {
     fn tryFetchWeather(self: *Service, k: []const u8) bool {
         var req_buf: [512]u8 = undefined;
         const req = geo_fetch.buildWeatherRequest(&req_buf, geo_fetch.weather_host, k) catch return false;
-        const resp = http_fetch.get(self.allocator, geo_fetch.weather_host, 80, false, req, .{
+        const reject_private = if (@import("builtin").is_test) !self.opts.allow_private_ips_for_test else true;
+        var fetch_opts: http_fetch.Options = .{
             .max_response_bytes = 128 * 1024,
-        }) catch return false;
+            .reject_private_ips = reject_private,
+        };
+        if (self.opts.news_insecure_tls) {
+            fetch_opts.insecure_skip_verify = true;
+        } else {
+            fetch_opts.trust_anchors = self.newsTrustAnchors() orelse return false;
+        }
+        const resp = http_fetch.get(self.allocator, geo_fetch.weather_host, 443, true, req, fetch_opts) catch return false;
         defer self.allocator.free(resp);
         const body = geo_fetch.httpPayload(resp) orelse return false;
         const parsed = geo_fetch.parseWeatherReport(body) catch return false;
@@ -870,7 +880,11 @@ pub const Service = struct {
         const u = try http_fetch.parseUrl(url);
         var req_buf: [1024]u8 = undefined;
         const req = try geo_fetch.buildNewsRequest(&req_buf, u.host, u.path);
-        var fetch_opts: http_fetch.Options = .{ .max_response_bytes = 1024 * 1024 };
+        const reject_private = if (@import("builtin").is_test) !self.opts.allow_private_ips_for_test else true;
+        var fetch_opts: http_fetch.Options = .{
+            .max_response_bytes = 1024 * 1024,
+            .reject_private_ips = reject_private,
+        };
         if (u.tls) {
             if (self.opts.news_insecure_tls) {
                 fetch_opts.insecure_skip_verify = true;
@@ -1939,7 +1953,7 @@ test "news live fetch verifies against news_ca_bundle and fails closed on a wron
 
     // Trusted bundle: verification succeeds with news_insecure_tls off.
     {
-        var service = Service.init(a, .{ .news_ca_bundle = good_path });
+        var service = Service.init(a, .{ .news_ca_bundle = good_path, .allow_private_ips_for_test = true });
         defer service.deinit();
         const resp = try runNewsFetch(&service, &fixture, url, &chain, server_kp, true, &worker);
         defer a.free(resp);
@@ -1954,7 +1968,7 @@ test "news live fetch verifies against news_ca_bundle and fails closed on a wron
 
     // Wrong bundle: the handshake aborts before any HTTP request.
     {
-        var service = Service.init(a, .{ .news_ca_bundle = wrong_path });
+        var service = Service.init(a, .{ .news_ca_bundle = wrong_path, .allow_private_ips_for_test = true });
         defer service.deinit();
         const resp = runNewsFetch(&service, &fixture, url, &chain, server_kp, false, &worker);
         defer if (resp) |r| a.free(r) else |_| {};
@@ -1965,12 +1979,20 @@ test "news live fetch verifies against news_ca_bundle and fails closed on a wron
 
     // Escape hatch: news_insecure_tls never consults the bundle.
     {
-        var service = Service.init(a, .{ .news_insecure_tls = true, .news_ca_bundle = "/nonexistent/onyx-geo.pem" });
+        var service = Service.init(a, .{ .news_insecure_tls = true, .news_ca_bundle = "/nonexistent/onyx-geo.pem", .allow_private_ips_for_test = true });
         defer service.deinit();
         const resp = try runNewsFetch(&service, &fixture, url, &chain, server_kp, true, &worker);
         defer a.free(resp);
         try std.testing.expect(worker.request_seen);
         try std.testing.expectEqual(Service.NewsTrustState.unloaded, service.news_trust.state);
+    }
+
+    // Default SSRF guard refuses loopback before connecting.
+    {
+        var service = Service.init(a, .{ .news_ca_bundle = good_path });
+        defer service.deinit();
+        try std.testing.expectError(error.DisallowedEgressAddress, service.fetchNewsUrl(url));
+        try std.testing.expect(!fixture.pendingConnection());
     }
 }
 
@@ -2005,6 +2027,12 @@ test "news live fetch refuses to connect when the CA bundle is unusable" {
         try std.testing.expectError(error.NoTrustAnchors, service.fetchNewsUrl(url));
     }
     try std.testing.expect(!fixture.pendingConnection());
+
+    // Weather fetch over HTTPS also fails closed when the CA bundle is unusable.
+    var weather_svc = Service.init(a, .{ .news_ca_bundle = missing_path });
+    defer weather_svc.deinit();
+    try std.testing.expect(!weather_svc.tryFetchWeather("oslo"));
+    try std.testing.expectEqual(Service.NewsTrustState.failed, weather_svc.news_trust.state);
 }
 
 test "news CA bundle load is bounded and frees on failure" {

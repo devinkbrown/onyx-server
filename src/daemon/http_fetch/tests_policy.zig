@@ -205,3 +205,28 @@ test "http_fetch managed CT v2 requires a current policy before resolution and c
     try std.testing.expectError(error.BadSct, opts.validateTransport(true));
     try std.testing.expectError(error.BadSct, opts.ctV2Policy("localhost", 10));
 }
+
+test "http_fetch egress SSRF policy blocks loopback/private/reserved and getAtAddress fails before connect" {
+    const egress_policy = @import("egress_policy.zig");
+    try std.testing.expect(egress_policy.isDisallowedEgressAddr(try net.IpAddress.parse("127.0.0.1", 443)));
+    try std.testing.expect(egress_policy.isDisallowedEgressAddr(try net.IpAddress.parse("10.0.0.5", 443)));
+    try std.testing.expect(egress_policy.isDisallowedEgressAddr(try net.IpAddress.parse("169.254.169.254", 80)));
+    try std.testing.expect(egress_policy.isDisallowedEgressAddr(try net.IpAddress.parse("192.168.1.1", 443)));
+    try std.testing.expect(egress_policy.isDisallowedEgressAddr(try net.IpAddress.parse("::1", 443)));
+    try std.testing.expect(egress_policy.isDisallowedEgressAddr(try net.IpAddress.parse("fd00::1", 443)));
+    try std.testing.expect(!egress_policy.isDisallowedEgressAddr(try net.IpAddress.parse("93.184.216.34", 443)));
+    try std.testing.expect(!egress_policy.isDisallowedEgressAddr(try net.IpAddress.parse("2001:4860::1", 443)));
+
+    var connected = true;
+    const opts: Options = .{ .reject_private_ips = true, .connect_established = &connected };
+    try std.testing.expectError(error.DisallowedEgressAddress, getAtAddress(
+        std.testing.allocator,
+        "internal.example",
+        80,
+        false,
+        "GET / HTTP/1.1\r\n\r\n",
+        try net.IpAddress.parse("127.0.0.1", 80),
+        opts,
+    ));
+    try std.testing.expect(!connected);
+}

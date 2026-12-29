@@ -3501,6 +3501,7 @@ pub fn main(init: std.process.Init) !void {
                     .failure_dir = std.Io.Dir.cwd(),
                     .private_failure_windows = builtin.os.tag == .windows,
                     .encryption_key = h.parsed.storage.encryption_key,
+                    .previous_encryption_key = h.parsed.storage.previous_encryption_key,
                 }) catch |err| blk: {
                     std.debug.print("onyx-server: [mail] enabled but sender init failed ({s}); verification emails recorded unverified\n", .{@errorName(err)});
                     if (comptime builtin.os.tag == .windows) return err;

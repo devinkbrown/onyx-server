@@ -719,6 +719,14 @@ max_pattern_len = 256           # bytes per filter pattern (16..1024)
 max_record_bytes = 16777216     # max record payload bytes (65536..268435456)
 max_wal_bytes = 268435456       # max WAL replay bytes (1048576..4294967296)
 changefeed_capacity = 64        # recent mutation feed entries (8..4096)
+# Optional 32-byte (64-hex) XChaCha20-Poly1305 at-rest WAL/snapshot encryption key.
+# Set at most one of encryption_key or encryption_key_file (must be owner-only, 0400/0600).
+# encryption_key = "env:ONYX_STORAGE_KEY"
+# encryption_key_file = "/etc/onyx-server/storage.key"
+# Optional prior key used only for reads during key rotation (requires a primary key).
+# Set at most one of previous_encryption_key or previous_encryption_key_file.
+# previous_encryption_key = "env:ONYX_STORAGE_PREV_KEY"
+# previous_encryption_key_file = "/etc/onyx-server/storage-prev.key"
 
 
 # --- [sasl] — SASL authentication + account store ----------------------------

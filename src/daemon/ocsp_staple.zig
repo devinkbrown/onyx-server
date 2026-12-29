@@ -52,6 +52,8 @@ pub const Options = struct {
     connect_timeout_ms: u31 = 5000,
     recv_timeout_ms: u31 = 10000,
     max_response_bytes: usize = 64 * 1024,
+    /// Block loopback, private, link-local, and reserved responder targets.
+    reject_private_ips: bool = true,
 };
 
 /// Seconds until the next responder contact for a staple valid over
@@ -98,6 +100,7 @@ pub fn ocspTransportOptions(trust_anchors: []const []const u8, opts: Options) ht
         .connect_timeout_ms = opts.connect_timeout_ms,
         .recv_timeout_ms = opts.recv_timeout_ms,
         .max_response_bytes = opts.max_response_bytes,
+        .reject_private_ips = opts.reject_private_ips,
     };
 }
 
@@ -819,7 +822,7 @@ test "tls ocsp fetch uses the daemon trust store and a bad certificate keeps the
     const url_text = try std.fmt.allocPrint(allocator, "https://127.0.0.1:{d}/ocsp", .{listener.port});
     defer allocator.free(url_text);
     const url = try http_fetch.parseUrl(url_text);
-    const opts = Options{ .connect_timeout_ms = 2000, .recv_timeout_ms = 3000 };
+    const opts = Options{ .connect_timeout_ms = 2000, .recv_timeout_ms = 3000, .reject_private_ips = false };
     const previous = "previous-staple";
     const transport = ocspTransportOptions(&.{good_der}, opts);
     try std.testing.expect(!transport.insecure_skip_verify);
@@ -1028,7 +1031,7 @@ test "Windows OCSP service accepts current issuer-signed HTTPS response and hand
     });
     defer server.deinit();
     const tls: config_format.Config.Tls = .{ .enabled = true, .cert_path = cert_path };
-    var service = Service.init(allocator, std.testing.io, &server, &tls, .{ .connect_timeout_ms = 2000, .recv_timeout_ms = 3000 });
+    var service = Service.init(allocator, std.testing.io, &server, &tls, .{ .connect_timeout_ms = 2000, .recv_timeout_ms = 3000, .reject_private_ips = false });
     service.trust_anchors = &.{cert_der};
     var responder = WindowsOcspResponder{
         .listener = listener.listen_fd,
@@ -1060,6 +1063,49 @@ test "OCSP publication refuses missing issuer, malformed live leaf, and malforme
     try std.testing.expect(!stapleServableForChain("", &.{ "bad-leaf", "bad-issuer" }, 1_700_000_000, 0));
     try std.testing.expect(!stapleServableForChain("der", &.{ "bad-leaf", "bad-issuer" }, 1_700_000_000, -1));
     try std.testing.expectEqual(@as(?i64, null), stapleValidUntilForChain("der", &.{ "bad-leaf", "bad-issuer" }, 1_700_000_000, 0));
+}
+
+test "ocsp fetch rejects loopback responder by default before connecting" {
+    if (comptime @import("builtin").os.tag != .linux and @import("builtin").os.tag != .openbsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x55)));
+    var cert_buf: [1400]u8 = undefined;
+    const cert_der = try x509_selfsign.buildSelfSigned(&cert_buf, .{
+        .common_name = "127.0.0.1",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{ 0x05, 0x06 },
+        .key_pair = kp,
+        .ip_addresses = &.{&.{ 127, 0, 0, 1 }},
+        .is_ca = true,
+    });
+    const issuer = try x509.parse(cert_der);
+    const listener = try ocspListenLoopback();
+    var stop = std.atomic.Value(bool).init(false);
+    var posts = std.atomic.Value(u32).init(0);
+    var stub = OcspStub{
+        .listen_fd = listener.fd,
+        .der = cert_der,
+        .kp = kp,
+        .stop = &stop,
+        .app_posts = &posts,
+    };
+    const thread = try std.Thread.spawn(.{}, ocspStubAccept, .{&stub});
+    defer {
+        stop.store(true, .release);
+        thread.join();
+        @import("io_backend.zig").closeSocket(listener.fd);
+    }
+
+    const url_text = try std.fmt.allocPrint(allocator, "https://127.0.0.1:{d}/ocsp", .{listener.port});
+    defer allocator.free(url_text);
+    const url = try http_fetch.parseUrl(url_text);
+    const default_opts = Options{};
+    try std.testing.expect(default_opts.reject_private_ips);
+    const id: ocsp.CertIdInput = .{ .issuer_name_der = "i", .issuer_key_bytes = "k", .serial_der = "s" };
+    const decision = fetchAndDecide(allocator, url, "ocsp-request", &.{cert_der}, default_opts, issuer, id, 1_700_000_000);
+    try std.testing.expect(decision == .keep);
+    try std.testing.expectEqual(@as(u32, 0), posts.load(.monotonic));
 }
 
 test "OCSP publication binds a signed response to the live leaf and issuer CertID" {

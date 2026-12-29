@@ -23,6 +23,7 @@ pub const Error = error{
     ConnectionClosed,
     RecvTimeout,
     ResponseTooLarge,
+    DisallowedEgressAddress,
 } || std.mem.Allocator.Error || tls_client.Error || tls12_client.Error;
 
 pub const Options = struct {
@@ -71,6 +72,9 @@ pub const Options = struct {
     /// Borrow a managed policy exclusively for the entire request. The caller
     /// serializes reloads with requests. No fallback to static pins or TLS 1.2.
     ct_v2_store: ?*ct_log_store.Store = null,
+    /// When true, reject loopback/private/link-local/reserved egress addresses
+    /// immediately before connecting to the pinned target address.
+    reject_private_ips: bool = false,
 
     pub fn ctV2Policy(self: Options, host: []const u8, now: i64) Error!?sct_v2.Policy {
         if (self.ct_v2_store) |store| {

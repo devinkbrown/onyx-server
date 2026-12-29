@@ -11,6 +11,7 @@ const http1 = @import("../../proto/http1_client.zig");
 const net = std.Io.net;
 const Error = @import("contracts.zig").Error;
 const Options = @import("contracts.zig").Options;
+const egress_policy = @import("egress_policy.zig");
 const Url = @import("url.zig").Url;
 const endpointHost = @import("url.zig").endpointHost;
 const getTls12 = @import("tls_exchange.zig").getTls12;
@@ -93,6 +94,8 @@ pub fn getAtAddress(
     opts: Options,
 ) Error![]u8 {
     try preflight(opts, tls, host);
+    if (opts.reject_private_ips and egress_policy.isDisallowedEgressAddr(addr))
+        return error.DisallowedEgressAddress;
     const selected_port = switch (addr) {
         .ip4 => |a| a.port,
         .ip6 => |a| a.port,

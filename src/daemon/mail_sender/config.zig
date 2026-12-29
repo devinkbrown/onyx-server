@@ -31,6 +31,8 @@ pub const Config = struct {
     private_failure_windows: bool = false,
     /// Optional 32-byte key to encrypt the durable failure WAL at rest.
     encryption_key: ?[32]u8 = null,
+    /// Optional previous 32-byte key tried only for reads during rotation.
+    previous_encryption_key: ?[32]u8 = null,
 };
 
 /// Commits configured value fields. The actual failure-store Io/Dir lineage is
@@ -56,5 +58,6 @@ pub fn configDigest(config: Config) ![32]u8 {
     hash.update(&.{ @intFromBool(config.failure_io != null), @intFromBool(config.failure_dir != null) });
     if (config.private_failure_windows) hash.update("windows-private-failure-wal");
     if (config.encryption_key != null) hash.update("encrypted-failure-wal");
+    if (config.previous_encryption_key != null) hash.update("previous-encrypted-failure-wal");
     return hash.finalResult();
 }

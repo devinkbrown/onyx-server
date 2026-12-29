@@ -6174,3 +6174,51 @@ test "rebroadcastLocalOpers re-mints an oper homed on a non-zero shard" {
         try std.testing.expect(oper_mod.OperPrivileges.fromBits(g.privilege_bits).has(.oper_override));
     } else return error.SkipZigTest;
 }
+
+test "REHASH applies [tls].mooring_max_meshpass_len and debug_log live and resets when omitted" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const mooring_handshake = @import("../../crypto/mooring_handshake.zig");
+    const tls_client_mod = @import("../../crypto/tls_client.zig");
+    const config_boot_mod = @import("../config_boot.zig");
+    defer config_boot_mod.applyTlsProcessKnobs(.{});
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg_path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/rehash-tls-knobs.toml", .{tmp.sub_path});
+    defer std.testing.allocator.free(cfg_path);
+
+    const server = try std.testing.allocator.create(Server);
+    defer std.testing.allocator.destroy(server);
+    server.initInPlace(std.testing.allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .config_path = cfg_path,
+        .crypto_io = std.testing.io,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+
+    const id = try addTestLocalClient(server, "TlsOper", null);
+    const conn = server.connFor(id).?;
+    conn.session.is_oper = true;
+    conn.session.oper_priv = oper_mod.OperPrivileges.initMany(&.{.server_rehash});
+    conn.test_sendq_capture = true;
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "rehash-tls-knobs.toml",
+        .data = "[node]\nid=1\n[listen]\nhost=\"127.0.0.1\"\nirc=6667\n[tls]\nmooring_max_meshpass_len=321\ndebug_log=true\n",
+    });
+    try server.handleRehash(conn);
+    try std.testing.expectEqual(@as(usize, 321), mooring_handshake.max_meshpass_len);
+    try std.testing.expect(tls_client_mod.debug_log);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "rehash-tls-knobs.toml",
+        .data = "[node]\nid=1\n[listen]\nhost=\"127.0.0.1\"\nirc=6667\n",
+    });
+    try server.handleRehash(conn);
+    try std.testing.expectEqual(mooring_handshake.default_max_meshpass_len, mooring_handshake.max_meshpass_len);
+    try std.testing.expect(!tls_client_mod.debug_log);
+}

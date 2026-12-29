@@ -1179,6 +1179,7 @@ pub const Config = struct {
 
     pub fn deinit(self: *Config, allocator: std.mem.Allocator) void {
         if (self.storage.encryption_key) |*k| std.crypto.secureZero(u8, k);
+        if (self.storage.previous_encryption_key) |*k| std.crypto.secureZero(u8, k);
         if (self.node.public_key) |value| allocator.free(value);
         if (self.node.secret_key) |value| freeSecret(allocator, value);
         allocator.free(self.network.name);
@@ -1778,19 +1779,40 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     cfg.storage.max_record_bytes = @intCast(try uintField(doc, "storage.max_record_bytes", cfg.storage.max_record_bytes, 65536, 268435456));
     cfg.storage.max_wal_bytes = @intCast(try uintField(doc, "storage.max_wal_bytes", cfg.storage.max_wal_bytes, 1048576, 4294967296));
     cfg.storage.changefeed_capacity = @intCast(try uintField(doc, "storage.changefeed_capacity", cfg.storage.changefeed_capacity, 8, 4096));
-    if (doc.get("storage.encryption_key") != null) {
+    const has_enc_key = doc.get("storage.encryption_key") != null;
+    const has_enc_key_file = doc.get("storage.encryption_key_file") != null;
+    const has_prev_key = doc.get("storage.previous_encryption_key") != null;
+    const has_prev_key_file = doc.get("storage.previous_encryption_key_file") != null;
+    if (has_enc_key and has_enc_key_file) return error.ParseError;
+    if (has_prev_key and has_prev_key_file) return error.ParseError;
+    if ((has_prev_key or has_prev_key_file) and !(has_enc_key or has_enc_key_file)) return error.ParseError;
+    if (has_enc_key) {
         const raw = doc.getString("storage.encryption_key") orelse return error.ParseError;
         const resolved = try resolveStr(allocator, resolver, raw);
         defer {
             std.crypto.secureZero(u8, @constCast(resolved));
             allocator.free(resolved);
         }
-        const trimmed = std.mem.trim(u8, resolved, " \t\r\n");
-        if (trimmed.len != 64) return error.ParseError;
-        var key: [32]u8 = undefined;
-        defer std.crypto.secureZero(u8, &key);
-        _ = std.fmt.hexToBytes(&key, trimmed) catch return error.ParseError;
-        cfg.storage.encryption_key = key;
+        cfg.storage.encryption_key = try parseHexStorageKey(resolved);
+    } else if (has_enc_key_file) {
+        const raw = doc.getString("storage.encryption_key_file") orelse return error.ParseError;
+        const path = try resolveStr(allocator, resolver, raw);
+        defer allocator.free(path);
+        cfg.storage.encryption_key = try loadStorageKeyFile(path);
+    }
+    if (has_prev_key) {
+        const raw = doc.getString("storage.previous_encryption_key") orelse return error.ParseError;
+        const resolved = try resolveStr(allocator, resolver, raw);
+        defer {
+            std.crypto.secureZero(u8, @constCast(resolved));
+            allocator.free(resolved);
+        }
+        cfg.storage.previous_encryption_key = try parseHexStorageKey(resolved);
+    } else if (has_prev_key_file) {
+        const raw = doc.getString("storage.previous_encryption_key_file") orelse return error.ParseError;
+        const path = try resolveStr(allocator, resolver, raw);
+        defer allocator.free(path);
+        cfg.storage.previous_encryption_key = try loadStorageKeyFile(path);
     }
 
     // [sessions]
@@ -2336,6 +2358,33 @@ fn parseOcg2NodeId(text: []const u8) ?u64 {
     if (text.len != 16) return null;
     const node_id = std.fmt.parseUnsigned(u64, text, 16) catch return null;
     return if (node_id == 0) null else node_id;
+}
+
+fn parseHexStorageKey(raw: []const u8) TomlError![32]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len != 64) return error.ParseError;
+    var key: [32]u8 = undefined;
+    errdefer std.crypto.secureZero(u8, &key);
+    _ = std.fmt.hexToBytes(&key, trimmed) catch return error.ParseError;
+    return key;
+}
+
+fn loadStorageKeyFile(path: []const u8) TomlError![32]u8 {
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.ParseError;
+    var io_backend: std.Io.Threaded = .init_single_threaded;
+    const io = io_backend.io();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return error.ParseError;
+    defer file.close(io);
+    const st = file.stat(io) catch return error.ParseError;
+    if (st.kind != .file or st.size == 0 or st.size > 256) return error.ParseError;
+    if (comptime builtin.os.tag != .windows and std.posix.mode_t != u0) {
+        if ((st.permissions.toMode() & 0o077) != 0) return error.ParseError;
+    }
+    var buf: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    const n = file.readPositionalAll(io, buf[0..@intCast(st.size)], 0) catch return error.ParseError;
+    if (n != st.size) return error.ParseError;
+    return parseHexStorageKey(buf[0..n]);
 }
 
 /// Resolve a raw TOML string into an owned value, honoring `env:NAME` /
@@ -3211,6 +3260,9 @@ const reloadable_config_fields = [_][]const u8{
     "tls.cert_path",
     "tls.key_path",
     "tls.dns_name",
+    // Process-wide TLS knobs applied via `applyTlsProcessKnobs` on REHASH.
+    "tls.mooring_max_meshpass_len",
+    "tls.debug_log",
 } ++ tls_sni_ech_reloadable_fields;
 
 /// SNI certificates and ECH keys are re-read and swapped transactionally with
@@ -3364,6 +3416,8 @@ test "configFieldClass: provably reloadable fields classify reloadable" {
         "tls.cert_path",
         "tls.key_path",
         "tls.dns_name",
+        "tls.mooring_max_meshpass_len",
+        "tls.debug_log",
     }) |field| {
         try testing.expectEqual(ConfigFieldClass.reloadable, configFieldClass(field));
     }
@@ -6477,6 +6531,69 @@ test "parseToml: [storage].encryption_key validates 64-hex key and rejects malfo
         \\
     ;
     try testing.expectError(error.ParseError, parseToml(allocator, bad_hex, .{}));
+}
+
+test "parseToml: [storage] key file permissions, mutual exclusion, and rotation keys" {
+    const allocator = testing.allocator;
+    const key1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const key2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const f1 = try tmp.dir.createFile(testing.io, "key1.hex", .{ .read = true, .truncate = true });
+    try f1.writePositionalAll(testing.io, key1 ++ "\n", 0);
+    if (comptime builtin.os.tag != .windows and std.posix.mode_t != u0) {
+        try f1.setPermissions(testing.io, .fromMode(0o600));
+    }
+    f1.close(testing.io);
+
+    const f2 = try tmp.dir.createFile(testing.io, "key2.hex", .{ .read = true, .truncate = true });
+    try f2.writePositionalAll(testing.io, key2, 0);
+    if (comptime builtin.os.tag != .windows and std.posix.mode_t != u0) {
+        try f2.setPermissions(testing.io, .fromMode(0o600));
+    }
+    f2.close(testing.io);
+
+    const p1 = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/key1.hex", .{tmp.sub_path});
+    defer allocator.free(p1);
+    const p2 = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/key2.hex", .{tmp.sub_path});
+    defer allocator.free(p2);
+
+    // 0o600 key files with rotation succeed.
+    const ok_text = try std.fmt.allocPrint(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[storage]\nencryption_key_file = \"{s}\"\nprevious_encryption_key_file = \"{s}\"\n", .{ p1, p2 });
+    defer allocator.free(ok_text);
+    var ok_cfg = try parseToml(allocator, ok_text, .{});
+    defer ok_cfg.deinit(allocator);
+    try testing.expect(ok_cfg.storage.encryption_key != null);
+    try testing.expect(ok_cfg.storage.previous_encryption_key != null);
+    try testing.expect(!std.mem.eql(u8, &ok_cfg.storage.encryption_key.?, &ok_cfg.storage.previous_encryption_key.?));
+
+    // Mutual exclusion rejected.
+    const both_primary = try std.fmt.allocPrint(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[storage]\nencryption_key = \"{s}\"\nencryption_key_file = \"{s}\"\n", .{ key1, p1 });
+    defer allocator.free(both_primary);
+    try testing.expectError(error.ParseError, parseToml(allocator, both_primary, .{}));
+
+    const both_prev = try std.fmt.allocPrint(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[storage]\nencryption_key = \"{s}\"\nprevious_encryption_key = \"{s}\"\nprevious_encryption_key_file = \"{s}\"\n", .{ key1, key2, p2 });
+    defer allocator.free(both_prev);
+    try testing.expectError(error.ParseError, parseToml(allocator, both_prev, .{}));
+
+    // previous_encryption_key without primary rejected.
+    const prev_only = "[node]\nid = 1\n[listen]\nirc = 6680\n[storage]\nprevious_encryption_key = \"" ++ key2 ++ "\"\n";
+    try testing.expectError(error.ParseError, parseToml(allocator, prev_only, .{}));
+
+    // POSIX group/world-readable key file (0o644) rejected.
+    if (comptime builtin.os.tag != .windows and std.posix.mode_t != u0) {
+        const f_bad = try tmp.dir.createFile(testing.io, "world.hex", .{ .read = true, .truncate = true });
+        try f_bad.writePositionalAll(testing.io, key1, 0);
+        try f_bad.setPermissions(testing.io, .fromMode(0o644));
+        f_bad.close(testing.io);
+        const p_bad = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/world.hex", .{tmp.sub_path});
+        defer allocator.free(p_bad);
+        const bad_mode = try std.fmt.allocPrint(allocator, "[node]\nid = 1\n[listen]\nirc = 6680\n[storage]\nencryption_key_file = \"{s}\"\n", .{p_bad});
+        defer allocator.free(bad_mode);
+        try testing.expectError(error.ParseError, parseToml(allocator, bad_mode, .{}));
+    }
 }
 
 test "parseToml: [mesh].pq_trust_roots validates formats, duplicates, presence store, and require_pq_auth" {

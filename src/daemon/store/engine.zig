@@ -511,6 +511,7 @@ pub const OroStore = struct {
         self.allocator.free(self.snapshot_path);
         if (self.owned_private_directory) self.dir.close(self.io);
         if (self.cfg.encryption_key) |*k| std.crypto.secureZero(u8, k);
+        if (self.cfg.previous_encryption_key) |*k| std.crypto.secureZero(u8, k);
         self.* = undefined;
     }
 
@@ -1610,7 +1611,13 @@ pub const OroStore = struct {
 
     fn applyPut(self: *OroStore, store_family: Family, key: []const u8, value: []const u8) !void {
         if (self.cfg.encryption_key) |enc_key| {
-            const plain = try decryptValueAlloc(self.allocator, enc_key, store_family, key, value);
+            const plain = decryptValueAlloc(self.allocator, enc_key, store_family, key, value) catch |err| switch (err) {
+                StoreError.DecryptionFailed => blk: {
+                    const prev_key = self.cfg.previous_encryption_key orelse return StoreError.DecryptionFailed;
+                    break :blk try decryptValueAlloc(self.allocator, prev_key, store_family, key, value);
+                },
+                else => return err,
+            };
             defer {
                 std.crypto.secureZero(u8, plain);
                 self.allocator.free(plain);
@@ -1948,4 +1955,57 @@ test "OroStore security: encryption at rest protects WAL and snapshot, binds AAD
     var np_store = try OroStore.openWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "nonposix.wal", .{ .encryption_key = key });
     defer np_store.deinit();
     try std.testing.expectEqualStrings(secret_msg, np_store.get(.props, "np:k").?);
+}
+
+test "OroStore security: encryption key rotation decrypts prior key and re-encrypts on compaction" {
+    const key_v1: [32]u8 = @splat(0x11);
+    const key_v2: [32]u8 = @splat(0x22);
+    const wrong_prev: [32]u8 = @splat(0x33);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var store = try OroStore.openWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "rotate.wal", .{
+            .max_wal_bytes = 256,
+            .encryption_key = key_v1,
+        });
+        defer store.deinit();
+        try store.put(.props, "p:old", "legacy-secret-under-v1");
+    }
+
+    // Wrong previous_encryption_key fails closed.
+    try std.testing.expectError(StoreError.DecryptionFailed, OroStore.openWithConfig(
+        std.testing.allocator,
+        std.testing.io,
+        tmp.dir,
+        "rotate.wal",
+        .{ .max_wal_bytes = 256, .encryption_key = key_v2, .previous_encryption_key = wrong_prev },
+    ));
+
+    // Rotating to key_v2 with previous_encryption_key = key_v1 reads old data,
+    // writes new data under key_v2, and compacts everything under key_v2.
+    {
+        var rotated = try OroStore.openWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "rotate.wal", .{
+            .max_wal_bytes = 256,
+            .encryption_key = key_v2,
+            .previous_encryption_key = key_v1,
+        });
+        defer rotated.deinit();
+        try std.testing.expectEqualStrings("legacy-secret-under-v1", rotated.get(.props, "p:old").?);
+        try rotated.put(.props, "p:new", "new-secret-under-v2");
+        try rotated.put(.props, "p:pad", "padding-to-trigger-compaction-0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
+    }
+
+    // After compaction, previous_encryption_key is no longer needed.
+    {
+        var final_store = try OroStore.openWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "rotate.wal", .{
+            .max_wal_bytes = 256,
+            .encryption_key = key_v2,
+            .previous_encryption_key = null,
+        });
+        defer final_store.deinit();
+        try std.testing.expectEqualStrings("legacy-secret-under-v1", final_store.get(.props, "p:old").?);
+        try std.testing.expectEqualStrings("new-secret-under-v2", final_store.get(.props, "p:new").?);
+    }
 }

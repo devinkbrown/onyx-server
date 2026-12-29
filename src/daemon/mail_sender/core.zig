@@ -583,7 +583,10 @@ pub const Sender = struct {
         const io = self.config.failure_io orelse return error.FailureJournalUnavailable;
         const wal = self.config.failure_wal orelse return error.FailureJournalUnavailable;
         const journal = try self.allocator.create(store_mod.OroStore);
-        const journal_cfg: store_mod.Config = .{ .encryption_key = self.config.encryption_key };
+        const journal_cfg: store_mod.Config = .{
+            .encryption_key = self.config.encryption_key,
+            .previous_encryption_key = self.config.previous_encryption_key,
+        };
         const opened = if (comptime builtin.os.tag == .windows) blk: {
             if (self.config.private_failure_windows)
                 break :blk store_mod.OroStore.openPrivateWindowsWithConfig(self.allocator, io, self.private_failure_dir orelse return error.InsecureFailureJournal, std.fs.path.basename(wal), journal_cfg);
