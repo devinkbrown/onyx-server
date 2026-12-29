@@ -3352,7 +3352,6 @@ const startup_only_config_fields = [_][]const u8{
     "oper_ocg2.minting_enabled",
     // Network identity, mesh trust/authoring, IO reactor, history index bounds,
     // and experimental media transport are fixed at startup.
-    "network.name",
     "network.discoverable",
     "mesh.trust_roots",
     "mesh.pq_trust_roots",
