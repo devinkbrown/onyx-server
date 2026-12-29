@@ -48,7 +48,7 @@ const session_token_prefix = "sst_";
 const session_token_hex_len: usize = 32;
 const resume_credential_prefix = "srm2";
 
-const header_needles = [_][]const u8{ "authorization:", "cookie:" };
+const header_needles = [_][]const u8{ "authorization:", "cookie:", "x-onyx-upload-token:", "x-api-key:" };
 const bearer_needle = "bearer";
 const jwt_needle = "eyJ";
 
@@ -69,7 +69,7 @@ const kept_authenticate_tokens = [_][]const u8{
 };
 
 /// Verbs whose every parameter may carry a password or bearer value.
-const remainder_verbs = [_][]const u8{ "PASS", "OPER", "IDENTIFY", "REGISTER", "SETPASS", "GHOST", "LOGIN" };
+const remainder_verbs = [_][]const u8{ "PASS", "OPER", "IDENTIFY", "REGISTER", "SETPASS", "GHOST", "LOGIN", "RESETPASS", "CHPASS", "PASSWD", "VERIFY", "RECOVER" };
 
 /// "SESSION" subcommands whose next field is a bearer credential.
 const session_token_subverbs = [_][]const u8{ "TOKEN", "MTOKEN", "RESUME" };
@@ -101,6 +101,8 @@ const matchers = [_]Matcher{
     findHeader,
     findBearer,
     findJwt,
+    findArgon2Hash,
+    findPemPrivateKey,
     findCommand,
     findKeyValue,
     findJsonField,
@@ -194,17 +196,25 @@ fn findSessionToken(text: []const u8, from: usize) ?Span {
     return null;
 }
 
-/// "srm2l." / "srm2m." resume envelope (any case, fail-closed) through the
-/// end of its dotted base64url run. A bare prefix cut off by the end of the
-/// input is still redacted.
+/// "srm2l." / "srm2m." and legacy "srm1." resume envelopes (any case,
+/// fail-closed) through the end of their dotted base64url run. A bare prefix
+/// cut off by the end of the input is still redacted.
 fn findResumeCredential(text: []const u8, from: usize) ?Span {
     var search = from;
-    while (indexOfIgnoreCasePos(text, search, resume_credential_prefix)) |p| {
+    while (indexOfIgnoreCasePos(text, search, "srm")) |p| {
         search = p + 1;
-        const kind = p + resume_credential_prefix.len;
-        if (kind + 1 >= text.len or text[kind + 1] != '.') continue;
-        if (std.ascii.toLower(text[kind]) != 'l' and std.ascii.toLower(text[kind]) != 'm') continue;
-        var e = kind + 2;
+        const ver_idx = p + 3;
+        if (ver_idx >= text.len) continue;
+        var e: usize = 0;
+        if (text[ver_idx] == '1') {
+            if (ver_idx + 1 >= text.len or text[ver_idx + 1] != '.') continue;
+            e = ver_idx + 2;
+        } else if (text[ver_idx] == '2') {
+            const kind = ver_idx + 1;
+            if (kind + 1 >= text.len or text[kind + 1] != '.') continue;
+            if (std.ascii.toLower(text[kind]) != 'l' and std.ascii.toLower(text[kind]) != 'm') continue;
+            e = kind + 2;
+        } else continue;
         while (e < text.len and (isBase64Url(text[e]) or text[e] == '.')) e += 1;
         return .{ .start = p, .end = e, .resume_at = p + 1 };
     }
@@ -270,6 +280,45 @@ fn findJwt(text: []const u8, from: usize) ?Span {
         if (seg2_end == seg1_end + 1 or seg2_end >= text.len or text[seg2_end] != '.') continue;
         const seg3_end = scanBase64Url(text, seg2_end + 1);
         return .{ .start = p, .end = seg3_end, .resume_at = p + 1 };
+    }
+    return null;
+}
+
+/// PHC Argon2 hashes (`$argon2id$`, `$argon2i$`, `$argon2d$`, case-insensitive)
+/// through the end of the field. Linear and allocation-free.
+fn findArgon2Hash(text: []const u8, from: usize) ?Span {
+    var search = from;
+    while (indexOfIgnoreCasePos(text, search, "$argon2")) |p| {
+        const after = p + "$argon2".len;
+        search = p + 1;
+        var tail_end: usize = 0;
+        if (after + 3 <= text.len and std.ascii.eqlIgnoreCase(text[after .. after + 3], "id$")) {
+            tail_end = after + 3;
+        } else if (after + 2 <= text.len and
+            (std.ascii.eqlIgnoreCase(text[after .. after + 2], "i$") or
+                std.ascii.eqlIgnoreCase(text[after .. after + 2], "d$")))
+        {
+            tail_end = after + 2;
+        } else continue;
+        const e = scanUntilFieldEnd(text, tail_end);
+        return .{ .start = p, .end = e, .resume_at = e };
+    }
+    return null;
+}
+
+/// PEM private-key begin markers (`-----BEGIN ... PRIVATE KEY-----`) through
+/// the end of the line (case-insensitive). Linear and allocation-free.
+fn findPemPrivateKey(text: []const u8, from: usize) ?Span {
+    const begin_marker = "-----begin ";
+    const end_marker = "private key-----";
+    var search = from;
+    while (indexOfIgnoreCasePos(text, search, begin_marker)) |p| {
+        const line_end = scanUntilLineEnd(text, p);
+        const line = text[p..line_end];
+        if (indexOfIgnoreCasePos(line, begin_marker.len, end_marker) != null) {
+            return .{ .start = p, .end = line_end, .resume_at = line_end };
+        }
+        search = p + 1;
     }
     return null;
 }
@@ -921,4 +970,46 @@ test "community reporting details and submissions are redacted within IRC trace 
         try std.testing.expect(std.mem.indexOf(u8, redacted, canary) == null);
         try std.testing.expect(std.mem.indexOf(u8, redacted, redacted_marker) != null);
     }
+}
+
+test "Wave 38: credential_redaction covers upload/api headers, auth verbs, srm1, Argon2id, and PEM keys" {
+    var out: [1024]u8 = undefined;
+    const cases = [_]struct { input: []const u8, secret: []const u8 }{
+        .{ .input = "X-Onyx-Upload-Token: upt_secretvalue123", .secret = "upt_secretvalue123" },
+        .{ .input = "x-api-key: api_canary_999", .secret = "api_canary_999" },
+        .{ .input = "RESETPASS alice tok123 newpass!", .secret = "newpass!" },
+        .{ .input = "CHPASS oldpw newpw", .secret = "newpw" },
+        .{ .input = "PASSWD secretword", .secret = "secretword" },
+        .{ .input = "VERIFY code998877", .secret = "code998877" },
+        .{ .input = "RECOVER backupcode42", .secret = "backupcode42" },
+        .{ .input = "resume srm1.abcDEF.123_456 ok", .secret = "srm1.abcDEF.123_456" },
+        .{ .input = "hash $argon2id$v=19$m=65536,t=2,p=1$c2FsdA$aGFzaA end", .secret = "aGFzaA" },
+        .{ .input = "hash $ARGON2I$v=19$m=8,t=1,p=1$aa$bb end", .secret = "$ARGON2I$" },
+        .{ .input = "hash $argon2d$v=19$m=8,t=1,p=1$aa$bb end", .secret = "$argon2d$" },
+        .{ .input = "-----BEGIN PRIVATE KEY----- MIIEvgIBADAN", .secret = "MIIEvgIBADAN" },
+        .{ .input = "-----BEGIN EC PRIVATE KEY----- MHcCAQEE", .secret = "MHcCAQEE" },
+        .{ .input = "-----BEGIN RSA PRIVATE KEY----- MIIEowIB", .secret = "MIIEowIB" },
+        .{ .input = "-----BEGIN ENCRYPTED PRIVATE KEY----- MIIF", .secret = "MIIF" },
+    };
+    for (cases) |c| {
+        try testing.expect(containsBearer(c.input));
+        const red = redactInto(c.input, &out);
+        try testing.expect(std.mem.indexOf(u8, red, c.secret) == null);
+        try testing.expect(std.mem.indexOf(u8, red, redacted_marker) != null);
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(testing.allocator);
+        try referenceRedact(testing.allocator, c.input, &expected);
+        try testing.expectEqualStrings(expected.items, red);
+    }
+    // Truncated output can never leak a secret prefix.
+    const pem_line = "-----BEGIN PRIVATE KEY----- MIIEvgIBADANBgkqhkiG";
+    for (0..redacted_marker.len + 4) |cap| {
+        const clipped = redactInto(pem_line, out[0..cap]);
+        try testing.expect(clipped.len <= cap);
+        try testing.expect(std.mem.indexOf(u8, clipped, "MIIE") == null);
+    }
+    // Public certificates are not private keys.
+    const cert_line = "-----BEGIN CERTIFICATE----- MIIB";
+    try testing.expect(!containsBearer(cert_line));
+    try testing.expectEqualStrings(cert_line, redactInto(cert_line, &out));
 }

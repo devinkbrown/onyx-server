@@ -32,6 +32,7 @@
 
 const std = @import("std");
 const build_info = @import("build_info");
+const credential_redaction = @import("credential_redaction.zig");
 const diagnostics = @import("diagnostics.zig");
 const sessions = @import("sessions.zig");
 const tracelog = @import("../substrate/trace.zig");
@@ -675,7 +676,8 @@ pub fn renderOfflineJson(allocator: std.mem.Allocator, summary: OfflineConfigSum
     try out.print(allocator, "{{\"schema_version\":{d},\"kind\":\"{s}\",\"offline\":true,\"version\":", .{ schema_version, kind });
     try writeJsonAsciiString(&out, allocator, build_info.version);
     try out.appendSlice(allocator, ",\"server_name\":");
-    try writeJsonAsciiString(&out, allocator, summary.server_name);
+    var red_buf: [1024]u8 = undefined;
+    try writeJsonAsciiString(&out, allocator, credential_redaction.redactInto(summary.server_name, &red_buf));
     try out.print(
         allocator,
         ",\"node_id\":{d},\"shards\":{d},\"max_clients\":{d},\"tls_enabled\":{},\"ports\":{{\"irc\":{d},\"tls\":{d},\"ws\":{d},\"s2s\":{d}}},\"media_enabled\":{},\"mesh\":{{\"require_secured\":{},\"require_pq_auth\":{},\"relay_v2_authoring\":",
@@ -693,7 +695,7 @@ pub fn renderOfflineJson(allocator: std.mem.Allocator, summary: OfflineConfigSum
             summary.mesh_require_pq_auth,
         },
     );
-    try writeJsonAsciiString(&out, allocator, summary.relay_v2_authoring);
+    try writeJsonAsciiString(&out, allocator, credential_redaction.redactInto(summary.relay_v2_authoring, &red_buf));
     try out.print(allocator, "}},\"resource_memory_budget_bytes\":{d},\"capabilities\":[", .{summary.resource_memory_budget_bytes});
     for (live_cap_metadata.cap_specs, 0..) |spec, i| {
         if (i != 0) try out.append(allocator, ',');
@@ -1292,4 +1294,52 @@ test "Wave 31: diagnostic_bundle renderOfflineJson emits redacted schema v1 JSON
     try testing.expectEqual(@as(i64, 42), obj.get("node_id").?.integer);
     try testing.expectEqualStrings("compat", obj.get("mesh").?.object.get("relay_v2_authoring").?.string);
     try testing.expect(obj.get("capabilities").?.array.items.len > 0);
+}
+
+test "Wave 38: diagnostic_bundle renderOfflineJson redacts leaked secret canaries" {
+    const canaries = [_]struct { value: []const u8, leak: []const u8 }{
+        .{ .value = "irc.sst_0123456789abcdef0123456789abcdef.example", .leak = "0123456789abcdef" },
+        .{ .value = "node.srm2l.aaaa.bbbb.cccc", .leak = "srm2l.aaaa" },
+        .{ .value = "hash-$argon2id$v=19$m=65536,t=2,p=1$c2FsdA$aGFzaA", .leak = "aGFzaA" },
+    };
+    for (canaries) |c| {
+        const json_bytes = try renderOfflineJson(testing.allocator, .{
+            .server_name = c.value,
+            .node_id = 7,
+            .num_shards = 1,
+            .max_clients = 100,
+            .tls_enabled = true,
+            .irc_port = 6680,
+            .tls_port = 6697,
+            .ws_port = 0,
+            .s2s_port = 0,
+            .media_enabled = false,
+            .mesh_require_secured = true,
+            .mesh_require_pq_auth = false,
+            .relay_v2_authoring = "compat",
+            .resource_memory_budget_bytes = 0,
+        });
+        defer testing.allocator.free(json_bytes);
+        try testing.expect(std.mem.indexOf(u8, json_bytes, c.leak) == null);
+        try testing.expect(std.mem.indexOf(u8, json_bytes, credential_redaction.redacted_marker) != null);
+    }
+    // Clean server_name passes through verbatim.
+    const clean = try renderOfflineJson(testing.allocator, .{
+        .server_name = "irc.onyx.example",
+        .node_id = 7,
+        .num_shards = 1,
+        .max_clients = 100,
+        .tls_enabled = true,
+        .irc_port = 6680,
+        .tls_port = 6697,
+        .ws_port = 0,
+        .s2s_port = 0,
+        .media_enabled = false,
+        .mesh_require_secured = true,
+        .mesh_require_pq_auth = false,
+        .relay_v2_authoring = "compat",
+        .resource_memory_budget_bytes = 0,
+    });
+    defer testing.allocator.free(clean);
+    try testing.expect(std.mem.indexOf(u8, clean, "\"server_name\":\"irc.onyx.example\"") != null);
 }
