@@ -4,7 +4,7 @@
 
 This is the canonical current-topology document. It was refreshed from the
 running processes, `/proc/<pid>/exe`, executable hashes, and loopback metrics
-on **2026-12-21**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
+on **2026-12-29**. eshmaki.me is Alpine and supervises the daemon with OpenRC.
 ircx.us supervises it with systemd. Re-run the commands below after any
 deployment; release notes preserve the exact historical inputs and are not
 substitutes for this table.
@@ -23,7 +23,63 @@ substitutes for this table.
 | **WebTransport** | UDP `:4433` | UDP `:4433` |
 | **Operational log** | `/home/kain/onyx-server-run/onyx-server.log` (`0600`) | journal for `onyx-server.service` |
 
-## Verified fleet baseline (2026-12-21, 0.13.0+8e945617ce8a)
+## Verified fleet baseline (2026-12-29, 0.13.0+c0e0f2674953)
+
+Both nodes run `0.13.0+c0e0f2674953` from commit `c0e0f2674953` (50-wave audit
+series plus the `bot_mode.zig` fixup `3ff5cfce` and the Helix `--supervisor`
+dispatch fix `c0e0f267`). The static `ReleaseSafe` (`x86_64-linux-musl`,
+`-Dcpu=baseline`) build with Zig `0.17.0` is `23,968,616` bytes; its SHA-256
+matches both the on-disk and running executable on each node:
+`99303a3c9675db02cf9b4ec1ebb6f1ce155f4ec6b72b408cc330ce33ccef9211`.
+
+Verification before rollout: `zig fmt --check src/ build.zig`, docs (`8/8` +
+`0` issues), release metadata (`13/13`), BSD/macOS packaging (`4/4`),
+`validate_toolkit.py`, 5-target `check` + `wasm`, `ReleaseSafe` binary marker
+check, `ct-check` in `ReleaseFast` (`max|t| <= 2.57`) and `ReleaseSafe`
+(`max|t| <= 8.33`, 14 primitives `<= 2.89`), `all-checks` (`13,164` executed:
+`12,855` passed, `308` skipped, `1` stale `bot_mode.zig` import test fixed in
+`3ff5cfce`, `0` leaked, `0` log errors, fuzz `101/101`, BoGo shim `21/21`),
+`bot_mode` (`1/1`), `test-exe` (`79/79`), `gap_holds` (`3/3`), `ReleaseSafe`
+`test-smoke` (`2,672/2,705`, `33` skipped), `test-cli` (`133/133`),
+`test-exploit` (`179/179`), and `tools/upgrade_smoke.py` directly on the
+`ReleaseSafe` binary (`ALL CHECKS PASSED`, same PID, plain/TLS/WSS mid-frame,
+multi-shard, reclaim token, MONITOR, SILENCE).
+
+Both live configs were unchanged (`eshmaki.me` SHA-256 `da530c33...`,
+`ircx.us` SHA-256 `cd04d97e...`) and passed candidate `--check-config` from
+each service's working directory.
+
+Rollout ran sequentially, one node at a time:
+- **`ircx.us` (first):** during initial rollout from `62db0609-dirty` to
+  `3ff5cfce`, the old binary sealed `42` capsules and re-exec'd `3ff5cfce`,
+  which rejected `--supervisor` (missing `else` after `--diag-bundle`, fixed
+  in `c0e0f267`); systemd restarted cleanly onto `3ff5cfce` (PID `2032879`,
+  issuer epoch `16`). The subsequent reload from `3ff5cfce` to
+  `c0e0f2674953` completed as a zero-drop Helix reload keeping PID `2032879`
+  (`44` capsules, `2` TLS clients `kain`/`trev` adopted, `mesh presence
+  authority adopted hot` at issuer epoch `16`/commit gen `35`, `mesh S2S
+  established (helix-resume)`).
+- **`eshmaki.me` (second):** reload from `62db0609-dirty` sealed `45`
+  capsules (`3` TLS clients, `1` mesh link), which the strict validator on
+  `c0e0f2674953` refused with `InvalidSaccess` (pre-Wave-10 SACCESS format);
+  OpenRC `supervise-daemon` started `0.13.0+c0e0f2674953` cleanly (PID
+  `5191`, issuer epoch `18`, ACME scheduler enabled, WebTransport UDP `:4433`,
+  `mesh S2S established (secured) peer=ircx.us`).
+
+Both-node acceptance passed: `tools/mesh_health_smoke.py` reported
+`links_active=1.0`, `peers_up=1.0`, `partitioned=0.0`, `tcp_active=1.0`,
+`registered_tls_errors_total=0` (and zero recv/send/pre-reg errors) on both
+hosts; verified-TLS `tools/mesh_chat_smoke.py` delivered bidirectional
+`#root` messages (`ALL CHECKS PASSED`); and live
+`openssl s_client -tls1_3 -groups X25519MLKEM768` reported
+`Negotiated TLS1.3 group: X25519MLKEM768` and `Verification: OK` on `:6697`
+on both hosts.
+
+Both hosts retain `onyx-server.0.13.0-62db0609-dirty` (`23,596,520` bytes,
+SHA-256 `e7c27403873733f6bc7328e0620916aee7c42ab76b88a922852935eb7fcfad95`)
+as the previous rollback image.
+
+## Prior fleet baseline (2026-12-21, 0.13.0+8e945617ce8a)
 
 Both nodes run `0.13.0+8e945617ce8a` from commit `8e945617ce8a`. The static
 `ReleaseSafe` (`x86_64-linux-musl`, `-Dcpu=baseline`) build with Zig `0.17.0`
