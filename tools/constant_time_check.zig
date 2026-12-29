@@ -69,11 +69,13 @@
 //!
 //! Tunable via environment variables:
 //!   * CT_ITERS      — samples per class for ECDSA/X25519 (default 25000).
+//!   * CT_PQ_ITERS   — samples per class for PQ/composite (default 2000).
 //!   * CT_RSA_ITERS  — samples per class for RSA          (default 500).
 
 const std = @import("std");
 const onyx_server = @import("onyx_server");
 
+const composite_mldsa = onyx_server.crypto.composite_mldsa;
 const ecdsa = onyx_server.crypto.ecdsa_p256;
 const ecdh_p256 = onyx_server.crypto.ecdh_p256;
 const ecdh_p384 = onyx_server.crypto.ecdh_p384;
@@ -81,7 +83,9 @@ const kx = onyx_server.crypto.kx;
 const rsa_sign = onyx_server.crypto.rsa_sign;
 const rsa_verify = onyx_server.crypto.rsa_verify;
 const random = onyx_server.crypto.random;
+const tls_mldsa_sign = onyx_server.crypto.tls_mldsa_sign;
 const xwing = onyx_server.crypto.xwing;
+const MLKem768 = std.crypto.kem.ml_kem.MLKem768;
 
 /// |t| at or above this is reported as a FAIL. Generous on purpose (dudect's
 /// leak rule of thumb is ~4.5); the slack absorbs CI/desktop noise while still
@@ -90,8 +94,10 @@ const threshold_t: f64 = 10.0;
 
 /// Default sample counts per class, chosen to keep a full run to a minute or so
 /// on a typical machine (ECDSA sign and the clean-room RSA private op are the
-/// slow ops). Raise them via CT_ITERS / CT_RSA_ITERS for a more sensitive sweep.
+/// slow ops). Raise them via CT_ITERS / CT_PQ_ITERS / CT_RSA_ITERS for a more
+/// sensitive sweep.
 const default_ec_iters: usize = 25_000;
+const default_pq_iters: usize = 2_000;
 const default_rsa_iters: usize = 500;
 
 /// Percentile crops applied before each t-test. 1.0 keeps every sample; the
@@ -102,6 +108,7 @@ pub fn main() !void {
     const alloc = std.heap.page_allocator;
 
     const ec_iters = envUsize("CT_ITERS", default_ec_iters);
+    const pq_iters = envUsize("CT_PQ_ITERS", default_pq_iters);
     const rsa_iters = envUsize("CT_RSA_ITERS", default_rsa_iters);
 
     var drbg = try random.Drbg.init();
@@ -110,20 +117,27 @@ pub fn main() !void {
     std.debug.print(
         \\[ct-check] dudect-style constant-time verification (roadmap 0.4)
         \\[ct-check] gate: |t| < {d:.1}  (dudect leak rule of thumb ~4.5)
-        \\[ct-check] ecdsa/x25519 samples/class={d}  rsa samples/class={d}
+        \\[ct-check] ecdsa/x25519 samples/class={d}  pq samples/class={d}  rsa samples/class={d}
         \\
-    , .{ threshold_t, ec_iters, rsa_iters });
+    , .{ threshold_t, ec_iters, pq_iters, rsa_iters });
 
     var all_pass = true;
 
     all_pass = (try runEcdsa(alloc, &drbg, ec_iters)) and all_pass;
     all_pass = (try runEcdsaKeygen(alloc, &drbg, ec_iters)) and all_pass;
+    all_pass = (try runEcdsaP384Ct(alloc, &drbg, @max(@as(usize, 500), ec_iters / 10))) and all_pass;
     all_pass = (try runEcdhP256(alloc, &drbg, ec_iters)) and all_pass;
     all_pass = (try runEcdhP384(alloc, &drbg, @max(@as(usize, 500), ec_iters / 10))) and all_pass;
+    all_pass = (try runEcdhP384Keygen(alloc, &drbg, @max(@as(usize, 500), ec_iters / 10))) and all_pass;
     all_pass = (try runX25519(alloc, &drbg, ec_iters)) and all_pass;
     all_pass = (try runEd25519Sign(alloc, &drbg, ec_iters)) and all_pass;
     all_pass = (try runXWingDecap(alloc, &drbg, @max(@as(usize, 500), ec_iters / 10))) and all_pass;
+    all_pass = (try runMlKem768Decap(alloc, &drbg, pq_iters)) and all_pass;
+    all_pass = (try runMldsa65TlsSign(alloc, &drbg, pq_iters)) and all_pass;
+    all_pass = (try runCompositeMldsaP256(alloc, &drbg, pq_iters)) and all_pass;
+    all_pass = (try runCompositeMldsaP384(alloc, &drbg, pq_iters)) and all_pass;
     all_pass = (try runRsa(alloc, &drbg, rsa_iters)) and all_pass;
+    all_pass = (try runRsaPss(alloc, &drbg, rsa_iters)) and all_pass;
 
     if (all_pass) {
         std.debug.print("\n[ct-check] RESULT: PASS — no timing dependence above |t|={d:.1}\n", .{threshold_t});
@@ -605,6 +619,490 @@ fn runRsa(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
     }
 
     return report(alloc, "RSA-2048 sign        (blinded; secret = fixed key, vary input)", fixed_t, random_t);
+}
+
+// -- ECDH-P384 key derivation ------------------------------------------------
+
+fn runEcdhP384Keygen(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
+    const fixed_seed: [48]u8 = (try ecdh_p384.generateDeterministic(@splat(0x3b))).secret;
+
+    const random_seeds = try alloc.alloc([48]u8, count);
+    defer {
+        for (random_seeds) |*s| std.crypto.secureZero(u8, s);
+        alloc.free(random_seeds);
+    }
+    for (random_seeds) |*s| {
+        var raw: [48]u8 = undefined;
+        defer std.crypto.secureZero(u8, &raw);
+        while (true) {
+            try drbg.fillPublic(&raw);
+            const kp = ecdh_p384.generateDeterministic(raw) catch continue;
+            s.* = kp.secret;
+            break;
+        }
+    }
+
+    const fixed_t = try alloc.alloc(u64, count);
+    defer alloc.free(fixed_t);
+    const random_t = try alloc.alloc(u64, count);
+    defer alloc.free(random_t);
+
+    const schedule = try buildSchedule(alloc, drbg, count);
+    defer alloc.free(schedule);
+
+    var w: usize = 0;
+    while (w < 64) : (w += 1) {
+        std.mem.doNotOptimizeAway(ecdh_p384.generateDeterministic(fixed_seed) catch unreachable);
+    }
+
+    var work: [48]u8 = undefined;
+    defer std.crypto.secureZero(u8, &work);
+    var fi: usize = 0;
+    var ri: usize = 0;
+    for (schedule) |is_fixed| {
+        work = if (is_fixed) fixed_seed else random_seeds[ri];
+        std.mem.doNotOptimizeAway(&work);
+        const t0 = monotonicNanos();
+        var kp = ecdh_p384.generateDeterministic(work) catch |e| std.debug.panic("ecdh p384 keygen: {s}", .{@errorName(e)});
+        const t1 = monotonicNanos();
+        std.mem.doNotOptimizeAway(&kp);
+        kp.wipe();
+        if (is_fixed) {
+            fixed_t[fi] = t1 -% t0;
+            fi += 1;
+        } else {
+            random_t[ri] = t1 -% t0;
+            ri += 1;
+        }
+    }
+
+    return report(alloc, "ECDH-P384 keygen     (secret = private scalar, d*G)", fixed_t, random_t);
+}
+
+// -- Standalone ML-KEM-768 decapsulation -------------------------------------
+
+fn runMlKem768Decap(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
+    const fixed_seed: [MLKem768.seed_length]u8 = @splat(0x3b);
+    var fixed_kp = try MLKem768.KeyPair.generateDeterministic(fixed_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&fixed_kp));
+
+    const enc_seed: [MLKem768.encaps_seed_length]u8 = @splat(0x5a);
+    var encap = fixed_kp.public_key.encapsDeterministic(&enc_seed);
+    std.crypto.secureZero(u8, &encap.shared_secret);
+    const ct = encap.ciphertext;
+
+    const random_sks = try alloc.alloc(MLKem768.SecretKey, count);
+    defer {
+        for (random_sks) |*sk| std.crypto.secureZero(u8, std.mem.asBytes(sk));
+        alloc.free(random_sks);
+    }
+    for (random_sks) |*sk| {
+        var seed: [MLKem768.seed_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
+        try drbg.fillPublic(&seed);
+        var kp = try MLKem768.KeyPair.generateDeterministic(seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+        sk.* = kp.secret_key;
+    }
+
+    const fixed_t = try alloc.alloc(u64, count);
+    defer alloc.free(fixed_t);
+    const random_t = try alloc.alloc(u64, count);
+    defer alloc.free(random_t);
+
+    const schedule = try buildSchedule(alloc, drbg, count);
+    defer alloc.free(schedule);
+
+    var w: usize = 0;
+    while (w < 64) : (w += 1) {
+        var ss_w = fixed_kp.secret_key.decaps(&ct) catch unreachable;
+        std.mem.doNotOptimizeAway(&ss_w);
+        std.crypto.secureZero(u8, &ss_w);
+    }
+
+    var work: MLKem768.SecretKey = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&work));
+    var fi: usize = 0;
+    var ri: usize = 0;
+    for (schedule) |is_fixed| {
+        work = if (is_fixed) fixed_kp.secret_key else random_sks[ri];
+        std.mem.doNotOptimizeAway(&work);
+        const t0 = monotonicNanos();
+        var ss = work.decaps(&ct) catch |e| std.debug.panic("ml-kem-768 decaps: {s}", .{@errorName(e)});
+        const t1 = monotonicNanos();
+        std.mem.doNotOptimizeAway(&ss);
+        std.crypto.secureZero(u8, &ss);
+        if (is_fixed) {
+            fixed_t[fi] = t1 -% t0;
+            fi += 1;
+        } else {
+            random_t[ri] = t1 -% t0;
+            ri += 1;
+        }
+    }
+
+    return report(alloc, "ML-KEM-768 decaps    (secret = expanded ML-KEM-768 sk)", fixed_t, random_t);
+}
+
+// -- ECDSA-P384 CT sign (composite_mldsa p384_ct path) -----------------------
+
+fn runEcdsaP384Ct(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
+    const msg = "onyx ct-check ecdsa-p384 fixed message";
+    const fixed_seed: [48]u8 = (try ecdh_p384.generateDeterministic(@splat(0x3b))).secret;
+
+    const random_seeds = try alloc.alloc([48]u8, count);
+    defer {
+        for (random_seeds) |*s| std.crypto.secureZero(u8, s);
+        alloc.free(random_seeds);
+    }
+    for (random_seeds) |*s| {
+        var raw: [48]u8 = undefined;
+        defer std.crypto.secureZero(u8, &raw);
+        while (true) {
+            try drbg.fillPublic(&raw);
+            const kp = ecdh_p384.generateDeterministic(raw) catch continue;
+            s.* = kp.secret;
+            break;
+        }
+    }
+
+    const fixed_t = try alloc.alloc(u64, count);
+    defer alloc.free(fixed_t);
+    const random_t = try alloc.alloc(u64, count);
+    defer alloc.free(random_t);
+
+    const schedule = try buildSchedule(alloc, drbg, count);
+    defer alloc.free(schedule);
+
+    var sig_buf: [composite_mldsa.max_signature_len]u8 = undefined;
+    var w: usize = 0;
+    while (w < 64) : (w += 1) {
+        std.mem.doNotOptimizeAway(composite_mldsa.signEcdsaP384Deterministic(fixed_seed, msg, &sig_buf) catch unreachable);
+    }
+
+    var work: [48]u8 = undefined;
+    defer std.crypto.secureZero(u8, &work);
+    var fi: usize = 0;
+    var ri: usize = 0;
+    for (schedule) |is_fixed| {
+        work = if (is_fixed) fixed_seed else random_seeds[ri];
+        std.mem.doNotOptimizeAway(&work);
+        const t0 = monotonicNanos();
+        const sig_len = composite_mldsa.signEcdsaP384Deterministic(work, msg, &sig_buf) catch |e| std.debug.panic("ecdsa p384 ct sign: {s}", .{@errorName(e)});
+        const t1 = monotonicNanos();
+        std.mem.doNotOptimizeAway(sig_len);
+        std.mem.doNotOptimizeAway(sig_buf[0]);
+        if (is_fixed) {
+            fixed_t[fi] = t1 -% t0;
+            fi += 1;
+        } else {
+            random_t[ri] = t1 -% t0;
+            ri += 1;
+        }
+    }
+
+    return report(alloc, "ECDSA-P384 CT sign   (secrets = key d + nonce k)", fixed_t, random_t);
+}
+
+// -- ML-DSA-65 TLS CertificateVerify sign ------------------------------------
+
+fn runMldsa65TlsSign(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
+    const fixed_seed: [tls_mldsa_sign.seed_len]u8 = @splat(0x3b);
+    var fixed_sk = try tls_mldsa_sign.SigningKey.fromSeed(.mldsa65, fixed_seed);
+    defer fixed_sk.wipe();
+
+    const random_sks = try alloc.alloc(tls_mldsa_sign.SigningKey, count);
+    defer {
+        for (random_sks) |*sk| sk.wipe();
+        alloc.free(random_sks);
+    }
+    for (random_sks) |*sk| {
+        var seed: [tls_mldsa_sign.seed_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
+        try drbg.fillPublic(&seed);
+        sk.* = try tls_mldsa_sign.SigningKey.fromSeed(.mldsa65, seed);
+    }
+
+    // Fresh per-sample messages give both classes i.i.d. ML-DSA rejection
+    // counts (same E[K]) without OS getrandom jitter inside the timed window.
+    const msgs = try alloc.alloc([32]u8, count * 2);
+    defer alloc.free(msgs);
+    for (msgs) |*m| try drbg.fillPublic(m);
+
+    const fixed_t = try alloc.alloc(u64, count);
+    defer alloc.free(fixed_t);
+    const random_t = try alloc.alloc(u64, count);
+    defer alloc.free(random_t);
+
+    const schedule = try buildSchedule(alloc, drbg, count);
+    defer alloc.free(schedule);
+
+    var sig_buf: [tls_mldsa_sign.max_signature_len]u8 = undefined;
+    var w: usize = 0;
+    while (w < 16) : (w += 1) {
+        std.mem.doNotOptimizeAway(fixed_sk.signCertificateVerifyDeterministic(&msgs[w], &sig_buf) catch unreachable);
+    }
+
+    var work: tls_mldsa_sign.SigningKey = undefined;
+    defer work.wipe();
+    var work_msg: [32]u8 = undefined;
+    var fi: usize = 0;
+    var ri: usize = 0;
+    for (schedule, 0..) |is_fixed, idx| {
+        work = if (is_fixed) fixed_sk else random_sks[ri];
+        work_msg = msgs[idx];
+        std.mem.doNotOptimizeAway(&work);
+        std.mem.doNotOptimizeAway(&work_msg);
+        const t0 = monotonicNanos();
+        const sig_len = work.signCertificateVerifyDeterministic(&work_msg, &sig_buf) catch |e| std.debug.panic("ml-dsa-65 tls sign: {s}", .{@errorName(e)});
+        const t1 = monotonicNanos();
+        std.mem.doNotOptimizeAway(sig_len);
+        std.mem.doNotOptimizeAway(sig_buf[0]);
+        if (is_fixed) {
+            fixed_t[fi] = t1 -% t0;
+            fi += 1;
+        } else {
+            random_t[ri] = t1 -% t0;
+            ri += 1;
+        }
+    }
+
+    return report(alloc, "ML-DSA-65 TLS sign   (fixed vs random key, fresh msg; controls ML-DSA abort count)", fixed_t, random_t);
+}
+
+// -- Composite ML-DSA-44 + ECDSA-P256-SHA256 sign ----------------------------
+
+fn runCompositeMldsaP256(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
+    var fixed_trad: [48]u8 = @splat(0);
+    const fixed_ec = try randomEcdsaKeyPair(drbg);
+    @memcpy(fixed_trad[0..32], &fixed_ec.secret_key.bytes);
+    var fixed_sk = composite_mldsa.SigningKey{
+        .profile = .mldsa44_ecdsa_p256_sha256,
+        .mldsa_seed = @splat(0x3b),
+        .trad_seed = fixed_trad,
+    };
+    defer {
+        std.crypto.secureZero(u8, &fixed_sk.mldsa_seed);
+        std.crypto.secureZero(u8, &fixed_sk.trad_seed);
+    }
+
+    const random_sks = try alloc.alloc(composite_mldsa.SigningKey, count);
+    defer {
+        for (random_sks) |*sk| {
+            std.crypto.secureZero(u8, &sk.mldsa_seed);
+            std.crypto.secureZero(u8, &sk.trad_seed);
+        }
+        alloc.free(random_sks);
+    }
+    for (random_sks) |*sk| {
+        var mseed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &mseed);
+        try drbg.fillPublic(&mseed);
+        var trad: [48]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &trad);
+        const ec = try randomEcdsaKeyPair(drbg);
+        @memcpy(trad[0..32], &ec.secret_key.bytes);
+        sk.* = .{
+            .profile = .mldsa44_ecdsa_p256_sha256,
+            .mldsa_seed = mseed,
+            .trad_seed = trad,
+        };
+    }
+
+    const msgs = try alloc.alloc([32]u8, count * 2);
+    defer alloc.free(msgs);
+    for (msgs) |*m| try drbg.fillPublic(m);
+
+    const fixed_t = try alloc.alloc(u64, count);
+    defer alloc.free(fixed_t);
+    const random_t = try alloc.alloc(u64, count);
+    defer alloc.free(random_t);
+
+    const schedule = try buildSchedule(alloc, drbg, count);
+    defer alloc.free(schedule);
+
+    var sig_buf: [composite_mldsa.max_signature_len]u8 = undefined;
+    var w: usize = 0;
+    while (w < 16) : (w += 1) {
+        std.mem.doNotOptimizeAway(fixed_sk.signDeterministic(&msgs[w], "", &sig_buf) catch unreachable);
+    }
+
+    var work: composite_mldsa.SigningKey = undefined;
+    defer {
+        std.crypto.secureZero(u8, &work.mldsa_seed);
+        std.crypto.secureZero(u8, &work.trad_seed);
+    }
+    var work_msg: [32]u8 = undefined;
+    var fi: usize = 0;
+    var ri: usize = 0;
+    for (schedule, 0..) |is_fixed, idx| {
+        work = if (is_fixed) fixed_sk else random_sks[ri];
+        work_msg = msgs[idx];
+        std.mem.doNotOptimizeAway(&work);
+        std.mem.doNotOptimizeAway(&work_msg);
+        const t0 = monotonicNanos();
+        const sig_len = work.signDeterministic(&work_msg, "", &sig_buf) catch |e| std.debug.panic("composite mldsa44+p256 sign: {s}", .{@errorName(e)});
+        const t1 = monotonicNanos();
+        std.mem.doNotOptimizeAway(sig_len);
+        std.mem.doNotOptimizeAway(sig_buf[0]);
+        if (is_fixed) {
+            fixed_t[fi] = t1 -% t0;
+            fi += 1;
+        } else {
+            random_t[ri] = t1 -% t0;
+            ri += 1;
+        }
+    }
+
+    return report(alloc, "Comp MLDSA44+P256    (fixed vs random key, fresh msg; controls ML-DSA abort count)", fixed_t, random_t);
+}
+
+// -- Composite ML-DSA-65 + ECDSA-P384-SHA512 sign ----------------------------
+
+fn runCompositeMldsaP384(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
+    const fixed_trad = (try ecdh_p384.generateDeterministic(@splat(0x3b))).secret;
+    var fixed_sk = composite_mldsa.SigningKey{
+        .profile = .mldsa65_ecdsa_p384_sha512,
+        .mldsa_seed = @splat(0x3b),
+        .trad_seed = fixed_trad,
+    };
+    defer {
+        std.crypto.secureZero(u8, &fixed_sk.mldsa_seed);
+        std.crypto.secureZero(u8, &fixed_sk.trad_seed);
+    }
+
+    const random_sks = try alloc.alloc(composite_mldsa.SigningKey, count);
+    defer {
+        for (random_sks) |*sk| {
+            std.crypto.secureZero(u8, &sk.mldsa_seed);
+            std.crypto.secureZero(u8, &sk.trad_seed);
+        }
+        alloc.free(random_sks);
+    }
+    for (random_sks) |*sk| {
+        var mseed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &mseed);
+        try drbg.fillPublic(&mseed);
+        var raw_p384: [48]u8 = undefined;
+        defer std.crypto.secureZero(u8, &raw_p384);
+        var trad: [48]u8 = undefined;
+        defer std.crypto.secureZero(u8, &trad);
+        while (true) {
+            try drbg.fillPublic(&raw_p384);
+            const kp = ecdh_p384.generateDeterministic(raw_p384) catch continue;
+            trad = kp.secret;
+            break;
+        }
+        sk.* = .{
+            .profile = .mldsa65_ecdsa_p384_sha512,
+            .mldsa_seed = mseed,
+            .trad_seed = trad,
+        };
+    }
+
+    const msgs = try alloc.alloc([32]u8, count * 2);
+    defer alloc.free(msgs);
+    for (msgs) |*m| try drbg.fillPublic(m);
+
+    const fixed_t = try alloc.alloc(u64, count);
+    defer alloc.free(fixed_t);
+    const random_t = try alloc.alloc(u64, count);
+    defer alloc.free(random_t);
+
+    const schedule = try buildSchedule(alloc, drbg, count);
+    defer alloc.free(schedule);
+
+    var sig_buf: [composite_mldsa.max_signature_len]u8 = undefined;
+    var w: usize = 0;
+    while (w < 16) : (w += 1) {
+        std.mem.doNotOptimizeAway(fixed_sk.signDeterministic(&msgs[w], "", &sig_buf) catch unreachable);
+    }
+
+    var work: composite_mldsa.SigningKey = undefined;
+    defer {
+        std.crypto.secureZero(u8, &work.mldsa_seed);
+        std.crypto.secureZero(u8, &work.trad_seed);
+    }
+    var work_msg: [32]u8 = undefined;
+    var fi: usize = 0;
+    var ri: usize = 0;
+    for (schedule, 0..) |is_fixed, idx| {
+        work = if (is_fixed) fixed_sk else random_sks[ri];
+        work_msg = msgs[idx];
+        std.mem.doNotOptimizeAway(&work);
+        std.mem.doNotOptimizeAway(&work_msg);
+        const t0 = monotonicNanos();
+        const sig_len = work.signDeterministic(&work_msg, "", &sig_buf) catch |e| std.debug.panic("composite mldsa65+p384 sign: {s}", .{@errorName(e)});
+        const t1 = monotonicNanos();
+        std.mem.doNotOptimizeAway(sig_len);
+        std.mem.doNotOptimizeAway(sig_buf[0]);
+        if (is_fixed) {
+            fixed_t[fi] = t1 -% t0;
+            fi += 1;
+        } else {
+            random_t[ri] = t1 -% t0;
+            ri += 1;
+        }
+    }
+
+    return report(alloc, "Comp MLDSA65+P384    (fixed vs random key, fresh msg; controls ML-DSA abort count)", fixed_t, random_t);
+}
+
+// -- RSA-2048 PSS sign -------------------------------------------------------
+
+fn runRsaPss(alloc: std.mem.Allocator, drbg: *random.Drbg, count: usize) !bool {
+    const priv = rsaTestKey();
+    const fixed_salt = [_]u8{
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+        0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+    };
+    const fixed_digest = [_]u8{
+        0x24, 0xdd, 0xad, 0xe2, 0x12, 0x20, 0x77, 0xb8,
+        0x6a, 0x4e, 0xa8, 0xed, 0x26, 0x9e, 0xc4, 0x4c,
+        0x16, 0xe3, 0xc7, 0x10, 0x5d, 0x30, 0xc2, 0x8c,
+        0x3a, 0x70, 0x60, 0xbc, 0x71, 0x8f, 0x89, 0xa5,
+    };
+
+    const random_digests = try alloc.alloc([32]u8, count);
+    defer alloc.free(random_digests);
+    for (random_digests) |*d| try drbg.fillPublic(d);
+
+    const fixed_t = try alloc.alloc(u64, count);
+    defer alloc.free(fixed_t);
+    const random_t = try alloc.alloc(u64, count);
+    defer alloc.free(random_t);
+
+    const schedule = try buildSchedule(alloc, drbg, count);
+    defer alloc.free(schedule);
+
+    var out: [rsa_verify.max_bytes]u8 = undefined;
+    var w: usize = 0;
+    while (w < 16) : (w += 1) {
+        std.mem.doNotOptimizeAway(rsa_sign.signPss(priv, .sha256, &fixed_digest, &fixed_salt, &out) catch unreachable);
+    }
+
+    var work: [32]u8 = undefined;
+    var fi: usize = 0;
+    var ri: usize = 0;
+    for (schedule) |is_fixed| {
+        work = if (is_fixed) fixed_digest else random_digests[ri];
+        std.mem.doNotOptimizeAway(&work);
+        const t0 = monotonicNanos();
+        const sig = rsa_sign.signPss(priv, .sha256, &work, &fixed_salt, &out) catch |e| std.debug.panic("rsa pss sign: {s}", .{@errorName(e)});
+        const t1 = monotonicNanos();
+        std.mem.doNotOptimizeAway(sig.len);
+        if (is_fixed) {
+            fixed_t[fi] = t1 -% t0;
+            fi += 1;
+        } else {
+            random_t[ri] = t1 -% t0;
+            ri += 1;
+        }
+    }
+
+    return report(alloc, "RSA-2048 PSS sign    (blinded; secret = fixed key, vary input)", fixed_t, random_t);
 }
 
 // -- Statistics --------------------------------------------------------------

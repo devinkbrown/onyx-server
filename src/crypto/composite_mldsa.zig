@@ -538,6 +538,13 @@ fn signEcdsaP384Ct(seed: [48]u8, msg: []const u8, noise: ?[32]u8, out: []u8) Err
     return encodeDerScalarPair(48, &r_bytes, &s_bytes, out);
 }
 
+/// Deterministic constant-time ECDSA-P384-SHA512 signing (RFC 6979-style
+/// HMAC-SHA512 nonce derivation on `p384_ct`), exposed for standalone CT
+/// verification without ML-DSA rejection-sampling variance.
+pub fn signEcdsaP384Deterministic(seed: [48]u8, msg: []const u8, out: []u8) Error!usize {
+    return signEcdsaP384Ct(seed, msg, null, out);
+}
+
 const Tlv = struct { body: []const u8, rest: []const u8 };
 
 fn readTlv(input: []const u8, expected_tag: u8) Error!Tlv {
