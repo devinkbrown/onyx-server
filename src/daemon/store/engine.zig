@@ -380,16 +380,19 @@ pub const OroStore = struct {
             allocator.free(owned_wal);
             return err;
         };
-        const owned_lock = std.mem.concat(allocator, u8, &.{ wal_path, ".lock" }) catch |err| {
-            allocator.free(owned_wal);
-            allocator.free(owned_snapshot);
-            return err;
-        };
+        const owned_lock: []u8 = if (!read_only and cfg.exclusive_lock)
+            std.mem.concat(allocator, u8, &.{ wal_path, ".lock" }) catch |err| {
+                allocator.free(owned_wal);
+                allocator.free(owned_snapshot);
+                return err;
+            }
+        else
+            &.{};
 
         const changefeed = ChangeFeed.init(allocator, cfg.changefeed_capacity) catch |err| {
             allocator.free(owned_wal);
             allocator.free(owned_snapshot);
-            allocator.free(owned_lock);
+            if (owned_lock.len != 0) allocator.free(owned_lock);
             return err;
         };
         var store = OroStore{
@@ -454,6 +457,8 @@ pub const OroStore = struct {
 
     pub fn acquireWriterLock(self: *OroStore) !void {
         if (self.writer_lock.isHeld()) return;
+        if (self.lock_path.len == 0)
+            self.lock_path = try std.mem.concat(self.allocator, u8, &.{ self.wal_path, ".lock" });
         self.writer_lock = try WriterLock.acquire(self.io, self.dir, self.lock_path);
     }
 
