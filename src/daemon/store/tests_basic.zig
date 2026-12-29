@@ -463,3 +463,28 @@ test "daemon-created WAL and snapshot files are owner-only (0o600) under a permi
         try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
     }
 }
+
+test "Wave 22: OroStore exclusive_lock blocks concurrent writers, allows read-only, and releases on deinit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var first = try OroStore.openWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "locked.wal", .{ .exclusive_lock = true });
+    try first.put(.accounts, "alice", "v1");
+
+    // Second writable open with exclusive_lock fails immediately.
+    try std.testing.expectError(
+        StoreError.StoreAlreadyLocked,
+        OroStore.openWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "locked.wal", .{ .exclusive_lock = true }),
+    );
+
+    // Read-only Helix staging open succeeds concurrently.
+    var ro = try OroStore.openReadOnlyWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "locked.wal", .{});
+    defer ro.deinit();
+    try std.testing.expectEqualStrings("v1", ro.get(.accounts, "alice").?);
+
+    // Releasing writer lock on deinit permits the next writer.
+    first.deinit();
+    var second = try OroStore.openWithConfig(std.testing.allocator, std.testing.io, tmp.dir, "locked.wal", .{ .exclusive_lock = true });
+    defer second.deinit();
+    try std.testing.expectEqualStrings("v1", second.get(.accounts, "alice").?);
+}

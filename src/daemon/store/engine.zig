@@ -51,6 +51,7 @@ const GetProcessId = @import("native_files.zig").GetProcessId;
 const WindowsWalDescriptor = @import("native_files.zig").WindowsWalDescriptor;
 const WindowsWalTransfer = @import("native_files.zig").WindowsWalTransfer;
 const WindowsWalWitness = @import("native_files.zig").WindowsWalWitness;
+const WriterLock = @import("native_files.zig").WriterLock;
 const coldDirectoryIdentity = @import("native_files.zig").coldDirectoryIdentity;
 const coldOpenParent = @import("native_files.zig").coldOpenParent;
 const cold_posix = @import("native_files.zig").cold_posix;
@@ -225,6 +226,8 @@ pub const OroStore = struct {
     dir: std.Io.Dir,
     wal_path: []u8,
     snapshot_path: []u8,
+    lock_path: []u8 = &.{},
+    writer_lock: WriterLock = .{},
     wal_file: ?std.Io.File = null,
     staged_read_only: bool = false,
     /// Daemon account stores require private native custody; generic stores
@@ -377,10 +380,16 @@ pub const OroStore = struct {
             allocator.free(owned_wal);
             return err;
         };
+        const owned_lock = std.mem.concat(allocator, u8, &.{ wal_path, ".lock" }) catch |err| {
+            allocator.free(owned_wal);
+            allocator.free(owned_snapshot);
+            return err;
+        };
 
         const changefeed = ChangeFeed.init(allocator, cfg.changefeed_capacity) catch |err| {
             allocator.free(owned_wal);
             allocator.free(owned_snapshot);
+            allocator.free(owned_lock);
             return err;
         };
         var store = OroStore{
@@ -389,6 +398,7 @@ pub const OroStore = struct {
             .dir = dir,
             .wal_path = owned_wal,
             .snapshot_path = owned_snapshot,
+            .lock_path = owned_lock,
             .maps = initMaps(allocator),
             .changefeed = changefeed,
             .cfg = cfg,
@@ -398,6 +408,10 @@ pub const OroStore = struct {
         errdefer store.deinit();
         errdefer {
             if (borrowed_wal != null) store.wal_file = null;
+        }
+
+        if (!read_only and cfg.exclusive_lock) {
+            store.writer_lock = try WriterLock.acquire(io, dir, store.lock_path);
         }
 
         if (read_only) {
@@ -432,6 +446,15 @@ pub const OroStore = struct {
 
     pub fn isReadOnly(self: *const OroStore) bool {
         return self.staged_read_only;
+    }
+
+    pub fn releaseWriterLock(self: *OroStore) void {
+        self.writer_lock.release(self.io);
+    }
+
+    pub fn acquireWriterLock(self: *OroStore) !void {
+        if (self.writer_lock.isHeld()) return;
+        self.writer_lock = try WriterLock.acquire(self.io, self.dir, self.lock_path);
     }
 
     /// Reserve the existing WAL handle without creating/truncating/writing it.
@@ -507,8 +530,10 @@ pub const OroStore = struct {
         }
         for (&self.maps) |*map| map.deinit();
         self.changefeed.deinit();
+        self.writer_lock.release(self.io);
         self.allocator.free(self.wal_path);
         self.allocator.free(self.snapshot_path);
+        if (self.lock_path.len != 0) self.allocator.free(self.lock_path);
         if (self.owned_private_directory) self.dir.close(self.io);
         if (self.cfg.encryption_key) |*k| std.crypto.secureZero(u8, k);
         if (self.cfg.previous_encryption_key) |*k| std.crypto.secureZero(u8, k);
@@ -1868,6 +1893,7 @@ pub const Internal = struct {
     pub const retireTable = OroStore.retireTable;
     pub const secureColdAtomicWindows = OroStore.secureColdAtomicWindows;
     pub const validateBatchTables = OroStore.validateBatchTables;
+    pub const decryptValue = decryptValueAlloc;
 };
 
 test "OroStore security: encryption at rest protects WAL and snapshot, binds AAD, and fails closed" {

@@ -588,3 +588,62 @@ pub fn renameHeldColdAtomicWindows(
         else => return StoreError.IoAmbiguous,
     }
 }
+
+/// Non-blocking cross-process exclusive writer lock held on `<wal_path>.lock`.
+/// Released on `deinit()` or `execve` (POSIX `O_CLOEXEC`).
+pub const WriterLock = struct {
+    file: ?std.Io.File = null,
+
+    pub fn acquire(io: std.Io, dir: std.Io.Dir, lock_path: []const u8) !WriterLock {
+        const os = @import("builtin").os.tag;
+        const perms: std.Io.File.Permissions = if (comptime std.posix.mode_t == u0 or os == .windows)
+            .default_file
+        else
+            .fromMode(0o600);
+        const file = try dir.createFile(io, lock_path, .{
+            .read = true,
+            .truncate = false,
+            .permissions = perms,
+        });
+        errdefer file.close(io);
+        if (comptime os == .linux or os == .openbsd or os == .freebsd) {
+            const posix = std.posix;
+            const sys = if (comptime os == .linux) std.os.linux else posix.system;
+            while (true) {
+                switch (posix.errno(sys.flock(file.handle, posix.LOCK.EX | posix.LOCK.NB))) {
+                    .SUCCESS => break,
+                    .INTR => continue,
+                    .AGAIN => return StoreError.StoreAlreadyLocked,
+                    else => return error.Unexpected,
+                }
+            }
+        } else if (comptime os == .windows) {
+            const Overlapped = extern struct {
+                internal: usize = 0,
+                internal_high: usize = 0,
+                offset: u32 = 0,
+                offset_high: u32 = 0,
+                event: usize = 0,
+            };
+            const win = struct {
+                extern "kernel32" fn LockFileEx(usize, u32, u32, u32, u32, *Overlapped) callconv(.winapi) i32;
+            };
+            var overlap: Overlapped = .{};
+            if (win.LockFileEx(@intFromPtr(file.handle), 0x3, 0, 1, 0, &overlap) == 0) {
+                return StoreError.StoreAlreadyLocked;
+            }
+        }
+        return .{ .file = file };
+    }
+
+    pub fn release(self: *WriterLock, io: std.Io) void {
+        if (self.file) |file| {
+            file.close(io);
+            self.file = null;
+        }
+    }
+
+    pub fn isHeld(self: *const WriterLock) bool {
+        return self.file != null;
+    }
+};

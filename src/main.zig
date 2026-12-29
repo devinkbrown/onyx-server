@@ -3063,8 +3063,11 @@ pub fn main(init: std.process.Init) !void {
                     onyx_server.daemon.services.OroStore.openPrivateWindowsWithConfig(allocator, init.io, std.Io.Dir.cwd(), db, h.parsed.storage)
             else if (native_incoming != null)
                 onyx_server.daemon.services.OroStore.openReadOnlyWithConfig(allocator, init.io, std.Io.Dir.cwd(), db, h.parsed.storage)
-            else
-                onyx_server.daemon.services.OroStore.openWithConfig(allocator, init.io, std.Io.Dir.cwd(), db, h.parsed.storage);
+            else blk: {
+                var storage_cfg = h.parsed.storage;
+                storage_cfg.exclusive_lock = true;
+                break :blk onyx_server.daemon.services.OroStore.openWithConfig(allocator, init.io, std.Io.Dir.cwd(), db, storage_cfg);
+            };
             if (opened) |store| {
                 account_store = store;
                 account_services = onyx_server.daemon.services.Services.initWithConfig(&account_store.?, null, .{

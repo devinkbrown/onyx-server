@@ -58,6 +58,7 @@ pub const StoreError = error{
     InvalidTablePlan,
     TableWorkExceeded,
     DecryptionFailed,
+    StoreAlreadyLocked,
 };
 
 /// Narrow fault-injection seam shared by ordinary and prepared writes. Kept on
@@ -100,6 +101,10 @@ pub const Config = struct {
     /// Optional prior 32-byte encryption key tried only for reads during key
     /// rotation. New writes and compactions always use `encryption_key`.
     previous_encryption_key: ?[32]u8 = null,
+    /// When true on a writable open, acquire a non-blocking cross-process
+    /// exclusive advisory lock on `<wal_path>.lock` and fail with
+    /// `StoreError.StoreAlreadyLocked` if another writer holds it.
+    exclusive_lock: bool = false,
 
     /// Overlay `[storage]` keys from a parsed TOML document onto `cfg`. Missing
     /// keys leave the current value untouched. Pure: no I/O, never fails.

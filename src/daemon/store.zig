@@ -44,6 +44,7 @@ pub const CandidateUse = @import("store/managed_bridge.zig").CandidateUse;
 pub const RootKey = @import("store/managed_bridge.zig").RootKey;
 pub const RootDescriptor = @import("store/managed_bridge.zig").RootDescriptor;
 pub const ManagedBridge = @import("store/managed_bridge.zig").ManagedBridge;
+pub const salvage = @import("store/salvage.zig");
 
 comptime {
     if (@import("builtin").is_test) {
@@ -61,5 +62,6 @@ comptime {
         _ = @import("store/tests_source_owner.zig");
         _ = @import("store/tests_table.zig");
         _ = @import("store/tests_windows_store.zig");
+        _ = @import("store/salvage.zig");
     }
 }
