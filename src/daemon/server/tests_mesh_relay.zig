@@ -4155,6 +4155,163 @@ test "mesh M03 digest exchange: converged peers exchange only digests and one di
     try std.testing.expectEqual(@as(usize, 0), try digestSyncTestShip(allocator, a, b, 909));
 }
 
+test "Wave 20: mesh M03 digest exchange bucket-scopes entity_props, opers, and access_entries" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer server_mod.current_reactor = null;
+    const allocator = std.testing.allocator;
+    const pair = try allocator.create(SessionReplayTestPair);
+    defer allocator.destroy(pair);
+    pair.* = try SessionReplayTestPair.init(allocator);
+    defer pair.deinit();
+    pair.rebindIdentities();
+    pair.a.clearOutbound();
+    pair.b.clearOutbound();
+
+    const server_a = (try accessTestServer(allocator, &pair.ida, "w20-a.test")) orelse return error.SkipZigTest;
+    defer accessTestServerFree(allocator, server_a);
+    const server_b = (try accessTestServer(allocator, &pair.idb, "w20-b.test")) orelse return error.SkipZigTest;
+    defer accessTestServerFree(allocator, server_b);
+    const a = DigestSyncTestNode{ .server = server_a, .conn = try digestSyncTestConn(allocator, &pair.a) };
+    defer digestSyncTestConnFree(allocator, a.conn);
+    const b = DigestSyncTestNode{ .server = server_b, .conn = try digestSyncTestConn(allocator, &pair.b) };
+    defer digestSyncTestConnFree(allocator, b.conn);
+    const peer_b = &pair.b.inner.?.peer;
+
+    server_a.syncAccessLocalNode();
+    const row_count: usize = 40;
+    const now_ms = server_a.grantNowU64();
+    const me = server_mod.protocol_inventory.currentServerName();
+    server_a.access.now_seconds = 100;
+    for (0..row_count) |i| {
+        var name_buf: [24]u8 = undefined;
+        const user = try std.fmt.bufPrint(&name_buf, "w20u{d:0>3}", .{i});
+        var mask_buf: [40]u8 = undefined;
+        const mask = try std.fmt.bufPrint(&mask_buf, "{s}!*@example.test", .{user});
+        var pk_buf: [server_mod.entity_prop_event.pubkey_len]u8 = undefined;
+        var sig_buf: [server_mod.entity_prop_event.sig_len]u8 = undefined;
+        const ent = server_mod.ircx_prop_store.Entity{ .kind = .user, .id = user };
+        _ = try server_a.props.setProp(ent, "NOTE", "v1", .{ .id = "owner", .access = .owner });
+        const hlc = server_a.nextChannelPropHlc();
+        const ps = server_a.signLocalEntityProp(true, .user, user, "NOTE", "v1", "owner", hlc, &pk_buf, &sig_buf);
+        try std.testing.expect(server_a.recordEntityPropClock(.user, user, "NOTE", "owner", hlc, true, ps.node, ps.pubkey, ps.sig));
+        _ = server_a.oper_grants.upsert(.{
+            .account = user,
+            .privilege_bits = 1,
+            .class = "op",
+            .title = "Op",
+            .issuer_node = me,
+            .incarnation = 1,
+            .issued_ms = now_ms,
+            .expiry_ms = now_ms + 3_600_000,
+        });
+        try server_a.access.add("#w20", .voice, mask, "Founder", null);
+    }
+
+    // Round 0: empty book -> full burst commits bucket roots for all 3 families.
+    try digestSyncTestRound(allocator, a, b, 1000);
+    server_mod.current_reactor = &server_a.reactors[0];
+    _ = try digestSyncTestShip(allocator, a, b, 1001);
+    const ep_full = peer_b.entity_prop_changes.items.len;
+    const op_full = peer_b.inbound_grants.items.len;
+    const ac_full = peer_b.access_events_v1.items.len;
+    try std.testing.expectEqual(row_count, ep_full);
+    try std.testing.expectEqual(row_count, op_full);
+    try std.testing.expectEqual(row_count, ac_full);
+    server_mod.current_reactor = &server_b.reactors[0];
+    server_b.drainEntityPropChanges(b.conn, &pair.b);
+    if (pair.b.peerNodeKey()) |peer_key| {
+        const grants = try pair.b.takeOperGrants();
+        defer {
+            for (grants) |g| allocator.free(g);
+            allocator.free(grants);
+        }
+        for (grants) |g| _ = server_b.applyMeshGrant(g, peer_key);
+    }
+    server_b.drainAccessEventsV1(b.conn, &pair.b);
+    server_b.drainMeshDigestSync(b.conn, &pair.b);
+
+    const book = &pair.b.digest_sync.?.book;
+    try std.testing.expect(book.slots[@backingInt(mesh_digest_sync.Family.entity_props)].has_buckets);
+    try std.testing.expect(book.slots[@backingInt(mesh_digest_sync.Family.opers)].has_buckets);
+    try std.testing.expect(book.slots[@backingInt(mesh_digest_sync.Family.access_entries)].has_buckets);
+
+    // Mutate exactly 1 row in each of the 3 families.
+    server_mod.current_reactor = &server_a.reactors[0];
+    const target_user = "w20u007";
+    const target_mask = "w20u007!*@example.test";
+    {
+        var pk_buf: [server_mod.entity_prop_event.pubkey_len]u8 = undefined;
+        var sig_buf: [server_mod.entity_prop_event.sig_len]u8 = undefined;
+        const ent = server_mod.ircx_prop_store.Entity{ .kind = .user, .id = target_user };
+        _ = try server_a.props.setProp(ent, "NOTE", "v2", .{ .id = "owner", .access = .owner });
+        const hlc = server_a.nextChannelPropHlc();
+        const ps = server_a.signLocalEntityProp(true, .user, target_user, "NOTE", "v2", "owner", hlc, &pk_buf, &sig_buf);
+        try std.testing.expect(server_a.recordEntityPropClock(.user, target_user, "NOTE", "owner", hlc, true, ps.node, ps.pubkey, ps.sig));
+    }
+    _ = server_a.oper_grants.upsert(.{
+        .account = target_user,
+        .privilege_bits = 3,
+        .class = "op",
+        .title = "Op2",
+        .issuer_node = me,
+        .incarnation = 2,
+        .issued_ms = now_ms + 1,
+        .expiry_ms = now_ms + 3_600_000,
+    });
+    server_a.access.now_seconds = 101;
+    try std.testing.expect(try server_a.access.remove("#w20", .voice, target_mask));
+
+    // Count expected rows in the single differing bucket per family.
+    const ep_bucket = mesh_digest_sync.bucketOf(.entity_props, &server_mod.LinuxServer.meshDigestEntityPropKey(.user, target_user, "NOTE"));
+    const op_bucket = mesh_digest_sync.bucketOf(.opers, &server_mod.LinuxServer.meshDigestOperKey(target_user));
+    const ac_entry_bucket = mesh_digest_sync.bucketOf(.access_entries, &server_mod.LinuxServer.meshDigestAccessKey("entry", true, pair.ida.shortId(), "#w20", .voice, target_mask));
+    const ac_tomb_bucket = mesh_digest_sync.bucketOf(.access_entries, &server_mod.LinuxServer.meshDigestAccessKey("tombstone", false, pair.ida.shortId(), "#w20", .voice, target_mask));
+    var ep_expect: usize = 0;
+    var op_expect: usize = 0;
+    var ac_expect: usize = 1; // the new tombstone itself
+    for (0..row_count) |i| {
+        var name_buf: [24]u8 = undefined;
+        const user = try std.fmt.bufPrint(&name_buf, "w20u{d:0>3}", .{i});
+        var mask_buf: [40]u8 = undefined;
+        const mask = try std.fmt.bufPrint(&mask_buf, "{s}!*@example.test", .{user});
+        if (mesh_digest_sync.bucketOf(.entity_props, &server_mod.LinuxServer.meshDigestEntityPropKey(.user, user, "NOTE")) == ep_bucket) ep_expect += 1;
+        if (mesh_digest_sync.bucketOf(.opers, &server_mod.LinuxServer.meshDigestOperKey(user)) == op_bucket) op_expect += 1;
+        if (i != 7) {
+            const b_idx = mesh_digest_sync.bucketOf(.access_entries, &server_mod.LinuxServer.meshDigestAccessKey("entry", true, pair.ida.shortId(), "#w20", .voice, mask));
+            if (b_idx == ac_entry_bucket or b_idx == ac_tomb_bucket) ac_expect += 1;
+        }
+    }
+    try std.testing.expect(ep_expect >= 1 and ep_expect < row_count);
+    try std.testing.expect(op_expect >= 1 and op_expect < row_count);
+    try std.testing.expect(ac_expect >= 1 and ac_expect < row_count);
+
+    // Round 1: only differing buckets re-send (and seen_access_event deduplicates
+    // the unchanged access rows already received on this link, leaving just the
+    // new tombstone).
+    try digestSyncTestRound(allocator, a, b, 1002);
+    server_mod.current_reactor = &server_a.reactors[0];
+    _ = try digestSyncTestShip(allocator, a, b, 1003);
+    try std.testing.expectEqual(ep_expect, peer_b.entity_prop_changes.items.len);
+    try std.testing.expectEqual(op_expect, peer_b.inbound_grants.items.len);
+    try std.testing.expectEqual(@as(usize, 1), peer_b.access_events_v1.items.len);
+    server_mod.current_reactor = &server_b.reactors[0];
+    server_b.drainEntityPropChanges(b.conn, &pair.b);
+    if (pair.b.peerNodeKey()) |peer_key| {
+        const grants = try pair.b.takeOperGrants();
+        defer {
+            for (grants) |g| allocator.free(g);
+            allocator.free(grants);
+        }
+        for (grants) |g| _ = server_b.applyMeshGrant(g, peer_key);
+    }
+    server_b.drainAccessEventsV1(b.conn, &pair.b);
+    server_b.drainMeshDigestSync(b.conn, &pair.b);
+    const ent = server_mod.ircx_prop_store.Entity{ .kind = .user, .id = target_user };
+    try std.testing.expectEqualStrings("v2", (try server_b.props.getProp(ent, "NOTE")).value);
+    try std.testing.expectEqual(@as(u64, 2), server_b.oper_grants.lookup(target_user, now_ms + 2).?.incarnation);
+    try std.testing.expectEqual(@as(usize, 1), server_b.access.tombstoneCount());
+}
+
 test "mesh M03 digest exchange: mixed-version peers fall back to the full burst and never skip unknown families" {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
     defer server_mod.current_reactor = null;

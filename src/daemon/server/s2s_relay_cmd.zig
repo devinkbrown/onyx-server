@@ -46,6 +46,10 @@ const platform = server_mod.platform;
 const membershipIdentityOf = server_mod.LinuxServer.membershipIdentityOf;
 const meshDigestLink = server_mod.LinuxServer.meshDigestLink;
 const meshDigestPropKey = server_mod.LinuxServer.meshDigestPropKey;
+const meshDigestEntityPropKey = server_mod.LinuxServer.meshDigestEntityPropKey;
+const meshDigestReadMarkerKey = server_mod.LinuxServer.meshDigestReadMarkerKey;
+const meshDigestOperKey = server_mod.LinuxServer.meshDigestOperKey;
+const meshDigestAccessKey = server_mod.LinuxServer.meshDigestAccessKey;
 const mesh_backpressure = server_mod.mesh_backpressure;
 const mesh_clock_mod = server_mod.mesh_clock_mod;
 const mesh_digest_sync = server_mod.mesh_digest_sync;
@@ -2398,19 +2402,22 @@ pub fn collectMeshDigestRows(self: anytype, conn: *ConnState, family: mesh_diges
                     }
                 }
                 var h = RowHasher.init(.entity_props);
+                h.bytes("prop");
                 h.any(clock.*);
                 h.flag(present);
                 h.bytes(value);
                 h.bytes(owner);
-                try addMeshDigestContentRow(rows, &h);
+                const key = meshDigestEntityPropKey(clock.kind, clock.entity, clock.key);
+                try rows.add(&key, clock.hlc, h.final());
             }
             if (!self.read_marker_unavailable and link.supportsReadMarkers()) {
-                var markers = self.read_marker_facts.valueIterator();
-                while (markers.next()) |wire| {
+                var markers = self.read_marker_facts.iterator();
+                while (markers.next()) |entry| {
                     var h = RowHasher.init(.entity_props);
                     h.bytes("read-marker");
-                    h.bytes(wire.*);
-                    try addMeshDigestContentRow(rows, &h);
+                    h.bytes(entry.value_ptr.*);
+                    const key = meshDigestReadMarkerKey(entry.key_ptr.*);
+                    try rows.add(&key, 0, h.final());
                 }
             }
         },
@@ -2436,7 +2443,8 @@ pub fn collectMeshDigestRows(self: anytype, conn: *ConnState, family: mesh_diges
                 if (fields.privilege_bits == 0) continue;
                 var h = RowHasher.init(.opers);
                 h.any(fields);
-                try addMeshDigestContentRow(rows, &h);
+                const key = meshDigestOperKey(fields.account);
+                try rows.add(&key, fields.incarnation, h.final());
             }
         },
         .wards => {
@@ -2471,14 +2479,16 @@ pub fn collectMeshDigestRows(self: anytype, conn: *ConnState, family: mesh_diges
                 var h = RowHasher.init(.access_entries);
                 h.bytes("entry");
                 h.any(entry);
-                try addMeshDigestContentRow(rows, &h);
+                const key = meshDigestAccessKey("entry", true, entry.origin_node, entry.channel, entry.level, entry.mask);
+                try rows.add(&key, entry.hlc, h.final());
             }
             for (self.access.tombstones.items) |marker| {
                 if (marker.origin_node != local_node) continue;
                 var h = RowHasher.init(.access_entries);
                 h.bytes("tombstone");
                 h.any(marker);
-                try addMeshDigestContentRow(rows, &h);
+                const key = meshDigestAccessKey("tombstone", false, marker.origin_node, marker.channel, marker.level, marker.mask);
+                try rows.add(&key, marker.hlc, h.final());
             }
             var foreign = self.access.signedFacts(now);
             while (foreign.next()) |fact| {
@@ -2487,7 +2497,8 @@ pub fn collectMeshDigestRows(self: anytype, conn: *ConnState, family: mesh_diges
                 var h = RowHasher.init(.access_entries);
                 h.bytes("foreign");
                 h.any(fact);
-                try addMeshDigestContentRow(rows, &h);
+                const key = meshDigestAccessKey("foreign", fact.present, fact.origin_node, fact.channel, fact.level, fact.mask);
+                try rows.add(&key, fact.hlc, h.final());
             }
         },
         .clones => {

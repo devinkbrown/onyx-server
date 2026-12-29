@@ -89,15 +89,26 @@ pub const Family = enum(u8) {
     }
 
     /// True when every burst record of the family is an independent,
-    /// idempotent LWW fact keyed exactly by its digest row key, so the
+    /// idempotent LWW/signed fact keyed exactly by its digest row key, so the
     /// records of differing buckets can be re-sent alone. Families whose
     /// burst carries a completion proof (membership's MEMBERSHIP_SYNC), a
-    /// derived aggregate (the ward filter) or opaque per-node blobs always
-    /// ship whole when they differ.
+    /// derived aggregate (the ward filter), full peer count views (clones), or
+    /// a single head record (keytrans) always ship whole when they differ.
     pub fn bucketScoped(self: Family) bool {
         return switch (self) {
-            .mode_flags, .mode_state, .channel_props, .topics => true,
-            else => false,
+            .mode_flags,
+            .mode_state,
+            .channel_props,
+            .entity_props,
+            .topics,
+            .opers,
+            .access_entries,
+            => true,
+            .membership,
+            .wards,
+            .clones,
+            .keytrans,
+            => false,
         };
     }
 
@@ -870,12 +881,24 @@ test "mesh_digest_sync: send plan keeps mixed-version families independent" {
     need.known = all_families;
     need.entries[0] = .{ .id = @backingInt(Family.topics), .prev = &prev_bytes };
     need.entries[1] = .{ .id = @backingInt(Family.wards), .prev = &prev_bytes };
-    need.len = 2;
+    need.entries[2] = .{ .id = @backingInt(Family.entity_props), .prev = &prev_bytes };
+    need.entries[3] = .{ .id = @backingInt(Family.opers), .prev = &prev_bytes };
+    need.entries[4] = .{ .id = @backingInt(Family.access_entries), .prev = &prev_bytes };
+    need.len = 5;
     planFromNeed(&need, all_families, &plan);
-    try testing.expectEqual(Family.topics.bit() | Family.wards.bit(), plan.send);
-    try testing.expectEqual(Family.topics.bit(), plan.scoped);
+    const expected_send = Family.topics.bit() | Family.wards.bit() | Family.entity_props.bit() | Family.opers.bit() | Family.access_entries.bit();
+    const expected_scoped = Family.topics.bit() | Family.entity_props.bit() | Family.opers.bit() | Family.access_entries.bit();
+    try testing.expectEqual(expected_send, plan.send);
+    try testing.expectEqual(expected_scoped, plan.scoped);
     try testing.expect(plan.prevFor(.wards) == null);
+    try testing.expect(!Family.membership.bucketScoped());
+    try testing.expect(!Family.wards.bucketScoped());
+    try testing.expect(!Family.clones.bucketScoped());
+    try testing.expect(!Family.keytrans.bucketScoped());
     try testing.expectEqualSlices(u8, &@as(Hash, @splat(0x11)), &plan.prevFor(.topics).?[5]);
+    try testing.expectEqualSlices(u8, &@as(Hash, @splat(0x11)), &plan.prevFor(.entity_props).?[5]);
+    try testing.expectEqualSlices(u8, &@as(Hash, @splat(0x11)), &plan.prevFor(.opers).?[5]);
+    try testing.expectEqualSlices(u8, &@as(Hash, @splat(0x11)), &plan.prevFor(.access_entries).?[5]);
 }
 
 test "mesh_digest_sync: row digests are order independent and one row localizes to one bucket" {

@@ -15812,6 +15812,8 @@ pub const LinuxServer = struct {
         while (it.next()) |fields| {
             if (!std.ascii.eqlIgnoreCase(fields.issuer_node, me)) continue;
             if (fields.privilege_bits == 0) continue; // tombstones are not anti-entropy cargo
+            const digest_key = meshDigestOperKey(fields.account);
+            if (!meshDigestRowWanted(conn, .opers, &digest_key)) continue;
             var buf: [oper_cred_share.max_grant_len]u8 = undefined;
             const n = oper_cred_share.sign(kp, fields, &buf) catch return false;
             link.sendOperGrant(buf[0..n]) catch return false;
@@ -22469,6 +22471,63 @@ pub const LinuxServer = struct {
         return h.final();
     }
 
+    fn hashLowerBytes(h: *mesh_digest_sync.RowHasher, value: []const u8) void {
+        h.int(value.len);
+        var buf: [128]u8 = undefined;
+        var pos: usize = 0;
+        while (pos < value.len) {
+            const n = @min(buf.len, value.len - pos);
+            for (value[pos .. pos + n], 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
+            h.h.update(buf[0..n]);
+            pos += n;
+        }
+    }
+
+    /// Bounded row key of one ENTITY_PROP clock (kind, entity, key).
+    pub fn meshDigestEntityPropKey(kind: entity_prop_event.EntityKind, entity: []const u8, key: []const u8) mesh_digest_sync.Hash {
+        var h = mesh_digest_sync.RowHasher.init(.entity_props);
+        h.bytes("prop");
+        h.any(kind);
+        h.bytes(entity);
+        h.bytes(key);
+        return h.final();
+    }
+
+    /// Bounded row key of one read-marker fact using its exact map key.
+    pub fn meshDigestReadMarkerKey(raw_map_key: []const u8) mesh_digest_sync.Hash {
+        var h = mesh_digest_sync.RowHasher.init(.entity_props);
+        h.bytes("read-marker");
+        h.bytes(raw_map_key);
+        return h.final();
+    }
+
+    /// Bounded row key of one live local oper grant (ASCII-lowercased account).
+    pub fn meshDigestOperKey(account: []const u8) mesh_digest_sync.Hash {
+        var h = mesh_digest_sync.RowHasher.init(.opers);
+        h.bytes("oper");
+        hashLowerBytes(&h, account);
+        return h.final();
+    }
+
+    /// Bounded row key of one ACCESS_EVENT_V1 row (tag, present, origin, channel, level, mask).
+    pub fn meshDigestAccessKey(
+        tag: []const u8,
+        present: bool,
+        origin_node: u64,
+        channel: []const u8,
+        level: ircx_access_store.Level,
+        mask: []const u8,
+    ) mesh_digest_sync.Hash {
+        var h = mesh_digest_sync.RowHasher.init(.access_entries);
+        h.bytes(tag);
+        h.flag(present);
+        h.int(origin_node);
+        hashLowerBytes(&h, channel);
+        h.any(level);
+        hashLowerBytes(&h, mask);
+        return h.final();
+    }
+
     /// Add one row whose identity is its full content: distinct records can
     /// never collapse onto one key, and identical re-emits are one record.
     pub fn addMeshDigestContentRow(rows: *mesh_digest_sync.Rows, h: *mesh_digest_sync.RowHasher) std.mem.Allocator.Error!void {
@@ -24227,6 +24286,8 @@ pub const LinuxServer = struct {
             const clock = entry.value_ptr;
             if (isReadMarkerPropKey(clock.key)) continue;
             if (clock.kind == .user and account_identity.isReservedNamespace(clock.key)) continue;
+            const digest_key = meshDigestEntityPropKey(clock.kind, clock.entity, clock.key);
+            if (!meshDigestRowWanted(conn, .entity_props, &digest_key)) continue;
             var present = clock.present;
             var value: []const u8 = "";
             var owner: []const u8 = clock.owner;
@@ -28582,9 +28643,11 @@ pub const LinuxServer = struct {
         if (self.read_marker_unavailable) return true;
         const link = conn.s2s_secured orelse return true;
         if (!link.supportsReadMarkers()) return true;
-        var it = self.read_marker_facts.valueIterator();
-        while (it.next()) |wire| {
-            const event = entity_prop_event.decode(wire.*) catch return false;
+        var it = self.read_marker_facts.iterator();
+        while (it.next()) |entry| {
+            const digest_key = meshDigestReadMarkerKey(entry.key_ptr.*);
+            if (!meshDigestRowWanted(conn, .entity_props, &digest_key)) continue;
+            const event = entity_prop_event.decode(entry.value_ptr.*) catch return false;
             link.sendEntityProp(event.kind, event.entity, event.key, event.value, event.owner, event.hlc, event.present, .{ .node = event.origin_node, .pubkey = event.origin_pubkey, .sig = event.origin_sig }) catch return false;
         }
         return true;
@@ -49538,6 +49601,8 @@ pub const LinuxServer = struct {
             if (entry.expires_at) |expires_at| {
                 if (now >= expires_at) continue;
             }
+            const digest_key = meshDigestAccessKey("entry", true, entry.origin_node, entry.channel, entry.level, entry.mask);
+            if (!meshDigestRowWanted(conn, .access_entries, &digest_key)) continue;
             // Ship the ORIGINAL authored duration, never a locally recomputed
             // remainder: the origin signature is sign-once over immutable
             // fields, and re-signing a mutated duration at the same
@@ -49560,6 +49625,8 @@ pub const LinuxServer = struct {
         }
         for (self.access.tombstones.items) |marker| {
             if (marker.origin_node != local_node) continue;
+            const digest_key = meshDigestAccessKey("tombstone", false, marker.origin_node, marker.channel, marker.level, marker.mask);
+            if (!meshDigestRowWanted(conn, .access_entries, &digest_key)) continue;
             const signed = self.signAccessEvent(.{
                 .present = false,
                 .origin_node = local_node,
@@ -49575,6 +49642,8 @@ pub const LinuxServer = struct {
         while (foreign.next()) |fact| {
             if (fact.origin_node == local_node) continue;
             if (fact.present and now -| fact.hlc / 1000 >= self.access.tombstone_ttl_seconds) continue;
+            const digest_key = meshDigestAccessKey("foreign", fact.present, fact.origin_node, fact.channel, fact.level, fact.mask);
+            if (!meshDigestRowWanted(conn, .access_entries, &digest_key)) continue;
             var wire_buf: [1024]u8 = undefined;
             const wire = ircx_access_event.encode(ircx_access_event.fromSignedFact(&fact), &wire_buf) catch continue;
             _ = link.resendAccessEventFrame(wire) catch |err| switch (err) {
