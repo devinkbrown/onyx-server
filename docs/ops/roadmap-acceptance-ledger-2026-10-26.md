@@ -132,10 +132,10 @@ not instructions to resume an obsolete job or rerun an unchanged gate. The
 is the current daemon/service-kit/test-speed closeout; it does not claim every
 roadmap requirement was completed.
 
-## Waves 1–36 in-repo implementation evidence
+## Waves 1–50 in-repo implementation evidence
 
 The local `main` series after `62db0609` (`v0.13.0`) records in-repo
-implementation and verification across six batches (36 waves), without closing
+implementation and verification across eight batches (50 waves), without closing
 live-fleet, client-repository, or foreign-kernel acceptance rows:
 
 - **Security, crypto, TLS, mTLS, and PQC** (`d549af1f`, `be3d29cd`, `82a1d43f`,
@@ -204,9 +204,51 @@ live-fleet, client-repository, or foreign-kernel acceptance rows:
   with deterministic 8-node dual-quad (bridge cut, crash/restore, skew) and
   32-node chord-ring (loss, partition cut, heal) campaigns; un-quarantined the
   `MONITOR` >64-watcher fanout test with 72 deterministic in-process watchers.
-- **Wave 42 — Batch 7 closeout sweep:** updated this ledger and executed the
-  cross-target, WASM, CLI, DST, Event Spine, Services, Session, Mesh, Media,
-  Helix, Exploit, and `gap_holds` gates on the committed tree.
+- **Wave 42 (`ee160d54`, fixup `6107bad7`) — Batch 7 closeout sweep:** updated
+  this ledger, pointed `GAP-P11`'s `NAMES +x` check at extracted
+  `names_projection.zig`, and executed the cross-target, WASM, CLI, DST, Event
+  Spine, Services, Session, Mesh, Media, IRCX, Helix, Exploit, and `gap_holds`
+  gates on the committed tree.
+
+### Batch 8 (Waves 43–50)
+
+- **Wave 43 (`2a43efce`) — Self-signed X.509 v3 certificates (`armor req -x509`):**
+  added pure-Zig, zero-heap `src/proto/x509_cert.zig` (UTCTime/GeneralizedTime,
+  minimal positive serials, leaf/CA extensions) and `-x509`/`-days`/`-ca`
+  support in `src/cli/req_cmd.zig` for ECDSA P-256, Ed25519, and ML-DSA-44/65/87
+  with empty FIPS 204 context and key wiping (`x509_cert` 2/2, `test-cli` 133/133).
+- **Wave 44 (`e3003c1f`) — `M11` 128-node mesh DST:** scaled
+  `src/daemon/mesh_recovery_dst.zig` to `max_nodes = 128` / `max_origins = 128`
+  with compact `required_buf` (`max_degree = 16`), comptime `uid_texts`, and
+  `topology_chord_ring_128` deterministic replay (`mesh_recovery_dst` 12/12).
+- **Wave 45 (`4668cc2f`) — `server.zig` modularization round 3:** extracted
+  `src/daemon/server/irc_helpers.zig` and `src/daemon/server/net_helpers.zig`
+  from `src/daemon/server.zig` (`57,344` -> `56,357` lines, `-987` net lines;
+  5-target `check`, `GAP-P11` 3/3, `test-ircx` 400/400, `gap_holds` 3/3).
+- **Wave 46 (`cd34a86d`) — Media ABR & advisor hardening (`V05`/`V06`/`V11`/`C03`/`C07`/`C12`):**
+  replaced `media_abr_controller.removeChannel`'s fallible `ArrayList` with an
+  infallible stack-batched loop, clamped stale timestamps on clock step-back,
+  and added OOM, 2,000-cycle churn, and address-free `V11` advisor tests
+  (`media_abr` 6/6, `media_quality_advisor` 4/4).
+- **Wave 47 (`e40d415c`) — Helix checkpoint adversarial sweeps:** added
+  prefix-truncation, trailing-byte, single-bit-flip, and encode+decode OOM
+  sweeps for `SCCH` and `ORST`, plus truncated/corrupt/downgraded `SCCH`,
+  `ORST`, `BGNT`, `THRD`, and `SCHD` capsule rejection tests in
+  `handoff_relations.zig` (`session_credential_churn` 22/22,
+  `handoff_relations` 18/18).
+- **Wave 48 (`38e3e8e5`) — Backpressure, output-budget, and quota sweeps (`M05`/`M07`/`M12`):**
+  added `PeerWindows.init` OOM and 32-slot stale-reclaim tests,
+  `output_class_budget` `checkAllAllocationFailures` + extreme SendQ cap ladder
+  (`64 KiB`..`64 MiB`), and a 500-tick AIMD storm simulation in
+  `workload_quota.zig` (`mesh_backpressure` 16/16, `output_class_budget` 16/16,
+  `workload_quota` 31/31).
+- **Wave 49 — Documentation & ledger closeout:** updated `NEWS.md`,
+  `docs/guide/build.md`, and this acceptance ledger for Waves 1–50 in-repo
+  evidence (preserving all status counts and held boundaries).
+- **Wave 50 — Final verification gate:** ran full `fmt`, docs/packaging/toolkit,
+  5-target `check`, `wasm`, `release-safe` marker verification, `ct-check`
+  (`fast` + `safe`), `all-checks`, `ReleaseSafe` smoke/CLI/exploit suites, and
+  `gap_holds` on the committed final tree.
 
 **Boundaries preserved unchanged:** the summary counts above remain
 **30 accepted, 25 partial, 43 open**. Live-fleet acceptance on `eshmaki.me` and

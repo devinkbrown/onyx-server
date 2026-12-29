@@ -49,6 +49,62 @@ A source-only line is dated when the manifest changes and says so.
 
 ---
 
+## Unreleased — 50-wave audit hardening, PQC CLI, modularization, and ReleaseSafe packaging
+
+- **Security, crypto, TLS, mTLS, and post-quantum CLI:**
+  - Expanded `ct-check` to 15 constant-time primitives, added constant-time
+    composite ECDSA, ACME PQ isolation, fail-closed SPKI checks, secret
+    zeroization, mTLS P-384 and multi-cert X.509 client chains, and RFC 9881
+    ML-DSA-44/65/87 keygen, inspect, SPKI encoding, CSR signing, and self-signed
+    X.509 v3 certificate generation (`armor req -x509 [-days <N>] [-ca]`) via
+    the pure-Zig `src/proto/x509_cert.zig` builder.
+  - Migrated account passwords to Argon2id A3 with transparent rehash and
+    enforced the 4096-iteration RFC 7677 SCRAM floor (including allocation-failure
+    sweeps). Added egress SSRF policy, storage key file/rotation, live `REHASH`
+    TLS knobs, and hardened `credential_redaction` plus offline
+    `--diag-bundle` scrubbing.
+- **IRCv3, IRCX, moderation, undo, and operator tooling:**
+  - Fixed `CHATHISTORY`, `MARKREAD`, and multiline `BATCH`; added self/DM
+    `REDACT` and account-aware `EDIT` with signed S2S relay; added `SACCESS`
+    expiry v2, `ACCESS` expiry reminder ledger, Web Push retry, and end-to-end
+    `filehost` wiring.
+  - Added `.help_long` catalog coverage, conflict-checked `ACCESS UNDO`
+    history, startup-only config classification, quiet routine cloak rotation,
+    cloak-aware `ACCESS PREVIEW`, setup `[resources]` sizing, offline mesh
+    enrollment ticket review, and supervised maintenance checklists.
+- **Sessions, mesh, persistence, and Helix:**
+  - Preferred live canonical session attachments and leases; added mesh `WARD`
+    tombstones, multi-hop relay, partition-heal anti-entropy kick, bucket-scoped
+    `M03` digest sync, Lotus `O(1)` indexes and batched durability, opt-in
+    `OroStore` exclusive lock and WAL salvage, `SCCH`/`ORST` Helix checkpoints,
+    and eager stale `DROP` reap.
+  - Scaled deterministic `mesh_recovery_dst` M11 campaigns from 8 to 32 and
+    128-node chord-ring topologies, un-quarantined the `MONITOR` >64-watcher
+    fanout test, and added adversarial truncation/bit-flip/OOM sweeps for
+    `SCCH`, `ORST`, `BGNT`, `THRD`, `SCHD`, `mesh_backpressure`,
+    `output_class_budget`, and `workload_quota` (500-tick AIMD storm).
+- **Media, WASM, performance, and `server.zig` modularization:**
+  - Allocated `WsState` 4 MiB media buffers lazily; hardened QUIC/WebTransport,
+    DTLS-SRTP AEAD-GCM, honest `opus`/`vp8` + `fec=none` planning, adaptive
+    video pacing, infallible stack-batched `media_abr.removeChannel` under OOM,
+    backward clock-jump clamping, and `V11` address-free advisor replies.
+  - Added spin-pause backoff, zero-alloc TLS 1.3/1.2 record seal/open, `O(N)`
+    fanout dedup, cached hostname validation, live `rate_budget_governor`
+    shedding, WASM Cadence framing/pool/DSP/MAC, and modular extractions from
+    `src/daemon/server.zig` (`metrics_prom`, `media_record_cmd`, `status_json`,
+    `tls_reload`, `names_projection`, `irc_helpers`, `net_helpers`; now
+    56,357 lines).
+- **Portable platforms, CI, and ReleaseSafe packaging:**
+  - Added FreeBSD/macOS `kqueue` parity, FreeBSD `rc.d`, macOS `launchd` plist,
+    and `tools/test_bsd_packaging.py`.
+  - Added `zig build release-safe`, defaulted release scripts to
+    `ONYX_RELEASE_OPTIMIZE=safe` (`fast` opt-in), added multi-arch keyless OIDC
+    release workflow and multi-arch `packaging/Dockerfile` with `HEALTHCHECK`,
+    and expanded CI with format, toolkit, BSD/macOS packaging, cross-target,
+    CLI, and `gap_holds` gates.
+
+---
+
 ## 0.13.0+8e945617ce8a — Complete post-quantum cryptography across Armor TLS, QUIC, ECH, and DTLS 1.3 (2026-12-21)
 
 - **Constant-time P-384 ECDH, `SecP384r1MLKEM1024`, and standalone ML-KEM groups:**

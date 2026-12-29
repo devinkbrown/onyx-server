@@ -56,6 +56,7 @@ test lane has a `-verbose` sibling; verbose lanes print each test and timing.
 | `zig build all-checks` | Deterministic pre-push gate: check, WASM, full tests, bounded fuzz, BoGo self-tests. | `build.zig` |
 | `zig build all-checks-verbose` | Same deterministic gate with full test progress. | `build.zig` |
 | `zig build release` | Build an optimized, stripped `ReleaseFast` daemon. | `build.zig` |
+| `zig build release-safe` | Build an optimized, stripped `ReleaseSafe` daemon (runtime safety checks retained). | `build.zig` |
 | `zig build package` | Stage daemon, reference config and target-specific deployment assets. | `build.zig` |
 
 `-Dtest-filter=<text>` selects named tests in a single-root `test-mod`, `test-exe`,
@@ -173,9 +174,11 @@ build still installs the single `onyx-server-module-tests.exe` runner.
 Zig 0.17.0 accepts `-Doptimize=debug`, `safe`, `fast`, and `small`.
 `safe` retains runtime safety checks; `fast` and `small` disable them.
 Debug builds keep symbols; optimized daemon builds strip debug info. The
-`release` and `package` targets select the optimized release artifact separately
-from the default development install. Release scripts use `--release=fast`
-and record the exact target, baseline CPU, compiler and source identity.
+`release`, `release-safe`, and `package` targets select optimized release
+artifacts separately from the default development install. Release scripts
+(`packaging/release.sh`, `packaging/verify-release.sh`) default to
+`ONYX_RELEASE_OPTIMIZE=safe` (`fast` opt-in) and record the exact target,
+baseline CPU, compiler and source identity.
 
 ## Packaging
 
