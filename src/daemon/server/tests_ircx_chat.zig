@@ -8766,6 +8766,8 @@ test "REGISTER elevates a configured operator account and leaves an unbound acco
     const id_plain = try addTestLocalClient(server, "RegPlain", null);
     const op = server.connFor(id_op).?;
     const plain = server.connFor(id_plain).?;
+    op.is_tls = true;
+    plain.is_tls = true;
     op.test_sendq_capture = true;
     plain.test_sendq_capture = true;
 
@@ -9042,13 +9044,18 @@ test "threaded server: ACCOUNTINFO LOGINS and WEBAUTHN LOCK" {
     a.reset();
     try writeAllFd(fd_a, "ACCOUNTINFO\r\n");
     try recvUntil(&a, "passkey_only=false", 300);
+    server.world.lockWrite();
+    if (server.world.findNick("A")) |wid| if (server.connFor(clientIdFromWorld(wid))) |c| {
+        c.is_tls = true;
+    };
+    server.world.unlockWrite();
     a.reset();
-    try writeAllFd(fd_a, "WEBAUTHN LOCK\r\n");
+    try writeAllFd(fd_a, "WEBAUTHN LOCK correcthorse\r\n");
     try recvUntil(&a, "PASSKEY_REQUIRED", 300);
 
     try services.webauthnBind("alice", "abc", "k", 0, "", 1);
     a.reset();
-    try writeAllFd(fd_a, "WEBAUTHN LOCK\r\n");
+    try writeAllFd(fd_a, "WEBAUTHN LOCK correcthorse\r\n");
     try recvUntil(&a, "WEBAUTHN LOCKED", 300);
     a.reset();
     try writeAllFd(fd_a, "ACCOUNTINFO\r\n");

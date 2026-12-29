@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const server_mod = @import("../server.zig");
+const account_services_cmd = @import("account_services_cmd.zig");
 const channelNotice = server_mod.LinuxServer.channelNotice;
 const chathistoryCommandLine = server_mod.LinuxServer.chathistoryCommandLine;
 const appendHistoryReplay = server_mod.LinuxServer.appendHistoryReplay;
@@ -798,6 +799,18 @@ pub fn handleTotp(self: anytype, conn: *ConnState, parsed: *const irc_line.LineV
             return self.failReply(conn, "TOTP", "INSECURE_TRANSPORT", "Enroll TOTP over a secure (TLS) connection; the secret must not cross plaintext");
         if (totpRequired(self, account) or self.totp.isEnrolled(account))
             return self.failReply(conn, "TOTP", "ALREADY_ENROLLED", "TOTP is already active; DISABLE it first to re-enroll");
+        const pw_opt: ?[]const u8 = if (parsed.param_count >= 2) parsed.paramSlice()[1] else null;
+        const totp_opt: ?[]const u8 = if (parsed.param_count >= 3) parsed.paramSlice()[2] else null;
+        if (!try account_services_cmd.verifyCredentialEnrollStepUp(
+            self,
+            conn,
+            svc,
+            account,
+            pw_opt,
+            totp_opt,
+            "TOTP",
+            "Supply your current password: TOTP ENROLL <current-password>",
+        )) return;
         const io = self.config.crypto_io orelse
             return self.failReply(conn, "TOTP", "TEMPORARILY_UNAVAILABLE", "No randomness source configured");
         var rnd: [totp_secret_symbols]u8 = undefined;
@@ -875,30 +888,18 @@ pub fn handleRecoveryCodes(self: anytype, conn: *ConnState, parsed: *const irc_l
         const account = conn.session.account() orelse
             return self.failReply(conn, "RECOVERYCODES", "ACCOUNT_REQUIRED", "Log in before generating recovery codes");
         if (!conn.is_tls) return self.failReply(conn, "RECOVERYCODES", "INSECURE_TRANSPORT", "Generate recovery codes only over TLS");
-        if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
-        if (p.len >= 2) {
-            _ = svc.identifyAccount(account, p[1]) catch |err| switch (err) {
-                error.AuthFailed => {
-                    self.loginRecordFailure(conn, account);
-                    return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Password incorrect");
-                },
-                else => return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not verify password"),
-            };
-        } else if (conn.session.auth_factor != .password) {
-            return self.failReply(conn, "RECOVERYCODES", "NEED_MORE_PARAMS", "Supply your account password on a non-password session: RECOVERYCODES GENERATE <password>");
-        }
-        if (conn.session.auth_factor != .password and totpRequired(self, account)) {
-            if (p.len < 3)
-                return self.failReply(conn, "RECOVERYCODES", "NEED_MORE_PARAMS", "Supply your TOTP code on a non-password session: RECOVERYCODES GENERATE <password> <code>");
-            const now_s = totpUnixSecondsChecked() orelse
-                return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
-            _ = totpActiveForAccount(self, account);
-            if ((self.totp.verify(account, p[2], now_s) catch .bad_code) != .ok) {
-                self.loginRecordFailure(conn, account);
-                return self.failReply(conn, "RECOVERYCODES", "INVALID_CODE", "Incorrect TOTP code");
-            }
-        }
-        self.loginRecordSuccess(conn, account);
+        const pw_opt: ?[]const u8 = if (p.len >= 2) p[1] else null;
+        const totp_opt: ?[]const u8 = if (p.len >= 3) p[2] else null;
+        if (!try account_services_cmd.verifyCredentialEnrollStepUp(
+            self,
+            conn,
+            svc,
+            account,
+            pw_opt,
+            totp_opt,
+            "RECOVERYCODES",
+            "Supply your current password (and TOTP code if enabled): RECOVERYCODES GENERATE <current-password> [<2fa-code>]",
+        )) return;
         const io = self.config.crypto_io orelse
             return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "No randomness source configured");
         var plain: [services_mod.Services.recovery_code_count][services_mod.Services.recovery_code_raw_len]u8 = undefined;
@@ -931,30 +932,18 @@ pub fn handleRecoveryCodes(self: anytype, conn: *ConnState, parsed: *const irc_l
         const account = conn.session.account() orelse
             return self.failReply(conn, "RECOVERYCODES", "ACCOUNT_REQUIRED", "Log in before clearing recovery codes");
         if (!conn.is_tls) return self.failReply(conn, "RECOVERYCODES", "INSECURE_TRANSPORT", "Clear recovery codes only over TLS");
-        if (self.loginLockedFor(conn, account)) |retry_ms| return self.rejectLoginLocked(conn, retry_ms);
-        if (p.len >= 2) {
-            _ = svc.identifyAccount(account, p[1]) catch |err| switch (err) {
-                error.AuthFailed => {
-                    self.loginRecordFailure(conn, account);
-                    return self.failReply(conn, "RECOVERYCODES", "AUTH_FAILED", "Password incorrect");
-                },
-                else => return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not verify password"),
-            };
-        } else if (conn.session.auth_factor != .password) {
-            return self.failReply(conn, "RECOVERYCODES", "NEED_MORE_PARAMS", "Supply your account password on a non-password session: RECOVERYCODES CLEAR <password>");
-        }
-        if (conn.session.auth_factor != .password and totpRequired(self, account)) {
-            if (p.len < 3)
-                return self.failReply(conn, "RECOVERYCODES", "NEED_MORE_PARAMS", "Supply your TOTP code on a non-password session: RECOVERYCODES CLEAR <password> <code>");
-            const now_s = totpUnixSecondsChecked() orelse
-                return self.failReply(conn, "RECOVERYCODES", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
-            _ = totpActiveForAccount(self, account);
-            if ((self.totp.verify(account, p[2], now_s) catch .bad_code) != .ok) {
-                self.loginRecordFailure(conn, account);
-                return self.failReply(conn, "RECOVERYCODES", "INVALID_CODE", "Incorrect TOTP code");
-            }
-        }
-        self.loginRecordSuccess(conn, account);
+        const pw_opt: ?[]const u8 = if (p.len >= 2) p[1] else null;
+        const totp_opt: ?[]const u8 = if (p.len >= 3) p[2] else null;
+        if (!try account_services_cmd.verifyCredentialEnrollStepUp(
+            self,
+            conn,
+            svc,
+            account,
+            pw_opt,
+            totp_opt,
+            "RECOVERYCODES",
+            "Supply your current password (and TOTP code if enabled): RECOVERYCODES CLEAR <current-password> [<2fa-code>]",
+        )) return;
         svc.recoveryCodesClear(account) catch
             return self.failReply(conn, "RECOVERYCODES", "INTERNAL_ERROR", "Could not clear recovery codes");
         try channelNotice(conn, "RECOVERYCODES: all recovery codes cleared", .{});

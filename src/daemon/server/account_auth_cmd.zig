@@ -668,23 +668,38 @@ pub fn handleWebauthn(self: anytype, conn: *ConnState, parsed: *const irc_line.L
     const sub = p[0];
 
     if (std.ascii.eqlIgnoreCase(sub, "STATUS")) return webauthnStatus(self, conn, svc);
+    if (std.ascii.eqlIgnoreCase(sub, "LIST")) return webauthnListCmd(self, conn, svc);
+    if (!conn.is_tls)
+        return self.failReply(conn, "WEBAUTHN", "INSECURE_TRANSPORT", "Passkey operations require TLS");
     if (std.ascii.eqlIgnoreCase(sub, "REGISTER")) return webauthnRegister(self, conn, svc, rp, p);
     if (std.ascii.eqlIgnoreCase(sub, "REGISTER-FINISH")) return webauthnRegisterFinish(self, conn, svc, rp, p);
     if (std.ascii.eqlIgnoreCase(sub, "AUTH")) return webauthnAuth(self, conn, svc, rp, p);
     if (std.ascii.eqlIgnoreCase(sub, "AUTH-FINISH")) return webauthnAuthFinish(self, conn, svc, rp, p);
-    if (std.ascii.eqlIgnoreCase(sub, "LIST")) return webauthnListCmd(self, conn, svc);
     if (std.ascii.eqlIgnoreCase(sub, "REMOVE")) return webauthnRemove(self, conn, svc, p);
     if (std.ascii.eqlIgnoreCase(sub, "RENAME")) return webauthnRename(self, conn, svc, p);
-    if (std.ascii.eqlIgnoreCase(sub, "LOCK")) return webauthnLock(self, conn, svc);
+    if (std.ascii.eqlIgnoreCase(sub, "LOCK")) return webauthnLock(self, conn, svc, p);
     return self.failReply(conn, "WEBAUTHN", "INVALID_SUBCOMMAND", "Usage: WEBAUTHN <REGISTER|REGISTER-FINISH|AUTH|AUTH-FINISH|LIST|REMOVE|RENAME|STATUS|LOCK>");
 }
 
-/// `WEBAUTHN LOCK` — refuse password, PLAIN, and SCRAM until a recovery
-/// code replaces the password. Requires a passkey that is already stored.
-/// The same cut arms the operator step-up latch and revokes session tokens.
-fn webauthnLock(self: anytype, conn: *ConnState, svc: *services_mod.Services) !void {
+/// `WEBAUTHN LOCK [<current-password> [<2fa-code>]]` — refuse password, PLAIN,
+/// and SCRAM until a recovery code replaces the password. Requires step-up auth
+/// and a passkey that is already stored. The same cut arms the operator step-up
+/// latch and revokes session tokens.
+fn webauthnLock(self: anytype, conn: *ConnState, svc: *services_mod.Services, p: []const []const u8) !void {
     const account = conn.session.account() orelse
         return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in before locking out password login");
+    const pw_opt: ?[]const u8 = if (p.len >= 2) p[1] else null;
+    const totp_opt: ?[]const u8 = if (p.len >= 3) p[2] else null;
+    if (!try account_services_cmd.verifyCredentialEnrollStepUp(
+        self,
+        conn,
+        svc,
+        account,
+        pw_opt,
+        totp_opt,
+        "WEBAUTHN",
+        "Supply your current password (and TOTP code if enabled): WEBAUTHN LOCK <current-password> [<2fa-code>]",
+    )) return;
     var scratch: [1024]u8 = undefined;
     svc.enablePasskeyOnly(account, &scratch) catch |err| switch (err) {
         error.Forbidden => return self.failReply(conn, "WEBAUTHN", "PASSKEY_REQUIRED", "Bind a passkey before locking out password login"),
@@ -925,15 +940,19 @@ fn webauthnAuth(self: anytype, conn: *ConnState, svc: *services_mod.Services, rp
     const body = std.fmt.bufPrint(&b, "AUTH-CHALLENGE {s} {s} :{s}", .{ chal_b64, rp.rp_id, account }) catch return;
     try webauthnReply(self, conn, body);
 
-    // Advertise the account's allowed credential ids (for non-discoverable
-    // authenticators). A malformed account or none registered simply yields
-    // an empty allow-list — the ceremony still fails closed at AUTH-FINISH.
-    var entries: [webauthn_creds_mod.max_creds_per_account]services_mod.Services.WebauthnListEntry = undefined;
-    const listed = svc.webauthnList(account, entries[0..]) catch entries[0..0];
-    for (listed) |*e| {
-        var lb: [webauthn_creds_mod.max_cred_id_b64 + 32]u8 = undefined;
-        const line = std.fmt.bufPrint(&lb, "ALLOW-CRED {s}", .{e.credId()}) catch continue;
-        try webauthnReply(self, conn, line);
+    // Advertise the account's allowed credential ids only when the caller is
+    // already authenticated to that exact account, avoiding an unauthenticated
+    // account-existence / credential-enumeration oracle.
+    if (conn.session.account()) |caller| {
+        if (std.ascii.eqlIgnoreCase(caller, account)) {
+            var entries: [webauthn_creds_mod.max_creds_per_account]services_mod.Services.WebauthnListEntry = undefined;
+            const listed = svc.webauthnList(account, entries[0..]) catch entries[0..0];
+            for (listed) |*e| {
+                var lb: [webauthn_creds_mod.max_cred_id_b64 + 32]u8 = undefined;
+                const line = std.fmt.bufPrint(&lb, "ALLOW-CRED {s}", .{e.credId()}) catch continue;
+                try webauthnReply(self, conn, line);
+            }
+        }
     }
 }
 
@@ -1068,7 +1087,19 @@ fn webauthnRemove(self: anytype, conn: *ConnState, svc: *services_mod.Services, 
     const account = conn.session.account() orelse
         return self.failReply(conn, "WEBAUTHN", "NOT_LOGGED_IN", "Log in before removing a passkey");
     if (p.len < 2)
-        return self.failReply(conn, "WEBAUTHN", "NEED_MORE_PARAMS", "Usage: WEBAUTHN REMOVE <cred_id|label>");
+        return self.failReply(conn, "WEBAUTHN", "NEED_MORE_PARAMS", "Usage: WEBAUTHN REMOVE <cred_id|label> [<current-password> [<2fa-code>]]");
+    const pw_opt: ?[]const u8 = if (p.len >= 3) p[2] else null;
+    const totp_opt: ?[]const u8 = if (p.len >= 4) p[3] else null;
+    if (!try account_services_cmd.verifyCredentialEnrollStepUp(
+        self,
+        conn,
+        svc,
+        account,
+        pw_opt,
+        totp_opt,
+        "WEBAUTHN",
+        "Supply your current password (and TOTP code if enabled): WEBAUTHN REMOVE <cred_id|label> <current-password> [<2fa-code>]",
+    )) return;
     const target = p[1];
     svc.webauthnDelete(account, target) catch |err| {
         const code: []const u8 = switch (err) {
@@ -1115,6 +1146,8 @@ fn webauthnRename(self: anytype, conn: *ConnState, svc: *services_mod.Services, 
 /// setting (field = `email` or `flags`). Backed by services.setAccount.
 pub fn handleAccountSet(self: anytype, conn: *ConnState, parsed: *const irc_line.LineView) !void {
     const svc = self.account_services orelse return self.failReply(conn, "ACCOUNTSET", "TEMPORARILY_UNAVAILABLE", "Accounts are unavailable");
+    if (!conn.is_tls)
+        return self.failReply(conn, "ACCOUNTSET", "INSECURE_TRANSPORT", "Updating account settings requires TLS");
     if (parsed.param_count < 4) {
         try queueNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"ACCOUNTSET"}, "Usage: ACCOUNTSET <account> <password> <email|flags|secure|enforce> <value> [<2fa-code>]");
         return;
@@ -1156,8 +1189,6 @@ pub fn handleAccountSet(self: anytype, conn: *ConnState, parsed: *const irc_line
         return;
     };
     if (self.totpRequired(account)) {
-        if (!conn.is_tls)
-            return self.failReply(conn, "ACCOUNTSET", "INSECURE_TRANSPORT", "Updating a 2FA-protected account requires TLS");
         const now_s = server_mod.LinuxServer.totpUnixSecondsChecked() orelse
             return self.failReply(conn, "ACCOUNTSET", "TEMPORARILY_UNAVAILABLE", "System clock unavailable");
         _ = self.totpActiveForAccount(account);

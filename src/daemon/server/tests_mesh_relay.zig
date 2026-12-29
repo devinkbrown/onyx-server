@@ -6992,6 +6992,11 @@ fn runFarOrdinaryNickRegression(case: FarOrdinaryNickCase) !void {
             b.server.world.unlockWrite();
             for (0..2) |_| {
                 live[1].reset();
+                b.server.world.lockWrite();
+                if (b.server.world.findNick("GuestB")) |wid| if (b.server.connFor(clientIdFromWorld(wid))) |cc| {
+                    cc.is_tls = true;
+                };
+                b.server.world.unlockWrite();
                 try writeAllFd(live[1].fd, "REGISTER farb * x\r\n");
                 try recvUntil(&live[1], "Registration failed", 200);
             }
@@ -7022,6 +7027,11 @@ fn runFarOrdinaryNickRegression(case: FarOrdinaryNickCase) !void {
             // the old signed guest route must receive a higher-revision QUIT
             // before the connection becomes an authenticated account session.
             live[1].reset();
+            b.server.world.lockWrite();
+            if (b.server.world.findNick("GuestB")) |wid| if (b.server.connFor(clientIdFromWorld(wid))) |bc| {
+                bc.is_tls = true;
+            };
+            b.server.world.unlockWrite();
             try writeAllFd(live[1].fd, "REGISTER farb * correcthorse\r\n");
             try recvUntil(&live[1], "REGISTER SUCCESS farb", 200);
             const retirement_deadline = platform.monotonicMillis() + 5_000;
@@ -7097,6 +7107,11 @@ fn runFarOrdinaryNickRegression(case: FarOrdinaryNickCase) !void {
             }
 
             live[0].reset();
+            a.server.world.lockWrite();
+            if (a.server.world.findNick("GuestA")) |wid| if (a.server.connFor(clientIdFromWorld(wid))) |ac| {
+                ac.is_tls = true;
+            };
+            a.server.world.unlockWrite();
             try writeAllFd(live[0].fd, "REGISTER fara * correcthorse\r\n");
             try recvUntil(&live[0], "REGISTER SUCCESS fara", 200);
             live[0].reset();
@@ -7483,6 +7498,11 @@ fn runFarOrdinaryNickRegression(case: FarOrdinaryNickCase) !void {
             // route at A without a direct-origin MEMBERSHIP row. The exact
             // recipient route must still authorize V2 delivery through B.
             live[2].reset();
+            c.server.world.lockWrite();
+            if (c.server.world.findNick("GuestC")) |wid| if (c.server.connFor(clientIdFromWorld(wid))) |cc| {
+                cc.is_tls = true;
+            };
+            c.server.world.unlockWrite();
             try writeAllFd(live[2].fd, "REGISTER farc * correcthorse\r\n");
             try recvUntil(&live[2], "REGISTER SUCCESS farc", 200);
             live[2].reset();

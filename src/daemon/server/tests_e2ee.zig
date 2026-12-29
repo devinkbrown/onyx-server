@@ -5082,6 +5082,7 @@ test "WEBAUTHN register + passwordless auth (ES256), with tamper/challenge/regre
     // ── REGISTER (logged-in client) ─────────────────────────────────────────
     const reg_id = try ts.addTestLocalClient(&server, "kain", "kain");
     const reg_conn = server.connFor(reg_id).?;
+    reg_conn.is_tls = true;
     reg_conn.send_len = 0;
     var reg_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
     reg_lv.params[0] = "REGISTER";
@@ -5133,6 +5134,7 @@ test "WEBAUTHN register + passwordless auth (ES256), with tamper/challenge/regre
         ) !*ConnState {
             const cid = try ts.addTestLocalClient(srv, nick, null);
             const c = srv.connFor(cid).?;
+            c.is_tls = true;
             c.send_len = 0;
             var a_lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
             a_lv.params[0] = "AUTH";
@@ -5236,6 +5238,7 @@ test "WEBAUTHN LIST/RENAME ride the EVENT plane; CRED carries created_unix; RENA
 
     const cid = try ts.addTestLocalClient(&server, "kain", "kain");
     const conn = server.connFor(cid).?;
+    conn.is_tls = true;
 
     // ── LIST: reply is an EVENT line (NOT a NOTICE) and carries created_unix ──
     conn.send_len = 0;
@@ -5310,6 +5313,7 @@ test "WEBAUTHN malformed base64 rejected without panic" {
 
     const reg_id = try ts.addTestLocalClient(&server, "kain", "kain");
     const conn = server.connFor(reg_id).?;
+    conn.is_tls = true;
 
     // Arm a register challenge, then hand REGISTER-FINISH garbage base64. Must be
     // a graceful FAIL, never a panic, and it consumes the single-use challenge.
@@ -5396,6 +5400,7 @@ test "exploit: WEBAUTHN RENAME rejects a CRLF-smuggled label (no poison stored, 
     defer server.deinit();
     const cid = try ts.addTestLocalClient(server, "kain", "kain");
     const conn = server.connFor(cid).?;
+    conn.is_tls = true;
 
     // A label carrying CR/LF and a forged trailing IRC command. The handler
     // must reject it at the boundary — never store it, never render it.
@@ -5447,6 +5452,7 @@ test "exploit: WEBAUTHN REGISTER rejects a control-byte label before arming a ch
     defer server.deinit();
     const cid = try ts.addTestLocalClient(server, "kain", "kain");
     const conn = server.connFor(cid).?;
+    conn.is_tls = true;
     try std.testing.expect(conn.webauthn_pending.kind == .none);
 
     conn.send_len = 0;
@@ -5492,6 +5498,7 @@ test "exploit: WEBAUTHN RENAME cannot relabel another account's passkey (ownersh
     // The attacker is logged in as kain and targets mallory's credential id.
     const cid = try ts.addTestLocalClient(server, "kain", "kain");
     const conn = server.connFor(cid).?;
+    conn.is_tls = true;
 
     conn.send_len = 0;
     var lv = irc_line.LineView{ .raw = "", .command = "WEBAUTHN" };
@@ -5535,6 +5542,7 @@ test "exploit: webauthnReply drops a CRLF-bearing body (Event-Spine render firew
     defer server.deinit();
     const cid = try ts.addTestLocalClient(server, "kain", "kain");
     const conn = server.connFor(cid).?;
+    conn.is_tls = true;
 
     // Even if a future caller forgot the input-boundary guard and handed a body
     // with embedded CR/LF straight to webauthnReply, the Event-Spine renderer

@@ -205,6 +205,11 @@ test "threaded server: CERTLIST and CERTDEL use authenticated account bindings" 
 
     try writeAllFd(fd, "CAP REQ :standard-replies\r\nNICK A\r\nUSER alice 0 * :Alice\r\nCAP END\r\n");
     try recvUntil(&client, " 001 A ", 200);
+    server.world.lockWrite();
+    if (server.world.findNick("A")) |wid| if (server.connFor(server_mod.clientIdFromWorld(wid))) |c| {
+        c.is_tls = true;
+    };
+    server.world.unlockWrite();
     try writeAllFd(fd, "REGISTER alice * correcthorse\r\n");
     try recvUntil(&client, "REGISTER SUCCESS alice", 200);
 
@@ -553,10 +558,12 @@ test "threaded server: SESSIONTOKEN refuses non-TLS transport" {
     defer closeFd(fd);
     var client = LiveClient{ .fd = fd };
 
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount("alice", "correcthorse", &scratch);
     try writeAllFd(fd, "NICK TokenUser\r\nUSER token 0 * :Token User\r\n");
     try recvUntil(&client, " 001 TokenUser ", 200);
-    try writeAllFd(fd, "REGISTER alice * correcthorse\r\n");
-    try recvUntil(&client, "REGISTER SUCCESS alice", 200);
+    try writeAllFd(fd, "IDENTIFY alice correcthorse\r\n");
+    try recvUntil(&client, "You are now identified as alice", 200);
 
     client.reset();
     try writeAllFd(fd, "SESSIONTOKEN\r\n");
@@ -602,6 +609,11 @@ test "threaded server: login defers autojoin and restores only after exact SESSI
 
     try writeAllFd(fd_a, "NICK trev\r\nUSER trev 0 * :Trev\r\n");
     try recvUntil(&a, " 001 trev ", 200);
+    server.world.lockWrite();
+    if (server.world.findNick("trev")) |wid| if (server.connFor(server_mod.clientIdFromWorld(wid))) |c| {
+        c.is_tls = true;
+    };
+    server.world.unlockWrite();
     try writeAllFd(fd_a, "REGISTER trev * correcthorse\r\n");
     try recvUntil(&a, "REGISTER SUCCESS trev", 200);
     a.reset();
@@ -935,6 +947,11 @@ test "threaded server: mesh-token local resume restores detached snapshot" {
 
     try writeAllFd(fd_a, "NICK trev\r\nUSER trev 0 * :Trev\r\n");
     try recvUntil(&a, " 001 trev ", 200);
+    server.world.lockWrite();
+    if (server.world.findNick("trev")) |wid| if (server.connFor(server_mod.clientIdFromWorld(wid))) |c| {
+        c.is_tls = true;
+    };
+    server.world.unlockWrite();
     try writeAllFd(fd_a, "REGISTER trev * correcthorse\r\n");
     try recvUntil(&a, "REGISTER SUCCESS trev", 200);
     a.reset();
@@ -6274,6 +6291,11 @@ test "threaded server: ACCOUNT oper lifecycle command controls account auth" {
     try recvUntil(&admin, "ACCOUNT FORBID reserved registered=false", 200);
 
     user.reset();
+    server.world.lockWrite();
+    if (server.world.findNick("Bob")) |wid| if (server.connFor(server_mod.clientIdFromWorld(wid))) |c| {
+        c.is_tls = true;
+    };
+    server.world.unlockWrite();
     try writeAllFd(fd_user, "REGISTER reserved * correcthorse\r\n");
     try recvUntil(&user, "FAIL REGISTER ACCOUNT_FORBIDDEN", 200);
 
@@ -6485,6 +6507,11 @@ test "threaded server: REGISTER star uses current nick and ACCOUNTSET rejects li
     try recvUntil(&client, " 001 StarNick ", 200);
 
     client.reset();
+    server.world.lockWrite();
+    if (server.world.findNick("StarNick")) |wid| if (server.connFor(server_mod.clientIdFromWorld(wid))) |c| {
+        c.is_tls = true;
+    };
+    server.world.unlockWrite();
     try writeAllFd(fd, "REGISTER * * correcthorse\r\n");
     try recvUntil(&client, "REGISTER SUCCESS StarNick", 200);
 
@@ -6728,6 +6755,11 @@ test "threaded server: registered nick requires owner authentication before use"
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(guest.written(), " 001 GuestFallback "));
     try std.testing.expect(std.mem.indexOf(u8, guest.written(), " 001 Admin ") == null);
     guest.reset();
+    server.world.lockWrite();
+    if (server.world.findNick("GuestFallback")) |wid| if (server.connFor(server_mod.clientIdFromWorld(wid))) |c| {
+        c.is_tls = true;
+    };
+    server.world.unlockWrite();
     try writeAllFd(fd_guest, "REGISTER * * fallback-password\r\n");
     try recvUntil(&guest, "REGISTER SUCCESS GuestFallback", 200);
     _ = try services.accountInfo("GuestFallback");

@@ -32,6 +32,21 @@ pub const Params = struct {
     token_bytes: usize = 16,
     ttl_ms: u64 = 15 * 60 * 1000,
     max_attempts: u8 = 5,
+    ip_window_ms: u64 = default_ip_window_ms,
+    ip_max_requests: u8 = default_ip_max_requests,
+};
+
+pub const default_ip_window_ms: u64 = 15 * 60 * 1000;
+pub const default_ip_max_requests: u8 = 5;
+const max_tracked_ips: usize = 256;
+
+const IpBucket = struct {
+    ip_buf: [64]u8 = @splat(0),
+    ip_len: u8 = 0,
+    window_start_ms: u64 = 0,
+    last_seen_ms: u64 = 0,
+    count: u8 = 0,
+    used: bool = false,
 };
 
 /// Errors returned while issuing reset tokens.
@@ -54,6 +69,7 @@ pub const ResetStore = struct {
     allocator: std.mem.Allocator,
     params: Params,
     entries: std.StringHashMap(Pending),
+    ip_buckets: [max_tracked_ips]IpBucket = @splat(.{}),
 
     /// Creates an empty reset store using caller-provided bounds.
     pub fn init(allocator: std.mem.Allocator, params: Params) ResetStore {
@@ -156,6 +172,53 @@ pub const ResetStore = struct {
             removed += 1;
         }
         return removed;
+    }
+
+    /// Bounded per-IP throttle for RESETPASS request traffic. Allocates
+    /// nothing and never touches any target account's login lockout.
+    pub fn allowIpRequest(self: *ResetStore, ip: []const u8, now_ms: u64) bool {
+        if (ip.len == 0) return true;
+        const clamped = ip[0..@min(ip.len, 64)];
+        const window_ms = self.params.ip_window_ms;
+        const max_reqs = self.params.ip_max_requests;
+
+        var free_idx: ?usize = null;
+        var evict_idx: usize = 0;
+        var evict_seen: u64 = std.math.maxInt(u64);
+        for (&self.ip_buckets, 0..) |*bucket, idx| {
+            if (!bucket.used) {
+                if (free_idx == null) free_idx = idx;
+                continue;
+            }
+            if (bucket.ip_len == clamped.len and std.mem.eql(u8, bucket.ip_buf[0..bucket.ip_len], clamped)) {
+                if (now_ms >= bucket.window_start_ms and now_ms - bucket.window_start_ms >= window_ms) {
+                    bucket.window_start_ms = now_ms;
+                    bucket.count = 0;
+                }
+                bucket.last_seen_ms = now_ms;
+                if (bucket.count >= max_reqs) return false;
+                bucket.count += 1;
+                return true;
+            }
+            const expired = now_ms >= bucket.window_start_ms and now_ms - bucket.window_start_ms >= window_ms;
+            if (expired and free_idx == null) {
+                free_idx = idx;
+            } else if (bucket.last_seen_ms < evict_seen) {
+                evict_seen = bucket.last_seen_ms;
+                evict_idx = idx;
+            }
+        }
+        const target = free_idx orelse evict_idx;
+        var slot = &self.ip_buckets[target];
+        slot.* = .{};
+        @memcpy(slot.ip_buf[0..clamped.len], clamped);
+        slot.ip_len = @intCast(clamped.len);
+        slot.window_start_ms = now_ms;
+        slot.last_seen_ms = now_ms;
+        slot.used = true;
+        if (max_reqs == 0) return false;
+        slot.count = 1;
+        return true;
     }
 
     fn makePending(self: *ResetStore, account: []const u8, token: []const u8, now: u64) Error!Pending {
@@ -389,4 +452,35 @@ test "check applies expiry and wrong-attempt lockout policy" {
     try testing.expectEqual(Result.ok, store.check("carol", &token, 110));
     try testing.expectEqual(Result.expired, store.check("carol", &token, 111));
     try testing.expectEqual(Result.no_request, store.check("carol", &token, 111));
+}
+
+test "allowIpRequest allows 5 per window, blocks 6th, resets after window, and evicts oldest past 256" {
+    var store = ResetStore.init(testing.allocator, .{ .token_bytes = 2 });
+    defer store.deinit();
+
+    var i: usize = 0;
+    while (i < default_ip_max_requests) : (i += 1) {
+        try testing.expect(store.allowIpRequest("198.51.100.1", 1000 + i));
+    }
+    try testing.expect(!store.allowIpRequest("198.51.100.1", 2000));
+    try testing.expect(store.allowIpRequest("198.51.100.2", 2000));
+    // After window elapses, requests are allowed again.
+    try testing.expect(store.allowIpRequest("198.51.100.1", 1000 + default_ip_window_ms));
+
+    // Fill all 256 slots with distinct IPs, then add one more to force LRU eviction.
+    var ip_buf: [32]u8 = undefined;
+    var k: usize = 0;
+    while (k < max_tracked_ips) : (k += 1) {
+        const ip = try std.fmt.bufPrint(&ip_buf, "203.0.113.{d}", .{k});
+        try testing.expect(store.allowIpRequest(ip, 50_000 + k));
+    }
+    // Exhaust the oldest slot (k=0, last_seen=50_000), keeping its last_seen older than k>=1?
+    // Exhausting bumps last_seen, so keep k=0 untouched as oldest (50_000) and exhaust k=1.
+    while (i < default_ip_max_requests + 4) : (i += 1) {
+        _ = store.allowIpRequest("203.0.113.1", 60_000 + i);
+    }
+    try testing.expect(!store.allowIpRequest("203.0.113.1", 60_100));
+    // Adding a 257th IP evicts the oldest entry (203.0.113.0), while 203.0.113.1 stays blocked.
+    try testing.expect(store.allowIpRequest("192.0.2.99", 60_200));
+    try testing.expect(!store.allowIpRequest("203.0.113.1", 60_201));
 }

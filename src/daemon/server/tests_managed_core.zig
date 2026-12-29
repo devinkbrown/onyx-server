@@ -3410,6 +3410,7 @@ test "periodic timer tick re-mints live oper grants inside the TTL" {
 
         const id = try addTestLocalClient(&server, "kain", "kain");
         const conn = server.connFor(id).?;
+        conn.is_tls = true;
         conn.session.registration.registered = true;
         try reconcileTestOper(&conn.session, oper_mod.OperPrivileges.initMany(&.{.oper_override}), "netadmin", "");
 
@@ -4318,7 +4319,7 @@ test "TOTP atomic live handlers sweep persistence allocations and same-code retr
             defer server.deinit();
             const id = try totpAtomicClientForTest(server);
             const conn = server.connFor(id).?;
-            try totpAtomicLineForTest(server, id, "TOTP ENROLL");
+            try totpAtomicLineForTest(server, id, "TOTP ENROLL :correct horse battery staple");
             try std.testing.expect(server.totp.isPending("kain"));
             var code: [6]u8 = undefined;
             try totpAtomicCodeForTest(server, &code);
@@ -4389,7 +4390,7 @@ test "TOTP atomic live handlers reject record and WAL admission with retry" {
             defer server.deinit();
             const id = try totpAtomicClientForTest(server);
             const conn = server.connFor(id).?;
-            try totpAtomicLineForTest(server, id, "TOTP ENROLL");
+            try totpAtomicLineForTest(server, id, "TOTP ENROLL :correct horse battery staple");
             var code: [6]u8 = undefined;
             try totpAtomicCodeForTest(server, &code);
             var line_buf: [32]u8 = undefined;
@@ -4446,7 +4447,7 @@ test "TOTP atomic live handlers ambiguous prepared IO denies authentication and 
                 defer server.deinit();
                 const id = try totpAtomicClientForTest(server);
                 const conn = server.connFor(id).?;
-                try totpAtomicLineForTest(server, id, "TOTP ENROLL");
+                try totpAtomicLineForTest(server, id, "TOTP ENROLL :correct horse battery staple");
                 @memcpy(&secret_copy, server.totp.secretB32("kain").?);
                 var code: [6]u8 = undefined;
                 try totpAtomicCodeForTest(server, &code);
@@ -4551,7 +4552,7 @@ test "TOTP atomic live handlers successful enable and disable survive cold WAL r
             var scratch: [1024]u8 = undefined;
             _ = try services.registerAccount("kain", "correct horse battery staple", &scratch);
             old_token = (try services.issueSessionToken("kain", 1000)).token;
-            try totpAtomicLineForTest(server, id, "TOTP ENROLL");
+            try totpAtomicLineForTest(server, id, "TOTP ENROLL :correct horse battery staple");
             @memcpy(&secret, server.totp.secretB32("kain").?);
             var code: [6]u8 = undefined;
             try totpAtomicCodeForTest(server, &code);
@@ -4625,7 +4626,7 @@ test "TOTP atomic live SASL token authority survives rejected policy and is revo
     defer server.deinit();
     server.config.sasl_session_token = token_lookup.lookup();
     const id = try totpAtomicClientForTest(server);
-    try totpAtomicLineForTest(server, id, "TOTP ENROLL");
+    try totpAtomicLineForTest(server, id, "TOTP ENROLL :correct horse battery staple");
     var code: [6]u8 = undefined;
     try totpAtomicCodeForTest(server, &code);
     var line_buf: [32]u8 = undefined;
@@ -4709,7 +4710,7 @@ test "TOTP atomic live poisoned services refuse in-flight cached SCRAM through e
     var completion_final = try totpAtomicScramFinalForTest(server, completion_id);
     defer completion_final.deinit(alloc);
     const management_id = try totpAtomicClientForTest(server);
-    try totpAtomicLineForTest(server, management_id, "TOTP ENROLL");
+    try totpAtomicLineForTest(server, management_id, "TOTP ENROLL :correct horse battery staple");
     var code: [6]u8 = undefined;
     try totpAtomicCodeForTest(server, &code);
     var confirm_buf: [32]u8 = undefined;
@@ -4781,6 +4782,7 @@ test "TOTP atomic RESETPASS live handler rejects password admission without succ
         defer server.deinit();
         const id = try addTestLocalClient(server, "reset", null);
         const conn = server.connFor(id).?;
+        conn.is_tls = true;
         conn.session.registration.registered = true;
         const code = "0123456789abcdef0123456789abcdef";
         try server.reset_store.issue("kain", code, @intCast(@max(0, server.nowMs())));
@@ -4852,6 +4854,7 @@ test "reset admission invalid password retains exact code attempts credentials a
     defer server.deinit();
     const id = try addTestLocalClient(server, "reset", null);
     const conn = server.connFor(id).?;
+    conn.is_tls = true;
     conn.session.registration.registered = true;
     conn.test_sendq_capture = true;
     conn.session.addCap(.standard_replies);
@@ -4913,6 +4916,7 @@ test "reset admission ambiguous password IO retains code but poisoned authority 
             defer server.deinit();
             const id = try addTestLocalClient(server, "reset", null);
             const conn = server.connFor(id).?;
+            conn.is_tls = true;
             conn.session.registration.registered = true;
             conn.test_sendq_capture = true;
             conn.session.addCap(.standard_replies);
@@ -4960,6 +4964,8 @@ test "TOTP enrollment lifecycle: ENROLL -> CONFIRM persists, lazy-reload, DISABL
         var store = try services_mod.OroStore.open(std.testing.allocator, std.testing.io, tmp.dir, "server-totp-life.wal");
         defer store.deinit();
         var services = services_mod.Services.init(&store, null);
+        var scratch: [1024]u8 = undefined;
+        _ = try services.registerAccount("kain", "correct horse battery staple", &scratch);
 
         const server = totpAtomicServerForTest(&services) catch |err| switch (err) {
             error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
@@ -4992,7 +4998,7 @@ test "TOTP enrollment lifecycle: ENROLL -> CONFIRM persists, lazy-reload, DISABL
         try expectContains(conn.send_buf[0..conn.send_len], "is disabled");
 
         // ENROLL mints a secret + otpauth URI; the enrollment is now pending.
-        try totp.call(server, conn, "ENROLL", null);
+        try totp.call(server, conn, "ENROLL", "correct horse battery staple");
         try expectContains(conn.send_buf[0..conn.send_len], "TOTP: secret ");
         try expectContains(conn.send_buf[0..conn.send_len], "otpauth://totp/");
         try totp.call(server, conn, "STATUS", null);
@@ -5254,6 +5260,7 @@ test "RESETPASS confirm: valid emailed code sets a new password; wrong code is r
 
         const id = try addTestLocalClient(&server, "guest", null); // logged OUT — forgot password
         const conn = server.connFor(id).?;
+        conn.is_tls = true;
 
         // Direct fixture dispatch obeys the same World cut as live RECV.
         server.world.lockWrite();
@@ -6103,6 +6110,7 @@ test "session replica lifecycle REGISTER rebind revokes the abandoned portable t
 
     const id = try addTestLocalClient(server, "RegisterSwitch", "old-register-acct");
     const conn = server.connFor(id).?;
+    conn.is_tls = true;
     const old = server.sessions.resumeHandleForClient("old-register-acct", monitorIdFromClient(id)) orelse return error.TestUnexpectedResult;
     try std.testing.expect(server.sessions.markPortableResumeIssued("old-register-acct", monitorIdFromClient(id)));
     try publishTestSessionReplicaAuthority(server, old.token, "old-register-acct", "RegisterSwitch");
@@ -9810,6 +9818,7 @@ test "auth host consistency: REGISTER IDENTIFY and SASL publish the same account
     try AccountCloakPolicyForTest.command(server, observer_id, "JOIN #auth-host");
     const register_id = try AccountCloakPolicyForTest.registered(server, "HostRegister", null);
     const registered = server.connFor(register_id).?;
+    registered.is_tls = true;
     try AccountCloakPolicyForTest.command(server, register_id, "JOIN #auth-host");
     try std.testing.expect(std.mem.endsWith(u8, registered.session.host(), ".opq4.onyx"));
     resetTestSendQ(observer);
@@ -9843,6 +9852,7 @@ test "auth host consistency: REGISTER IDENTIFY and SASL publish the same account
     // cursor untouched; no successful account/host event reaches the channel.
     const failed_id = try AccountCloakPolicyForTest.registered(server, "HostRejected", null);
     const failed = server.connFor(failed_id).?;
+    failed.is_tls = true;
     try AccountCloakPolicyForTest.command(server, failed_id, "JOIN #auth-host");
     const before_intent = failed.host_presentation;
     const before_revision = failed.whois_profile_revision;
@@ -9876,6 +9886,7 @@ test "auth host consistency: explicit hosts retain positive account provenance o
     server_mod.current_reactor = &server.reactors[0];
     const id = try AccountCloakPolicyForTest.client(server, "PersonaRegister");
     const conn = server.connFor(id).?;
+    conn.is_tls = true;
     try AccountCloakPolicyForTest.command(server, id, "REGISTER Canonical * :correct horse battery staple");
     try std.testing.expectEqualStrings("canonical.users.onyx", conn.session.host());
     try reconcileTestOper(&conn.session, oper_mod.OperPrivileges.full, "netadmin", "Network Admin");
@@ -14565,4 +14576,184 @@ test "Auth security: DROP requires TOTP, SETPASS throttles wrong passwords, and 
     var probe = ConnState.init(-1);
     probe.peer_addr = .{ .ipv4 = .{ 203, 0, 113, 99 } };
     try std.testing.expect(server.loginLockedFor(&probe, "carol") != null);
+}
+
+test "security Wave 11: TLS transport, step-up enrollment, RESETPASS throttling, and WEBAUTHN ALLOW-CRED privacy" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer server_mod.current_reactor = null;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(a, std.testing.io, tmp.dir, "wave11-sec.wal");
+    defer store.deinit();
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccountWithEmail("alice", "correct-horse-battery", "alice@example.test", true, &scratch);
+    try services.webauthnBind("alice", "credAliceWa1", &.{ 0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01 }, 1, "key1", 1_700_000_000);
+
+    var mail_stub = @import("../mail_sender.zig").Sender.init(a, .{
+        .relay_host = "127.0.0.1",
+        .relay_port = 2525,
+        .starttls = false,
+        .ehlo_domain = "test.local",
+        .from = "noreply@test.local",
+    }) catch unreachable;
+    defer mail_stub.deinit();
+
+    const origins = [_][]const u8{"https://chat.example"};
+    const server = try createTestServer(a, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .account_services = &services,
+        .crypto_io = std.testing.io,
+        .webauthn_rp_id = "chat.example",
+        .webauthn_origins = &origins,
+        .mail_sender = &mail_stub,
+    });
+    defer a.destroy(server);
+    defer server.deinit();
+    server_mod.current_reactor = &server.reactors[0];
+
+    // 1. Plaintext transport refused with INSECURE_TRANSPORT across all credential paths.
+    const plain_id = try addTestLocalClient(server, "Plain", null);
+    const plain = server.connFor(plain_id).?;
+    plain.test_sendq_capture = true;
+    plain.session.addCap(.standard_replies);
+    plain.is_tls = false;
+    plain.session.registration.registered = true;
+    for ([_]struct { line: []const u8, cmd: []const u8 }{
+        .{ .line = "REGISTER bob * secret-password-123", .cmd = "REGISTER" },
+        .{ .line = "ACCOUNTSET alice correct-horse-battery secure on", .cmd = "ACCOUNTSET" },
+        .{ .line = "RESETPASS alice 0123456789abcdef0123456789abcdef new-secret-password", .cmd = "RESETPASS" },
+        .{ .line = "WEBAUTHN REGISTER phone correct-horse-battery", .cmd = "WEBAUTHN" },
+        .{ .line = "WEBAUTHN AUTH alice", .cmd = "WEBAUTHN" },
+        .{ .line = "WEBAUTHN REMOVE credAliceWa1 correct-horse-battery", .cmd = "WEBAUTHN" },
+        .{ .line = "WEBAUTHN LOCK correct-horse-battery", .cmd = "WEBAUTHN" },
+    }) |case| {
+        resetTestSendQ(plain);
+        const lv = try irc_line.parseLine(case.line);
+        if (std.mem.eql(u8, case.cmd, "REGISTER")) {
+            try server.handleRegister(plain, &lv);
+        } else if (std.mem.eql(u8, case.cmd, "ACCOUNTSET")) {
+            try server.handleAccountSet(plain, &lv);
+        } else if (std.mem.eql(u8, case.cmd, "RESETPASS")) {
+            server.world.lockWrite();
+            defer server.world.unlockWrite();
+            try server.handleResetpass(plain, &lv);
+        } else {
+            try server.handleWebauthn(plain, &lv);
+        }
+        try expectContains(plain.send_buf[0..plain.send_len], "INSECURE_TRANSPORT");
+    }
+
+    // 2. Step-up required on TOTP ENROLL, RECOVERYCODES GENERATE/CLEAR, WEBAUTHN REMOVE/LOCK.
+    const auth_id = try addTestLocalClient(server, "Alice", "alice");
+    const auth = server.connFor(auth_id).?;
+    auth.is_tls = true;
+    auth.session.auth_factor = .password;
+    auth.test_sendq_capture = true;
+    auth.session.addCap(.standard_replies);
+    for ([_][]const u8{
+        "TOTP ENROLL",
+        "RECOVERYCODES GENERATE",
+        "RECOVERYCODES CLEAR",
+        "WEBAUTHN REMOVE credAliceWa1",
+        "WEBAUTHN LOCK",
+    }) |cmd_line| {
+        resetTestSendQ(auth);
+        const lv = try irc_line.parseLine(cmd_line);
+        if (std.mem.startsWith(u8, cmd_line, "TOTP")) {
+            try server.handleTotp(auth, &lv);
+        } else if (std.mem.startsWith(u8, cmd_line, "RECOVERYCODES")) {
+            try server.handleRecoveryCodes(auth, &lv);
+        } else {
+            try server.handleWebauthn(auth, &lv);
+        }
+        try expectContains(auth.send_buf[0..auth.send_len], "STEPUP_REQUIRED");
+    }
+
+    // With current password, TOTP ENROLL and RECOVERYCODES GENERATE/CLEAR succeed.
+    resetTestSendQ(auth);
+    const enroll_ok = try irc_line.parseLine("TOTP ENROLL correct-horse-battery");
+    try server.handleTotp(auth, &enroll_ok);
+    try std.testing.expect(server.totp.isPending("alice"));
+
+    resetTestSendQ(auth);
+    const gen_ok = try irc_line.parseLine("RECOVERYCODES GENERATE correct-horse-battery");
+    try server.handleRecoveryCodes(auth, &gen_ok);
+    try std.testing.expect(services.recoveryCodesRemaining("alice") > 0);
+
+    resetTestSendQ(auth);
+    const clear_ok = try irc_line.parseLine("RECOVERYCODES CLEAR correct-horse-battery");
+    try server.handleRecoveryCodes(auth, &clear_ok);
+    try std.testing.expectEqual(@as(usize, 0), services.recoveryCodesRemaining("alice"));
+
+    // 3. Unauthenticated WEBAUTHN AUTH emits AUTH-CHALLENGE with zero ALLOW-CRED lines;
+    //    authenticated owner still receives ALLOW-CRED.
+    const unauth_id = try addTestLocalClient(server, "GuestWa", null);
+    const unauth = server.connFor(unauth_id).?;
+    unauth.is_tls = true;
+    unauth.test_sendq_capture = true;
+    const wa_auth_alice = try irc_line.parseLine("WEBAUTHN AUTH alice");
+    try server.handleWebauthn(unauth, &wa_auth_alice);
+    try expectContains(unauth.send_buf[0..unauth.send_len], "AUTH-CHALLENGE ");
+    try std.testing.expect(std.mem.indexOf(u8, unauth.send_buf[0..unauth.send_len], "ALLOW-CRED") == null);
+
+    resetTestSendQ(unauth);
+    const wa_auth_missing = try irc_line.parseLine("WEBAUTHN AUTH nonexistent");
+    try server.handleWebauthn(unauth, &wa_auth_missing);
+    try expectContains(unauth.send_buf[0..unauth.send_len], "AUTH-CHALLENGE ");
+    try std.testing.expect(std.mem.indexOf(u8, unauth.send_buf[0..unauth.send_len], "ALLOW-CRED") == null);
+
+    resetTestSendQ(auth);
+    try server.handleWebauthn(auth, &wa_auth_alice);
+    try expectContains(auth.send_buf[0..auth.send_len], "ALLOW-CRED credAliceWa1");
+
+    // 4. RESETPASS request per-IP throttle never locks out the target account's login;
+    //    RESETPASS confirm bad codes trigger login lockout.
+    const req_id = try addTestLocalClient(server, "ResetReq", null);
+    const req = server.connFor(req_id).?;
+    req.is_tls = true;
+    req.test_sendq_capture = true;
+    req.session.addCap(.standard_replies);
+    req.session.setRealHost("198.51.100.42");
+    req.peer_addr = .{ .ipv4 = .{ 198, 51, 100, 42 } };
+    const req_lv = try irc_line.parseLine("RESETPASS alice");
+    for (0..5) |_| {
+        resetTestSendQ(req);
+        try server.handleResetpass(req, &req_lv);
+        try std.testing.expect(std.mem.indexOf(u8, req.send_buf[0..req.send_len], "RATE_LIMITED") == null);
+    }
+    resetTestSendQ(req);
+    try server.handleResetpass(req, &req_lv);
+    try expectContains(req.send_buf[0..req.send_len], "RATE_LIMITED");
+    // Target account login from a different IP must NOT be locked out by request spam.
+    var other_ip = ConnState.init(-1);
+    other_ip.session.setRealHost("203.0.113.7");
+    other_ip.peer_addr = .{ .ipv4 = .{ 203, 0, 113, 7 } };
+    try std.testing.expect(server.loginLockedFor(&other_ip, "alice") == null);
+
+    const conf_id = try addTestLocalClient(server, "ResetConf", null);
+    const conf = server.connFor(conf_id).?;
+    conf.is_tls = true;
+    conf.test_sendq_capture = true;
+    conf.session.addCap(.standard_replies);
+    conf.session.setRealHost("203.0.113.88");
+    conf.peer_addr = .{ .ipv4 = .{ 203, 0, 113, 88 } };
+    const bad_conf = try irc_line.parseLine("RESETPASS alice ffffffffffffffffffffffffffffffff new-password-999");
+    server.world.lockWrite();
+    defer server.world.unlockWrite();
+    var locked = false;
+    for (0..20) |_| {
+        resetTestSendQ(conf);
+        try server.handleResetpass(conf, &bad_conf);
+        if (server.loginLockedFor(conf, "alice") != null) {
+            locked = true;
+            break;
+        }
+    }
+    try std.testing.expect(locked);
+    resetTestSendQ(conf);
+    try server.handleResetpass(conf, &bad_conf);
+    try expectContains(conf.send_buf[0..conf.send_len], "Too many failed login attempts");
 }

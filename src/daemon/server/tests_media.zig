@@ -7560,6 +7560,7 @@ test "durable revocation recovery CLEAR retains usable codes on every persistenc
         defer server.deinit();
         const id = try totpAtomicClientForTest(server);
         const conn = server.connFor(id).?;
+        conn.session.auth_factor = .passkey;
         conn.test_sendq_capture = true;
         conn.session.addCap(.standard_replies);
         const before = try tmp.dir.readFileAlloc(std.testing.io, "recovery-clear.wal", a, .limited(1 << 20));
@@ -7610,6 +7611,7 @@ test "durable revocation recovery CLEAR ambiguous IO reports failure retains liv
             defer server.deinit();
             const id = try totpAtomicClientForTest(server);
             const conn = server.connFor(id).?;
+            conn.session.auth_factor = .passkey;
             conn.test_sendq_capture = true;
             conn.session.addCap(.standard_replies);
             store.setPreparedIoFault(fault);
@@ -7630,6 +7632,7 @@ test "durable revocation recovery CLEAR ambiguous IO reports failure retains liv
         defer server.deinit();
         const id = try totpAtomicClientForTest(server);
         const conn = server.connFor(id).?;
+        conn.session.auth_factor = .passkey;
         conn.test_sendq_capture = true;
         try totpAtomicLineForTest(server, id, "RECOVERYCODES CLEAR");
         try expectContains(conn.send_buf[0..conn.send_len], "RECOVERYCODES: all recovery codes cleared");
@@ -7728,6 +7731,7 @@ test "durable revocation managed WEBPUSH mutations retain prior subscriptions ac
             server_mod.current_reactor = &server.reactors[0];
             const id = try totpAtomicClientForTest(server);
             const conn = server.connFor(id).?;
+            conn.session.auth_factor = .passkey;
             conn.test_sendq_capture = true;
             conn.session.addCap(.standard_replies);
             const endpoint = "https://push.example.invalid/original";
@@ -7829,6 +7833,7 @@ test "durable revocation WEBPUSH rejects invalid persisted lists without truncat
         server.webpush_worker = &worker;
         const id = try totpAtomicClientForTest(server);
         const conn = server.connFor(id).?;
+        conn.session.auth_factor = .passkey;
         conn.test_sendq_capture = true;
         conn.session.addCap(.standard_replies);
         var key_buffer: [std.base64.url_safe_no_pad.Encoder.calcSize(65)]u8 = undefined;
@@ -7886,6 +7891,7 @@ test "durable revocation WEBPUSH unsubscribe ambiguous IO keeps live subscriptio
             server.webpush_worker = &worker;
             const id = try totpAtomicClientForTest(server);
             const conn = server.connFor(id).?;
+            conn.session.auth_factor = .passkey;
             conn.test_sendq_capture = true;
             conn.session.addCap(.standard_replies);
             store.setPreparedIoFault(fault);
@@ -7908,6 +7914,7 @@ test "durable revocation WEBPUSH unsubscribe ambiguous IO keeps live subscriptio
         server.webpush_worker = &worker;
         const id = try totpAtomicClientForTest(server);
         const conn = server.connFor(id).?;
+        conn.session.auth_factor = .passkey;
         conn.test_sendq_capture = true;
         const subs = try server.webpushLoadStrict(&services, "kain");
         defer webpush_mod.freeList(a, subs);

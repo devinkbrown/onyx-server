@@ -49,6 +49,8 @@ pub fn handleRegister(self: anytype, conn: *ConnState, parsed: *const irc_line.L
     if (!self.authenticationAvailable())
         return self.failReply(conn, "REGISTER", "TEMPORARILY_UNAVAILABLE", "Account storage requires recovery");
     const svc = self.account_services orelse return self.failReply(conn, "REGISTER", "TEMPORARILY_UNAVAILABLE", "Account registration is unavailable");
+    if (!conn.is_tls)
+        return self.failReply(conn, "REGISTER", "INSECURE_TRANSPORT", "Account registration requires TLS");
     if (parsed.param_count < 3) {
         try self.failReply(conn, "REGISTER", "NEED_MORE_PARAMS", "Usage: REGISTER <account> <email|*> <password>");
         return;
@@ -954,6 +956,9 @@ pub fn handleResetpass(self: anytype, conn: *ConnState, parsed: *const irc_line.
 
     // Confirm form: RESETPASS <account> <code> <new-password>.
     if (p.len >= 3 and p[1].len != 0 and p[2].len != 0) {
+        if (!conn.is_tls)
+            return self.failReply(conn, "RESETPASS", "INSECURE_TRANSPORT", "Completing a password reset requires TLS");
+        if (loginLockedFor(self, conn, account)) |retry_ms| return rejectLoginLocked(self, conn, retry_ms);
         // Completion dispatch owns World across code validation, Services
         // admission and consumption; no timer or other reactor can replace
         // or expire this pending record between those operations.
@@ -971,19 +976,37 @@ pub fn handleResetpass(self: anytype, conn: *ConnState, parsed: *const irc_line.
                 // inside the same World cut, after the durable acceptance.
                 const consumed = self.reset_store.cancel(account);
                 std.debug.assert(consumed);
+                loginRecordSuccess(self, conn, account);
                 var buf: [default_reply_bytes]u8 = undefined;
                 const line = std.fmt.bufPrint(&buf, ":{s} RESETPASS SUCCESS {s} :Password reset; log in with your new password\r\n", .{ self.serverName(), account }) catch return;
                 try appendToConn(conn, line);
             },
-            .no_request => try self.failReply(conn, "RESETPASS", "NO_REQUEST", "No password reset is pending for that account"),
-            .expired => try self.failReply(conn, "RESETPASS", "EXPIRED", "That reset code has expired; request a new one"),
-            .bad_token => try self.failReply(conn, "RESETPASS", "BAD_CODE", "Incorrect reset code"),
-            .too_many_attempts => try self.failReply(conn, "RESETPASS", "TOO_MANY_ATTEMPTS", "Too many incorrect codes; request a new reset"),
+            .no_request => {
+                loginRecordFailure(self, conn, account);
+                try self.failReply(conn, "RESETPASS", "NO_REQUEST", "No password reset is pending for that account");
+            },
+            .expired => {
+                loginRecordFailure(self, conn, account);
+                try self.failReply(conn, "RESETPASS", "EXPIRED", "That reset code has expired; request a new one");
+            },
+            .bad_token => {
+                loginRecordFailure(self, conn, account);
+                try self.failReply(conn, "RESETPASS", "BAD_CODE", "Incorrect reset code");
+            },
+            .too_many_attempts => {
+                loginRecordFailure(self, conn, account);
+                try self.failReply(conn, "RESETPASS", "TOO_MANY_ATTEMPTS", "Too many incorrect codes; request a new reset");
+            },
         }
         return;
     }
 
     // Request form: RESETPASS <account>. Email transport is mandatory.
+    if (loginLockedFor(self, conn, account)) |retry_ms| return rejectLoginLocked(self, conn, retry_ms);
+    if (loginThrottleIp(conn)) |ip| {
+        if (!self.reset_store.allowIpRequest(ip, now_u))
+            return self.failReply(conn, "RESETPASS", "RATE_LIMITED", "Too many password reset requests; try again later");
+    }
     const ms = self.config.mail_sender orelse
         return self.failReply(conn, "RESETPASS", "UNAVAILABLE", "Email password reset is not configured on this server");
     const io = self.config.crypto_io orelse return resetGenericReply(self, conn);
@@ -1533,10 +1556,16 @@ pub fn verifyCredentialEnrollStepUp(
         try self.failReply(conn, cmd_name, "STEPUP_REQUIRED", usage);
         return false;
     }
-    _ = svc.identifyAccount(account, pw) catch {
-        loginRecordFailure(self, conn, account);
-        try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
-        return false;
+    _ = svc.identifyAccount(account, pw) catch |err| switch (err) {
+        error.AuthFailed, error.NotFound => {
+            loginRecordFailure(self, conn, account);
+            try queueNumeric(conn, .ERR_PASSWDMISMATCH, &.{}, "Invalid account, password, or authentication code");
+            return false;
+        },
+        else => {
+            try self.failReply(conn, cmd_name, "TEMPORARILY_UNAVAILABLE", "Could not verify password");
+            return false;
+        },
     };
     if (self.totpRequired(account)) {
         if (!conn.is_tls) {
