@@ -132,6 +132,61 @@ not instructions to resume an obsolete job or rerun an unchanged gate. The
 is the current daemon/service-kit/test-speed closeout; it does not claim every
 roadmap requirement was completed.
 
+## Waves 1–36 in-repo implementation evidence
+
+The local `main` series after `62db0609` (`v0.13.0`) records in-repo
+implementation and verification across six batches (36 waves), without closing
+live-fleet, client-repository, or foreign-kernel acceptance rows:
+
+- **Security, crypto, TLS, mTLS, and PQC** (`d549af1f`, `be3d29cd`, `82a1d43f`,
+  `5b97555b`, `dbd8b867`, `1838362f`, `84bdef43`): removed Linux/FreeBSD kTLS
+  offload; expanded `ct-check` to 15 primitives plus constant-time composite
+  ECDSA and ACME PQ isolation; migrated account passwords to Argon2id A3 with
+  transparent rehash and enforced the 4096-iteration RFC 7677 SCRAM floor
+  (including test-only allocation-failure sweeps in `65e914b3`); added egress
+  SSRF policy, storage key file/rotation, and live `REHASH` TLS knobs; added
+  mTLS P-384 and multi-cert X.509 client chains plus CLI ML-DSA keygen/inspect.
+- **IRCv3, IRCX, moderation, undo, and previews** (`621f3a70`, `50e550ee`,
+  `83f21401`, `584ef988`, `481a880d`, `eee62668`): CHATHISTORY/MARKREAD/multiline
+  fixes; self/DM `REDACT` and account-aware `EDIT` with signed S2S relay;
+  `SACCESS` expiry v2, `ACCESS` expiry reminder ledger, and Web Push retry;
+  end-to-end `filehost` wiring; `P07`/`P08`/`Q01` structured previews/summaries;
+  `Q02` `.help_long`, conflict-checked `ACCESS UNDO` ledger (`Q05`), startup-only
+  config classification (`Q07`), offline `--diag-bundle` (`Q08`), quiet routine
+  cloak rotation (`Q10`), and cloak-aware `ACCESS PREVIEW` (`P08`).
+- **Sessions, mesh, persistence, and Helix** (`7846924c`, `5b18dfa0`,
+  `648b477c`, `530e29b5`, `dbe0f076`, `ec442978`, `99a5c4c5`, `3bba8f5f`):
+  live canonical session attachment/lease preference; mesh `WARD` tombstones,
+  multi-hop relay, and partition-heal anti-entropy kick; bucket-scoped `M03`
+  digest sync; Lotus `O(1)` indexes and batched durability; opt-in `OroStore`
+  exclusive lock and WAL salvage; `SCCH`/`ORST` Helix checkpoints and eager
+  stale `DROP` reap; live Linux WebTransport TLS rotation and recorder drain.
+- **Media, WebTransport, WASM, and reactor performance** (`06d34ef7`, `889fbb4a`,
+  `546f8b1b`, `b8172ed7`, `dce2a9d8`, `3826f6fc`, `e9e0a4d7`, `b9110d8e`,
+  `b17ee9e9`, `c4eb17dd`, `0bbabfd7`, `481a880d`): lazy 4 MiB media buffers;
+  QUIC/WebTransport hardening, DTLS-SRTP AEAD-GCM, honest `fec=none`, adaptive
+  video pacing; spin-pause backoff, zero-alloc TLS 1.3/1.2 record seal/open,
+  `O(N)` fanout dedup, `server.zig` module extractions, cached hostname checks
+  and live `rate_budget_governor` shedding; WASM Cadence framing, 8-slot pool,
+  and DSP/MAC primitives.
+- **Setup, maintenance, BSD/macOS packaging, CI, and release hardening**
+  (`189dc221`, `65e914b3`, `9ea8ea0c`, plus Waves 34–35): setup `[resources]`
+  sizing, offline mesh-enrollment ticket review, supervised maintenance
+  checklists, and portable OS guidance; FreeBSD/macOS `kqueue` parity, FreeBSD
+  `rc.d`, macOS `launchd` plist, and `tools/test_bsd_packaging.py`; `zig build
+  release-safe`, expanded CI format/toolkit/BSD/cross-target/`gap_holds` gates,
+  `ONYX_RELEASE_OPTIMIZE` (`safe` default, `fast` opt-in), multi-arch keyless
+  OIDC release workflow, and multi-arch `packaging/Dockerfile` with
+  `HEALTHCHECK`.
+
+**Boundaries preserved unchanged:** the summary counts above remain
+**30 accepted, 25 partial, 43 open**. Live-fleet acceptance on `eshmaki.me` and
+`ircx.us`, external client-repository (`onyx`) work, and native execution on
+FreeBSD, OpenBSD, macOS, and Windows hosts remain separate external gates. All
+`src/daemon/gap_holds.zig` holds (unwired FEC/congestion modules, absent
+`WEBIRC`/`STARTTLS`/`IDENT`/second WAL/prototype ring, Linux `MissingOp`/
+`Unsupported` refusals for foreign kernels) stay intact.
+
 ## Changing a status
 
 Bind new evidence to the exact input source, target, compiler, command and test

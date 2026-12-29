@@ -11,8 +11,10 @@ run is the one from source.
 | Path | What it produces | When to use it |
 |---|---|---|
 | `zig build` | `zig-out/bin/onyx-server` (debug / local) | Development, smoke tests |
+| `zig build release-safe` | `zig-out/bin/onyx-server` (ReleaseSafe, stripped) | Safety-checked local production binary |
+| `zig build release` | `zig-out/bin/onyx-server` (ReleaseFast, stripped) | Opt-in fast local production binary |
 | `zig build package --prefix <dir>` | staged daemon + reference config + target-specific deployment assets | Production install from a built tree |
-| `packaging/release.sh` | `dist/onyx-server-<version>-x86_64-linux-musl` + `SHA256SUMS` + SBOM + provenance | Reproducible attested static binary |
+| `packaging/release.sh` | `dist/onyx-server-<version>-<target>` (default `ReleaseSafe`) + `SHA256SUMS` + SBOM + provenance | Reproducible attested static binary |
 
 Read the source version in [`build.zig.zon`](../build.zig.zon). Build from a
 clean checkout and verify the source and compiler inputs with the release
@@ -21,8 +23,11 @@ record the deployed artifact, supervisor, and acceptance evidence.
 
 Public download assets have their own version, signatures and evidence.
 Tagged `v*` releases are built, reproduced, verified (`packaging/release.sh`
-and `packaging/verify-release.sh`), and published automatically with source
-archives and attested assets by [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+and `packaging/verify-release.sh` with `ONYX_RELEASE_OPTIMIZE=safe`),
+keyless-signed via Sigstore OIDC (`sigstore/cosign-installer`), and published
+automatically for both `x86_64-linux-musl` and `aarch64-linux-musl` with
+per-target attestation archives by
+[`.github/workflows/release.yml`](../.github/workflows/release.yml).
 The [`v0.5.6` release](https://github.com/devinkbrown/onyx-server/releases/tag/v0.5.6)
 is a historical unsigned publication superseded by `v0.13.0`; check an
 asset's own manifest and verify any configured signer before using it. The
@@ -115,9 +120,12 @@ Point every enabled mutable feature (ACME, logs, databases, media caches) to
 the deliberate writable volume. Logs use inherited stdout/stderr by default;
 bound retention using your container runtime's logging settings.
 
-The image copies the static musl release artifact to
-`/usr/local/bin/onyx-server`; Alpine supplies the runtime filesystem and account
-metadata. No shell wrapper or OpenRC daemon is launched in the container.
+The image selects the matching static musl release artifact using
+`ARG TARGETARCH=amd64` (`amd64` -> `x86_64-linux-musl`, `arm64` ->
+`aarch64-linux-musl`), installs it to `/usr/local/bin/onyx-server`, and defines
+a `HEALTHCHECK` running `/usr/local/bin/onyx-server --version`; Alpine supplies
+the runtime filesystem and account metadata. No shell wrapper or OpenRC daemon
+is launched in the container.
 Arguments after the image name replace the default config argument, allowing
 preflight with `--check-config /data/onyx-server.toml`. Run that against a
 provisioned volume before starting the daemon. Container read-only-root and
@@ -166,8 +174,12 @@ Any standard IRC client works too — point it at `localhost:6667` (or `6697` wi
 ## Reproducible releases (trust, not faith)
 
 Release tooling supports `x86_64-linux-musl` (default) and
-`aarch64-linux-musl`, with explicit `baseline` CPU and ReleaseFast optimization.
-Use a separate output directory for each target:
+`aarch64-linux-musl`, with explicit `baseline` CPU and
+`ONYX_RELEASE_OPTIMIZE=safe` (`ReleaseSafe`, default) or opt-in
+`ONYX_RELEASE_OPTIMIZE=fast` (`ReleaseFast`). Both `release.sh` and
+`verify-release.sh` reject any other value and bind the exact flag into
+`onyx-server.build.json`, `onyx-server.cdx.json`, and
+`onyx-server.provenance.json`. Use a separate output directory for each target:
 
 ```sh
 packaging/release.sh dist/x86_64 x86_64-linux-musl
