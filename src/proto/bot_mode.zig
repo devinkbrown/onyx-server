@@ -293,7 +293,7 @@ test "GAP-P0c WHOIS 335 follows bot mode while the registry and board stay uncal
     };
     defer std.testing.allocator.free(fantasy_text);
     try std.testing.expect(std.mem.indexOf(u8, text, "const bot_registry_mod = @import(\"bot_registry.zig\");") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "const announce_board_mod = @import(\"announce_board.zig\");") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "announce_board.zig") == null);
     // BOTGRANT records the account so isBot matches the grant. The registry
     // does not build WHOIS 335 and does not answer channel ! commands.
     try std.testing.expect(std.mem.indexOf(u8, webhook_text, "self.bot_registry.register(") != null or std.mem.indexOf(u8, text, "self.bot_registry.register(") != null);
