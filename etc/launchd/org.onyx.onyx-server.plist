@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
+SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.onyx.onyx-server</string>
+    <key>UserName</key>
+    <string>_onyx</string>
+    <key>GroupName</key>
+    <string>_onyx</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/onyx-server</string>
+        <string>/usr/local/etc/onyx-server/onyx-server.toml</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/var/db/onyx-server</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/var/log/onyx-server/stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/onyx-server/stderr.log</string>
+</dict>
+</plist>

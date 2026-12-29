@@ -17,7 +17,7 @@ pub const Identity = struct {
 };
 pub const Error = error{ Unsupported, StatFailed, NotRegular, IdentityMismatch, WouldBlock, LockFailed };
 const supported = switch (builtin.os.tag) {
-    .linux, .openbsd, .freebsd, .windows => true,
+    .linux, .openbsd, .freebsd, .macos, .windows => true,
     else => false,
 };
 

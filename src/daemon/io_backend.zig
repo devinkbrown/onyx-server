@@ -2072,7 +2072,7 @@ pub fn refuseForeignCapsule() error{Unsupported}!void {
 
 fn kqueueOs() bool {
     return switch (builtin.os.tag) {
-        .freebsd, .openbsd, .netbsd, .dragonfly => true,
+        .freebsd, .openbsd, .netbsd, .dragonfly, .macos => true,
         else => false,
     };
 }

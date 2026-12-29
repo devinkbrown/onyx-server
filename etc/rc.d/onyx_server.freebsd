@@ -1,0 +1,53 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Devin Brown <devin.kyle.brown@gmail.com>
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# PROVIDE: onyx_server
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="onyx_server"
+rcvar="onyx_server_enable"
+
+load_rc_config "${name}"
+
+: "${onyx_server_enable:=NO}"
+: "${onyx_server_user:=_onyx}"
+: "${onyx_server_group:=_onyx}"
+: "${onyx_server_config:=/usr/local/etc/onyx-server/onyx-server.toml}"
+: "${onyx_server_bin:=/usr/local/bin/onyx-server}"
+
+pidfile="/var/run/onyx-server/onyx-server.pid"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} -u ${onyx_server_user} -- ${onyx_server_bin} ${onyx_server_config}"
+procname="${onyx_server_bin}"
+
+extra_commands="configtest reload"
+configtest_cmd="onyx_server_configtest"
+start_precmd="onyx_server_precmd"
+reload_cmd="onyx_server_reload"
+
+onyx_server_configtest()
+{
+    "${onyx_server_bin}" --check-config "${onyx_server_config}"
+}
+
+onyx_server_precmd()
+{
+    install -d -o "${onyx_server_user}" -g "${onyx_server_group}" -m 0750 /var/run/onyx-server
+    onyx_server_configtest
+}
+
+onyx_server_reload()
+{
+    if [ -z "${rc_pid}" ]; then
+        echo "${name} not running?" >&2
+        return 1
+    fi
+    onyx_server_configtest || return 1
+    kill -USR2 "${rc_pid}"
+}
+
+run_rc_command "$1"

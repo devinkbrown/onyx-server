@@ -1960,7 +1960,8 @@ pub fn build(b: *std.Build) void {
     //   etc/conf.d/onyx-server                     (Linux/OpenRC asset)
     //   libexec/onyx-server-helper                   (OpenBSD only)
     //   libexec/onyx-server-policy                   (OpenBSD only)
-    //   etc/rc.d/onyx_server                        (OpenBSD only)
+    //   etc/rc.d/onyx_server                         (OpenBSD / FreeBSD)
+    //   Library/LaunchDaemons/org.onyx.onyx-server.plist (macOS only)
     // The helper is a separate, non-setuid executable. Keep its privileged
     // boundary in ReleaseSafe even when the daemon package uses ReleaseFast.
     const helper_step = b.step("native-service-helper", "Build and stage the OpenBSD service helper (ReleaseSafe) in libexec");
@@ -2041,6 +2042,10 @@ pub fn build(b: *std.Build) void {
         package_step.dependOn(&b.addInstallFile(b.path("etc/systemd/onyx-server.service"), "lib/systemd/system/onyx-server.service").step);
         package_step.dependOn(&b.addInstallFile(b.path("etc/openrc/onyx-server"), "etc/init.d/onyx-server").step);
         package_step.dependOn(&b.addInstallFile(b.path("etc/openrc/onyx-server.confd"), "etc/conf.d/onyx-server").step);
+    } else if (os_tag == .freebsd) {
+        package_step.dependOn(&b.addInstallFile(b.path("etc/rc.d/onyx_server.freebsd"), "etc/rc.d/onyx_server").step);
+    } else if (os_tag == .macos) {
+        package_step.dependOn(&b.addInstallFile(b.path("etc/launchd/org.onyx.onyx-server.plist"), "Library/LaunchDaemons/org.onyx.onyx-server.plist").step);
     } else if (os_tag == .windows) {
         package_step.dependOn(&b.addInstallFile(b.path("packaging/onyx-server.windows.quickstart.toml"), "etc/onyx-server/onyx-server.windows.quickstart.toml").step);
     }

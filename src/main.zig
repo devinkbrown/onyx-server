@@ -3697,7 +3697,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("onyx-server: fatal — cannot start server: {s}\n", .{@errorName(err)});
         const reactor = switch (comptime builtin.os.tag) {
             .windows => "IOCP",
-            .freebsd, .openbsd, .netbsd, .dragonfly => "kqueue",
+            .freebsd, .openbsd, .netbsd, .dragonfly, .macos => "kqueue",
             else => "io_uring on a 64-bit Linux kernel",
         };
         std.debug.print("onyx-server: the reactor requires {s}.\n", .{reactor});
@@ -4638,7 +4638,7 @@ pub fn main(init: std.process.Init) !void {
     if (comptime builtin.os.tag == .windows) if (windows_transfer != null) if (wt_listener) |*owner|
         std.debug.print("onyx-server: WebTransport inherited UDP :{d} (QUIC/HTTP3 → loopback IRC :{d})\n", .{ owner.port, owner.irc_port });
 
-    if (comptime builtin.os.tag != .windows) {
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .openbsd) {
         if (srv_cfg.filehost_enabled) {
             try srv.startFilehost(init.io);
             if (srv.filehost_listener) |*fl| {
@@ -4649,7 +4649,7 @@ pub fn main(init: std.process.Init) !void {
 
     const reactor = switch (comptime builtin.os.tag) {
         .windows => "IOCP",
-        .freebsd, .openbsd, .netbsd, .dragonfly => "kqueue",
+        .freebsd, .openbsd, .netbsd, .dragonfly, .macos => "kqueue",
         else => "Ringlane io_uring",
     };
     std.debug.print(

@@ -23,7 +23,7 @@ const PortableRing = struct {
 
     pub fn init(entries: u16, features: ringlane.RingFeatures) !PortableRing {
         const family: io_backend.Family = switch (builtin.os.tag) {
-            .openbsd, .freebsd, .netbsd, .dragonfly => .kqueue,
+            .openbsd, .freebsd, .netbsd, .dragonfly, .macos => .kqueue,
             .windows => .iocp,
             else => return error.Unsupported,
         };
