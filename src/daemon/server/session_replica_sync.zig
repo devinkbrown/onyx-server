@@ -1482,6 +1482,50 @@ pub fn stageSessionMigration(
 /// restore; false if no replica was staged or it failed to decode. The entry
 /// stays staged so concurrent clients may attach until its TTL expires.
 /// Caller has ALREADY passed the mesh token HMAC/expiry/account gates.
+pub fn isGuestPlaceholderNick(nick: []const u8, account: []const u8) bool {
+    if (account.len == 0 or nick.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(account, nick)) return false;
+    return std.ascii.eqlIgnoreCase(nick, "guest") or
+        std.ascii.startsWithIgnoreCase(nick, "guest-");
+}
+
+pub fn canAdoptAccountNick(self: anytype, id: client_model.ClientId, conn: *ConnState, account: []const u8) bool {
+    if (account.len == 0 or account.len > self.config.nicklen) return false;
+    if (!self.isValidNickCached(account)) return false;
+    if (self.saccess.matchNick(account) != null) return false;
+    if (self.nickReservationBlocks(conn, account) != null) return false;
+    const wid = worldIdFromClient(id);
+    if (self.world.findNick(account)) |owner| {
+        if (!owner.eql(wid) and !self.nickHeldBySameAccount(account, account, wid)) return false;
+    }
+    if (self.findRemoteWhois(account)) |remote| {
+        if (!std.ascii.eqlIgnoreCase(remote.account, account)) return false;
+    }
+    return true;
+}
+
+pub fn tryRenameGuestToAccountNick(self: anytype, id: client_model.ClientId, conn: *ConnState, account: []const u8) void {
+    if (!isGuestPlaceholderNick(conn.session.displayName(), account)) return;
+    if (!canAdoptAccountNick(self, id, conn, account)) return;
+    if (conn.session.account() == null) {
+        _ = self.claimAccountAttachNick(id, conn, account) catch false;
+        return;
+    }
+    var nick_buf: [client_model.MAX_NICK_BYTES + 8]u8 = undefined;
+    const line = std.fmt.bufPrint(&nick_buf, "NICK {s}", .{account}) catch return;
+    const parsed = server_mod.irc_line.parseLine(line) catch return;
+    self.handleNickChange(id, conn, &parsed) catch {};
+}
+
+fn canonicalizeGuestResumeSnapNick(self: anytype, id: client_model.ClientId, conn: *ConnState, account: []const u8, snap: *migration_relay.Snapshot) void {
+    if (!std.ascii.eqlIgnoreCase(snap.account, account)) return;
+    if (!isGuestPlaceholderNick(snap.nick, account)) return;
+    if (!canAdoptAccountNick(self, id, conn, account)) return;
+    const canonical = self.allocator.dupe(u8, account) catch return;
+    self.allocator.free(snap.nick);
+    snap.nick = canonical;
+}
+
 pub fn restoreStagedMigration(
     self: anytype,
     id: client_model.ClientId,
@@ -1506,6 +1550,7 @@ pub fn restoreStagedMigration(
 
     var snap = migration_relay.Snapshot.decode(self.allocator, entry.snapshot) catch return false;
     defer snap.deinit(self.allocator);
+    canonicalizeGuestResumeSnapNick(self, id, conn, account, &snap);
 
     if (attachment_transfer == null)
         return restoreAndBindMigrationSnapshot(self, id, conn, account, session_token, bind_kind, &snap);
@@ -1539,6 +1584,7 @@ pub fn restoreEncodedMigrationSnapshot(
     if (self.sessionAttachmentFenced(session_token, null)) return false;
     var snap = migration_relay.Snapshot.decode(self.allocator, bytes) catch return false;
     defer snap.deinit(self.allocator);
+    canonicalizeGuestResumeSnapNick(self, id, conn, account, &snap);
     return restoreAndBindMigrationSnapshot(self, id, conn, account, session_token, bind_kind, &snap);
 }
 
@@ -1593,6 +1639,7 @@ pub fn restoreExactAttachment(
     if (ticket.snapshot()) |bytes| {
         var snap = migration_relay.Snapshot.decode(self.allocator, bytes) catch return .retryable;
         defer snap.deinit(self.allocator);
+        canonicalizeGuestResumeSnapNick(self, id, conn, account, &snap);
         if (!migrationRestorePreflight(self, id, conn, account, &snap)) return .retryable;
         if (!restoreAndBindMigrationSnapshotWithTicket(
             self,
@@ -1618,6 +1665,7 @@ pub fn restoreExactAttachment(
     delivery_ticket.release();
     ticket.finish();
     self.bindDeferredSessionMeshAnnouncements(id, conn, session_token);
+    tryRenameGuestToAccountNick(self, id, conn, account);
     return .reclaimed;
 }
 
@@ -1639,6 +1687,7 @@ pub fn restoreEncodedMigrationSnapshotReplacingAttachment(
     if (self.sessionAttachmentFenced(session_token, null)) return false;
     var snap = migration_relay.Snapshot.decode(self.allocator, bytes) catch return false;
     defer snap.deinit(self.allocator);
+    canonicalizeGuestResumeSnapNick(self, id, conn, account, &snap);
     if (!migrationRestorePreflight(self, id, conn, account, &snap)) return false;
 
     const new_client = monitorIdFromClient(id);

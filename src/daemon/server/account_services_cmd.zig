@@ -348,6 +348,13 @@ pub fn handleIdentify(self: anytype, conn: *ConnState, parsed: *const irc_line.L
         const canonical = verified.identified.name.asSlice();
         return attachPasswordIdentity(self, conn, canonical, totp_required, verifier_proof);
     }
+    const canonical = verified.identified.name.asSlice();
+    if (conn.is_tls and conn.session.registered() and conn.session.account() == null and
+        conn.s2s == null and conn.s2s_secured == null and
+        server_mod.LinuxServer.isGuestPlaceholderNick(conn.session.displayName(), canonical))
+    {
+        if (try tryAttachLiveCanonicalForPlainIdentify(self, conn, canonical)) return;
+    }
     return finishPasswordIdentify(self, conn, account, true);
 }
 
@@ -370,7 +377,9 @@ fn hasCanonicalDetachedAttachment(self: anytype, account: []const u8, rows: []co
         defer self.allocator.free(bytes);
         var snapshot = migration_relay.Snapshot.decode(self.allocator, bytes) catch continue;
         defer snapshot.deinit(self.allocator);
-        if (std.mem.eql(u8, snapshot.account, account) and std.mem.eql(u8, snapshot.nick, account)) return true;
+        if (std.mem.eql(u8, snapshot.account, account) and
+            (std.mem.eql(u8, snapshot.nick, account) or server_mod.LinuxServer.isGuestPlaceholderNick(snapshot.nick, account)))
+            return true;
     }
     return false;
 }
@@ -390,6 +399,98 @@ fn beginExactPasswordAttachment(self: anytype, conn: *ConnState, account: []cons
     conn.resume_autojoin_deferred = true;
     conn.resume_autojoin_deadline_ms = proof.deadline_ms;
     loginRecordSuccess(self, conn, account);
+}
+
+fn tryAttachLiveCanonicalForPlainIdentify(self: anytype, conn: *ConnState, account: []const u8) !bool {
+    const id = idFromToken(conn.token);
+    const wid = worldIdFromClient(id);
+    const cid = monitorIdFromClient(id);
+    if (self.session_group_restart_required or !self.isValidNickCached(account) or
+        self.saccess.matchNick(account) != null or self.nickReservationBlocks(conn, account) != null)
+        return false;
+    const rows = self.sessions.copySessionsAlloc(self.allocator, account) catch return false;
+    defer self.allocator.free(rows);
+    if (rows.len >= self.config.session_max_per_account) return false;
+
+    var local_snapshot: ?[]u8 = null;
+    defer if (local_snapshot) |bytes| self.allocator.free(bytes);
+    const source: PasswordAttachSource = switch (self.canonicalSessionCandidateFromRows(cid, account, account, rows)) {
+        .local => |token| local: {
+            for (rows) |row| {
+                if (!row.attached or row.client == cid or !std.crypto.timing_safe.eql(sessions_mod.Token, row.token, token)) continue;
+                const source_id = clientIdFromMonitor(row.client);
+                const sibling = self.connFor(source_id) orelse continue;
+                if (!sibling.session.registered() or sibling.closing or sibling.s2s != null or sibling.s2s_secured != null) continue;
+                const sibling_account = sibling.session.account() orelse continue;
+                if (!std.mem.eql(u8, sibling_account, account) or !std.mem.eql(u8, sibling.session.displayName(), account)) continue;
+                local_snapshot = self.encodeMigrationSnapshot(source_id, sibling) orelse return false;
+                break :local .{ .token = token, .snapshot = local_snapshot.?, .kind = .join_existing };
+            }
+            const now: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
+            const entry = self.trustedStagedSessionForAccount(token, account, now) orelse return false;
+            if (!self.tokenHasLiveMeshAttachmentLease(token, now)) return false;
+            break :local .{ .token = token, .snapshot = entry.snapshot, .kind = .{ .adopt_verified = true } };
+        },
+        .mesh => |token| mesh: {
+            const now: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
+            const entry = self.trustedStagedSessionForAccount(token, account, now) orelse return false;
+            if (!self.tokenHasLiveMeshAttachmentLease(token, now)) return false;
+            break :mesh .{ .token = token, .snapshot = entry.snapshot, .kind = .{ .adopt_verified = true } };
+        },
+        .none, .ambiguous, .blocked => return false,
+    };
+    if (self.sessionAttachmentFenced(source.token, null)) return false;
+    {
+        var snapshot = migration_relay.Snapshot.decode(self.allocator, source.snapshot) catch return false;
+        defer snapshot.deinit(self.allocator);
+        if (!std.mem.eql(u8, snapshot.account, account) or !std.mem.eql(u8, snapshot.nick, account))
+            return false;
+    }
+
+    // Retire guest rooms and guest presence before restoring canonical live state.
+    const channels = self.allocator.alloc([]const u8, self.world.channelCountOf(wid)) catch return false;
+    defer self.allocator.free(channels);
+    const count = self.world.channelsOf(wid, channels);
+    for (channels[0..count]) |channel| {
+        var name_buf: [client_model.MAX_CHANNEL_NAME_BYTES]u8 = undefined;
+        if (channel.len > name_buf.len) return false;
+        const name = name_buf[0..channel.len];
+        @memcpy(name, channel);
+        try self.partOne(id, conn, name, null);
+        if (conn.closing) return true;
+    }
+    if (self.world.channelCountOf(wid) != 0) return false;
+    if (!self.retireOrdinaryGuestForAccountBind(conn)) return false;
+    const old_nick = conn.session.displayName();
+    if (!std.ascii.eqlIgnoreCase(old_nick, account)) {
+        self.publishWhoisGone(conn, old_nick);
+        self.announceMembership(server_mod.presence_channel, old_nick, 0, false, server_mod.LinuxServer.membershipIdentityOf(conn), "");
+    }
+    const previous_factor = conn.session.auth_factor;
+    conn.session.auth_factor = .password;
+    if (!self.restoreBootstrapLiveMigrationSnapshot(id, conn, account, source.token, source.snapshot, source.kind)) {
+        conn.session.auth_factor = previous_factor;
+        try failAccountAttachAfterGuestRetirement(self, conn);
+        return true;
+    }
+    if (conn.closing) return true;
+    conn.session_mesh_announce_nick_change = false;
+    self.finishDeferredSessionAutojoin(id, conn, true);
+    if (self.refreshPortableSessionReplicas(id, conn, account, source.token))
+        self.flushDeferredSessionMeshAnnouncements(id, conn);
+    if (!try self.enforceE2eeSessionEligibility(id, conn)) return true;
+    loginRecordSuccess(self, conn, account);
+    recordAccountLogin(self, conn, account, .password, conn.session.tls_certfp orelse "");
+    self.restoreAccountMetadata(conn, account);
+    self.restoreAccountSilence(conn, account);
+    var buf: [default_reply_bytes]u8 = undefined;
+    const reply = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :You are now identified as {s}\r\n", .{ self.serverName(), conn.session.displayName(), account }) catch return true;
+    try emitReplyLine(conn, reply);
+    try self.deliverMemo(conn);
+    self.deliverWelcome(conn);
+    self.emitClientRegistered(id, conn);
+    self.evaluateNickProtection(conn);
+    return true;
 }
 
 fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, totp_verified: bool, verifier_proof: services_mod.PasswordVerifierProof) !void {
@@ -432,6 +533,11 @@ fn attachPasswordIdentity(self: anytype, conn: *ConnState, account: []const u8, 
                 }
                 local_snapshot = self.encodeMigrationSnapshot(source_id, sibling) orelse return attachUnavailable(self, conn);
                 break :local .{ .token = token, .snapshot = local_snapshot.?, .kind = .join_existing };
+            }
+            const now: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
+            if (self.trustedStagedSessionForAccount(token, account, now)) |entry| {
+                if (self.tokenHasLiveMeshAttachmentLease(token, now))
+                    break :local .{ .token = token, .snapshot = entry.snapshot, .kind = .{ .adopt_verified = true } };
             }
             break :local null;
         },
@@ -555,7 +661,15 @@ pub fn finishPasswordIdentify(self: anytype, conn: *ConnState, account: []const 
     recordAccountLogin(self, conn, account, .password, conn.session.tls_certfp orelse "");
     loginRecordSuccess(self, conn, account);
     const id = idFromToken(conn.token);
+    if (conn.session.account() == null and self.world.channelCountOf(worldIdFromClient(id)) == 0 and
+        server_mod.LinuxServer.isGuestPlaceholderNick(conn.session.displayName(), account))
+    {
+        _ = self.claimAccountAttachNick(id, conn, account) catch false;
+    }
     bindPasswordAccount(self, id, conn, account, "account authentication replaced operator authority");
+    if (server_mod.LinuxServer.isGuestPlaceholderNick(conn.session.displayName(), account)) {
+        self.tryRenameGuestToAccountNick(id, conn, account);
+    }
     self.restoreAccountMetadata(conn, account);
     self.restoreAccountSilence(conn, account);
     if (announce_proof) {

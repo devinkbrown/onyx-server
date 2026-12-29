@@ -20615,7 +20615,21 @@ pub const LinuxServer = struct {
         // EXTERNAL authority is selected before inserting the claimant:
         // a cap-bound insertion may evict the detached row we are about
         // to restore. Only a genuinely fresh login gets a new token.
-        if (!conn.sasl_external_authenticated) self.trackSession(id, conn);
+        const password_sasl_auto_attach = !conn.sasl_external_authenticated and
+            (conn.session.auth_factor == .password or conn.session.auth_factor == .scram) and
+            conn.session.account() != null and
+            (!conn.session.hasCap(.onyx_session_sync) or
+                session_replica_sync.isGuestPlaceholderNick(conn.session.displayName(), conn.session.account().?));
+        var password_attached = false;
+        if (password_sasl_auto_attach) {
+            const acct = conn.session.account().?;
+            password_attached = self.tryAttachLiveCanonicalSessionForLogin(id, conn, acct);
+            if (conn.closing) return;
+            if (!password_attached) {
+                session_replica_sync.tryRenameGuestToAccountNick(self, id, conn, acct);
+            }
+        }
+        if (!conn.sasl_external_authenticated and !password_attached) self.trackSession(id, conn);
         const external_outcome = if (conn.sasl_external_authenticated)
             try self.autoResumeExternalSession(id, conn, external_candidate)
         else
@@ -20632,7 +20646,7 @@ pub const LinuxServer = struct {
         self.publishUserConnectEvent(conn) catch {};
         // Apply any operator-approved vhost waiting for this account.
         self.maybeApplyApprovedVhost(id, conn);
-        if (external_outcome == .fresh) self.applyLoginJoinState(id, conn);
+        if (external_outcome == .fresh and !password_attached) self.applyLoginJoinState(id, conn);
         // Set the client's `location`/`country` metadata from GeoIP (or
         // the configured default) so `!weather` has a per-user location.
         self.setGeoLocation(conn);
@@ -44082,9 +44096,15 @@ pub const LinuxServer = struct {
         if (best.*) |*current| {
             if (std.crypto.timing_safe.eql(sessions_mod.Token, current.token, next.token)) {
                 // Same logical session seen from local + mesh: keep the stronger
-                // liveness and prefer a local restore path when either side has one.
-                if (next.liveness > current.liveness) current.liveness = next.liveness;
-                if (next.source == .local) current.source = .local;
+                // liveness and its source (so a live mesh lease supersedes a
+                // detached local row), preferring a local restore path when
+                // liveness is tied.
+                if (next.liveness > current.liveness) {
+                    current.liveness = next.liveness;
+                    current.source = next.source;
+                } else if (next.liveness == current.liveness and next.source == .local) {
+                    current.source = .local;
+                }
                 if (next.recency_ms > current.recency_ms) current.recency_ms = next.recency_ms;
                 if (next.revision) |rev| {
                     if (current.revision == null or rev.compare(current.revision.?) == .gt)
@@ -45265,6 +45285,69 @@ pub const LinuxServer = struct {
     }
 
     pub const ExactAttachmentResumeOutcome = session_replica_sync.ExactAttachmentResumeOutcome;
+    pub fn tryAttachLiveCanonicalSessionForLogin(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, account: []const u8) bool {
+        if (self.session_group_restart_required or conn.closing or conn.s2s != null or conn.s2s_secured != null) return false;
+        const cid = monitorIdFromClient(id);
+        const rows = self.sessions.copySessionsAlloc(self.allocator, account) catch return false;
+        defer self.allocator.free(rows);
+        if (rows.len >= self.config.session_max_per_account) return false;
+        switch (self.canonicalSessionCandidateFromRows(cid, account, account, rows)) {
+            .local => |token| {
+                for (rows) |row| {
+                    if (!row.attached or row.client == cid or !std.crypto.timing_safe.eql(sessions_mod.Token, row.token, token)) continue;
+                    const source_id = clientIdFromMonitor(row.client);
+                    const sibling = self.connFor(source_id) orelse continue;
+                    if (!sibling.session.registered() or sibling.closing or sibling.s2s != null or sibling.s2s_secured != null) continue;
+                    const sibling_account = sibling.session.account() orelse continue;
+                    if (!std.mem.eql(u8, sibling_account, account) or !std.mem.eql(u8, sibling.session.displayName(), account)) continue;
+                    const snap = self.encodeMigrationSnapshot(source_id, sibling) orelse return false;
+                    defer self.allocator.free(snap);
+                    if (self.sessionAttachmentFenced(token, null)) return false;
+                    if (!self.restoreBootstrapLiveMigrationSnapshot(id, conn, account, token, snap, .join_existing)) return false;
+                    if (conn.closing) return true;
+                    conn.session_mesh_announce_nick_change = false;
+                    self.finishDeferredSessionAutojoin(id, conn, true);
+                    if (self.refreshPortableSessionReplicas(id, conn, account, token))
+                        self.flushDeferredSessionMeshAnnouncements(id, conn);
+                    return true;
+                }
+                const now: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
+                const entry = self.trustedStagedSessionForAccount(token, account, now) orelse return false;
+                if (!self.tokenHasLiveMeshAttachmentLease(token, now)) return false;
+                if (self.sessionAttachmentFenced(token, null)) return false;
+                if (!self.restoreBootstrapLiveMigrationSnapshot(id, conn, account, token, entry.snapshot, .{ .adopt_verified = true })) return false;
+                if (conn.closing) return true;
+                conn.session_mesh_announce_nick_change = false;
+                self.finishDeferredSessionAutojoin(id, conn, true);
+                if (self.refreshPortableSessionReplicas(id, conn, account, token))
+                    self.flushDeferredSessionMeshAnnouncements(id, conn);
+                return true;
+            },
+            .mesh => |token| {
+                const now: i64 = @intCast(@min(self.meshWallMs(), @as(u64, std.math.maxInt(i64))));
+                const entry = self.trustedStagedSessionForAccount(token, account, now) orelse return false;
+                if (!self.tokenHasLiveMeshAttachmentLease(token, now)) return false;
+                if (self.sessionAttachmentFenced(token, null)) return false;
+                if (!self.restoreBootstrapLiveMigrationSnapshot(id, conn, account, token, entry.snapshot, .{ .adopt_verified = true })) return false;
+                if (conn.closing) return true;
+                conn.session_mesh_announce_nick_change = false;
+                self.finishDeferredSessionAutojoin(id, conn, true);
+                if (self.refreshPortableSessionReplicas(id, conn, account, token))
+                    self.flushDeferredSessionMeshAnnouncements(id, conn);
+                return true;
+            },
+            .none, .ambiguous, .blocked => return false,
+        }
+    }
+
+    pub fn isGuestPlaceholderNick(nick: []const u8, account: []const u8) bool {
+        return session_replica_sync.isGuestPlaceholderNick(nick, account);
+    }
+
+    pub fn tryRenameGuestToAccountNick(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, account: []const u8) void {
+        session_replica_sync.tryRenameGuestToAccountNick(self, id, conn, account);
+    }
+
     pub fn restoreExactAttachment(self: *LinuxServer, id: client_model.ClientId, conn: *ConnState, account: []const u8, session_token: sessions_mod.Token, attachment_id: sessions_mod.AttachmentId) ExactAttachmentResumeOutcome {
         if (conn.password_attachment_proof.account.len != 0) {
             // A snapshot-less rebind cannot install the authenticated identity.
@@ -45279,7 +45362,9 @@ pub const LinuxServer = struct {
             defer self.allocator.free(bytes);
             var snap = migration_relay.Snapshot.decode(self.allocator, bytes) catch return .retryable;
             defer snap.deinit(self.allocator);
-            if (!std.mem.eql(u8, snap.account, account) or !std.mem.eql(u8, snap.nick, account)) return .missing;
+            if (!std.mem.eql(u8, snap.account, account) or
+                (!std.mem.eql(u8, snap.nick, account) and !session_replica_sync.isGuestPlaceholderNick(snap.nick, account)))
+                return .missing;
         }
         return session_replica_sync.restoreExactAttachment(self, id, conn, account, session_token, attachment_id);
     }

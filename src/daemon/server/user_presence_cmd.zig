@@ -1696,11 +1696,17 @@ pub fn finishLoginWithFactor(
     self.restoreAccountMetadata(conn, account);
     self.restoreAccountSilence(conn, account);
     try elevateOperFromAccount(self, conn);
-    self.trackSession(id, conn);
+    const factor_attached = server_mod.LinuxServer.isGuestPlaceholderNick(conn.session.displayName(), account) and
+        self.tryAttachLiveCanonicalSessionForLogin(id, conn, account);
+    if (conn.closing) return;
+    if (!factor_attached) {
+        self.tryRenameGuestToAccountNick(id, conn, account);
+        self.trackSession(id, conn);
+    }
     self.armBoundedExactResumeHoldIfNeeded(id, conn);
     if (!try self.enforceE2eeSessionEligibility(id, conn)) return;
     try self.deliverMemo(conn);
-    self.applyLoginJoinState(id, conn);
+    if (!factor_attached) self.applyLoginJoinState(id, conn);
     self.deliverWelcome(conn);
     self.emitClientRegistered(id, conn);
     self.evaluateNickProtection(conn);

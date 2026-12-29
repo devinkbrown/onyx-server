@@ -1857,6 +1857,7 @@ test "SESSION grammar rejects unsupported scope before cache credential or attac
         allocator.destroy(server);
     }
     server_mod.current_reactor = &server.reactors[0];
+    defer server_mod.current_reactor = null;
     try server.ensureModuleRuntime();
     const account = "strict-session";
     const caller_id = try addTestLocalClient(server, "StrictCaller", account);
@@ -2954,6 +2955,133 @@ test "threaded server: EXTERNAL prefers live local over competing mesh replicas"
     try std.testing.expect(server.sessions.clientHasToken("kain", monitorIdFromClient(claimant_id), owner_token));
 }
 
+test "threaded server: live mesh lease overrides detached local row for same token" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    var server = Server.init(std.testing.allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = std.testing.io,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    server_mod.current_reactor = &server.reactors[0];
+    defer server_mod.current_reactor = null;
+    server.pending_migrations = session_migrate.PendingMigrations.init(std.testing.allocator);
+
+    const owner_id = try addTestLocalClient(&server, "kain", "kain");
+    const owner_cid = monitorIdFromClient(owner_id);
+    const shared_token = server.sessions.resumeHandleForClient("kain", owner_cid).?.token;
+    try server.world.restoreMember(
+        "#root",
+        worldIdFromClient(owner_id),
+        world_model.MemberModes.fromModes(&.{.founder}),
+    );
+
+    const local_snap = server.encodeMigrationSnapshot(owner_id, server.connFor(owner_id).?) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(local_snap);
+    try std.testing.expect(server.sessions.markDetachedWithSnapshot("kain", owner_cid, local_snap));
+
+    var origin = try sign_mod.KeyPair.fromSeed(@as([sign_mod.seed_len]u8, @splat(0x73)));
+    defer origin.deinit();
+    try applyTestRemoteSessionReplicaSnapshot(
+        &server,
+        &origin,
+        shared_token,
+        "kain",
+        "kain",
+        101,
+        "+i",
+        &.{"#root"},
+        &.{world_model.MemberModes.fromModes(&.{.founder}).bits},
+    );
+    const now_wall: i64 = @intCast(@min(server.meshWallMs(), @as(u64, std.math.maxInt(i64))));
+    const entry = server.session_replica_store.bestLiveIdentity(shared_token, now_wall) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(server.stageSessionReplicaV2Entry(shared_token, entry));
+    try std.testing.expect(server.tokenHasLiveMeshAttachmentLease(shared_token, now_wall));
+
+    const claimant_id = try addTestLocalClient(&server, "guest", null);
+    const claimant_cid = monitorIdFromClient(claimant_id);
+    const rows = try server.sessions.copySessionsAlloc(std.testing.allocator, "kain");
+    defer std.testing.allocator.free(rows);
+    switch (server.canonicalSessionCandidateFromRows(claimant_cid, "kain", "kain", rows)) {
+        .mesh => |token| try std.testing.expect(std.crypto.timing_safe.eql(sessions_mod.Token, token, shared_token)),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "threaded server: IDENTIFY *ATTACH adopts live mesh lease over detached local row for same token" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(allocator, std.testing.io, tmp.dir, "mesh-attach-same-token.wal");
+    defer store.deinit();
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    const account = "kain";
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount(account, "correcthorse", &scratch);
+
+    const server = try createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = std.testing.io,
+        .account_services = &services,
+        .session_max_per_account = 4,
+        .session_resume_composite_issuance = true,
+    });
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    server_mod.current_reactor = &server.reactors[0];
+    defer server_mod.current_reactor = null;
+    try server.ensureModuleRuntime();
+    server.pending_migrations = session_migrate.PendingMigrations.init(allocator);
+
+    const old_id = try addTestLocalClient(server, account, account);
+    const old_cid = monitorIdFromClient(old_id);
+    const shared_token = server.sessions.resumeHandleForClient(account, old_cid).?.token;
+    try server.world.restoreMember("#root", worldIdFromClient(old_id), world_model.MemberModes.fromModes(&.{.founder}));
+    const old_conn = server.connFor(old_id).?;
+    old_conn.session.registration.registered = true;
+    old_conn.closing = true;
+    const local_snap = server.encodeMigrationSnapshot(old_id, old_conn) orelse return error.TestUnexpectedResult;
+    defer allocator.free(local_snap);
+    try std.testing.expect(server.sessions.markDetachedWithSnapshot(account, old_cid, local_snap));
+    server.world.unregisterNick(worldIdFromClient(old_id));
+
+    var origin = try sign_mod.KeyPair.fromSeed(@as([sign_mod.seed_len]u8, @splat(0x74)));
+    defer origin.deinit();
+    try applyTestRemoteSessionReplicaSnapshot(
+        server,
+        &origin,
+        shared_token,
+        account,
+        account,
+        102,
+        "+i",
+        &.{"#root"},
+        &.{world_model.MemberModes.fromModes(&.{.founder}).bits},
+    );
+    const now_wall: i64 = @intCast(@min(server.meshWallMs(), @as(u64, std.math.maxInt(i64))));
+    const entry = server.session_replica_store.bestLiveIdentity(shared_token, now_wall) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(server.stageSessionReplicaV2Entry(shared_token, entry));
+
+    const next = try addTestLocalClient(server, "guest", null);
+    const claimant = server.connFor(next).?;
+    claimant.is_tls = true;
+    claimant.session.registration.registered = true;
+    claimant.session.addCap(.standard_replies);
+    try server.processLiveLine(next, claimant, "IDENTIFY *ATTACH kain correcthorse");
+    try std.testing.expectEqual(@as(usize, 0), claimant.password_attachment_proof.account.len);
+    try std.testing.expectEqualStrings(account, claimant.session.account() orelse "");
+    try std.testing.expectEqualStrings(account, claimant.session.displayName());
+    try std.testing.expect(server.world.isMember("#root", worldIdFromClient(next)));
+    try expectContains(claimant.send_buf[0..claimant.send_len], "You are now attached as kain");
+}
+
 test "threaded server: EXTERNAL picks highest-revision staged mesh replica among many" {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
     var server = Server.init(std.testing.allocator, .{
@@ -3432,6 +3560,7 @@ fn checkPasswordAttachment(scenario: enum { live, exact, fresh, suspended, passw
         allocator.destroy(server);
     }
     server_mod.current_reactor = &server.reactors[0];
+    defer server_mod.current_reactor = null;
     try server.ensureModuleRuntime();
     const old = try addTestLocalClient(server, account, account);
     const old_cid = monitorIdFromClient(old);
@@ -3525,6 +3654,199 @@ fn checkPasswordAttachment(scenario: enum { live, exact, fresh, suspended, passw
     try std.testing.expect(server.sessions.clientHasAttachment(account, monitorIdFromClient(next), handle.token, attachment));
     var rows: [2]sessions_mod.Session = undefined;
     try std.testing.expectEqual(@as(usize, 1), server.sessions.sessionsInto(account, &rows).len);
+}
+
+test "threaded server: IDENTIFY *ATTACH resumes guest-nick detached snapshot as canonical account" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(allocator, std.testing.io, tmp.dir, "guest-detached-resume.wal");
+    defer store.deinit();
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    const account = "test-recover";
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount(account, "correcthorse", &scratch);
+    const server = try createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = std.testing.io,
+        .account_services = &services,
+        .session_max_per_account = 1,
+        .session_resume_composite_issuance = true,
+    });
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    server_mod.current_reactor = &server.reactors[0];
+    defer server_mod.current_reactor = null;
+    try server.ensureModuleRuntime();
+
+    const old = try addTestLocalClient(server, "guest", account);
+    const old_cid = monitorIdFromClient(old);
+    const handle = server.sessions.resumeHandleForClient(account, old_cid).?;
+    const attachment = handle.attachment_id.?;
+    const snapshot = try (migration_relay.Snapshot{
+        .nick = "guest",
+        .account = account,
+        .umodes = "+i",
+        .channels = &.{"#password-restore"},
+        .channel_modes = &.{0},
+    }).encode(allocator);
+    defer allocator.free(snapshot);
+    const old_conn = server.connFor(old).?;
+    old_conn.session.registration.registered = true;
+    old_conn.closing = true;
+    try std.testing.expect(server.sessions.markDetachedWithSnapshot(account, old_cid, snapshot));
+    server.world.unregisterNick(worldIdFromClient(old));
+
+    const next = try addTestLocalClient(server, "guest", null);
+    const claimant = server.connFor(next).?;
+    claimant.is_tls = true;
+    claimant.session.registration.registered = true;
+    claimant.session.addCap(.standard_replies);
+    const claimant_wid = worldIdFromClient(next);
+    try server.processLiveLine(next, claimant, "IDENTIFY *ATTACH test-recover correcthorse");
+    try expectContains(claimant.send_buf[0..claimant.send_len], "NOTICE guest :You are now identified as test-recover");
+    try std.testing.expect(claimant.session.account() == null);
+
+    const exact_credential = try session_resume_credential.encodeLocal(handle.token, attachment);
+    var line: [256]u8 = undefined;
+    try server.processLiveLine(next, claimant, try std.fmt.bufPrint(&line, "SESSION RESUME {s}", .{&exact_credential}));
+    try expectContains(claimant.send_buf[0..claimant.send_len], "SESSION RESUME: exact session restored");
+    try std.testing.expectEqualStrings(account, claimant.session.account().?);
+    try std.testing.expectEqualStrings(account, claimant.session.displayName());
+    try std.testing.expect(server.world.isMember("#password-restore", claimant_wid));
+
+    _ = try server.world.setChannelFlag("#password-restore", .no_external, true);
+    try std.testing.expect(server.world.channelHasFlag("#password-restore", .no_external));
+    const before_send = claimant.send_len;
+    try server.processLiveLine(next, claimant, "PRIVMSG #password-restore :hello after guest resume");
+    try std.testing.expect(std.mem.indexOf(u8, claimant.send_buf[before_send..claimant.send_len], " 404 ") == null);
+}
+
+test "threaded server: plain IDENTIFY from TLS guest attaches to live canonical session" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(allocator, std.testing.io, tmp.dir, "plain-identify-guest-attach.wal");
+    defer store.deinit();
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    const account = "test-recover";
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount(account, "correcthorse", &scratch);
+    const server = try createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .crypto_io = std.testing.io,
+        .account_services = &services,
+        .session_max_per_account = 2,
+        .session_resume_composite_issuance = true,
+    });
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    server_mod.current_reactor = &server.reactors[0];
+    defer server_mod.current_reactor = null;
+    try server.ensureModuleRuntime();
+
+    const old = try addTestLocalClient(server, account, account);
+    const old_cid = monitorIdFromClient(old);
+    const handle = server.sessions.resumeHandleForClient(account, old_cid).?;
+    const old_conn = server.connFor(old).?;
+    old_conn.session.registration.registered = true;
+    try server.processLiveLine(old, old_conn, "JOIN #root");
+    _ = try server.world.setChannelFlag("#root", .no_external, true);
+    try std.testing.expect(server.world.channelHasFlag("#root", .no_external));
+    try std.testing.expect(server.world.isMember("#root", worldIdFromClient(old)));
+
+    const next = try addTestLocalClient(server, "guest", null);
+    const claimant = server.connFor(next).?;
+    claimant.is_tls = true;
+    claimant.session.registration.registered = true;
+    claimant.session.addCap(.standard_replies);
+    try server.processLiveLine(next, claimant, "IDENTIFY test-recover correcthorse");
+    try expectContains(claimant.send_buf[0..claimant.send_len], "NOTICE test-recover :You are now identified as test-recover");
+    try std.testing.expectEqualStrings(account, claimant.session.account().?);
+    try std.testing.expectEqualStrings(account, claimant.session.displayName());
+    try std.testing.expect(server.world.isMember("#root", worldIdFromClient(next)));
+    const joined = server.sessions.resumeHandleForClient(account, monitorIdFromClient(next)).?;
+    try std.testing.expectEqual(handle.token, joined.token);
+
+    const before_send = claimant.send_len;
+    try server.processLiveLine(next, claimant, "PRIVMSG #root :hello from plain identify");
+    try std.testing.expect(std.mem.indexOf(u8, claimant.send_buf[before_send..claimant.send_len], " 404 ") == null);
+    try expectContains(old_conn.send_buf[0..old_conn.send_len], "hello from plain identify");
+}
+
+test "threaded server: password SASL PLAIN from guest attaches to live canonical session" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(allocator, std.testing.io, tmp.dir, "plain-sasl-guest-attach.wal");
+    defer store.deinit();
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+    const account = "test-recover";
+    var scratch: [1024]u8 = undefined;
+    _ = try services.registerAccount(account, "correcthorse", &scratch);
+    const Checker = struct {
+        fn check(_: *anyopaque, creds: sasl.PlainCredentials) bool {
+            return std.mem.eql(u8, creds.authcid, "test-recover") and std.mem.eql(u8, creds.password, "correcthorse");
+        }
+    };
+    var checker_dummy: u8 = 0;
+    const server = try createTestServer(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .sasl_checker = .{ .ptr = &checker_dummy, .verifyFn = Checker.check },
+        .allow_plaintext_password_sasl = true,
+        .crypto_io = std.testing.io,
+        .account_services = &services,
+        .session_max_per_account = 2,
+        .session_resume_composite_issuance = true,
+    });
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    server_mod.current_reactor = &server.reactors[0];
+    defer server_mod.current_reactor = null;
+    try server.ensureModuleRuntime();
+
+    const old = try addTestLocalClient(server, account, account);
+    const old_cid = monitorIdFromClient(old);
+    const handle = server.sessions.resumeHandleForClient(account, old_cid).?;
+    const old_conn = server.connFor(old).?;
+    old_conn.session.registration.registered = true;
+    try server.processLiveLine(old, old_conn, "JOIN #root");
+    try std.testing.expect(server.world.isMember("#root", worldIdFromClient(old)));
+
+    const next = try server.rx().clients.alloc(ConnState.init(-1));
+    const claimant = server.connFor(next).?;
+    claimant.token = try tokenFromId(next);
+    server.injectSessionState(claimant);
+    claimant.is_tls = true;
+    try server.processLiveLine(next, claimant, "CAP REQ :sasl");
+    try server.processLiveLine(next, claimant, "AUTHENTICATE PLAIN");
+    var raw: [64]u8 = undefined;
+    const creds = "\x00test-recover\x00correcthorse";
+    const encoded = std.base64.standard.Encoder.encode(&raw, creds);
+    var auth_line_buf: [128]u8 = undefined;
+    try server.processLiveLine(next, claimant, try std.fmt.bufPrint(&auth_line_buf, "AUTHENTICATE {s}", .{encoded}));
+    try server.processLiveLine(next, claimant, "NICK guest");
+    try server.processLiveLine(next, claimant, "USER webchat 0 * :guest");
+    try server.processLiveLine(next, claimant, "CAP END");
+
+    try std.testing.expect(!claimant.sasl_external_authenticated);
+    try std.testing.expectEqualStrings(account, claimant.session.account().?);
+    try std.testing.expectEqualStrings(account, claimant.session.displayName());
+    try std.testing.expect(server.world.isMember("#root", worldIdFromClient(next)));
+    const joined = server.sessions.resumeHandleForClient(account, monitorIdFromClient(next)).?;
+    try std.testing.expectEqual(handle.token, joined.token);
 }
 
 test "threaded server: EXTERNAL registration blocks on missing stale or mismatched mesh projection" {
