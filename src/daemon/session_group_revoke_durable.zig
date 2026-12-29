@@ -64,6 +64,21 @@ fn keyForGroup(group: retired_policy.Digest) [key_len]u8 {
     return key;
 }
 
+pub const FenceStats = struct {
+    count: usize = 0,
+    max_fences: usize = retired_policy.max_grants,
+};
+
+/// Read-only count of persisted durable group-revocation fences in `db`.
+pub fn stats(db: *const store_mod.OroStore) FenceStats {
+    var count: usize = 0;
+    var it = db.maps[@backingInt(store_mod.Family.props)].map.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.startsWith(u8, entry.key_ptr.*, namespace)) count += 1;
+    }
+    return .{ .count = count, .max_fences = retired_policy.max_grants };
+}
+
 /// Write-once terminal facts. A later valid signed denial of the same folded
 /// account/token is equivalent; retain the first canonical fact unchanged.
 /// This function never deletes a fence or rotates it based on expiry/revision.
@@ -594,4 +609,22 @@ test "group revoke retirement export is stable composable bounded and atomic on 
     // selected records. The private-file publisher receives bytes only on success.
     const retired_key = keyFor(@splat(34));
     try testing.expectEqualSlices(u8, retired, db.get(.props, &retired_key).?);
+}
+
+test "Wave 23: session_group_revoke_durable stats reports exact fence count and max_grants" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const kp = try sign.KeyPair.fromSeed(@splat(0x41));
+    var db = try store_mod.OroStore.open(testing.allocator, testing.io, tmp.dir, "fence-stats.wal");
+    defer db.deinit();
+    try testing.expectEqual(FenceStats{ .count = 0, .max_fences = retired_policy.max_grants }, stats(&db));
+
+    try db.put(.props, "unrelated/key", "value");
+    const wire_a = try testWire(testing.allocator, &kp, 1, "Alice");
+    defer testing.allocator.free(wire_a);
+    const wire_b = try testWire(testing.allocator, &kp, 2, "Bob");
+    defer testing.allocator.free(wire_b);
+    try persist(&db, wire_a);
+    try persist(&db, wire_b);
+    try testing.expectEqual(FenceStats{ .count = 2, .max_fences = retired_policy.max_grants }, stats(&db));
 }

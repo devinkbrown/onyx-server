@@ -453,7 +453,319 @@ pub const Budget = struct {
         self.slots[hole] = .{};
         self.len -= 1;
     }
+
+    /// Encode this churn budget into a BLAKE3-authenticated, deterministic
+    /// `"SCCH"` v1 Helix checkpoint. Timestamps are stored relative to
+    /// `now_ms`, and the SipHash key is preserved so raw account names are
+    /// never written. Callers must release the returned slice with
+    /// `freeCheckpoint` so the SipHash key is wiped.
+    pub fn encodeCheckpoint(self: *const Budget, allocator: std.mem.Allocator, now_ms: i64) CheckpointError![]u8 {
+        if (self.params.capacity == 0 or self.params.capacity > max_checkpoint_capacity or self.params.window_ms <= 0)
+            return error.InvalidField;
+        const collected = try allocator.alloc(Slot, self.len);
+        defer {
+            std.crypto.secureZero(u8, std.mem.sliceAsBytes(collected));
+            allocator.free(collected);
+        }
+        var count: usize = 0;
+        for (self.slots) |slot| {
+            if (!slot.occupied) continue;
+            if (count >= collected.len) return error.InvalidField;
+            collected[count] = slot;
+            count += 1;
+        }
+        if (count != self.len or count > self.params.capacity) return error.InvalidField;
+        std.mem.sort(Slot, collected, {}, struct {
+            fn less(_: void, a: Slot, b: Slot) bool {
+                return a.account_key < b.account_key;
+            }
+        }.less);
+        const entries_bytes = std.math.mul(usize, count, scch_entry_len) catch return error.CheckpointTooLarge;
+        const payload_len = std.math.add(usize, scch_fixed_body_len, entries_bytes) catch return error.CheckpointTooLarge;
+        const total_no_mac = std.math.add(usize, scch_header_len, payload_len) catch return error.CheckpointTooLarge;
+        const total_len = std.math.add(usize, total_no_mac, scch_checksum_len) catch return error.CheckpointTooLarge;
+        if (total_len > max_checkpoint_bytes) return error.CheckpointTooLarge;
+
+        const out = try allocator.alloc(u8, total_len);
+        errdefer freeCheckpoint(allocator, out);
+        var pos: usize = 0;
+        @memcpy(out[pos .. pos + 4], &checkpoint_magic);
+        pos += 4;
+        out[pos] = checkpoint_version;
+        pos += 1;
+        @memset(out[pos .. pos + 3], 0);
+        pos += 3;
+        std.mem.writeInt(u32, out[pos..][0..4], @intCast(payload_len), .little);
+        pos += 4;
+
+        std.mem.writeInt(u32, out[pos..][0..4], @intCast(self.params.capacity), .little);
+        pos += 4;
+        std.mem.writeInt(i64, out[pos..][0..8], self.params.window_ms, .little);
+        pos += 8;
+        std.mem.writeInt(u32, out[pos..][0..4], self.params.max_fresh_per_window, .little);
+        pos += 4;
+        std.mem.writeInt(u32, out[pos..][0..4], self.params.max_rotations_per_window, .little);
+        pos += 4;
+        std.mem.writeInt(u32, out[pos..][0..4], self.params.overflow_fresh_per_window, .little);
+        pos += 4;
+        std.mem.writeInt(u32, out[pos..][0..4], self.params.overflow_rotations_per_window, .little);
+        pos += 4;
+
+        @memcpy(out[pos .. pos + 16], &self.key);
+        pos += 16;
+
+        std.mem.writeInt(u64, out[pos..][0..8], self.stats.fresh_minted, .little);
+        pos += 8;
+        std.mem.writeInt(u64, out[pos..][0..8], self.stats.reused, .little);
+        pos += 8;
+        std.mem.writeInt(u64, out[pos..][0..8], self.stats.rotations, .little);
+        pos += 8;
+        std.mem.writeInt(u64, out[pos..][0..8], self.stats.rotations_over_budget, .little);
+        pos += 8;
+        std.mem.writeInt(u64, out[pos..][0..8], self.stats.refused_over_budget, .little);
+        pos += 8;
+        std.mem.writeInt(u64, out[pos..][0..8], self.stats.table_overflow, .little);
+        pos += 8;
+
+        const overflow_active = !(self.overflow.fresh_count == 0 and
+            self.overflow.rotation_count == 0 and
+            self.overflow.window_start_ms == 0 and
+            self.overflow.last_touched_ms == 0);
+        out[pos] = @intFromBool(overflow_active);
+        pos += 1;
+        std.mem.writeInt(i64, out[pos..][0..8], if (overflow_active) self.overflow.window_start_ms -| now_ms else 0, .little);
+        pos += 8;
+        std.mem.writeInt(i64, out[pos..][0..8], if (overflow_active) self.overflow.last_touched_ms -| now_ms else 0, .little);
+        pos += 8;
+        std.mem.writeInt(u32, out[pos..][0..4], if (overflow_active) self.overflow.fresh_count else 0, .little);
+        pos += 4;
+        std.mem.writeInt(u32, out[pos..][0..4], if (overflow_active) self.overflow.rotation_count else 0, .little);
+        pos += 4;
+
+        std.mem.writeInt(u32, out[pos..][0..4], @intCast(count), .little);
+        pos += 4;
+        for (collected) |slot| {
+            std.mem.writeInt(u64, out[pos..][0..8], slot.account_key, .little);
+            pos += 8;
+            std.mem.writeInt(i64, out[pos..][0..8], slot.window_start_ms -| now_ms, .little);
+            pos += 8;
+            std.mem.writeInt(i64, out[pos..][0..8], slot.last_touched_ms -| now_ms, .little);
+            pos += 8;
+            std.mem.writeInt(u32, out[pos..][0..4], slot.fresh_count, .little);
+            pos += 4;
+            std.mem.writeInt(u32, out[pos..][0..4], slot.rotation_count, .little);
+            pos += 4;
+        }
+        std.debug.assert(pos == total_no_mac);
+        const mac = computeCheckpointMac(out[0..total_no_mac]);
+        @memcpy(out[total_no_mac..total_len], &mac);
+        return out;
+    }
+
+    /// Decode a validated `"SCCH"` v1 checkpoint with a single allocation so
+    /// allocation failure never leaks or partially constructs a `Budget`.
+    pub fn decodeCheckpoint(allocator: std.mem.Allocator, bytes: []const u8, now_ms: i64) CheckpointError!Budget {
+        try validateCheckpoint(bytes);
+        var pos: usize = scch_header_len;
+        const capacity: usize = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+        const window_ms = std.mem.readInt(i64, bytes[pos..][0..8], .little);
+        pos += 8;
+        const max_fresh = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+        const max_rot = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+        const overflow_fresh = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+        const overflow_rot = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+
+        var key: [16]u8 = undefined;
+        @memcpy(&key, bytes[pos .. pos + 16]);
+        pos += 16;
+
+        var stats: ChurnStats = .{};
+        stats.fresh_minted = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+        pos += 8;
+        stats.reused = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+        pos += 8;
+        stats.rotations = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+        pos += 8;
+        stats.rotations_over_budget = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+        pos += 8;
+        stats.refused_over_budget = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+        pos += 8;
+        stats.table_overflow = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+        pos += 8;
+
+        const overflow_active = bytes[pos] == 1;
+        pos += 1;
+        const overflow_delta_start = std.mem.readInt(i64, bytes[pos..][0..8], .little);
+        pos += 8;
+        const overflow_delta_touched = std.mem.readInt(i64, bytes[pos..][0..8], .little);
+        pos += 8;
+        const overflow_fresh_count = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+        const overflow_rot_count = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+        const overflow: Slot = if (overflow_active) .{
+            .window_start_ms = now_ms +| overflow_delta_start,
+            .last_touched_ms = now_ms +| overflow_delta_touched,
+            .fresh_count = overflow_fresh_count,
+            .rotation_count = overflow_rot_count,
+        } else .{};
+
+        const slot_count: usize = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+        pos += 4;
+
+        const doubled = std.math.mul(usize, capacity, 2) catch return error.CheckpointTooLarge;
+        const table_len = std.math.ceilPowerOfTwo(usize, doubled) catch return error.CheckpointTooLarge;
+        const slots = try allocator.alloc(Slot, table_len);
+        @memset(slots, .{});
+
+        var budget: Budget = .{
+            .allocator = allocator,
+            .params = .{
+                .capacity = capacity,
+                .window_ms = window_ms,
+                .max_fresh_per_window = max_fresh,
+                .max_rotations_per_window = max_rot,
+                .overflow_fresh_per_window = overflow_fresh,
+                .overflow_rotations_per_window = overflow_rot,
+            },
+            .key = key,
+            .slots = slots,
+            .len = slot_count,
+            .stats = stats,
+            .overflow = overflow,
+        };
+        const mask = budget.slots.len - 1;
+        for (0..slot_count) |_| {
+            const account_key = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+            pos += 8;
+            const delta_start = std.mem.readInt(i64, bytes[pos..][0..8], .little);
+            pos += 8;
+            const delta_touched = std.mem.readInt(i64, bytes[pos..][0..8], .little);
+            pos += 8;
+            const fresh_count = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+            pos += 4;
+            const rotation_count = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+            pos += 4;
+            var idx = budget.home(account_key);
+            while (budget.slots[idx].occupied) idx = (idx + 1) & mask;
+            budget.slots[idx] = .{
+                .occupied = true,
+                .account_key = account_key,
+                .window_start_ms = now_ms +| delta_start,
+                .last_touched_ms = now_ms +| delta_touched,
+                .fresh_count = fresh_count,
+                .rotation_count = rotation_count,
+            };
+        }
+        return budget;
+    }
 };
+
+pub const checkpoint_magic = [_]u8{ 'S', 'C', 'C', 'H' };
+pub const checkpoint_version: u8 = 1;
+pub const decodeCheckpoint = Budget.decodeCheckpoint;
+pub const max_checkpoint_capacity: usize = 65_536;
+pub const max_checkpoint_bytes: usize = 4 * 1024 * 1024;
+const checkpoint_checksum_domain = "onyx-session-credential-churn-checkpoint-v1\x00";
+const scch_header_len: usize = 4 + 1 + 3 + 4;
+const scch_fixed_body_len: usize = 28 + 16 + 48 + 25 + 4;
+const scch_entry_len: usize = 8 + 8 + 8 + 4 + 4;
+const scch_checksum_len: usize = 32;
+
+pub const CheckpointError = error{
+    BadMagic,
+    UnsupportedVersion,
+    Truncated,
+    TrailingBytes,
+    InvalidField,
+    DuplicateSlot,
+    ChecksumMismatch,
+    CheckpointTooLarge,
+} || std.mem.Allocator.Error;
+
+pub fn isCheckpoint(bytes: []const u8) bool {
+    return bytes.len >= checkpoint_magic.len and std.mem.eql(u8, bytes[0..checkpoint_magic.len], &checkpoint_magic);
+}
+
+pub fn freeCheckpoint(allocator: std.mem.Allocator, bytes: []u8) void {
+    std.crypto.secureZero(u8, bytes);
+    allocator.free(bytes);
+}
+
+fn computeCheckpointMac(prefix: []const u8) [scch_checksum_len]u8 {
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    hasher.update(checkpoint_checksum_domain);
+    hasher.update(prefix);
+    var mac: [scch_checksum_len]u8 = undefined;
+    hasher.final(&mac);
+    return mac;
+}
+
+/// Zero-allocation full structural, ordering, and BLAKE3 integrity validator
+/// for `"SCCH"` v1 Helix checkpoints.
+pub fn validateCheckpoint(bytes: []const u8) CheckpointError!void {
+    if (bytes.len < checkpoint_magic.len) return error.Truncated;
+    if (!isCheckpoint(bytes)) return error.BadMagic;
+    if (bytes.len > max_checkpoint_bytes) return error.CheckpointTooLarge;
+    if (bytes.len < scch_header_len + scch_fixed_body_len + scch_checksum_len) return error.Truncated;
+    if (bytes[4] != checkpoint_version) return error.UnsupportedVersion;
+    if (!std.mem.allEqual(u8, bytes[5..8], 0)) return error.InvalidField;
+    const payload_len: usize = std.mem.readInt(u32, bytes[8..12], .little);
+    const expected_total = std.math.add(usize, scch_header_len + scch_checksum_len, payload_len) catch return error.InvalidField;
+    if (bytes.len < expected_total) return error.Truncated;
+    if (bytes.len > expected_total) return error.TrailingBytes;
+
+    const mac_start = bytes.len - scch_checksum_len;
+    const expected_mac = computeCheckpointMac(bytes[0..mac_start]);
+    if (!std.crypto.timing_safe.eql([scch_checksum_len]u8, expected_mac, bytes[mac_start..][0..scch_checksum_len].*))
+        return error.ChecksumMismatch;
+
+    var pos: usize = scch_header_len;
+    const capacity: usize = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+    pos += 4;
+    const window_ms = std.mem.readInt(i64, bytes[pos..][0..8], .little);
+    pos += 8;
+    if (capacity == 0 or capacity > max_checkpoint_capacity or window_ms <= 0) return error.InvalidField;
+    pos += 16; // max_fresh, max_rot, overflow_fresh, overflow_rot
+    pos += 16; // SipHash key
+    pos += 48; // 6 ChurnStats u64 counters
+
+    const overflow_active = bytes[pos];
+    pos += 1;
+    const overflow_delta_start = std.mem.readInt(i64, bytes[pos..][0..8], .little);
+    pos += 8;
+    const overflow_delta_touched = std.mem.readInt(i64, bytes[pos..][0..8], .little);
+    pos += 8;
+    const overflow_fresh_count = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+    pos += 4;
+    const overflow_rot_count = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+    pos += 4;
+    if (overflow_active > 1) return error.InvalidField;
+    if (overflow_active == 0 and (overflow_delta_start != 0 or overflow_delta_touched != 0 or overflow_fresh_count != 0 or overflow_rot_count != 0))
+        return error.InvalidField;
+
+    const slot_count: usize = std.mem.readInt(u32, bytes[pos..][0..4], .little);
+    pos += 4;
+    if (slot_count > capacity) return error.InvalidField;
+    const entries_bytes = std.math.mul(usize, slot_count, scch_entry_len) catch return error.InvalidField;
+    const expected_payload = std.math.add(usize, scch_fixed_body_len, entries_bytes) catch return error.InvalidField;
+    if (payload_len < expected_payload) return error.Truncated;
+    if (payload_len > expected_payload) return error.TrailingBytes;
+
+    var prev_key: u64 = 0;
+    for (0..slot_count) |i| {
+        const account_key = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+        if (i != 0 and account_key <= prev_key) return error.DuplicateSlot;
+        prev_key = account_key;
+        pos += scch_entry_len;
+    }
+    std.debug.assert(pos == mac_start);
+}
 
 /// A window has elapsed once `window_ms` has fully passed since its anchor.
 /// A clock that appears to move backward relative to the anchor is treated
@@ -1170,4 +1482,90 @@ test "session credential churn: prune drops only elapsed windows and is observab
     for ([_][]const u8{ "stale", "live" }) |name| {
         try testing.expectEqual(plain.admitFresh(name, 100), pruned.admitFresh(name, 100));
     }
+}
+
+test "Wave 23: SCCH checkpoint round-trips slots, overflow, counters, relative ages, rejects tamper, and handles OOM" {
+    var budget = try Budget.init(testing.allocator, .{
+        .capacity = 2,
+        .window_ms = 10_000,
+        .max_fresh_per_window = 1,
+        .max_rotations_per_window = 2,
+        .overflow_fresh_per_window = 3,
+        .overflow_rotations_per_window = 4,
+    });
+    defer budget.deinit();
+
+    budget.noteFresh("Alice", 1_000);
+    _ = budget.noteRotation("bob", 2_000);
+    budget.noteFresh("overflow-user", 3_000); // spills into overflow window
+    budget.noteReuse();
+    budget.noteRefused();
+
+    const wire = try budget.encodeCheckpoint(testing.allocator, 4_000);
+    defer freeCheckpoint(testing.allocator, wire);
+    try testing.expect(isCheckpoint(wire));
+    try validateCheckpoint(wire);
+
+    // Shift clock forward by +500ms on successor (now_ms = 50_000 -> Alice started at 47_000).
+    var restored = try decodeCheckpoint(testing.allocator, wire, 50_000);
+    defer restored.deinit();
+    try testing.expectEqual(budget.params, restored.params);
+    try testing.expectEqual(budget.key, restored.key);
+    try testing.expectEqual(budget.snapshot(), restored.snapshot());
+    try expectTableInvariant(&restored);
+    try testing.expectEqual(Admit{ .defer_ms = 7_000 }, restored.admitFresh("alice", 50_000));
+    try testing.expectEqual(Admit.allow, restored.admitFresh("alice", 57_000));
+    try testing.expectEqual(Admit.allow, restored.admitRotation("bob", 50_000));
+    try testing.expectEqual(@as(u32, 1), restored.overflow.fresh_count);
+    // Overflow window starts anchored at 0; at now_ms=4_000 its delta is -4_000 -> 46_000 at 50_000.
+    try testing.expectEqual(@as(i64, 46_000), restored.overflow.window_start_ms);
+
+    // Tampered checksum, truncated, trailing, bad version, bad magic, duplicate/unsorted slot.
+    var bad_mac = try testing.allocator.dupe(u8, wire);
+    defer freeCheckpoint(testing.allocator, bad_mac);
+    bad_mac[bad_mac.len - 1] ^= 1;
+    try testing.expectError(error.ChecksumMismatch, validateCheckpoint(bad_mac));
+
+    try testing.expectError(error.Truncated, validateCheckpoint(wire[0 .. wire.len - 1]));
+    var trailing = try testing.allocator.alloc(u8, wire.len + 1);
+    defer freeCheckpoint(testing.allocator, trailing);
+    @memcpy(trailing[0..wire.len], wire);
+    trailing[wire.len] = 0;
+    try testing.expectError(error.TrailingBytes, validateCheckpoint(trailing));
+
+    var bad_ver = try testing.allocator.dupe(u8, wire);
+    defer freeCheckpoint(testing.allocator, bad_ver);
+    bad_ver[4] = 99;
+    try testing.expectError(error.UnsupportedVersion, validateCheckpoint(bad_ver));
+
+    var bad_magic = try testing.allocator.dupe(u8, wire);
+    defer freeCheckpoint(testing.allocator, bad_magic);
+    bad_magic[0] = 'X';
+    try testing.expectError(error.BadMagic, validateCheckpoint(bad_magic));
+
+    // Rewrite with duplicate account_key and valid MAC -> DuplicateSlot.
+    var dup = try testing.allocator.dupe(u8, wire);
+    defer freeCheckpoint(testing.allocator, dup);
+    const first_slot_off = scch_header_len + scch_fixed_body_len;
+    @memcpy(dup[first_slot_off + scch_entry_len .. first_slot_off + scch_entry_len + 8], dup[first_slot_off .. first_slot_off + 8]);
+    const dup_mac = computeCheckpointMac(dup[0 .. dup.len - scch_checksum_len]);
+    @memcpy(dup[dup.len - scch_checksum_len ..], &dup_mac);
+    try testing.expectError(error.DuplicateSlot, validateCheckpoint(dup));
+
+    // Bad params (capacity == 0) with valid MAC -> InvalidField.
+    var bad_cap = try testing.allocator.dupe(u8, wire);
+    defer freeCheckpoint(testing.allocator, bad_cap);
+    std.mem.writeInt(u32, bad_cap[scch_header_len..][0..4], 0, .little);
+    const cap_mac = computeCheckpointMac(bad_cap[0 .. bad_cap.len - scch_checksum_len]);
+    @memcpy(bad_cap[bad_cap.len - scch_checksum_len ..], &cap_mac);
+    try testing.expectError(error.InvalidField, validateCheckpoint(bad_cap));
+
+    const DecodeSweep = struct {
+        fn run(allocator: std.mem.Allocator, bytes: []const u8) !void {
+            var b = try decodeCheckpoint(allocator, bytes, 50_000);
+            defer b.deinit();
+            try testing.expectEqual(@as(usize, 2), b.len);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, DecodeSweep.run, .{wire});
 }

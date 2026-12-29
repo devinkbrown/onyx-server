@@ -12971,3 +12971,88 @@ test "Helix adopt: a refused durable guest-id reservation is logged, counted and
     try std.testing.expectEqual(@as(u64, 0), server.guest_unpublished_no_id.load(.acquire));
     try std.testing.expect(server.guest_id_reserve_logged == null);
 }
+
+test "Wave 23: group fence Prometheus gauges and eager stale DROP sweep preserve read-only UPGRADE PLAN" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const previous = server_mod.current_reactor;
+    defer server_mod.current_reactor = previous;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try services_mod.OroStore.open(a, std.testing.io, tmp.dir, "wave23-fences.wal");
+    defer store.deinit();
+    var services = services_mod.Services.initWithConfig(&store, null, .{ .pbkdf2_rounds = 1 });
+
+    const server = try createTestServer(a, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .account_services = &services,
+        .crypto_io = std.testing.io,
+    });
+    defer {
+        server.deinit();
+        a.destroy(server);
+    }
+    server_mod.current_reactor = &server.reactors[0];
+
+    var empty_metrics: std.ArrayList(u8) = .empty;
+    defer empty_metrics.deinit(a);
+    try server.writeSessionCredentialPrometheus(a, &empty_metrics);
+    try expectContains(empty_metrics.items, "onyx_session_group_fences 0\n");
+    try expectContains(empty_metrics.items, "onyx_session_group_fences_max ");
+
+    const kp = try crypto_sign.KeyPair.fromSeed(@splat(0x52));
+    const origin_id = @import("../../substrate/undertow/signed_frame.zig").originShortId(kp.public_key);
+    const fence_wire = try server_mod.session_replica_v2.encodeOffer(a, .{
+        .operation = .group_revoke,
+        .token = @splat(0x71),
+        .revision = .{ .epoch = 10, .sequence = 10 << 16, .origin_node = origin_id },
+        .issued_at_ms = 10,
+        .expires_at_ms = 10_000,
+        .account = "Alice",
+    }, &kp);
+    defer a.free(fence_wire);
+    try server_mod.session_group_durable.persist(&store, fence_wire);
+
+    var metrics: std.ArrayList(u8) = .empty;
+    defer metrics.deinit(a);
+    try server.writeSessionCredentialPrometheus(a, &metrics);
+    try expectContains(metrics.items, "onyx_session_group_fences 1\n");
+    try expectContains(metrics.items, "onyx_session_group_fences_max ");
+
+    const requester_id = try addTestLocalClient(server, "Req", null);
+    const requester = server.connFor(requester_id).?;
+    const target_id = try addTestLocalClient(server, "Tgt", null);
+    // An expired DROP reservation blocks until swept, and read-only UPGRADE PLAN must not sweep it.
+    _ = try server.session_drop_journal.begin(.{
+        .requester = requester_id,
+        .account = "alice",
+        .target = .{ .client = monitorIdFromClient(target_id), .token = @splat(0x44), .signon_ms = 1 },
+        .target_nick = "Tgt",
+        .reply = .{ .ordinal = 1 },
+        .deadline_ms = 0,
+    });
+    server.world.lockWrite();
+    defer server.world.unlockWrite();
+    try std.testing.expectEqual(@as(?LinuxServer.UpgradeContinuityBlocker, .session_drop_transaction), server.upgradeContinuityBlockerLocked());
+    try server.emitUpgradePlan(requester);
+    try std.testing.expectEqual(@as(usize, 1), server.session_drop_journal.activeCount());
+
+    server.sweepSessionDropTransactions();
+    try std.testing.expectEqual(@as(usize, 0), server.session_drop_journal.activeCount());
+    try std.testing.expect(server.upgradeContinuityBlockerLocked() != .session_drop_transaction);
+
+    // Active non-expired DROP still blocks after sweep.
+    _ = try server.session_drop_journal.begin(.{
+        .requester = requester_id,
+        .account = "alice",
+        .target = .{ .client = monitorIdFromClient(target_id), .token = @splat(0x45), .signon_ms = 1 },
+        .target_nick = "Tgt",
+        .reply = .{ .ordinal = 2 },
+        .deadline_ms = std.math.maxInt(u64),
+    });
+    server.sweepSessionDropTransactions();
+    try std.testing.expectEqual(@as(usize, 1), server.session_drop_journal.activeCount());
+    try std.testing.expectEqual(@as(?LinuxServer.UpgradeContinuityBlocker, .session_drop_transaction), server.upgradeContinuityBlockerLocked());
+}

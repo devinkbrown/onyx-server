@@ -9005,6 +9005,11 @@ pub const LinuxServer = struct {
         try writePromGauge(allocator, out, "onyx_session_replica_exported_tombstones", "Tombstones still exportable to peers by anti-entropy", report.exported_tombstones);
         try writePromGauge(allocator, out, "onyx_session_replica_local_only_tombstones", "Tombstones retained locally after their signed REVOKE expired", report.local_only_tombstones);
         try writePromGauge(allocator, out, "onyx_session_replica_worst_case_retained_bytes", "Worst-case bytes of signed replica wires under the combined entry and tombstone caps", report.worst_case_bytes);
+        if (self.account_services) |svc| {
+            const fence_stats = session_group_durable.stats(svc.store);
+            try writePromGauge(allocator, out, "onyx_session_group_fences", "Durable session group revocation fences persisted in the account store", fence_stats.count);
+            try writePromGauge(allocator, out, "onyx_session_group_fences_max", "Configured maximum durable session group revocation fences", fence_stats.max_fences);
+        }
     }
 
     pub fn writeE2eeGroupPrometheus(self: *LinuxServer, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
@@ -13014,6 +13019,7 @@ pub const LinuxServer = struct {
         errdefer if (owns_quiesce) self.resumeSiblingReactors();
 
         self.world.lockWrite();
+        self.sweepSessionDropTransactions();
         if (self.upgradeContinuityBlockerLocked()) |blocker| {
             // Fixed typed diagnostics only: retain the original refusal and all
             // live custody, without exposing identities or retained wire bytes.
@@ -13050,6 +13056,25 @@ pub const LinuxServer = struct {
         var pieces: std.ArrayList(helix_live.StatePiece) = .empty;
         defer pieces.deinit(self.allocator);
         try appendCurrentMandatoryUpgradeStateForTest(self, &pieces, &blobs);
+        var session_churn_wire: ?[]u8 = null;
+        defer if (session_churn_wire) |wire| session_credential_churn.freeCheckpoint(self.allocator, wire);
+        var offer_retry_stamps_wire: ?[]u8 = null;
+        defer if (offer_retry_stamps_wire) |wire| offer_retry_reuse.freeCheckpoint(self.allocator, wire);
+        {
+            lockSpin(&self.session_credential_churn_mu);
+            const encoded = self.session_credential_churn.encodeCheckpoint(self.allocator, self.nowMs()) catch |err| {
+                self.session_credential_churn_mu.unlock();
+                return err;
+            };
+            self.session_credential_churn_mu.unlock();
+            session_churn_wire = encoded;
+            try pieces.append(self.allocator, .{ .kind = .mesh_checkpoint, .bytes = encoded, .min_supported = 2 });
+        }
+        {
+            const encoded = try self.offer_retry_stamps.encodeCheckpoint(self.allocator);
+            offer_retry_stamps_wire = encoded;
+            try pieces.append(self.allocator, .{ .kind = .mesh_checkpoint, .bytes = encoded, .min_supported = 2 });
+        }
         _ = self.sealSessionRegistry(&pieces, &blobs) orelse return error.SessionReplicaConverging;
 
         var total_slots: usize = 0;
@@ -34327,6 +34352,7 @@ pub const LinuxServer = struct {
             }
         }
 
+        self.sweepSessionDropTransactions();
         if (self.upgradeContinuityBlockerLocked()) |blocker| {
             var blocker_buf: [192]u8 = undefined;
             const blocker_name = upgradeContinuityBlockerName(blocker);
@@ -34520,6 +34546,35 @@ pub const LinuxServer = struct {
             self.publishOperEvent(.oper_action, .critical, "UPGRADE refused: incomplete mandatory state checkpoint") catch {};
             return error.SessionReplicaConverging;
         };
+        var session_churn_wire: ?[]u8 = null;
+        defer if (session_churn_wire) |wire| session_credential_churn.freeCheckpoint(self.allocator, wire);
+        var offer_retry_stamps_wire: ?[]u8 = null;
+        defer if (offer_retry_stamps_wire) |wire| offer_retry_reuse.freeCheckpoint(self.allocator, wire);
+        {
+            lockSpin(&self.session_credential_churn_mu);
+            const encoded = self.session_credential_churn.encodeCheckpoint(self.allocator, self.nowMs()) catch {
+                self.session_credential_churn_mu.unlock();
+                self.deferredUpgradeNotice(request, "UPGRADE refused: session credential churn state could not be sealed");
+                return error.SessionReplicaConverging;
+            };
+            self.session_credential_churn_mu.unlock();
+            session_churn_wire = encoded;
+            pieces.append(self.allocator, .{ .kind = .mesh_checkpoint, .bytes = encoded, .min_supported = 2 }) catch {
+                self.deferredUpgradeNotice(request, "UPGRADE refused: session credential churn checkpoint could not enter the state plan");
+                return error.SessionReplicaConverging;
+            };
+        }
+        {
+            const encoded = self.offer_retry_stamps.encodeCheckpoint(self.allocator) catch {
+                self.deferredUpgradeNotice(request, "UPGRADE refused: offer retry stamp state could not be sealed");
+                return error.SessionReplicaConverging;
+            };
+            offer_retry_stamps_wire = encoded;
+            pieces.append(self.allocator, .{ .kind = .mesh_checkpoint, .bytes = encoded, .min_supported = 2 }) catch {
+                self.deferredUpgradeNotice(request, "UPGRADE refused: offer retry stamp checkpoint could not enter the state plan");
+                return error.SessionReplicaConverging;
+            };
+        }
         // Linux/OpenBSD: carry the exact ACME scheduler (deadline, completed
         // checks, last outcome) so a reload neither postpones the next check
         // nor re-runs a failed issuance early. The worker is parked above, so
@@ -36279,6 +36334,10 @@ pub const LinuxServer = struct {
         defer if (akick_replacement) |*replacement| replacement.deinit();
         var ward_replacement: ?warden.Registry = null;
         defer if (ward_replacement) |*replacement| replacement.deinit();
+        var session_churn_replacement: ?session_credential_churn.Budget = null;
+        defer if (session_churn_replacement) |*replacement| replacement.deinit();
+        var offer_retry_stamps_replacement: ?offer_retry_reuse.StampTable = null;
+        defer if (offer_retry_stamps_replacement) |*replacement| replacement.reset();
         var policy_replacement: ?policy_checkpoint.OwnedSnapshot = null;
         defer if (policy_replacement) |*replacement| replacement.deinit();
         var policy_undo_replacement: ?PolicyUndo = null;
@@ -36377,6 +36436,22 @@ pub const LinuxServer = struct {
                     self.abandonInheritedSessionState(caps, arena_fd, "configuration-incompatible WARD checkpoint");
                     return error.InvalidInheritedHandoff;
                 }
+            } else if (session_credential_churn.isCheckpoint(bytes)) {
+                session_churn_replacement = session_credential_churn.decodeCheckpoint(self.allocator, bytes, self.nowMs()) catch |e| {
+                    self.abandonInheritedSessionState(caps, arena_fd, "invalid SCCH checkpoint");
+                    srvLog("onyx-server: SCCH restore failed ({s})\n", .{@errorName(e)});
+                    return error.InvalidInheritedHandoff;
+                };
+                if (!std.meta.eql(session_churn_replacement.?.params, self.session_credential_churn.params)) {
+                    self.abandonInheritedSessionState(caps, arena_fd, "configuration-incompatible SCCH checkpoint");
+                    return error.InvalidInheritedHandoff;
+                }
+            } else if (offer_retry_reuse.isCheckpoint(bytes)) {
+                offer_retry_stamps_replacement = offer_retry_reuse.decodeCheckpoint(bytes) catch |e| {
+                    self.abandonInheritedSessionState(caps, arena_fd, "invalid ORST checkpoint");
+                    srvLog("onyx-server: ORST restore failed ({s})\n", .{@errorName(e)});
+                    return error.InvalidInheritedHandoff;
+                };
             } else if (comptime builtin.os.tag != .windows) {
                 // Windows restores HXAC with its parked Gate companions below.
                 // handoff_relations already refused a malformed or duplicate
@@ -38867,6 +38942,13 @@ pub const LinuxServer = struct {
             std.mem.swap(warden.Registry, &self.warden, replacement)
         else
             unreachable;
+        if (session_churn_replacement) |*replacement| {
+            lockSpin(&self.session_credential_churn_mu);
+            std.mem.swap(session_credential_churn.Budget, &self.session_credential_churn, replacement);
+            self.session_credential_churn_mu.unlock();
+        }
+        if (offer_retry_stamps_replacement) |*replacement|
+            std.mem.swap(offer_retry_reuse.StampTable, &self.offer_retry_stamps, replacement);
         if (comptime builtin.os.tag == .windows) {
             if (login_throttle_replacement) |*replacement|
                 std.mem.swap(svc_login_throttle.Throttle, &self.login_throttle, replacement)
@@ -44956,7 +45038,7 @@ pub const LinuxServer = struct {
     /// Timer/control recovery. Admission drives the transaction synchronously
     /// while World is locked, but every pre-linearization phase is journaled so
     /// a missed owner hint or vanished requester can still release reservations.
-    fn sweepSessionDropTransactions(self: *LinuxServer) void {
+    pub fn sweepSessionDropTransactions(self: *LinuxServer) void {
         var ids_buf: [session_drop_tx.capacity]session_drop_tx.TxId = undefined;
         const ids = self.session_drop_journal.activeIdsInto(&ids_buf);
         const now = self.nowU64();

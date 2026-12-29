@@ -48,6 +48,8 @@ const access_checkpoint = @import("access_checkpoint.zig");
 const saccess_checkpoint = @import("saccess_checkpoint.zig");
 const akick_checkpoint = @import("akick_checkpoint.zig");
 const ward_checkpoint = @import("ward_checkpoint.zig");
+const session_credential_churn = @import("../session_credential_churn.zig");
+const offer_retry_reuse = @import("../session_offer_retry_reuse.zig");
 const resv_jupe_checkpoint = @import("resv_jupe_checkpoint.zig");
 const native_windows_webpush = @import("native_windows_webpush.zig");
 const native_windows_geo = @import("native_windows_geo.zig");
@@ -254,6 +256,10 @@ pub const Error = error{
     DuplicateWebTransport,
     InvalidMeshPresence,
     DuplicateMeshPresence,
+    DuplicateSessionChurn,
+    InvalidSessionChurn,
+    DuplicateOfferRetryStamps,
+    InvalidOfferRetryStamps,
 };
 
 pub const Summary = struct {
@@ -325,6 +331,8 @@ pub const Summary = struct {
     reputation: usize = 0,
     spamtrap: usize = 0,
     mesh_presence: usize = 0,
+    session_churn: usize = 0,
+    offer_retry_stamps: usize = 0,
 };
 
 /// Validate decoded capsules after `live.verifyHandoffManifest` and before any
@@ -1061,6 +1069,20 @@ fn validateCurrentBody(capsules: []const capsule.Capsule, state_fds: []const i32
             spamtrap_checkpoint.validateCheckpoint(bytes) catch return error.InvalidSpamtrap;
             if (summary.spamtrap != 0) return error.DuplicateSpamtrap;
             summary.spamtrap = 1;
+            continue;
+        }
+        if (session_credential_churn.isCheckpoint(bytes)) {
+            if (item.header.min_supported != 2) return error.InvalidSessionChurn;
+            session_credential_churn.validateCheckpoint(bytes) catch return error.InvalidSessionChurn;
+            if (summary.session_churn != 0) return error.DuplicateSessionChurn;
+            summary.session_churn = 1;
+            continue;
+        }
+        if (offer_retry_reuse.isCheckpoint(bytes)) {
+            if (item.header.min_supported != 2) return error.InvalidOfferRetryStamps;
+            offer_retry_reuse.validateCheckpoint(bytes) catch return error.InvalidOfferRetryStamps;
+            if (summary.offer_retry_stamps != 0) return error.DuplicateOfferRetryStamps;
+            summary.offer_retry_stamps = 1;
             continue;
         }
         if (item.header.min_supported != descriptor.min_supported)
@@ -2972,4 +2994,98 @@ test "current handoff relations bind the HXMP mesh presence lease as one exact f
     try std.testing.expectEqual(@as(usize, 1), (try validateWithEmptyPolicyStoresForTest(&(base ++ .{native_cap}), &.{})).mesh_presence);
     try std.testing.expectError(error.OrphanStateFd, validateWithEmptyPolicyStoresForTest(&(base ++ .{native_cap}), &.{40}));
     try std.testing.expectError(error.DuplicateMeshPresence, validateWithEmptyPolicyStoresForTest(&(base ++ .{ native_cap, presence_cap }), &.{40}));
+}
+
+test "Wave 23: handoff_relations accepts optional SCCH and ORST checkpoints and rejects duplicates or tamper" {
+    const allocator = std.testing.allocator;
+    const empty_event = try testEventSpineReplayCheckpoint(allocator);
+    defer allocator.free(empty_event);
+    const empty_relay = try testRelayV2ReplayCheckpoint(allocator);
+    defer allocator.free(empty_relay);
+    const empty_outbox = try testRelayV2OutboxCheckpoint(allocator);
+    defer allocator.free(empty_outbox);
+    const empty_log = try testRelayV2EventLogCheckpoint(allocator);
+    defer allocator.free(empty_log);
+    const empty_att = try testAttachmentDeliveryCheckpoint(allocator);
+    defer allocator.free(empty_att);
+    const empty_e2ee = try testE2eeGroupMeshAuthorityCheckpoint(allocator);
+    defer allocator.free(empty_e2ee);
+    var event_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_event }};
+    var event_cap = capsule.make(.mesh_checkpoint, &event_field);
+    event_cap.header.min_supported = 2;
+    var relay_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_relay }};
+    var relay_cap = capsule.make(.mesh_checkpoint, &relay_field);
+    relay_cap.header.min_supported = 2;
+    var outbox_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_outbox }};
+    var outbox_cap = capsule.make(.mesh_checkpoint, &outbox_field);
+    outbox_cap.header.min_supported = 2;
+    var event_log_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_log }};
+    var event_log_cap = capsule.make(.mesh_checkpoint, &event_log_field);
+    event_log_cap.header.min_supported = 2;
+    var attachment_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_att }};
+    var attachment_cap = capsule.make(.mesh_checkpoint, &attachment_field);
+    attachment_cap.header.min_supported = 2;
+    var e2ee_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_e2ee }};
+    var e2ee_cap = capsule.make(.mesh_checkpoint, &e2ee_field);
+    e2ee_cap.header.min_supported = 2;
+    const clock = try mesh_clock_snapshot.encode(.{}, 0, .{});
+    var clock_field: [1]capsule.Field = undefined;
+    const clock_cap = testMeshClockCap(&clock, &clock_field);
+    const base = [_]capsule.Capsule{ event_cap, relay_cap, outbox_cap, event_log_cap, attachment_cap, e2ee_cap, clock_cap };
+
+    var budget = try session_credential_churn.Budget.init(std.testing.allocator, .{
+        .capacity = 4,
+        .window_ms = 1_000,
+        .max_fresh_per_window = 2,
+        .max_rotations_per_window = 2,
+    });
+    defer budget.deinit();
+    budget.noteFresh("alice", 10);
+    const scch_wire = try budget.encodeCheckpoint(std.testing.allocator, 20);
+    defer session_credential_churn.freeCheckpoint(std.testing.allocator, scch_wire);
+    var scch_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = scch_wire }};
+    var scch_cap = capsule.make(.mesh_checkpoint, &scch_field);
+    scch_cap.header.min_supported = 2;
+
+    var stamps: offer_retry_reuse.StampTable = .{};
+    stamps.record(@splat(0x33), .{ .epoch = 1, .sequence = 2, .origin_node = 3 }, .none);
+    const orst_wire = try stamps.encodeCheckpoint(std.testing.allocator);
+    defer offer_retry_reuse.freeCheckpoint(std.testing.allocator, orst_wire);
+    var orst_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = orst_wire }};
+    var orst_cap = capsule.make(.mesh_checkpoint, &orst_field);
+    orst_cap.header.min_supported = 2;
+
+    const absent = try validateWithEmptyPolicyStoresForTest(&base, &.{});
+    try std.testing.expectEqual(@as(usize, 0), absent.session_churn);
+    try std.testing.expectEqual(@as(usize, 0), absent.offer_retry_stamps);
+
+    const present = try validateWithEmptyPolicyStoresForTest(&(base ++ .{ scch_cap, orst_cap }), &.{});
+    try std.testing.expectEqual(@as(usize, 1), present.session_churn);
+    try std.testing.expectEqual(@as(usize, 1), present.offer_retry_stamps);
+
+    try std.testing.expectError(error.DuplicateSessionChurn, validateWithEmptyPolicyStoresForTest(&(base ++ .{ scch_cap, scch_cap }), &.{}));
+    try std.testing.expectError(error.DuplicateOfferRetryStamps, validateWithEmptyPolicyStoresForTest(&(base ++ .{ orst_cap, orst_cap }), &.{}));
+
+    var scch_weak = scch_cap;
+    scch_weak.header.min_supported = 1;
+    try std.testing.expectError(error.InvalidSessionChurn, validateWithEmptyPolicyStoresForTest(&(base ++ .{scch_weak}), &.{}));
+    var orst_weak = orst_cap;
+    orst_weak.header.min_supported = 1;
+    try std.testing.expectError(error.InvalidOfferRetryStamps, validateWithEmptyPolicyStoresForTest(&(base ++ .{orst_weak}), &.{}));
+
+    var scch_bad = try std.testing.allocator.dupe(u8, scch_wire);
+    defer session_credential_churn.freeCheckpoint(std.testing.allocator, scch_bad);
+    scch_bad[scch_bad.len - 1] ^= 1;
+    var scch_bad_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = scch_bad }};
+    var scch_bad_cap = capsule.make(.mesh_checkpoint, &scch_bad_field);
+    scch_bad_cap.header.min_supported = 2;
+    try std.testing.expectError(error.InvalidSessionChurn, validateWithEmptyPolicyStoresForTest(&(base ++ .{scch_bad_cap}), &.{}));
+
+    var orst_bad = try std.testing.allocator.dupe(u8, orst_wire);
+    defer offer_retry_reuse.freeCheckpoint(std.testing.allocator, orst_bad);
+    orst_bad[orst_bad.len - 1] ^= 1;
+    var orst_bad_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = orst_bad }};
+    var orst_bad_cap = capsule.make(.mesh_checkpoint, &orst_bad_field);
+    orst_bad_cap.header.min_supported = 2;
+    try std.testing.expectError(error.InvalidOfferRetryStamps, validateWithEmptyPolicyStoresForTest(&(base ++ .{orst_bad_cap}), &.{}));
 }

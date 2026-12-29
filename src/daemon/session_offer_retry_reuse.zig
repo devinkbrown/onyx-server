@@ -217,9 +217,10 @@ pub fn decide(candidate: Candidate) Decision {
     return .reuse;
 }
 
-/// Fixed-capacity, process-local, allocation-free token -> `Slot` table.
-/// Never checkpointed: it resets on exec. A miss (never recorded, evicted,
-/// forgotten, or reset) only ever yields `cohort_unstamped`, never reuse.
+/// Fixed-capacity, allocation-free token -> `Slot` table.
+/// Carried optionally across Helix upgrades as an `"ORST"` v1 checkpoint.
+/// A miss (never recorded, evicted, forgotten, or reset) only ever yields
+/// `cohort_unstamped`, never reuse.
 pub const StampTable = struct {
     pub const capacity: usize = 256;
 
@@ -304,7 +305,161 @@ pub const StampTable = struct {
         for (&self.entries) |*entry| n += @intFromBool(entry.occupied);
         return n;
     }
+
+    /// Encode all occupied stamps into a BLAKE3-authenticated `"ORST"` v1
+    /// checkpoint. Callers must release the returned slice with
+    /// `freeCheckpoint` so bearer tokens are zeroed before free.
+    pub fn encodeCheckpoint(self: *const StampTable, allocator: std.mem.Allocator) CheckpointError![]u8 {
+        if (self.next >= capacity) return error.InvalidField;
+        const count = self.occupiedCount();
+        if (count > capacity) return error.CheckpointTooLarge;
+        const payload_len = count * orst_entry_len;
+        const total_no_mac = orst_header_len + payload_len;
+        const total_len = total_no_mac + orst_checksum_len;
+        const out = try allocator.alloc(u8, total_len);
+        errdefer freeCheckpoint(allocator, out);
+
+        var pos: usize = 0;
+        @memcpy(out[pos .. pos + 4], &checkpoint_magic);
+        pos += 4;
+        out[pos] = checkpoint_version;
+        pos += 1;
+        @memset(out[pos .. pos + 3], 0);
+        pos += 3;
+        std.mem.writeInt(u32, out[pos..][0..4], @intCast(payload_len), .little);
+        pos += 4;
+        std.mem.writeInt(u16, out[pos..][0..2], @intCast(self.next), .little);
+        pos += 2;
+        std.mem.writeInt(u16, out[pos..][0..2], @intCast(count), .little);
+        pos += 2;
+
+        for (&self.entries) |*entry| {
+            if (!entry.occupied) continue;
+            @memcpy(out[pos .. pos + 16], &entry.token);
+            pos += 16;
+            std.mem.writeInt(u64, out[pos..][0..8], entry.slot.revision.epoch, .little);
+            pos += 8;
+            std.mem.writeInt(u64, out[pos..][0..8], entry.slot.revision.sequence, .little);
+            pos += 8;
+            std.mem.writeInt(u64, out[pos..][0..8], entry.slot.revision.origin_node, .little);
+            pos += 8;
+            out[pos] = @intFromBool(entry.slot.stamp.declared);
+            pos += 1;
+            @memset(out[pos .. pos + 3], 0);
+            pos += 3;
+            std.mem.writeInt(u64, out[pos..][0..8], entry.slot.stamp.epoch, .little);
+            pos += 8;
+            @memcpy(out[pos .. pos + 32], &entry.slot.stamp.roster_digest);
+            pos += 32;
+        }
+        std.debug.assert(pos == total_no_mac);
+        const mac = computeOrstMac(out[0..total_no_mac]);
+        @memcpy(out[total_no_mac..total_len], &mac);
+        return out;
+    }
+
+    /// Decode a validated `"ORST"` v1 checkpoint with zero heap allocations.
+    pub fn decodeCheckpoint(bytes: []const u8) CheckpointError!StampTable {
+        try validateCheckpoint(bytes);
+        var table: StampTable = .{};
+        table.next = std.mem.readInt(u16, bytes[12..14], .little);
+        const count: usize = std.mem.readInt(u16, bytes[14..16], .little);
+        var pos: usize = orst_header_len;
+        for (0..count) |i| {
+            var entry: Entry = .{ .occupied = true };
+            @memcpy(&entry.token, bytes[pos .. pos + 16]);
+            pos += 16;
+            entry.slot.revision.epoch = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+            pos += 8;
+            entry.slot.revision.sequence = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+            pos += 8;
+            entry.slot.revision.origin_node = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+            pos += 8;
+            entry.slot.stamp.declared = bytes[pos] == 1;
+            pos += 4; // declared + 3 reserved bytes already validated zero
+            entry.slot.stamp.epoch = std.mem.readInt(u64, bytes[pos..][0..8], .little);
+            pos += 8;
+            @memcpy(&entry.slot.stamp.roster_digest, bytes[pos .. pos + 32]);
+            pos += 32;
+            table.entries[i] = entry;
+        }
+        return table;
+    }
 };
+
+pub const checkpoint_magic = [_]u8{ 'O', 'R', 'S', 'T' };
+pub const checkpoint_version: u8 = 1;
+pub const decodeCheckpoint = StampTable.decodeCheckpoint;
+const checkpoint_checksum_domain = "onyx-session-offer-retry-stamp-checkpoint-v1\x00";
+const orst_header_len: usize = 4 + 1 + 3 + 4 + 2 + 2;
+const orst_entry_len: usize = 16 + 8 + 8 + 8 + 1 + 3 + 8 + 32;
+const orst_checksum_len: usize = 32;
+
+pub const CheckpointError = error{
+    BadMagic,
+    UnsupportedVersion,
+    Truncated,
+    TrailingBytes,
+    InvalidField,
+    DuplicateToken,
+    ChecksumMismatch,
+    CheckpointTooLarge,
+} || std.mem.Allocator.Error;
+
+pub fn isCheckpoint(bytes: []const u8) bool {
+    return bytes.len >= checkpoint_magic.len and std.mem.eql(u8, bytes[0..checkpoint_magic.len], &checkpoint_magic);
+}
+
+pub fn freeCheckpoint(allocator: std.mem.Allocator, bytes: []u8) void {
+    std.crypto.secureZero(u8, bytes);
+    allocator.free(bytes);
+}
+
+fn computeOrstMac(prefix: []const u8) [orst_checksum_len]u8 {
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    hasher.update(checkpoint_checksum_domain);
+    hasher.update(prefix);
+    var mac: [orst_checksum_len]u8 = undefined;
+    hasher.final(&mac);
+    return mac;
+}
+
+/// Zero-allocation full structural, duplicate-token, and BLAKE3 validator for
+/// `"ORST"` v1 Helix checkpoints.
+pub fn validateCheckpoint(bytes: []const u8) CheckpointError!void {
+    if (bytes.len < checkpoint_magic.len) return error.Truncated;
+    if (!isCheckpoint(bytes)) return error.BadMagic;
+    if (bytes.len < orst_header_len + orst_checksum_len) return error.Truncated;
+    if (bytes[4] != checkpoint_version) return error.UnsupportedVersion;
+    if (!std.mem.allEqual(u8, bytes[5..8], 0)) return error.InvalidField;
+    const payload_len: usize = std.mem.readInt(u32, bytes[8..12], .little);
+    const next_cursor: usize = std.mem.readInt(u16, bytes[12..14], .little);
+    const count: usize = std.mem.readInt(u16, bytes[14..16], .little);
+    if (next_cursor >= StampTable.capacity or count > StampTable.capacity) return error.InvalidField;
+    const expected_payload = count * orst_entry_len;
+    if (payload_len < expected_payload) return error.Truncated;
+    if (payload_len > expected_payload) return error.TrailingBytes;
+    const expected_total = orst_header_len + expected_payload + orst_checksum_len;
+    if (bytes.len < expected_total) return error.Truncated;
+    if (bytes.len > expected_total) return error.TrailingBytes;
+
+    const mac_start = bytes.len - orst_checksum_len;
+    const expected_mac = computeOrstMac(bytes[0..mac_start]);
+    if (!std.crypto.timing_safe.eql([orst_checksum_len]u8, expected_mac, bytes[mac_start..][0..orst_checksum_len].*))
+        return error.ChecksumMismatch;
+
+    for (0..count) |i| {
+        const entry_off = orst_header_len + i * orst_entry_len;
+        if (bytes[entry_off + 40] > 1) return error.InvalidField;
+        if (!std.mem.allEqual(u8, bytes[entry_off + 41 .. entry_off + 44], 0)) return error.InvalidField;
+        const tok_a: Token = bytes[entry_off..][0..16].*;
+        for (0..i) |j| {
+            const prev_off = orst_header_len + j * orst_entry_len;
+            const tok_b: Token = bytes[prev_off..][0..16].*;
+            if (std.crypto.timing_safe.eql(Token, tok_a, tok_b)) return error.DuplicateToken;
+        }
+    }
+}
 
 fn saturatingIncrement(counter: *std.atomic.Value(u64)) void {
     var old = counter.load(.monotonic);
@@ -857,4 +1012,51 @@ test "session_offer_retry_reuse: retainIf forgets exactly the stamps the predica
     try std.testing.expectEqual(@as(usize, 2), occupied);
     // Idempotent.
     try std.testing.expectEqual(@as(usize, 0), table.retainIf({}, Keep.even));
+}
+
+test "Wave 23: ORST checkpoint round-trips tokens, cohort stamps, cursor, and rejects tamper" {
+    var table: StampTable = .{};
+    const tok_a: Token = @splat(0x11);
+    const tok_b: Token = @splat(0x22);
+    const stamp_b: CohortStamp = .{ .declared = true, .epoch = 9, .roster_digest = @splat(0xcc) };
+    table.record(tok_a, .{ .epoch = 2, .sequence = 10, .origin_node = 1 }, .none);
+    table.record(tok_b, .{ .epoch = 3, .sequence = 20, .origin_node = 2 }, stamp_b);
+    table.next = 42;
+
+    const wire = try table.encodeCheckpoint(testing.allocator);
+    defer freeCheckpoint(testing.allocator, wire);
+    try testing.expect(isCheckpoint(wire));
+    try validateCheckpoint(wire);
+
+    const restored = try StampTable.decodeCheckpoint(wire);
+    try testing.expectEqual(@as(usize, 42), restored.next);
+    try testing.expectEqual(@as(usize, 2), restored.occupiedCount());
+    const got_a = restored.lookup(tok_a).?;
+    try testing.expect(got_a.revision.eql(.{ .epoch = 2, .sequence = 10, .origin_node = 1 }));
+    try testing.expect(got_a.stamp.eql(.none));
+    const got_b = restored.lookup(tok_b).?;
+    try testing.expect(got_b.revision.eql(.{ .epoch = 3, .sequence = 20, .origin_node = 2 }));
+    try testing.expect(got_b.stamp.eql(stamp_b));
+
+    // Tampered MAC, truncation, duplicate token, and bad cursor.
+    var bad_mac = try testing.allocator.dupe(u8, wire);
+    defer freeCheckpoint(testing.allocator, bad_mac);
+    bad_mac[bad_mac.len - 1] ^= 0x80;
+    try testing.expectError(error.ChecksumMismatch, validateCheckpoint(bad_mac));
+
+    try testing.expectError(error.Truncated, validateCheckpoint(wire[0 .. wire.len - 1]));
+
+    var dup = try testing.allocator.dupe(u8, wire);
+    defer freeCheckpoint(testing.allocator, dup);
+    @memcpy(dup[orst_header_len + orst_entry_len .. orst_header_len + orst_entry_len + 16], dup[orst_header_len .. orst_header_len + 16]);
+    const dup_mac = computeOrstMac(dup[0 .. dup.len - orst_checksum_len]);
+    @memcpy(dup[dup.len - orst_checksum_len ..], &dup_mac);
+    try testing.expectError(error.DuplicateToken, validateCheckpoint(dup));
+
+    var bad_cursor = try testing.allocator.dupe(u8, wire);
+    defer freeCheckpoint(testing.allocator, bad_cursor);
+    std.mem.writeInt(u16, bad_cursor[12..14], StampTable.capacity, .little);
+    const cursor_mac = computeOrstMac(bad_cursor[0 .. bad_cursor.len - orst_checksum_len]);
+    @memcpy(bad_cursor[bad_cursor.len - orst_checksum_len ..], &cursor_mac);
+    try testing.expectError(error.InvalidField, validateCheckpoint(bad_cursor));
 }
