@@ -5932,7 +5932,7 @@ test "threaded server: MEDIA ANSWER provisions transport and native leg" {
     a.reset();
     try a.send("MEDIA ROSTER #media\r\n");
     try a.recvUntil("MEDIA ROSTER-END #media", 200);
-    try std.testing.expect(std.mem.indexOf(u8, a.written(), "EVENT A MEDIA ROSTER #media B voice main 0 0 - codecs=cadencevox,cadencevis fec=rs_block") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a.written(), "EVENT A MEDIA ROSTER #media B voice main 0 0 - codecs=cadencevox,cadencevis fec=none") != null);
 }
 
 test "threaded server: oper DEBUG dumps the flight recorder" {

@@ -46901,6 +46901,15 @@ pub const LinuxServer = struct {
         return media_signaling_cmd.handleMedia(self, id, conn, parsed);
     }
 
+    pub fn setMediaPhysicalSelection(self: *LinuxServer, channel: []const u8, id: client_model.ClientId, max_spatial: u8, max_temporal: u3) void {
+        const owner = self.media_routing_owner orelse return;
+        const domain = mediaRoutingBacking(owner).domain;
+        domain.setPhysicalSelection(channel, id, .{ .max_spatial = max_spatial, .max_temporal = max_temporal }) catch |err| switch (err) {
+            error.EndpointUnavailable, error.Closing, error.Busy => {},
+            else => {},
+        };
+    }
+
     pub fn broadcastMediaEvent(self: *LinuxServer, channel: []const u8, verb: []const u8, nick: []const u8, kind: []const u8) !void {
         return media_signaling_cmd.broadcastMediaEvent(self, channel, verb, nick, kind);
     }

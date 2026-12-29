@@ -6604,8 +6604,8 @@ test "protected MEDIA negotiation: offered capability is separate from agreement
     try std.testing.expectEqual(@as(u8, 2), plan.agreed.codec_count);
     try std.testing.expectEqual(sdp.CodecTag.cadencevox, plan.agreed.slice()[0].tag);
     try std.testing.expectEqual(sdp.CodecTag.cadencevis, plan.agreed.slice()[1].tag);
-    try std.testing.expectEqual(sdp.FecScheme.rs_block, plan.offered.fec.scheme);
-    try std.testing.expectEqual(@as(u8, 1), plan.offered.fec.redundancy);
+    try std.testing.expectEqual(sdp.FecScheme.none, plan.offered.fec.scheme);
+    try std.testing.expectEqual(@as(u8, 0), plan.offered.fec.redundancy);
     try std.testing.expect(PreparedMediaNegotiation.sameProfile(plan.agreed, plan.agreed));
     try std.testing.expect(!PreparedMediaNegotiation.sameProfile(plan.offered, plan.agreed));
     try std.testing.expect(fixture.server.media_rooms.transportProfileOf("#negotiation") == null);
@@ -6614,6 +6614,32 @@ test "protected MEDIA negotiation: offered capability is separate from agreement
     try std.testing.expectEqual(@as(u64, 0), sendq.wireBacklog(conn));
     // This is command-data preparation only. No credential candidate, protected
     // reply, transport/Room/Bridge or Domain publication is installed here.
+}
+
+test "protected MEDIA negotiation: opus and vp8 parse and negotiate with fec=none" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    var parsed_codecs: [media_room.max_profile_codecs]sdp.Codec = undefined;
+    const count = Server.parseCodecCsv(&parsed_codecs, "opus,vp8");
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqual(sdp.CodecTag.opus, parsed_codecs[0].tag);
+    try std.testing.expectEqual(@as(u32, 48000), parsed_codecs[0].clock_rate);
+    try std.testing.expectEqual(sdp.CodecTag.vp8, parsed_codecs[1].tag);
+    try std.testing.expectEqual(@as(u32, 90000), parsed_codecs[1].clock_rate);
+
+    const previous = server_mod.current_reactor;
+    defer server_mod.current_reactor = previous;
+    var fixture = try Tls3ServerFixture.create(0x1301);
+    defer fixture.deinit();
+    server_mod.current_reactor = &fixture.server.reactors[0];
+    const conn = fixture.connection();
+    _ = try fixture.server.world.join("#gw-codecs", worldIdFromClient(fixture.id));
+    const plan = try PreparedMediaNegotiation.prepare(fixture.server, fixture.id, conn, "#gw-codecs", .offer, "opus,vp8", &.{});
+    try plan.validate();
+    try std.testing.expectEqual(@as(u8, 2), plan.agreed.codec_count);
+    try std.testing.expectEqual(sdp.CodecTag.opus, plan.agreed.slice()[0].tag);
+    try std.testing.expectEqual(sdp.CodecTag.vp8, plan.agreed.slice()[1].tag);
+    try std.testing.expectEqual(sdp.FecScheme.none, plan.agreed.fec.scheme);
+    try std.testing.expectEqual(@as(u8, 0), plan.agreed.fec.redundancy);
 }
 
 test "protected MEDIA negotiation: actual shared profile rejects changed used values and ignores unused codec tails" {

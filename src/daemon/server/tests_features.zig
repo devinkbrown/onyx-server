@@ -201,6 +201,34 @@ test "MEDIA SOUNDCHECK, HEALTH, LAYOUT, and CONTENT return advisor verdicts unde
     const ct = try irc_line.parseLine("MEDIA CONTENT #adv text");
     try server.handleMedia(id, conn, &ct);
     try ts.expectContains(conn.send_buf[0..conn.send_len], "CONTENT #adv kind=text fps=5");
+
+    // Pre-join SOUNDCHECK `*` and bare `key=val` work without joining a channel;
+    // channel-targeted SOUNDCHECK by a non-member still returns 442.
+    const outsider = try ts.addTestLocalClient(server, "Outsider", null);
+    const out_conn = server.connFor(outsider).?;
+    out_conn.send_armed = true;
+
+    out_conn.send_len = 0;
+    const sc_star = try irc_line.parseLine("MEDIA SOUNDCHECK * peak=-10 noise=-58 rtt=25 jitter=4 loss=0");
+    try server.handleMedia(outsider, out_conn, &sc_star);
+    try ts.expectContains(out_conn.send_buf[0..out_conn.send_len], "SOUNDCHECK * grade=excellent");
+
+    out_conn.send_len = 0;
+    const sc_bare = try irc_line.parseLine("MEDIA SOUNDCHECK peak=-1");
+    try server.handleMedia(outsider, out_conn, &sc_bare);
+    try ts.expectContains(out_conn.send_buf[0..out_conn.send_len], "SOUNDCHECK * grade=poor");
+    try ts.expectContains(out_conn.send_buf[0..out_conn.send_len], "advice=clipping");
+
+    out_conn.send_len = 0;
+    const sc_chan = try irc_line.parseLine("MEDIA SOUNDCHECK #adv peak=-10 noise=-58");
+    try server.handleMedia(outsider, out_conn, &sc_chan);
+    try ts.expectContains(out_conn.send_buf[0..out_conn.send_len], " 442 ");
+
+    // MEDIA LAYER stays harmless when no physical routed leg exists for the caller.
+    conn.send_len = 0;
+    const layer = try irc_line.parseLine("MEDIA LAYER #adv 1 2");
+    try server.handleMedia(id, conn, &layer);
+    try ts.expectContains(conn.send_buf[0..conn.send_len], "LAYER #adv spatial<=1 temporal<=2");
 }
 
 test "MESH REHEARSE, DIAG BUNDLE, CONFIG PREVIEW, SESSION HEALTH/INSPECT, HELP SEARCH, and validation cache" {

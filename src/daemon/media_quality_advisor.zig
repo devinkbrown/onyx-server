@@ -220,27 +220,33 @@ fn parseKvInt(comptime T: type, params: []const []const u8, prefix: []const u8) 
     return null;
 }
 
+/// Evaluate and reply to `MEDIA SOUNDCHECK` for either a pre-join target (`*`)
+/// or a channel membership-gated target.
+pub fn handleSoundcheck(self: anytype, conn: anytype, target: []const u8, kv_params: []const []const u8) !void {
+    const input = SoundcheckInput{
+        .peak_dbfs = parseKvInt(i16, kv_params, "peak=") orelse -12,
+        .noise_floor_dbfs = parseKvInt(i16, kv_params, "noise=") orelse -55,
+        .rtt_ms = parseKvInt(u16, kv_params, "rtt=") orelse 30,
+        .jitter_ms = parseKvInt(u16, kv_params, "jitter=") orelse 5,
+        .loss_pct = parseKvInt(u8, kv_params, "loss=") orelse 0,
+    };
+    const report = evaluateSoundcheck(input);
+    var buf: [256]u8 = undefined;
+    const detail = std.fmt.bufPrint(&buf, "grade={s} snr_db={d} advice={s}", .{
+        report.grade.label(),
+        report.snr_db,
+        report.advice,
+    }) catch return;
+    try self.sendMediaEventReply(conn, "SOUNDCHECK", target, detail);
+}
+
 /// Dispatch `MEDIA SOUNDCHECK`, `MEDIA HEALTH`, `MEDIA LAYOUT`, and
 /// `MEDIA CONTENT` once `media_cmd.handle` has validated channel existence and
 /// membership.
 pub fn handleSubcommand(self: anytype, conn: anytype, channel: []const u8, sub: []const u8, params: []const []const u8) !bool {
     const trailing = if (params.len >= 3) params[2..] else &.{};
     if (std.ascii.eqlIgnoreCase(sub, "SOUNDCHECK")) {
-        const input = SoundcheckInput{
-            .peak_dbfs = parseKvInt(i16, trailing, "peak=") orelse -12,
-            .noise_floor_dbfs = parseKvInt(i16, trailing, "noise=") orelse -55,
-            .rtt_ms = parseKvInt(u16, trailing, "rtt=") orelse 30,
-            .jitter_ms = parseKvInt(u16, trailing, "jitter=") orelse 5,
-            .loss_pct = parseKvInt(u8, trailing, "loss=") orelse 0,
-        };
-        const report = evaluateSoundcheck(input);
-        var buf: [256]u8 = undefined;
-        const detail = std.fmt.bufPrint(&buf, "grade={s} snr_db={d} advice={s}", .{
-            report.grade.label(),
-            report.snr_db,
-            report.advice,
-        }) catch return true;
-        try self.sendMediaEventReply(conn, "SOUNDCHECK", channel, detail);
+        try handleSoundcheck(self, conn, channel, trailing);
         return true;
     }
 

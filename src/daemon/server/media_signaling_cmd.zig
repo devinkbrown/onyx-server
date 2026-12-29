@@ -452,16 +452,20 @@ pub fn parseCodecCsv(out: []sdp.Codec, codec_csv: []const u8) usize {
     var it = std.mem.splitScalar(u8, codec_csv, ',');
     while (it.next()) |name| {
         if (name.len == 0 or n >= out.len) continue;
-        // English wire names only (no Japanese codec aliases).
+        // English wire names plus standard WebRTC gateway codecs.
         const tag: sdp.CodecTag = if (std.ascii.eqlIgnoreCase(name, "cadencevox"))
             .cadencevox
         else if (std.ascii.eqlIgnoreCase(name, "cadencevis"))
             .cadencevis
+        else if (std.ascii.eqlIgnoreCase(name, "opus"))
+            .opus
+        else if (std.ascii.eqlIgnoreCase(name, "vp8"))
+            .vp8
         else if (std.ascii.eqlIgnoreCase(name, "raw"))
             .raw
         else
             continue;
-        out[n] = .{ .tag = tag, .clock_rate = if (tag == .cadencevis) 90000 else 48000, .params = 0 };
+        out[n] = .{ .tag = tag, .clock_rate = if (tag == .cadencevis or tag == .vp8) 90000 else 48000, .params = 0 };
         n += 1;
     }
     return n;

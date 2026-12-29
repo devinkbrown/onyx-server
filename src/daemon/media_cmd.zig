@@ -30,6 +30,21 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
         try self.failReply(conn, "MEDIA", "TURN_CUT", "TURN relay is not offered");
         return;
     }
+    if (parsed.param_count >= 1 and std.ascii.eqlIgnoreCase(parsed.paramSlice()[0], "SOUNDCHECK")) {
+        if (parsed.param_count == 1) {
+            try media_quality_advisor.handleSoundcheck(self, conn, "*", &.{});
+            return;
+        }
+        const target = parsed.paramSlice()[1];
+        if (std.mem.eql(u8, target, "*")) {
+            try media_quality_advisor.handleSoundcheck(self, conn, "*", parsed.paramSlice()[2..]);
+            return;
+        }
+        if (!world_model.isChannelName(target) and std.mem.indexOfScalar(u8, target, '=') != null) {
+            try media_quality_advisor.handleSoundcheck(self, conn, "*", parsed.paramSlice()[1..]);
+            return;
+        }
+    }
     if (parsed.param_count < 2) {
         try self.replyNumeric(conn, .ERR_NEEDMOREPARAMS, &.{"MEDIA"}, "Usage: MEDIA <JOIN|LEAVE|MUTE|UNMUTE|SPEAKING|ROSTER> <#chan> [kind]");
         return;
@@ -202,6 +217,7 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
         };
         self.native_media.setSelection(channel, nick, .{ .max_spatial = max_spatial, .max_temporal = max_temporal });
         _ = self.media_plane.setReceiverSpatial(channel, nick, max_spatial);
+        self.setMediaPhysicalSelection(channel, id, max_spatial, max_temporal);
         var detail_buf: [64]u8 = undefined;
         const detail = std.fmt.bufPrint(&detail_buf, "spatial<={d} temporal<={d}", .{ max_spatial, max_temporal }) catch return;
         try self.sendMediaEventReply(conn, "LAYER", channel, detail);
@@ -260,6 +276,7 @@ pub fn handle(self: anytype, id: anytype, conn: anytype, parsed: anytype) !void 
         const selected = eval.selection;
         self.native_media.setSelection(channel, nick, .{ .max_spatial = selected.spatial, .max_temporal = @intCast(selected.temporal) });
         _ = self.media_plane.setReceiverSpatial(channel, nick, selected.spatial);
+        self.setMediaPhysicalSelection(channel, id, selected.spatial, @intCast(selected.temporal));
         const stored = self.media_rooms.setQuality(channel, nick, .{
             .loss_pct = loss_pct,
             .rtt_ms = rtt_ms,

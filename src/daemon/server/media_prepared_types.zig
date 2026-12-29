@@ -300,7 +300,7 @@ pub const PreparedMediaNegotiation = struct {
         var offered_storage: [media_room.max_profile_codecs]sdp.Codec = undefined;
         const offered_count = LinuxServer.parseCodecCsv(&offered_storage, codec_csv);
         if (offered_count == 0) return error.NoCodecs;
-        const offered_fec: sdp.Fec = .{ .scheme = .rs_block, .redundancy = 1 };
+        const offered_fec: sdp.Fec = .{ .scheme = .none, .redundancy = 0 };
         const offered = try copyProfile(offered_storage[0..offered_count], offered_fec);
         const shared = server.media_rooms.transportProfileOf(channel);
         if (shared) |profile| {
@@ -320,6 +320,8 @@ pub const PreparedMediaNegotiation = struct {
         const supported_codecs = [_]sdp.Codec{
             .{ .tag = .cadencevox, .clock_rate = 48000, .params = 0 },
             .{ .tag = .cadencevis, .clock_rate = 90000, .params = 0 },
+            .{ .tag = .opus, .clock_rate = 48000, .params = 0 },
+            .{ .tag = .vp8, .clock_rate = 90000, .params = 0 },
         };
         const basis: media_room.CallProfile = switch (action) {
             .offer => try copyProfile(&supported_codecs, offered_fec),
