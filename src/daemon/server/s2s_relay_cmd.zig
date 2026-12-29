@@ -42,6 +42,7 @@ const ircx_prop_store = server_mod.ircx_prop_store;
 const isReadMarkerPropKey = server_mod.LinuxServer.isReadMarkerPropKey;
 const key_transparency = server_mod.key_transparency;
 const lockSpin = server_mod.lockSpin;
+const platform = server_mod.platform;
 const membershipIdentityOf = server_mod.LinuxServer.membershipIdentityOf;
 const meshDigestLink = server_mod.LinuxServer.meshDigestLink;
 const meshDigestPropKey = server_mod.LinuxServer.meshDigestPropKey;
@@ -2440,10 +2441,19 @@ pub fn collectMeshDigestRows(self: anytype, conn: *ConnState, family: mesh_diges
         },
         .wards => {
             if (!link.established()) return true;
+            const now = platform.realtimeMillis();
             for (self.warden.all()) |w| {
                 if (w.scope != .mesh) continue;
                 var h = RowHasher.init(.wards);
+                h.bytes("ward");
                 h.any(w);
+                try addMeshDigestContentRow(rows, &h);
+            }
+            for (self.warden.allTombstones()) |t| {
+                if (t.isExpired(now)) continue;
+                var h = RowHasher.init(.wards);
+                h.bytes("tombstone");
+                h.any(t);
                 try addMeshDigestContentRow(rows, &h);
             }
         },

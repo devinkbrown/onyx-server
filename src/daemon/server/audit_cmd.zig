@@ -22,6 +22,7 @@ const default_reply_bytes = server_mod.default_reply_bytes;
 const ModerationFact = server_mod.LinuxServer.ModerationFact;
 const PolicyUndo = server_mod.PolicyUndo;
 const TwoPersonKind = server_mod.TwoPersonKind;
+const warden = server_mod.warden;
 
 pub const ModerationReceipt = struct {
     proof_id: ?[proofmark.proof_id_hex_len]u8,
@@ -178,8 +179,12 @@ pub fn handleModerationUndo(self: anytype, conn: *ConnState, args: []const []con
                 self.deleteWardMirror(match, key.mask);
             }
             // A ward that leaves mesh scope is withdrawn from peers too.
-            if (current_mesh and !target_mesh)
-                self.broadcastMeshWard(.{ .match = match, .pattern = key.mask, .scope = .mesh, .action = .expel }, .remove);
+            if (current_mesh and !target_mesh) {
+                const now = platform.realtimeMillis();
+                const expires_ms = std.math.add(i64, now, warden.default_tombstone_ttl_ms) catch std.math.maxInt(i64);
+                _ = self.warden.recordTombstone(match, key.mask, now, expires_ms) catch {};
+                self.broadcastMeshWard(.{ .match = match, .pattern = key.mask, .scope = .mesh, .action = .expel, .created_ms = now, .expires_ms = expires_ms }, .remove);
+            }
             if (policy_snap) |snap| {
                 self.commitPolicy(snap);
                 policy_snap = null;

@@ -161,10 +161,32 @@ pub const Facets = struct {
     }
 };
 
+pub const default_tombstone_ttl_ms: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Tombstone recording the removal of a mesh-scope Ward so anti-entropy bursts
+/// cannot resurrect it before peers converge on the deletion.
+pub const Tombstone = struct {
+    match: Match,
+    pattern: []const u8,
+    deleted_ms: i64,
+    /// Absolute expiry in epoch millis; 0 means permanent.
+    expires_ms: i64,
+
+    pub fn isExpired(self: Tombstone, now_ms: i64) bool {
+        return self.expires_ms != 0 and self.expires_ms <= now_ms;
+    }
+};
+
+pub const RemoveWithTombstoneResult = struct {
+    removed: bool,
+    recorded: bool,
+};
+
 pub const Registry = struct {
     allocator: std.mem.Allocator,
     params: Params,
     wards: std.ArrayListUnmanaged(Ward) = .empty,
+    tombstones: std.ArrayListUnmanaged(Tombstone) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, params: Params) Registry {
         return .{ .allocator = allocator, .params = params };
@@ -173,11 +195,14 @@ pub const Registry = struct {
     pub fn deinit(self: *Registry) void {
         for (self.wards.items) |*w| freeWard(self.allocator, w);
         self.wards.deinit(self.allocator);
+        for (self.tombstones.items) |*t| freeTombstone(self.allocator, t);
+        self.tombstones.deinit(self.allocator);
         self.* = undefined;
     }
 
     /// Add a Ward (its strings are duped). A Ward with the same (match, pattern)
-    /// is replaced in place.
+    /// is replaced in place. Any prior tombstone for the same identity is cleared
+    /// so a fresh local add cleanly supersedes an earlier delete.
     pub fn add(self: *Registry, ward: Ward) (WardError || std.mem.Allocator.Error)!void {
         try self.validate(ward);
         var owned = try self.clone(ward);
@@ -185,10 +210,12 @@ pub const Registry = struct {
         if (self.indexOf(ward.match, ward.pattern)) |idx| {
             freeWard(self.allocator, &self.wards.items[idx]);
             self.wards.items[idx] = owned;
+            self.removeTombstone(ward.match, ward.pattern);
             return;
         }
         if (self.wards.items.len >= self.params.max_wards) return error.TooManyWards;
         try self.wards.append(self.allocator, owned);
+        self.removeTombstone(ward.match, ward.pattern);
     }
 
     /// Remove the Ward identified by (match, pattern). Returns true if present.
@@ -197,6 +224,102 @@ pub const Registry = struct {
         var w = self.wards.orderedRemove(idx);
         freeWard(self.allocator, &w);
         return true;
+    }
+
+    /// Remove an active Ward and record a bounded deletion tombstone so stale
+    /// peer anti-entropy cannot resurrect a deleted mesh ban.
+    pub fn removeMeshWithTombstone(
+        self: *Registry,
+        match: Match,
+        pattern: []const u8,
+        deleted_ms: i64,
+        ttl_ms: i64,
+    ) (WardError || std.mem.Allocator.Error)!RemoveWithTombstoneResult {
+        if (pattern.len == 0) return error.EmptyPattern;
+        if (pattern.len > self.params.max_pattern) return error.PatternTooLong;
+        const removed = self.remove(match, pattern);
+        const expires_ms: i64 = if (ttl_ms > 0)
+            std.math.add(i64, deleted_ms, ttl_ms) catch std.math.maxInt(i64)
+        else
+            0;
+        const recorded = try self.recordTombstone(match, pattern, deleted_ms, expires_ms);
+        return .{ .removed = removed, .recorded = recorded };
+    }
+
+    /// Record or advance a deletion tombstone. Returns true only when a new
+    /// tombstone was inserted or an existing tombstone's `deleted_ms` advanced.
+    pub fn recordTombstone(
+        self: *Registry,
+        match: Match,
+        pattern: []const u8,
+        deleted_ms: i64,
+        expires_ms: i64,
+    ) (WardError || std.mem.Allocator.Error)!bool {
+        if (pattern.len == 0) return error.EmptyPattern;
+        if (pattern.len > self.params.max_pattern) return error.PatternTooLong;
+        if (self.params.max_wards == 0) return false;
+        self.pruneExpiredTombstones(deleted_ms);
+        if (self.tombstoneIndexOf(match, pattern)) |idx| {
+            const existing = &self.tombstones.items[idx];
+            if (deleted_ms <= existing.deleted_ms) return false;
+            existing.deleted_ms = deleted_ms;
+            existing.expires_ms = expires_ms;
+            return true;
+        }
+        const owned_pattern = try self.allocator.dupe(u8, pattern);
+        errdefer self.allocator.free(owned_pattern);
+        if (self.tombstones.items.len >= self.params.max_wards) {
+            var oldest_idx: usize = 0;
+            for (self.tombstones.items[1..], 1..) |t, i| {
+                if (t.deleted_ms < self.tombstones.items[oldest_idx].deleted_ms) oldest_idx = i;
+            }
+            var evicted = self.tombstones.orderedRemove(oldest_idx);
+            freeTombstone(self.allocator, &evicted);
+        }
+        try self.tombstones.append(self.allocator, .{
+            .match = match,
+            .pattern = owned_pattern,
+            .deleted_ms = deleted_ms,
+            .expires_ms = expires_ms,
+        });
+        return true;
+    }
+
+    /// Apply a remote mesh Ward under last-writer-wins and tombstone guards.
+    /// Returns true only if the live registry changed (caller should reap/relay).
+    pub fn addRemoteLww(self: *Registry, ward: Ward, now_ms: i64) (WardError || std.mem.Allocator.Error)!bool {
+        self.pruneExpiredTombstones(now_ms);
+        if (ward.isExpired(now_ms)) return false;
+        if (self.tombstoneAt(ward.match, ward.pattern, now_ms)) |deleted_ms| {
+            if (deleted_ms >= ward.created_ms) return false;
+        }
+        if (self.indexOf(ward.match, ward.pattern)) |idx| {
+            const existing = &self.wards.items[idx];
+            if (existing.scope == .mesh and existing.created_ms >= ward.created_ms) return false;
+        }
+        try self.add(ward);
+        return true;
+    }
+
+    pub fn tombstoneAt(self: *const Registry, match: Match, pattern: []const u8, now_ms: i64) ?i64 {
+        const idx = self.tombstoneIndexOf(match, pattern) orelse return null;
+        const t = self.tombstones.items[idx];
+        if (t.isExpired(now_ms)) return null;
+        return t.deleted_ms;
+    }
+
+    pub fn allTombstones(self: *const Registry) []const Tombstone {
+        return self.tombstones.items;
+    }
+
+    pub fn pruneExpiredTombstones(self: *Registry, now_ms: i64) void {
+        var i: usize = 0;
+        while (i < self.tombstones.items.len) {
+            if (self.tombstones.items[i].isExpired(now_ms)) {
+                var t = self.tombstones.orderedRemove(i);
+                freeTombstone(self.allocator, &t);
+            } else i += 1;
+        }
     }
 
     /// First active Ward whose facet pattern matches the subject, or null.
@@ -299,6 +422,19 @@ pub const Registry = struct {
         }
         return null;
     }
+
+    fn tombstoneIndexOf(self: *const Registry, match: Match, pattern: []const u8) ?usize {
+        for (self.tombstones.items, 0..) |t, i| {
+            if (t.match == match and std.mem.eql(u8, t.pattern, pattern)) return i;
+        }
+        return null;
+    }
+
+    fn removeTombstone(self: *Registry, match: Match, pattern: []const u8) void {
+        const idx = self.tombstoneIndexOf(match, pattern) orelse return;
+        var t = self.tombstones.orderedRemove(idx);
+        freeTombstone(self.allocator, &t);
+    }
 };
 
 fn freeWard(allocator: std.mem.Allocator, w: *Ward) void {
@@ -306,6 +442,11 @@ fn freeWard(allocator: std.mem.Allocator, w: *Ward) void {
     allocator.free(w.reason);
     allocator.free(w.set_by);
     w.* = undefined;
+}
+
+fn freeTombstone(allocator: std.mem.Allocator, t: *Tombstone) void {
+    allocator.free(t.pattern);
+    t.* = undefined;
 }
 
 pub fn deinitWardList(allocator: std.mem.Allocator, wards: *std.ArrayListUnmanaged(Ward)) void {
@@ -950,4 +1091,74 @@ test "cloak WARD host continuity stays scoped to original address" {
     const ctx: cloak_match.Context = .{ .key = key, .suffix = "onyx", .address = "203.0.113.9" };
     try std.testing.expect(registry.check(.{ .host = "current.onyx", .cloak_context = ctx }, 200) != null);
     try std.testing.expect(registry.check(.{ .host = "current.onyx" }, 200) == null);
+}
+
+test "mesh WARD tombstones block stale resurrection, expire cleanly, and bound capacity" {
+    var reg = Registry.init(std.testing.allocator, .{ .max_wards = 2 });
+    defer reg.deinit();
+
+    var w1 = mkWard(.host, "bad.example", .expel);
+    w1.scope = .mesh;
+    w1.created_ms = 100;
+    try std.testing.expect(try reg.addRemoteLww(w1, 100));
+    try std.testing.expectEqual(@as(usize, 1), reg.count());
+
+    // Equal or older remote add is a no-op (prevents multi-hop loops).
+    try std.testing.expect(!try reg.addRemoteLww(w1, 105));
+    var older = w1;
+    older.created_ms = 99;
+    try std.testing.expect(!try reg.addRemoteLww(older, 105));
+
+    // Delete with tombstone at t=200 (ttl=1000 => expires 1200).
+    const res = try reg.removeMeshWithTombstone(.host, "bad.example", 200, 1000);
+    try std.testing.expect(res.removed);
+    try std.testing.expect(res.recorded);
+    try std.testing.expectEqual(@as(usize, 0), reg.count());
+    try std.testing.expectEqual(@as(usize, 1), reg.allTombstones().len);
+
+    // Repeating same or older remove is idempotent (no relay loop).
+    try std.testing.expect(!try reg.recordTombstone(.host, "bad.example", 200, 1200));
+    try std.testing.expect(!try reg.recordTombstone(.host, "bad.example", 150, 1150));
+
+    // Stale add from before or equal to delete time is rejected.
+    try std.testing.expect(!try reg.addRemoteLww(w1, 300));
+    var equal_ts = w1;
+    equal_ts.created_ms = 200;
+    try std.testing.expect(!try reg.addRemoteLww(equal_ts, 300));
+    try std.testing.expectEqual(@as(usize, 0), reg.count());
+
+    // Newer add supersedes tombstone and removes it.
+    var newer = w1;
+    newer.created_ms = 250;
+    try std.testing.expect(try reg.addRemoteLww(newer, 300));
+    try std.testing.expectEqual(@as(usize, 1), reg.count());
+    try std.testing.expectEqual(@as(usize, 0), reg.allTombstones().len);
+
+    // Delete again and let tombstone expire; stale add becomes admissible after expiry.
+    _ = try reg.removeMeshWithTombstone(.host, "bad.example", 500, 100);
+    try std.testing.expect(!try reg.addRemoteLww(w1, 599));
+    try std.testing.expect(try reg.addRemoteLww(w1, 600));
+    try std.testing.expectEqual(@as(usize, 1), reg.count());
+
+    // Local add clears tombstone directly.
+    _ = try reg.removeMeshWithTombstone(.host, "local.example", 700, 1000);
+    try std.testing.expectEqual(@as(usize, 1), reg.allTombstones().len);
+    try reg.add(mkWard(.host, "local.example", .refuse));
+    try std.testing.expectEqual(@as(usize, 0), reg.allTombstones().len);
+
+    // Capacity bound evicts the oldest tombstone (smallest deleted_ms).
+    _ = try reg.recordTombstone(.host, "t1.example", 10, 10_000);
+    _ = try reg.recordTombstone(.host, "t2.example", 20, 10_000);
+    _ = try reg.recordTombstone(.host, "t3.example", 30, 10_000);
+    try std.testing.expectEqual(@as(usize, 2), reg.allTombstones().len);
+    try std.testing.expect(reg.tombstoneAt(.host, "t1.example", 50) == null);
+    try std.testing.expect(reg.tombstoneAt(.host, "t2.example", 50) != null);
+    try std.testing.expect(reg.tombstoneAt(.host, "t3.example", 50) != null);
+
+    // Already-expired remote add is ignored.
+    var expired = mkWard(.host, "exp.example", .expel);
+    expired.scope = .mesh;
+    expired.created_ms = 1;
+    expired.expires_ms = 40;
+    try std.testing.expect(!try reg.addRemoteLww(expired, 50));
 }

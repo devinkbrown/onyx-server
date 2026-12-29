@@ -15853,6 +15853,8 @@ pub const LinuxServer = struct {
         if (!conn.isActiveMeshPeer()) return false;
         const link = conn.s2s_secured orelse return true;
         if (!link.established()) return true;
+        const now = platform.realtimeMillis();
+        self.warden.pruneExpiredTombstones(now);
         // The compact filter is the first mesh-ban frame. The records below
         // are the authority; a filter hit never refuses by itself.
         var filter_buf: [warden.mesh_ban_filter_wire_len]u8 = undefined;
@@ -15870,6 +15872,23 @@ pub const LinuxServer = struct {
                 .set_by = w.set_by,
                 .created_ms = w.created_ms,
                 .expires_ms = w.expires_ms,
+            }, &wire_buf) catch return false;
+            link.sendWard(wire) catch return false;
+        }
+        // Ship active deletion tombstones so peers that missed a live remove
+        // drop the ward and never resurrect it on their next burst.
+        for (self.warden.allTombstones()) |t| {
+            if (t.isExpired(now)) continue;
+            var wire_buf: [warden.max_wire_len]u8 = undefined;
+            const wire = warden.encodeWire(.{
+                .op = .remove,
+                .match = t.match,
+                .pattern = t.pattern,
+                .action = .expel,
+                .reason = "",
+                .set_by = "",
+                .created_ms = t.deleted_ms,
+                .expires_ms = t.expires_ms,
             }, &wire_buf) catch return false;
             link.sendWard(wire) catch return false;
         }
@@ -51721,6 +51740,9 @@ pub const LinuxServer = struct {
         if (now_split != self.partition_split) {
             self.partition_split = now_split;
             self.logMeshEvent(if (now_split) .split else .heal, self.serverName(), if (now_split) "lost reachability to part of the mesh" else "regained full mesh reachability");
+            // On partition heal, trigger immediate anti-entropy resync across
+            // already-established peers instead of waiting for the next cadence.
+            if (!now_split) self.scheduleImmediateAntiEntropy();
         }
 
         // Quorum transition: surface a minority-partition (degraded) state to opers
@@ -51737,6 +51759,18 @@ pub const LinuxServer = struct {
             }
         }
         self.mesh_operational_health_observed = true;
+    }
+
+    pub fn scheduleImmediateAntiEntropy(self: *LinuxServer) void {
+        for (self.reactors) |*reactor| {
+            var it = reactor.clients.iterator();
+            while (it.next()) |entry| {
+                const c = entry.value;
+                if (!c.isActiveMeshPeer() or !c.s2s_burst_done) continue;
+                c.last_periodic_burst_ms = 0;
+                if (c.mesh_burst_stage != .idle) c.mesh_burst_restart_pending = true;
+            }
+        }
     }
 
     /// True when the local node currently holds mesh quorum (its reachable

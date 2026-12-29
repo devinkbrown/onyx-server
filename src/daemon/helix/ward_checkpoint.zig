@@ -11,9 +11,11 @@ pub const max_text_bytes: usize = 65_535;
 pub const max_checkpoint_bytes: usize = 256 * 1024 * 1024;
 pub const checkpoint_magic = [_]u8{ 'W', 'A', 'R', 'D' };
 pub const checkpoint_version: u8 = 1;
+pub const checkpoint_version_v2: u8 = 2;
 const header_len: usize = 4 + 1 + 3 + 4 + 2 + 2 + 2 + 2 + 2 + 2;
 const checksum_len: usize = 32;
 const row_min_len: usize = 3 + 2 + 2 + 2 + 8 + 8 + 1;
+const tombstone_min_len: usize = 1 + 2 + 8 + 8 + 1;
 const checksum_domain = "onyx-ward-checkpoint-v1";
 const identity_table_len = max_wards * 2;
 
@@ -36,6 +38,7 @@ pub const Error = error{
 } || std.mem.Allocator.Error;
 
 const Header = struct {
+    version: u8,
     count: usize,
     params: warden.Params,
 };
@@ -61,17 +64,30 @@ pub fn validateCheckpoint(bytes: []const u8) Error!void {
         const ward = try readWard(&reader, header.params);
         try insertIdentity(&table, &identities, index, .{ .match = ward.match, .pattern = ward.pattern });
     }
+    if (header.version == checkpoint_version_v2) {
+        const tombstone_count: usize = try reader.readU16();
+        if (tombstone_count > header.params.max_wards or tombstone_count > max_wards)
+            return error.CheckpointTooLarge;
+        @memset(&table, 0);
+        for (0..tombstone_count) |index| {
+            const tombstone = try readTombstone(&reader, header.params);
+            try insertIdentity(&table, &identities, index, .{ .match = tombstone.match, .pattern = tombstone.pattern });
+        }
+    }
     if (reader.remaining() != 0) return error.TrailingBytes;
 }
 
 /// Export every policy row and all Registry limits. A source beyond the wire
 /// or arena bound fails explicitly; no active ban is silently dropped.
+/// When no tombstones exist, encodes v1 byte-identically for rollback safety.
 pub fn encode(allocator: std.mem.Allocator, registry: *const warden.Registry) Error![]u8 {
     const params = registry.params;
     const count = registry.wards.items.len;
+    const tombstones = registry.allTombstones();
+    const version: u8 = if (tombstones.len == 0) checkpoint_version else checkpoint_version_v2;
     if (params.max_wards > max_wards or params.max_pattern > max_text_bytes or
         params.max_reason > max_text_bytes or params.max_setter > max_text_bytes or
-        count > params.max_wards)
+        count > params.max_wards or tombstones.len > params.max_wards)
         return error.CheckpointTooLarge;
     var total_len: usize = header_len + checksum_len;
     for (registry.wards.items) |ward| {
@@ -80,11 +96,18 @@ pub fn encode(allocator: std.mem.Allocator, registry: *const warden.Registry) Er
             return error.InvalidField;
         try addLen(&total_len, 3 + 2 + 2 + 2 + 8 + 8 + ward.pattern.len + ward.reason.len + ward.set_by.len);
     }
+    if (version == checkpoint_version_v2) {
+        try addLen(&total_len, 2);
+        for (tombstones) |t| {
+            if (t.pattern.len == 0 or t.pattern.len > params.max_pattern) return error.InvalidField;
+            try addLen(&total_len, 1 + 2 + 8 + 8 + t.pattern.len);
+        }
+    }
     const out = try allocator.alloc(u8, total_len);
     errdefer allocator.free(out);
     var writer = Writer{ .bytes = out };
     writer.writeBytes(&checkpoint_magic);
-    writer.writeByte(checkpoint_version);
+    writer.writeByte(version);
     writer.writeBytes(&.{ 0, 0, 0 });
     writer.writeU32(@intCast(total_len - header_len - checksum_len));
     writer.writeU16(@intCast(count));
@@ -105,6 +128,16 @@ pub fn encode(allocator: std.mem.Allocator, registry: *const warden.Registry) Er
         writer.writeBytes(ward.pattern);
         writer.writeBytes(ward.reason);
         writer.writeBytes(ward.set_by);
+    }
+    if (version == checkpoint_version_v2) {
+        writer.writeU16(@intCast(tombstones.len));
+        for (tombstones) |t| {
+            writer.writeByte(@backingInt(t.match));
+            writer.writeU16(@intCast(t.pattern.len));
+            writer.writeI64(t.deleted_ms);
+            writer.writeI64(t.expires_ms);
+            writer.writeBytes(t.pattern);
+        }
     }
     std.debug.assert(writer.pos + checksum_len == out.len);
     var digest: [checksum_len]u8 = undefined;
@@ -129,6 +162,20 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) Error!warden.Regi
             else => return error.InvalidField,
         };
     }
+    if (header.version == checkpoint_version_v2) {
+        const tombstone_count: usize = try reader.readU16();
+        for (0..tombstone_count) |_| {
+            const t = try readTombstone(&reader, header.params);
+            const owned_pattern = try allocator.dupe(u8, t.pattern);
+            errdefer allocator.free(owned_pattern);
+            try restored.tombstones.append(allocator, .{
+                .match = t.match,
+                .pattern = owned_pattern,
+                .deleted_ms = t.deleted_ms,
+                .expires_ms = t.expires_ms,
+            });
+        }
+    }
     std.debug.assert(reader.remaining() == 0);
     return restored;
 }
@@ -137,7 +184,8 @@ fn parseHeader(bytes: []const u8) Error!Header {
     if (bytes.len < header_len + checksum_len) return error.Truncated;
     if (bytes.len > max_checkpoint_bytes) return error.CheckpointTooLarge;
     if (!isCheckpoint(bytes)) return error.BadMagic;
-    if (bytes[4] != checkpoint_version) return error.UnsupportedVersion;
+    const version = bytes[4];
+    if (version != checkpoint_version and version != checkpoint_version_v2) return error.UnsupportedVersion;
     if (!std.mem.eql(u8, bytes[5..8], &.{ 0, 0, 0 })) return error.InvalidField;
     const body_len: usize = std.mem.readInt(u32, bytes[8..12], .little);
     if (body_len > max_checkpoint_bytes - header_len - checksum_len) return error.CheckpointTooLarge;
@@ -146,6 +194,7 @@ fn parseHeader(bytes: []const u8) Error!Header {
     if (bytes.len > expected_len) return error.TrailingBytes;
     if (std.mem.readInt(u16, bytes[22..24], .little) != 0) return error.InvalidField;
     const header = Header{
+        .version = version,
         .count = std.mem.readInt(u16, bytes[12..14], .little),
         .params = .{
             .max_wards = std.mem.readInt(u16, bytes[14..16], .little),
@@ -157,11 +206,22 @@ fn parseHeader(bytes: []const u8) Error!Header {
     if (header.params.max_wards > max_wards or header.count > header.params.max_wards)
         return error.CheckpointTooLarge;
     if (body_len < header.count * row_min_len) return error.Truncated;
+    if (version == checkpoint_version_v2 and body_len < header.count * row_min_len + 2) return error.Truncated;
     var digest: [checksum_len]u8 = undefined;
     checkpointChecksum(bytes[0 .. bytes.len - checksum_len], &digest);
     const saved: [checksum_len]u8 = bytes[bytes.len - checksum_len ..][0..checksum_len].*;
     if (!std.crypto.timing_safe.eql([checksum_len]u8, digest, saved)) return error.ChecksumMismatch;
     return header;
+}
+
+fn readTombstone(reader: *Reader, params: warden.Params) Error!warden.Tombstone {
+    const match = std.enums.fromInt(warden.Match, try reader.readByte()) orelse return error.InvalidField;
+    const pattern_len: usize = try reader.readU16();
+    if (pattern_len == 0 or pattern_len > params.max_pattern) return error.InvalidField;
+    const deleted_ms = try reader.readI64();
+    const expires_ms = try reader.readI64();
+    const pattern = try reader.take(pattern_len);
+    return .{ .match = match, .pattern = pattern, .deleted_ms = deleted_ms, .expires_ms = expires_ms };
 }
 
 fn readWard(reader: *Reader, params: warden.Params) Error!warden.Ward {
@@ -316,7 +376,7 @@ test "WARD checkpoint rejects malformed rows duplicates and config" {
 
     try std.testing.expect(!isCheckpoint("wrong"));
     try std.testing.expectError(error.Truncated, validateCheckpoint(wire[0 .. wire.len - 1]));
-    bad[4] = 2;
+    bad[4] = 3;
     try std.testing.expectError(error.UnsupportedVersion, validateCheckpoint(bad));
     @memcpy(bad, wire);
     bad[header_len + 25] ^= 1;
@@ -393,4 +453,54 @@ fn testRechecksum(bytes: []u8) void {
     var digest: [checksum_len]u8 = undefined;
     checkpointChecksum(bytes[0 .. bytes.len - checksum_len], &digest);
     @memcpy(bytes[bytes.len - checksum_len ..], &digest);
+}
+
+test "WARD checkpoint v2 round-trips tombstones, stays v1 when empty, rejects duplicates, and survives OOM" {
+    const alloc = std.testing.allocator;
+    var source = warden.Registry.init(alloc, .{ .max_wards = 4, .max_pattern = 32, .max_reason = 32, .max_setter = 16 });
+    defer source.deinit();
+    try source.add(.{ .match = .host, .pattern = "active.example", .scope = .mesh, .action = .expel, .reason = "live", .set_by = "op", .created_ms = 5, .expires_ms = 0 });
+    const v1 = try encode(alloc, &source);
+    defer alloc.free(v1);
+    try std.testing.expectEqual(checkpoint_version, v1[4]);
+
+    _ = try source.recordTombstone(.host, "gone.example", 100, 900);
+    _ = try source.recordTombstone(.mask, "*!*@old", 200, 1200);
+    const v2 = try encode(alloc, &source);
+    defer alloc.free(v2);
+    try std.testing.expectEqual(checkpoint_version_v2, v2[4]);
+    try validateCheckpoint(v2);
+    var restored = try decode(alloc, v2);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 1), restored.count());
+    try std.testing.expectEqual(@as(usize, 2), restored.allTombstones().len);
+    try std.testing.expectEqual(@as(?i64, 100), restored.tombstoneAt(.host, "gone.example", 200));
+    try std.testing.expectEqual(@as(?i64, 200), restored.tombstoneAt(.mask, "*!*@old", 200));
+
+    // Duplicate tombstone identity fails closed.
+    var dup = try alloc.dupe(u8, v2);
+    defer alloc.free(dup);
+    const t2_off = header_len + (3 + 2 + 2 + 2 + 8 + 8 + "active.example".len + "live".len + "op".len) + 2 + (1 + 2 + 8 + 8 + "gone.example".len);
+    // Re-encode a duplicate tombstone directly.
+    var dup_reg = warden.Registry.init(alloc, source.params);
+    defer dup_reg.deinit();
+    try dup_reg.tombstones.append(alloc, .{ .match = .host, .pattern = try alloc.dupe(u8, "same.example"), .deleted_ms = 1, .expires_ms = 100 });
+    try dup_reg.tombstones.append(alloc, .{ .match = .host, .pattern = try alloc.dupe(u8, "same.example"), .deleted_ms = 2, .expires_ms = 200 });
+    try std.testing.expectError(error.DuplicateWard, encode(alloc, &dup_reg));
+    _ = t2_off;
+
+    // Truncating any byte of v2 fails.
+    try std.testing.expectError(error.Truncated, validateCheckpoint(v2[0 .. v2.len - 1]));
+    dup[v2.len - checksum_len - 1] ^= 0xff;
+    try std.testing.expectError(error.ChecksumMismatch, validateCheckpoint(dup));
+
+    // Allocation-failure sweep on v2 decode.
+    const Sweep = struct {
+        fn run(allocator: std.mem.Allocator, bytes: []const u8) !void {
+            var r = try decode(allocator, bytes);
+            defer r.deinit();
+            try std.testing.expectEqual(@as(usize, 2), r.allTombstones().len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, Sweep.run, .{v2});
 }

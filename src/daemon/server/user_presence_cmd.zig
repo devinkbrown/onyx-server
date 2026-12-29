@@ -58,6 +58,7 @@ const oper_cmd = server_mod.oper_cmd;
 const oper_cred_share = server_mod.oper_cred_share;
 const oper_mod = server_mod.oper_mod;
 const oper_session_provenance = server_mod.oper_session_provenance;
+const platform = server_mod.platform;
 const protocol_inventory = server_mod.protocol_inventory;
 const serverTimeValue = server_mod.serverTimeValue;
 const services_mod = server_mod.services_mod;
@@ -1043,6 +1044,10 @@ pub fn broadcastOperGrant(self: anytype, signed: []const u8) void {
 /// is operator authority and only rides a Mooring-authenticated link. The
 /// `ward` strings are encoded into `wire` once and signed per-peer.
 pub fn broadcastMeshWard(self: anytype, ward: warden.Ward, op: warden.WireOp) void {
+    broadcastMeshWardExcluding(self, ward, op, null);
+}
+
+pub fn broadcastMeshWardExcluding(self: anytype, ward: warden.Ward, op: warden.WireOp, skip_token: ?server_mod.RingFdToken) void {
     var wire_buf: [warden.max_wire_len]u8 = undefined;
     const wire = warden.encodeWire(.{
         .op = op,
@@ -1059,6 +1064,7 @@ pub fn broadcastMeshWard(self: anytype, ward: warden.Ward, op: warden.WireOp) vo
     for (self.reactors) |*reactor| {
         for (reactor.clients.slots.items, 0..) |*slot, i| {
             if (!slot.occupied or !slot.value.isActiveMeshPeer()) continue;
+            if (skip_token) |skip| if (server_mod.ringTokenEql(slot.value.token, skip)) continue;
             const link = slot.value.s2s_secured orelse continue;
             if (!link.established()) continue;
             const pid = slotClientId(reactor, i, slot.gen);
@@ -1069,12 +1075,18 @@ pub fn broadcastMeshWard(self: anytype, ward: warden.Ward, op: warden.WireOp) vo
     }
 }
 
+pub const RemoteWardResult = struct {
+    changed: bool = false,
+    should_reap: bool = false,
+};
+
 /// Decode + apply this peer's inbound WARD frames into the local Warden store:
-/// an `add` upserts the mesh ban so this node enforces it live; a `remove`
-/// drops it. The frame was already signature-verified by the substrate link
-/// (a network ban is operator authority). A received mesh ward is NOT re-
-/// broadcast here — each setting node fans it to all secured peers directly,
-/// and re-fanning would loop in a cyclic mesh. Malformed payloads are skipped.
+/// an `add` upserts the mesh ban under LWW + tombstone guards; a `remove`
+/// drops it and records a tombstone. The frame was already signature-verified
+/// by the substrate link (a network ban is operator authority). When a frame
+/// mutates local state, it is forwarded to all other active secured peers for
+/// multi-hop convergence; idempotent equal/older timestamps return
+/// `changed = false`, so cyclic meshes terminate without loops.
 pub fn drainWards(self: anytype, conn: *const ConnState, link: anytype) void {
     if (!conn.ownsActiveMeshLink(link)) return;
     const payloads = link.takeWards() catch return;
@@ -1087,7 +1099,22 @@ pub fn drainWards(self: anytype, conn: *const ConnState, link: anytype) void {
     // ONCE after the whole batch applies rather than per add.
     var need_reap = false;
     for (payloads) |p| {
-        if (ingestMeshWardPayload(self, p)) need_reap = true;
+        const res = ingestMeshWardPayloadDetailed(self, p);
+        if (res.should_reap) need_reap = true;
+        if (res.changed) {
+            if (warden.decodeWire(p)) |wire| {
+                broadcastMeshWardExcluding(self, .{
+                    .match = wire.match,
+                    .pattern = wire.pattern,
+                    .scope = .mesh,
+                    .action = wire.action,
+                    .reason = wire.reason,
+                    .set_by = wire.set_by,
+                    .created_ms = wire.created_ms,
+                    .expires_ms = wire.expires_ms,
+                }, wire.op, conn.token);
+            } else |_| {}
+        }
     }
     if (need_reap) self.reapWardMatches();
 }
@@ -1096,40 +1123,65 @@ pub fn drainWards(self: anytype, conn: *const ConnState, link: anytype) void {
 /// hint and never installs a ward. An add/remove updates the registry.
 /// Returns true when a successful add should sweep live clients.
 pub fn ingestMeshWardPayload(self: anytype, payload: []const u8) bool {
+    return ingestMeshWardPayloadDetailed(self, payload).should_reap;
+}
+
+pub fn ingestMeshWardPayloadDetailed(self: anytype, payload: []const u8) RemoteWardResult {
     if (payload.len != 0 and payload[0] == @backingInt(warden.WireOp.filter)) {
         const decoded = warden.decodeMeshBanFilter(self.allocator, payload) catch {
             self.traceLog(.warn, .s2s, "dropped malformed mesh-ban filter from peer");
-            return false;
+            return .{};
         };
         if (self.mesh_ban_filter) |*old| old.deinit();
         self.mesh_ban_filter = decoded;
-        return false;
+        return .{};
     }
     const wire = warden.decodeWire(payload) catch {
         // A malformed mesh-WARD frame from a (signature-)trusted peer is a
         // security-relevant drop: the network ban it carried will not
         // converge here. Never silent — leave an oper-visible trace.
         self.traceLog(.warn, .s2s, "dropped malformed mesh-WARD frame from peer");
-        return false;
+        return .{};
     };
-    return applyRemoteWard(self, wire);
+    return applyRemoteWardDetailed(self, wire);
 }
 
 /// Apply one decoded mesh-WARD record to the local registry. Returns true when
 /// a successful `add` warrants a live sweep (`reapWardMatches`) so the caller
-/// can coalesce the sweep across a batch; a `remove` or a failed add returns
-/// false (nothing new to enforce).
+/// can coalesce the sweep across a batch; a `remove` or a failed/stale add
+/// returns false (nothing new to enforce).
 pub fn applyRemoteWard(self: anytype, wire: warden.WireWard) bool {
+    return applyRemoteWardDetailed(self, wire).should_reap;
+}
+
+pub fn applyRemoteWardDetailed(self: anytype, wire: warden.WireWard) RemoteWardResult {
+    const now = platform.realtimeMillis();
     switch (wire.op) {
-        .filter => return false,
+        .filter => return .{},
         .remove => {
-            if (self.warden.remove(wire.match, wire.pattern)) self.observeExternalModeration(moderation_undo.FactKey.ofWard(wire.match, wire.pattern));
-            return false;
+            const deleted_ms = if (wire.created_ms != 0) wire.created_ms else now;
+            const ttl_ms = if (wire.expires_ms > deleted_ms) wire.expires_ms - deleted_ms else warden.default_tombstone_ttl_ms;
+            const res = self.warden.removeMeshWithTombstone(wire.match, wire.pattern, deleted_ms, ttl_ms) catch |err| {
+                var buf: [256]u8 = undefined;
+                const note = std.fmt.bufPrint(
+                    &buf,
+                    "failed to record mesh-WARD removal {s} {s}: {s}",
+                    .{ wire.match.token(), wire.pattern, @errorName(err) },
+                ) catch "failed to record mesh-WARD removal from peer";
+                self.traceLog(.warn, .s2s, note);
+                return .{};
+            };
+            if (res.removed) {
+                self.observeExternalModeration(moderation_undo.FactKey.ofWard(wire.match, wire.pattern));
+                self.deleteWardMirror(wire.match, wire.pattern);
+            }
+            return .{ .changed = res.removed or res.recorded, .should_reap = false };
         },
         .add => {
             // Force mesh scope locally: the entry only reached us because the
-            // setting node propagated a mesh ward.
-            self.warden.add(.{
+            // setting node propagated a mesh ward. LWW + tombstone guards stop
+            // stale resurrection and terminate multi-hop fanout cleanly.
+            const changed = self.warden.addRemoteLww(.{
                 .match = wire.match,
                 .pattern = wire.pattern,
                 .scope = .mesh,
@@ -1138,7 +1190,7 @@ pub fn applyRemoteWard(self: anytype, wire: warden.WireWard) bool {
                 .set_by = wire.set_by,
                 .created_ms = wire.created_ms,
                 .expires_ms = wire.expires_ms,
-            }) catch |err| {
+            }, now) catch |err| {
                 // Apply failure (OOM / TooManyWards / oversized field) means a
                 // propagated network ban silently fails to install — surface it
                 // rather than diverge from the mesh without a trace.
@@ -1149,13 +1201,14 @@ pub fn applyRemoteWard(self: anytype, wire: warden.WireWard) bool {
                     .{ wire.match.token(), wire.pattern, @errorName(err) },
                 ) catch "failed to apply mesh-WARD from peer";
                 self.traceLog(.warn, .s2s, note);
-                return false;
+                return .{};
             };
+            if (!changed) return .{};
             self.observeExternalModeration(moderation_undo.FactKey.ofWard(wire.match, wire.pattern));
             // A freshly-installed network ban must bite already-connected
             // clients here immediately (not one reconnect later). Signal the
             // caller to sweep; the sweep is coalesced across the drain batch.
-            return true;
+            return .{ .changed = true, .should_reap = true };
         },
     }
 }

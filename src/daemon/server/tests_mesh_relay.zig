@@ -3429,6 +3429,125 @@ test "GAP-O8 mesh ban filter is exchanged before the authoritative list" {
     std.debug.print("GAP-O8 branch=filter exchanged before the ward list; a hit is re-checked and is not the authority\n", .{});
 }
 
+test "Wave 19: mesh WARD tombstones block anti-entropy resurrection and partition heal kicks resync" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer server_mod.current_reactor = null;
+    const allocator = std.testing.allocator;
+
+    var pair = try SessionReplayTestPair.init(allocator);
+    defer pair.deinit();
+    pair.a.clearOutbound();
+    pair.b.clearOutbound();
+
+    var node_a = Server.init(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .node_id = pair.ida.shortId(),
+        .server_name = "ward-a.test",
+        .node_identity = &pair.ida,
+        .crypto_io = std.testing.io,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer node_a.deinit();
+    server_mod.current_reactor = &node_a.reactors[0];
+
+    var node_b = Server.init(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .node_id = pair.idb.shortId(),
+        .server_name = "ward-b.test",
+        .node_identity = &pair.idb,
+        .crypto_io = std.testing.io,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer node_b.deinit();
+
+    // Node A adds a mesh ward at t=1000 and deletes it at t=2000 (recording a tombstone).
+    const now = server_mod.platform.realtimeMillis();
+    const t_add = now - 5000;
+    const t_del = now - 1000;
+    try node_a.warden.add(.{
+        .match = .host,
+        .pattern = "resurrect.example",
+        .scope = .mesh,
+        .action = .refuse,
+        .reason = "temp",
+        .set_by = "oper",
+        .created_ms = t_add,
+        .expires_ms = 0,
+    });
+    _ = try node_a.warden.removeMeshWithTombstone(.host, "resurrect.example", t_del, warden.default_tombstone_ttl_ms);
+    try std.testing.expectEqual(@as(usize, 0), node_a.warden.count());
+    try std.testing.expectEqual(@as(usize, 1), node_a.warden.allTombstones().len);
+
+    // Node B still holds the stale ward from t_add.
+    try node_b.warden.add(.{
+        .match = .host,
+        .pattern = "resurrect.example",
+        .scope = .mesh,
+        .action = .refuse,
+        .reason = "temp",
+        .set_by = "oper",
+        .created_ms = t_add,
+        .expires_ms = 0,
+    });
+    try std.testing.expectEqual(@as(usize, 1), node_b.warden.count());
+
+    // Node A ships anti-entropy wards + tombstones to Node B.
+    var conn_a = ConnState.init(-1);
+    conn_a.overflow_allocator = allocator;
+    conn_a.send_armed = true;
+    conn_a.s2s_secured = &pair.a;
+    conn_a.s2s_burst_done = true;
+    conn_a.last_periodic_burst_ms = 999_999;
+    conn_a.mesh_burst_stage = .mode_flags;
+    defer conn_a.s2s_secured = null;
+    try std.testing.expect(node_a.sendMeshWardsTo(&conn_a));
+    const burst = try allocator.dupe(u8, pair.a.outbound());
+    defer allocator.free(burst);
+    pair.a.clearOutbound();
+    try pair.b.feed(burst, 900);
+
+    var conn_b = ConnState.init(-1);
+    conn_b.overflow_allocator = allocator;
+    conn_b.send_armed = true;
+    conn_b.s2s_secured = &pair.b;
+    defer conn_b.s2s_secured = null;
+    server_mod.current_reactor = &node_b.reactors[0];
+    node_b.drainWards(&conn_b, &pair.b);
+    try std.testing.expectEqual(@as(usize, 0), node_b.warden.count());
+    try std.testing.expectEqual(@as(usize, 1), node_b.warden.allTombstones().len);
+
+    // Even if a stale .add arrives directly on Node A afterward, tombstone blocks it.
+    server_mod.current_reactor = &node_a.reactors[0];
+    try std.testing.expect(!node_a.applyRemoteWard(.{
+        .op = .add,
+        .match = .host,
+        .pattern = "resurrect.example",
+        .action = .refuse,
+        .reason = "stale",
+        .set_by = "peer",
+        .created_ms = t_add,
+        .expires_ms = 0,
+    }));
+    try std.testing.expectEqual(@as(usize, 0), node_a.warden.count());
+
+    // Partition heal schedules immediate anti-entropy across established peers.
+    const slot_id = try node_a.reactors[0].clients.alloc(conn_a);
+    defer _ = node_a.reactors[0].clients.free(slot_id);
+    const live_conn = node_a.reactors[0].clients.get(slot_id).?;
+    live_conn.token = try tokenFromId(slot_id);
+    live_conn.s2s_semantic_admission = live_conn.token;
+    node_a.scheduleImmediateAntiEntropy();
+    try std.testing.expectEqual(@as(u64, 0), live_conn.last_periodic_burst_ms);
+    try std.testing.expect(live_conn.mesh_burst_restart_pending);
+    live_conn.s2s_secured = null;
+}
+
 test "ACCESS_EVENT_V1 burst and drain converge an add then a tombstone across secured servers" {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
     defer server_mod.current_reactor = null;

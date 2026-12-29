@@ -200,21 +200,31 @@ pub fn deleteWardLive(self: anytype, conn: *ConnState, match: warden.Match, patt
     const undo_before = self.moderationSnapshot(moderation_undo.FactKey.ofWard(match, pattern));
     const removed = self.warden.remove(match, pattern);
     if (removed) {
-        if (policy_snap) |snap| {
-            self.commitPolicy(snap);
-            policy_snap = null;
-        }
-        deleteWardMirror(self, match, pattern);
         if (was_mesh) {
-            // Propagate the removal so peers forget the network ban too. Only
-            // (op, match, pattern) are load-bearing for a remove; the rest are
-            // filler the receiver ignores.
+            const now = platform.realtimeMillis();
+            const expires_ms = std.math.add(i64, now, warden.default_tombstone_ttl_ms) catch std.math.maxInt(i64);
+            _ = self.warden.recordTombstone(match, pattern, now, expires_ms) catch {};
+            if (policy_snap) |snap| {
+                self.commitPolicy(snap);
+                policy_snap = null;
+            }
+            deleteWardMirror(self, match, pattern);
+            // Propagate the removal with its tombstone timestamp so peers
+            // suppress stale anti-entropy resurrection across the mesh.
             self.broadcastMeshWard(.{
                 .match = match,
                 .pattern = pattern,
                 .scope = .mesh,
                 .action = .expel,
+                .created_ms = now,
+                .expires_ms = expires_ms,
             }, .remove);
+        } else {
+            if (policy_snap) |snap| {
+                self.commitPolicy(snap);
+                policy_snap = null;
+            }
+            deleteWardMirror(self, match, pattern);
         }
     }
     const status = if (removed) "removed" else "not found";
