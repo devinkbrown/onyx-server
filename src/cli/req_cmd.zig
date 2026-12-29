@@ -20,6 +20,8 @@ const pem = onyx_server.proto.pem;
 const ec_pkcs = onyx_server.proto.ec_pkcs;
 const ecdsa_p256 = onyx_server.crypto.ecdsa_p256;
 const ed25519 = onyx_server.crypto.sign;
+const tls_mldsa = onyx_server.crypto.tls_mldsa;
+const tls_mldsa_sign = onyx_server.crypto.tls_mldsa_sign;
 
 const Allocator = std.mem.Allocator;
 const Writer = common.Writer;
@@ -48,7 +50,7 @@ pub const Options = struct {
 pub fn usage(w: *Writer) Writer.Error!void {
     try w.writeAll(
         \\usage: armor req -key <path> -cn <name> [-dns <name>]... [-out <path>]
-        \\  -key <path>   signing key PEM (EC PRIVATE KEY or PKCS#8 Ed25519)
+        \\  -key <path>   signing key PEM (EC PRIVATE KEY, PKCS#8 Ed25519, or PKCS#8 ML-DSA-44/65/87)
         \\  -cn <name>    subject common name (required)
         \\  -dns <name>   SAN dNSName (repeatable; default: the CN)
         \\  -out <path>   write the CSR PEM there; default stdout
@@ -109,8 +111,8 @@ pub fn buildCsrPem(key_text: []const u8, cn: []const u8, dns_names: []const []co
 
     var der_buf: [1024]u8 = undefined;
     defer std.crypto.secureZero(u8, &der_buf);
-    var cri_buf: [5120]u8 = undefined;
-    var csr_buf: [5632]u8 = undefined;
+    var cri_buf: [8192]u8 = undefined;
+    var csr_buf: [13312]u8 = undefined;
 
     if (pem.decode(key_text, "EC PRIVATE KEY", &der_buf)) |key_der| {
         var scalar = try ec_pkcs.parseScalar(key_der);
@@ -134,6 +136,23 @@ pub fn buildCsrPem(key_text: []const u8, cn: []const u8, dns_names: []const []co
     } else |_| {}
 
     if (pem.decode(key_text, "PRIVATE KEY", &der_buf)) |key_der| {
+        if (tls_mldsa_sign.isSeedOnlyPkcs8Der(key_der)) {
+            var mldsa_key = try tls_mldsa_sign.SigningKey.fromPkcs8Der(key_der);
+            defer mldsa_key.wipe();
+            var spki_buf: [2624]u8 = undefined;
+            const spki = try mldsa_key.encodeSpkiDer(&spki_buf);
+            const cri = try csr.certificationRequestInfo(&cri_buf, .{
+                .common_name = cn,
+                .dns_names = sans,
+                .spki_der = spki,
+            });
+            var sig_buf: [tls_mldsa_sign.max_signature_len]u8 = undefined;
+            const sig_len = try mldsa_key.signCertificateVerify(cri, &sig_buf);
+            const sig_alg = try tls_mldsa_sign.algorithmIdentifierDer(mldsa_key.scheme);
+            const csr_der = try csr.assemble(&csr_buf, cri, &sig_alg, sig_buf[0..sig_len]);
+            return pem.encode(out_buf, "CERTIFICATE REQUEST", csr_der);
+        }
+
         var seed = try parseSeed(key_der);
         defer std.crypto.secureZero(u8, &seed);
         var kp = try ed25519.KeyPair.fromSeed(seed);
@@ -164,7 +183,7 @@ pub fn run(gpa: Allocator, io: std.Io, opts: Options, out: *Writer) !void {
         std.crypto.secureZero(u8, key_text);
         gpa.free(key_text);
     }
-    var out_buf: [7680]u8 = undefined;
+    var out_buf: [18432]u8 = undefined;
     const csr_pem = try buildCsrPem(key_text, opts.common_name, opts.dns(), &out_buf);
     if (opts.out_path) |path| {
         try common.writePublicFile(io, std.Io.Dir.cwd(), path, csr_pem);
@@ -289,4 +308,44 @@ test "armorcli req handles max_dns = 16 max-length SAN entries without NoSpaceLe
     try run(gpa, io, opts, &aw.writer);
     try testing.expect(std.mem.startsWith(u8, aw.written(), "-----BEGIN CERTIFICATE REQUEST-----\n"));
     try testing.expect(std.mem.endsWith(u8, aw.written(), "-----END CERTIFICATE REQUEST-----\n"));
+}
+
+test "Wave 40: armorcli req builds verifiable ML-DSA-44/65/87 CSRs" {
+    const algs = [_]struct { alg: pkey_cmd.Algorithm, scheme: onyx_server.proto.tls_signature_scheme.SignatureScheme }{
+        .{ .alg = .mldsa44, .scheme = .mldsa44 },
+        .{ .alg = .mldsa65, .scheme = .mldsa65 },
+        .{ .alg = .mldsa87, .scheme = .mldsa87 },
+    };
+    for (algs) |case| {
+        var key_buf: [512]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_buf);
+        const key_pem = try pkey_cmd.generatePem(std.testing.io, case.alg, &key_buf);
+
+        var csr_pem_buf: [18432]u8 = undefined;
+        const csr_pem = try buildCsrPem(key_pem, "pq.armorcli.test", &.{ "pq.armorcli.test", "alt.pq.test" }, &csr_pem_buf);
+        try testing.expect(std.mem.startsWith(u8, csr_pem, "-----BEGIN CERTIFICATE REQUEST-----"));
+
+        var der_buf: [13312]u8 = undefined;
+        const csr_der = try pem.decode(csr_pem, "CERTIFICATE REQUEST", &der_buf);
+        var top = x509.DerReader.init(csr_der);
+        const outer = try top.readExpected(x509.Tag.sequence);
+        try top.expectEmpty();
+        var body = try top.child(outer);
+        const cri = try body.readExpected(x509.Tag.sequence);
+        const sig_alg = try body.readExpected(x509.Tag.sequence);
+        const sig_bits = try body.readExpected(x509.Tag.bit_string);
+        try body.expectEmpty();
+
+        const expected_alg = try tls_mldsa_sign.algorithmIdentifierDer(case.scheme);
+        try testing.expectEqualSlices(u8, &expected_alg, sig_alg.raw);
+
+        var cri_body = try body.child(cri);
+        _ = try cri_body.readExpected(x509.Tag.integer);
+        _ = try cri_body.readExpected(x509.Tag.sequence);
+        const spki = try cri_body.readExpected(x509.Tag.sequence);
+        const parsed_spki = try tls_mldsa.parseSpki(spki.raw);
+        try testing.expectEqual(case.scheme, parsed_spki.scheme);
+        try testing.expect(sig_bits.value.len > 1 and sig_bits.value[0] == 0x00);
+        try parsed_spki.verify(case.scheme, cri.raw, sig_bits.value[1..]);
+    }
 }

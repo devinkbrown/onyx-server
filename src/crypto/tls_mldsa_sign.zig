@@ -122,6 +122,42 @@ pub const SigningKey = struct {
         };
     }
 
+    /// Derive the FIPS 204 public key bytes into `out` and wipe the temporary
+    /// keypair before returning.
+    pub fn publicKeyBytes(self: *const SigningKey, out: []u8) Error!usize {
+        return switch (self.scheme) {
+            .mldsa44 => derivePublicVariant(MLDSA44, self.seed, out),
+            .mldsa65 => derivePublicVariant(MLDSA65, self.seed, out),
+            .mldsa87 => derivePublicVariant(MLDSA87, self.seed, out),
+            else => error.UnsupportedScheme,
+        };
+    }
+
+    /// Encode canonical RFC 9881 `SubjectPublicKeyInfo` DER:
+    /// `SEQUENCE { AlgorithmIdentifier, BIT STRING (0x00 || pk) }`.
+    pub fn encodeSpkiDer(self: *const SigningKey, out: []u8) Error![]const u8 {
+        const alg = try algorithmIdentifierDer(self.scheme);
+        const pk_len = self.publicKeyLen();
+        if (pk_len == 0) return error.UnsupportedScheme;
+        const bit_payload_len = pk_len + 1;
+        const body_len = alg.len + 4 + bit_payload_len;
+        const total_len = 4 + body_len;
+        if (out.len < total_len) return error.OutputTooSmall;
+
+        out[0] = 0x30;
+        out[1] = 0x82;
+        std.mem.writeInt(u16, out[2..4], @intCast(body_len), .big);
+        @memcpy(out[4 .. 4 + alg.len], &alg);
+        const bs_off = 4 + alg.len;
+        out[bs_off] = 0x03;
+        out[bs_off + 1] = 0x82;
+        std.mem.writeInt(u16, out[bs_off + 2 .. bs_off + 4], @intCast(bit_payload_len), .big);
+        out[bs_off + 4] = 0x00;
+        const wrote = try self.publicKeyBytes(out[bs_off + 5 .. bs_off + 5 + pk_len]);
+        std.debug.assert(wrote == pk_len);
+        return out[0..total_len];
+    }
+
     /// Sign a TLS 1.3 CertificateVerify input using pure ML-DSA with the empty
     /// FIPS 204 context `""` and self-verify before copying bytes to `out`.
     pub fn signCertificateVerify(
@@ -163,6 +199,29 @@ pub const SigningKey = struct {
         self.* = undefined;
     }
 };
+
+/// Canonical RFC 9881 `AlgorithmIdentifier` DER for ML-DSA-44/65/87 (absent parameters).
+pub fn algorithmIdentifierDer(scheme: Scheme) Error![13]u8 {
+    const oid_tail: u8 = switch (scheme) {
+        .mldsa44 => 0x11,
+        .mldsa65 => 0x12,
+        .mldsa87 => 0x13,
+        else => return error.UnsupportedScheme,
+    };
+    return .{
+        0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, oid_tail,
+    };
+}
+
+fn derivePublicVariant(comptime Dsa: type, seed: [seed_len]u8, out: []u8) Error!usize {
+    if (out.len < Dsa.PublicKey.encoded_length) return error.OutputTooSmall;
+    var kp = Dsa.KeyPair.generateDeterministic(seed) catch return error.SigningFailed;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    var pk = kp.public_key.toBytes();
+    defer std.crypto.secureZero(u8, &pk);
+    @memcpy(out[0..pk.len], &pk);
+    return pk.len;
+}
 
 fn matchesVariant(comptime Dsa: type, seed: [seed_len]u8, leaf_bytes: []const u8) bool {
     if (leaf_bytes.len != Dsa.PublicKey.encoded_length) return false;
@@ -243,5 +302,22 @@ test "tls_mldsa_sign: RFC 9881 seed-only PKCS#8 parse, SPKI match, and pure sign
         try testing.expect(!isSeedOnlyPkcs8Der(&der));
         try testing.expectError(error.InvalidPrivateKeyInfo, SigningKey.fromPkcs8Der(&der));
         try testing.expectError(error.InvalidPrivateKeyInfo, SigningKey.fromPkcs8Der(der[0 .. der.len - 1]));
+    }
+}
+
+test "Wave 40: tls_mldsa_sign encodeSpkiDer round-trips through tls_mldsa.parseSpki" {
+    const testing = std.testing;
+    const schemes = [_]Scheme{ .mldsa44, .mldsa65, .mldsa87 };
+    for (schemes, 0..) |scheme, idx| {
+        const seed: [32]u8 = @splat(@intCast(0x71 + idx));
+        var key = try SigningKey.fromSeed(scheme, seed);
+        defer key.wipe();
+        var spki_buf: [2624]u8 = undefined;
+        const spki = try key.encodeSpkiDer(&spki_buf);
+        const parsed = try tls_mldsa.parseSpki(spki);
+        try testing.expectEqual(scheme, parsed.scheme);
+        try testing.expectEqual(key.publicKeyLen(), parsed.bytes.len);
+        try testing.expect(key.matchesLeafSpki(spki));
+        try testing.expectError(error.OutputTooSmall, key.encodeSpkiDer(spki_buf[0 .. spki.len - 1]));
     }
 }
