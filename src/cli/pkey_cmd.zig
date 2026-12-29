@@ -23,6 +23,11 @@ const common = @import("common.zig");
 
 const ecdsa_p256 = onyx_server.crypto.ecdsa_p256;
 const ed25519 = onyx_server.crypto.sign;
+const tls_mldsa_sign = onyx_server.crypto.tls_mldsa_sign;
+const SignatureScheme = onyx_server.proto.tls_signature_scheme.SignatureScheme;
+const MLDSA44 = std.crypto.sign.mldsa.MLDSA44;
+const MLDSA65 = std.crypto.sign.mldsa.MLDSA65;
+const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
 const pem = onyx_server.proto.pem;
 const ec_pkcs = onyx_server.proto.ec_pkcs;
 const x509 = onyx_server.crypto.x509;
@@ -33,17 +38,32 @@ const Writer = common.Writer;
 pub const Algorithm = enum {
     ec, // ECDSA P-256
     ed25519,
+    mldsa44,
+    mldsa65,
+    mldsa87,
 
     pub fn parse(text: []const u8) common.Error!Algorithm {
         if (std.mem.eql(u8, text, "ec") or std.mem.eql(u8, text, "EC") or
             std.mem.eql(u8, text, "p256") or std.mem.eql(u8, text, "P-256")) return .ec;
         if (std.mem.eql(u8, text, "ed25519") or std.mem.eql(u8, text, "ED25519")) return .ed25519;
+        if (std.ascii.eqlIgnoreCase(text, "mldsa44") or std.ascii.eqlIgnoreCase(text, "ml-dsa-44")) return .mldsa44;
+        if (std.ascii.eqlIgnoreCase(text, "mldsa65") or std.ascii.eqlIgnoreCase(text, "ml-dsa-65")) return .mldsa65;
+        if (std.ascii.eqlIgnoreCase(text, "mldsa87") or std.ascii.eqlIgnoreCase(text, "ml-dsa-87")) return .mldsa87;
         // RSA and P-384 generation are substrate gaps (rsa_sign.zig has no
         // keygen; only P-256 has a signing wrapper) — reject loudly rather
         // than silently produce a different key type.
         if (std.mem.eql(u8, text, "rsa") or std.mem.eql(u8, text, "RSA") or
             std.mem.eql(u8, text, "p384") or std.mem.eql(u8, text, "P-384")) return error.NotImplemented;
         return error.Usage;
+    }
+
+    fn mldsaScheme(self: Algorithm) ?SignatureScheme {
+        return switch (self) {
+            .mldsa44 => .mldsa44,
+            .mldsa65 => .mldsa65,
+            .mldsa87 => .mldsa87,
+            .ec, .ed25519 => null,
+        };
     }
 };
 
@@ -59,8 +79,8 @@ pub const InspectOptions = struct {
 
 pub fn genUsage(w: *Writer) Writer.Error!void {
     try w.writeAll(
-        \\usage: armor genpkey -algorithm ec|ed25519 [-out <path>]
-        \\  -algorithm <alg>  key type: ec (ECDSA P-256) or ed25519
+        \\usage: armor genpkey -algorithm ec|ed25519|mldsa44|mldsa65|mldsa87 [-out <path>]
+        \\  -algorithm <alg>  key type: ec (ECDSA P-256), ed25519, mldsa44, mldsa65, or mldsa87
         \\  -out <path>       write the key there (file mode 0600); default stdout
         \\  (rsa / p384 generation and -passin encryption are not supported by
         \\   the Armor substrate yet; both are rejected explicitly)
@@ -71,7 +91,7 @@ pub fn genUsage(w: *Writer) Writer.Error!void {
 pub fn inspectUsage(w: *Writer) Writer.Error!void {
     try w.writeAll(
         \\usage: armor pkey -in <path> [-noout]
-        \\  -in <path>   private key PEM (EC PRIVATE KEY or PKCS#8 Ed25519)
+        \\  -in <path>   private key PEM (EC PRIVATE KEY, PKCS#8 Ed25519, or PKCS#8 ML-DSA-44/65/87)
         \\  -noout       print only the summary, not the key block
         \\  -passin ...  NOT SUPPORTED (no encrypted-PEM support; never put a
         \\               passphrase on argv)
@@ -174,6 +194,15 @@ pub fn generatePem(io: std.Io, alg: Algorithm, buf: []u8) ![]const u8 {
             defer std.crypto.secureZero(u8, &der);
             return pem.encode(buf, "PRIVATE KEY", &der);
         },
+        .mldsa44, .mldsa65, .mldsa87 => {
+            const scheme = alg.mldsaScheme().?;
+            var seed: [tls_mldsa_sign.seed_len]u8 = undefined;
+            defer std.crypto.secureZero(u8, &seed);
+            io.random(&seed);
+            var der = try tls_mldsa_sign.encodeSeedOnlyPkcs8Der(scheme, &seed);
+            defer std.crypto.secureZero(u8, &der);
+            return pem.encode(buf, "PRIVATE KEY", &der);
+        },
     }
 }
 
@@ -192,14 +221,25 @@ pub fn runGen(gpa: Allocator, io: std.Io, opts: GenOptions, out: *Writer) !void 
 /// Parsed summary of a private-key input, derived without printing any secret.
 pub const KeyInfo = struct {
     kind: Algorithm,
-    /// Public key bytes: SEC1 uncompressed point (EC) or raw 32-byte Ed25519.
-    public: [65]u8,
+    /// Public key bytes: SEC1 uncompressed point (EC), raw 32-byte Ed25519,
+    /// or encoded FIPS 204 ML-DSA public key (up to 2592 bytes for ML-DSA-87).
+    public: [MLDSA87.PublicKey.encoded_length]u8,
     public_len: usize,
 
     pub fn publicSlice(self: *const KeyInfo) []const u8 {
         return self.public[0..self.public_len];
     }
 };
+
+fn fillMldsaPublic(comptime Dsa: type, kind: Algorithm, seed: [tls_mldsa_sign.seed_len]u8) !KeyInfo {
+    var kp = Dsa.KeyPair.generateDeterministic(seed) catch return error.UnsupportedKey;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    var pk = kp.public_key.toBytes();
+    defer std.crypto.secureZero(u8, &pk);
+    var info = KeyInfo{ .kind = kind, .public = undefined, .public_len = pk.len };
+    @memcpy(info.public[0..pk.len], &pk);
+    return info;
+}
 
 /// Identify a private-key PEM and recover its PUBLIC half via the substrate
 /// (ec_pkcs scalar parse + std key derivation; sign.KeyPair.fromSeed). The
@@ -223,6 +263,16 @@ pub fn inspectPem(text: []const u8) !KeyInfo {
     } else |_| {}
 
     if (pem.decode(text, "PRIVATE KEY", &der_buf)) |der| {
+        if (tls_mldsa_sign.isSeedOnlyPkcs8Der(der)) {
+            var sk = tls_mldsa_sign.SigningKey.fromPkcs8Der(der) catch return error.UnsupportedKey;
+            defer sk.wipe();
+            return switch (sk.scheme) {
+                .mldsa44 => fillMldsaPublic(MLDSA44, .mldsa44, sk.seed),
+                .mldsa65 => fillMldsaPublic(MLDSA65, .mldsa65, sk.seed),
+                .mldsa87 => fillMldsaPublic(MLDSA87, .mldsa87, sk.seed),
+                else => error.UnsupportedKey,
+            };
+        }
         var seed = try parseEd25519Pkcs8(der);
         defer std.crypto.secureZero(u8, &seed);
         var kp = try ed25519.KeyPair.fromSeed(seed);
@@ -272,6 +322,9 @@ pub fn runInspect(gpa: Allocator, io: std.Io, opts: InspectOptions, out: *Writer
     switch (info.kind) {
         .ec => try out.writeAll("Private-Key: ECDSA P-256 (256 bit)\n"),
         .ed25519 => try out.writeAll("Private-Key: Ed25519 (255 bit)\n"),
+        .mldsa44 => try out.writeAll("Private-Key: ML-DSA-44 (FIPS 204)\n"),
+        .mldsa65 => try out.writeAll("Private-Key: ML-DSA-65 (FIPS 204)\n"),
+        .mldsa87 => try out.writeAll("Private-Key: ML-DSA-87 (FIPS 204)\n"),
     }
     try out.writeAll("pub: ");
     try common.writeHex(out, info.publicSlice());
@@ -383,4 +436,66 @@ test "armorcli genpkey arg parsing: rsa/p384/passin are rejected explicitly" {
     try testing.expectError(error.Usage, parseGenArgs(&.{ "-algorithm", "dsa" }));
     const opts = try parseGenArgs(&.{ "-algorithm", "ed25519", "-out", "k.pem" });
     try testing.expectEqual(Algorithm.ed25519, opts.algorithm);
+}
+
+test "Wave 29: armorcli genpkey and pkey support ML-DSA-44/65/87 seed-only PKCS#8" {
+    const cases = [_]struct {
+        alg: Algorithm,
+        cli_name: []const u8,
+        scheme: SignatureScheme,
+        pub_len: usize,
+        header: []const u8,
+    }{
+        .{ .alg = .mldsa44, .cli_name = "mldsa44", .scheme = .mldsa44, .pub_len = MLDSA44.PublicKey.encoded_length, .header = "Private-Key: ML-DSA-44 (FIPS 204)\n" },
+        .{ .alg = .mldsa65, .cli_name = "ML-DSA-65", .scheme = .mldsa65, .pub_len = MLDSA65.PublicKey.encoded_length, .header = "Private-Key: ML-DSA-65 (FIPS 204)\n" },
+        .{ .alg = .mldsa87, .cli_name = "ml-dsa-87", .scheme = .mldsa87, .pub_len = MLDSA87.PublicKey.encoded_length, .header = "Private-Key: ML-DSA-87 (FIPS 204)\n" },
+    };
+
+    for (cases) |c| {
+        const parsed = try parseGenArgs(&.{ "-algorithm", c.cli_name });
+        try testing.expectEqual(c.alg, parsed.algorithm);
+
+        var buf: [512]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
+        const key_pem = try generatePem(std.testing.io, c.alg, &buf);
+        try testing.expect(std.mem.startsWith(u8, key_pem, "-----BEGIN PRIVATE KEY-----"));
+
+        // Interop with tls_mldsa_sign.SigningKey.fromPkcs8Der.
+        var der_buf: [128]u8 = undefined;
+        defer std.crypto.secureZero(u8, &der_buf);
+        const der = try pem.decode(key_pem, "PRIVATE KEY", &der_buf);
+        try testing.expectEqual(tls_mldsa_sign.private_key_info_len, der.len);
+        try testing.expect(tls_mldsa_sign.isSeedOnlyPkcs8Der(der));
+        var sk = try tls_mldsa_sign.SigningKey.fromPkcs8Der(der);
+        defer sk.wipe();
+        try testing.expectEqual(c.scheme, sk.scheme);
+
+        const info = try inspectPem(key_pem);
+        try testing.expectEqual(c.alg, info.kind);
+        try testing.expectEqual(c.pub_len, info.publicSlice().len);
+
+        // Tampered ML-DSA PKCS#8 OID fails closed.
+        var bad_der: [tls_mldsa_sign.private_key_info_len]u8 = undefined;
+        @memcpy(&bad_der, der);
+        bad_der[17] = 0x19;
+        var bad_pem_buf: [512]u8 = undefined;
+        const bad_pem = try pem.encode(&bad_pem_buf, "PRIVATE KEY", &bad_der);
+        try testing.expectError(error.UnsupportedKey, inspectPem(bad_pem));
+
+        // runInspect prints exact ML-DSA header line with -noout.
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try common.writeKeyFile(std.testing.io, tmp.dir, "pq.key", key_pem);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const abs_len = try tmp.dir.realPathFile(std.testing.io, "pq.key", &path_buf);
+        var out_buf: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&out_buf);
+        try runInspect(testing.allocator, std.testing.io, .{ .in_path = path_buf[0..abs_len], .noout = true }, &writer);
+        try testing.expect(std.mem.startsWith(u8, writer.buffered(), c.header));
+    }
+
+    // Preserve explicit NotImplemented rejections.
+    try testing.expectError(error.NotImplemented, parseGenArgs(&.{ "-algorithm", "rsa" }));
+    try testing.expectError(error.NotImplemented, parseGenArgs(&.{ "-algorithm", "p384" }));
+    try testing.expectError(error.NotImplemented, parseGenArgs(&.{ "-passin", "stdin" }));
 }

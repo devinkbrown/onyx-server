@@ -36,6 +36,7 @@ const ech_config = @import("../proto/ech_config.zig");
 const X25519 = std.crypto.dh.X25519;
 const tls_resumption = @import("tls_resumption.zig");
 const ecdsa_p256 = @import("ecdsa_p256.zig");
+const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
 const rsa_sign = @import("rsa_sign.zig");
 const rsa_verify = @import("rsa_verify.zig");
 const Sha256 = hkdf.Sha256;
@@ -1249,6 +1250,7 @@ pub const Server = struct {
         return switch (self.client_leaf_key orelse return null) {
             .ed25519 => .ed25519,
             .ecdsa_p256 => .ecdsa_secp256r1_sha256,
+            .ecdsa_p384 => .ecdsa_secp384r1_sha384,
             .rsa => .rsa_pss_rsae_sha256,
             .mldsa => |view| view.scheme,
         };
@@ -1658,11 +1660,22 @@ pub const Server = struct {
         const request_context = try c.take(try c.readU8());
         if (request_context.len != 0) return error.BadHandshake;
         const list = try c.take(try c.readU24());
+        if (c.remaining() != 0) return error.BadHandshake;
         var certs = Cursor.init(list);
         if (certs.remaining() == 0) return; // declined
         const cert_data = try certs.take(try certs.readU24());
         _ = try certs.take(try certs.readU16()); // per-cert extensions (ignored)
-        if (certs.remaining() != 0) return error.BadHandshake;
+        var chain_count: usize = 1;
+        while (certs.remaining() > 0) {
+            // RFC 7250 §3: RawPublicKey carries exactly one SubjectPublicKeyInfo.
+            if (self.client_cert_type_rpk) return error.BadHandshake;
+            if (chain_count >= 8) return error.BadHandshake;
+            const extra_der = try certs.take(try certs.readU24());
+            if (extra_der.len == 0) return error.BadHandshake;
+            _ = try certs.take(try certs.readU16()); // per-cert extensions (ignored)
+            _ = x509.parse(extra_der) catch return error.BadHandshake;
+            chain_count += 1;
+        }
         const leaf = try self.allocator.dupe(u8, cert_data);
         errdefer self.allocator.free(leaf);
         self.client_leaf_key = if (self.client_cert_type_rpk)
@@ -1703,6 +1716,11 @@ pub const Server = struct {
                 if (scheme != @backingInt(tls_signature_scheme.SignatureScheme.ecdsa_secp256r1_sha256)) return self.failClientCert();
                 const decoded = ecdsa_p256.signatureFromDer(sig) catch return self.failClientCert();
                 if (!ecdsa_p256.verify(decoded, input, pk)) return self.failClientCert();
+            },
+            .ecdsa_p384 => |pk| {
+                if (scheme != @backingInt(tls_signature_scheme.SignatureScheme.ecdsa_secp384r1_sha384)) return self.failClientCert();
+                const decoded = EcdsaP384.Signature.fromDer(sig) catch return self.failClientCert();
+                decoded.verify(input, pk) catch return self.failClientCert();
             },
             .rsa => |pk| {
                 // TLS 1.3 client CertificateVerify with an RSA key is always
@@ -3568,6 +3586,7 @@ pub const Server = struct {
     const client_cert_schemes = [_]tls_signature_scheme.SignatureScheme{
         .ed25519,
         .ecdsa_secp256r1_sha256,
+        .ecdsa_secp384r1_sha384,
         // RSA-PSS (rsae) — TLS 1.3 forbids PKCS#1 v1.5 for CertificateVerify, so
         // only the PSS variant is offered. Lets RSA-2048 client certs (e.g. an
         // ACME-issued leaf reused as a certfp client cert) bind via CERTADD.
@@ -3597,7 +3616,7 @@ pub const Server = struct {
             &client_cert_schemes;
         var sigs_buf: [2 + 2 * with_mldsa.len]u8 = undefined;
         const sigs = try tls_signature_scheme.build(&sigs_buf, offered);
-        var ext_storage: [48]u8 = undefined;
+        var ext_storage: [64]u8 = undefined;
         var ext_builder = try tls_extension.Builder.begin(&ext_storage);
         try ext_builder.addTyped(.signature_algorithms, sigs);
         if (self.client_cert_type_rpk) {
@@ -4852,6 +4871,7 @@ const ClientLeafKey = union(enum) {
     mldsa: tls_mldsa.KeyView,
     ed25519: Ed25519.PublicKey,
     ecdsa_p256: ecdsa_p256.PublicKey,
+    ecdsa_p384: EcdsaP384.PublicKey,
     // `n`/`e` borrow the leaf DER, which the caller keeps owned in
     // `client_cert_der` for the connection's lifetime — valid through the
     // CertificateVerify check that immediately follows.
@@ -4861,6 +4881,7 @@ const ClientLeafKey = union(enum) {
 const oid_ed25519_spki = [_]u8{ 0x2B, 0x65, 0x70 }; // 1.3.101.112
 const oid_ec_public_key_spki = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 }; // 1.2.840.10045.2.1
 const oid_prime256v1_spki = [_]u8{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 }; // 1.2.840.10045.3.1.7
+const oid_secp384r1_spki = [_]u8{ 0x2B, 0x81, 0x04, 0x00, 0x22 }; // 1.3.132.0.34
 const oid_rsa_encryption_spki = [_]u8{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 }; // 1.2.840.113549.1.1.1
 const ed25519_spki_prefix = [_]u8{ 0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00 };
 
@@ -4889,9 +4910,15 @@ fn clientKeyFromSpki(spki_der: []const u8) Error!ClientLeafKey {
     }
     if (std.mem.eql(u8, alg_oid.value, &oid_ec_public_key_spki)) {
         const curve = alg.readExpected(x509.Tag.oid) catch return error.BadHandshake;
-        if (!std.mem.eql(u8, curve.value, &oid_prime256v1_spki)) return error.BadHandshake;
-        const pk = ecdsa_p256.parsePublicKeySec1(key_bytes) catch return error.BadHandshake;
-        return .{ .ecdsa_p256 = pk };
+        if (std.mem.eql(u8, curve.value, &oid_prime256v1_spki)) {
+            const pk = ecdsa_p256.parsePublicKeySec1(key_bytes) catch return error.BadHandshake;
+            return .{ .ecdsa_p256 = pk };
+        }
+        if (std.mem.eql(u8, curve.value, &oid_secp384r1_spki)) {
+            const pk = EcdsaP384.PublicKey.fromSec1(key_bytes) catch return error.BadHandshake;
+            return .{ .ecdsa_p384 = pk };
+        }
+        return error.BadHandshake;
     }
     if (std.mem.eql(u8, alg_oid.value, &oid_rsa_encryption_spki)) {
         // RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }.
@@ -11646,22 +11673,24 @@ test "mTLS: CertificateRequest wire encoding is exact (RFC 8446 §4.3.2)" {
     defer out.deinit(alloc);
     try server.writeCertificateRequest(&out);
 
-    // certificate_request(13), u24 body length 15, then:
+    // certificate_request(13), u24 body length 17, then:
     //   0x00                empty certificate_request_context
-    //   0x00 0x0c           extensions vector total length (12)
-    //   0x00 0x0d 0x00 0x08 signature_algorithms(13), extension_data length 8
-    //   0x00 0x06           supported_signature_algorithms list length (6)
+    //   0x00 0x0e           extensions vector total length (14)
+    //   0x00 0x0d 0x00 0x0a signature_algorithms(13), extension_data length 10
+    //   0x00 0x08           supported_signature_algorithms list length (8)
     //   0x08 0x07           ed25519
     //   0x04 0x03           ecdsa_secp256r1_sha256
+    //   0x05 0x03           ecdsa_secp384r1_sha384
     //   0x08 0x04           rsa_pss_rsae_sha256
     // Every length prefix must be internally consistent — a doubled extensions
     // length here is exactly what broke gnutls/openssl mTLS clients.
     const expected = [_]u8{
-        0x0d, 0x00, 0x00, 0x0f,
-        0x00, 0x00, 0x0c, 0x00,
-        0x0d, 0x00, 0x08, 0x00,
-        0x06, 0x08, 0x07, 0x04,
-        0x03, 0x08, 0x04,
+        0x0d, 0x00, 0x00, 0x11,
+        0x00, 0x00, 0x0e, 0x00,
+        0x0d, 0x00, 0x0a, 0x00,
+        0x08, 0x08, 0x07, 0x04,
+        0x03, 0x05, 0x03, 0x08,
+        0x04,
     };
     try std.testing.expectEqualSlices(u8, &expected, out.items);
     try std.testing.expectError(error.BadState, Server.init(alloc, .{
@@ -11673,11 +11702,140 @@ test "mTLS: CertificateRequest wire encoding is exact (RFC 8446 §4.3.2)" {
     out.clearRetainingCapacity();
     try server.writeCertificateRequest(&out);
     const with_mldsa = [_]u8{
-        0x0d, 0, 0, 0x15, 0, 0, 0x12, 0, 0x0d, 0, 0x0e, 0, 0x0c,
-        8,    7, 4, 3,    8, 4, 9,    5, 9,    4, 9,    6,
+        0x0d, 0, 0, 0x17, 0, 0, 0x14, 0, 0x0d, 0, 0x10, 0, 0x0e,
+        8,    7, 4, 3,    5, 3, 8,    4, 9,    5, 9,    4, 9,
+        6,
     };
     try std.testing.expectEqualSlices(u8, &with_mldsa, out.items);
     try std.testing.expect(server.clientSignatureScheme() == null);
+}
+
+test "Wave 29: mTLS accepts P-384 client cert and multi-cert client chain, rejects malformed trailing chain" {
+    const x509_selfsign = @import("../proto/x509_selfsign.zig");
+    const alloc = std.testing.allocator;
+
+    const server_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x29)));
+    var server_cert_buf: [1024]u8 = undefined;
+    const server_der = try x509_selfsign.buildSelfSigned(&server_cert_buf, .{
+        .common_name = "irc.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{ 0x29, 0x01 },
+        .key_pair = server_kp,
+        .dns_names = &.{"irc.test"},
+        .is_ca = true,
+    });
+
+    const p384_kp = try EcdsaP384.KeyPair.generateDeterministic(@as([EcdsaP384.KeyPair.seed_length]u8, @splat(0x38)));
+    var p384_cert_buf: [1024]u8 = undefined;
+    const p384_der = try x509_selfsign.buildSelfSignedEcdsaP384(&p384_cert_buf, .{
+        .common_name = "client-p384.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{ 0x29, 0x02 },
+        .key_pair = p384_kp,
+    });
+    const ca_kp = try Ed25519.KeyPair.generateDeterministic(@as([Ed25519.KeyPair.seed_length]u8, @splat(0x2a)));
+    var ca_cert_buf: [1024]u8 = undefined;
+    const ca_der = try x509_selfsign.buildSelfSigned(&ca_cert_buf, .{
+        .common_name = "ca.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{ 0x29, 0x03 },
+        .key_pair = ca_kp,
+        .is_ca = true,
+    });
+
+    // 1. P-384 leaf parses cleanly and verifies valid CertificateVerify, rejecting tampered/wrong-scheme proofs.
+    const leaf_key = try clientKeyFromCert(p384_der, false);
+    try std.testing.expect(leaf_key == .ecdsa_p384);
+    var srv_ok = try Server.init(alloc, .{ .cert_chain = &.{server_der}, .signing_key = server_kp, .request_client_cert = true });
+    defer srv_ok.deinit();
+    srv_ok.selected_suite = .tls_aes_256_gcm_sha384;
+    try srv_ok.appendTranscript("wave29-transcript");
+
+    var chain_body: std.ArrayList(u8) = .empty;
+    defer chain_body.deinit(alloc);
+    try chain_body.append(alloc, 0);
+    const two_entry_len = (3 + p384_der.len + 2) + (3 + ca_der.len + 2);
+    try appendU24(alloc, &chain_body, two_entry_len);
+    try appendU24(alloc, &chain_body, p384_der.len);
+    try chain_body.appendSlice(alloc, p384_der);
+    try appendU16(alloc, &chain_body, 0);
+    try appendU24(alloc, &chain_body, ca_der.len);
+    try chain_body.appendSlice(alloc, ca_der);
+    try appendU16(alloc, &chain_body, 0);
+
+    try srv_ok.parseClientCertificate(chain_body.items);
+    try std.testing.expectEqualSlices(u8, p384_der, srv_ok.client_cert_der.?);
+    try std.testing.expect(srv_ok.clientCertDer() == null); // hidden until handshakeDone()
+
+    var th: [max_hash_len]u8 = undefined;
+    const th_len = srv_ok.transcriptHash(&th);
+    var in_buf: [cert_verify_input_max]u8 = undefined;
+    const input = buildCertVerifyInput(&in_buf, client_certificate_verify_context, th[0..th_len]);
+    const sig = try p384_kp.sign(input, null);
+    var sig_der_buf: [EcdsaP384.Signature.der_encoded_length_max]u8 = undefined;
+    const sig_der = sig.toDer(&sig_der_buf);
+
+    var cv_body: std.ArrayList(u8) = .empty;
+    defer cv_body.deinit(alloc);
+    try appendU16(alloc, &cv_body, @backingInt(tls_signature_scheme.SignatureScheme.ecdsa_secp384r1_sha384));
+    try appendU16(alloc, &cv_body, @intCast(sig_der.len));
+    try cv_body.appendSlice(alloc, sig_der);
+    try srv_ok.verifyClientCertificateVerify(cv_body.items);
+    try std.testing.expectEqualSlices(u8, p384_der, srv_ok.client_cert_der.?);
+
+    // Wrong scheme fails and clears client_cert_der.
+    std.mem.writeInt(u16, cv_body.items[0..2], @backingInt(tls_signature_scheme.SignatureScheme.ecdsa_secp256r1_sha256), .big);
+    try std.testing.expectError(error.BadHandshake, srv_ok.verifyClientCertificateVerify(cv_body.items));
+    try std.testing.expect(srv_ok.client_cert_der == null);
+
+    // Tampered signature fails and clears client_cert_der.
+    try srv_ok.parseClientCertificate(chain_body.items);
+    std.mem.writeInt(u16, cv_body.items[0..2], @backingInt(tls_signature_scheme.SignatureScheme.ecdsa_secp384r1_sha384), .big);
+    cv_body.items[cv_body.items.len - 1] ^= 0xff;
+    try std.testing.expectError(error.BadHandshake, srv_ok.verifyClientCertificateVerify(cv_body.items));
+    try std.testing.expect(srv_ok.client_cert_der == null);
+
+    // 2. Malformed trailing cert DER is rejected.
+    var bad_tail: std.ArrayList(u8) = .empty;
+    defer bad_tail.deinit(alloc);
+    try bad_tail.append(alloc, 0);
+    const bad_entry_len = (3 + p384_der.len + 2) + (3 + 4 + 2);
+    try appendU24(alloc, &bad_tail, bad_entry_len);
+    try appendU24(alloc, &bad_tail, p384_der.len);
+    try bad_tail.appendSlice(alloc, p384_der);
+    try appendU16(alloc, &bad_tail, 0);
+    try appendU24(alloc, &bad_tail, 4);
+    try bad_tail.appendSlice(alloc, &.{ 0xde, 0xad, 0xbe, 0xef });
+    try appendU16(alloc, &bad_tail, 0);
+    try std.testing.expectError(error.BadHandshake, srv_ok.parseClientCertificate(bad_tail.items));
+
+    // 3. Truncated trailing entry and trailing garbage outside list are rejected.
+    try std.testing.expectError(error.BadHandshake, srv_ok.parseClientCertificate(chain_body.items[0 .. chain_body.items.len - 5]));
+    var trailing: std.ArrayList(u8) = .empty;
+    defer trailing.deinit(alloc);
+    try trailing.appendSlice(alloc, chain_body.items);
+    try trailing.append(alloc, 0);
+    try std.testing.expectError(error.BadHandshake, srv_ok.parseClientCertificate(trailing.items));
+
+    // 4. More than 8 certificates in a client chain is rejected.
+    var big_chain: std.ArrayList(u8) = .empty;
+    defer big_chain.deinit(alloc);
+    try big_chain.append(alloc, 0);
+    const nine_len = 9 * (3 + ca_der.len + 2);
+    try appendU24(alloc, &big_chain, nine_len);
+    for (0..9) |_| {
+        try appendU24(alloc, &big_chain, ca_der.len);
+        try big_chain.appendSlice(alloc, ca_der);
+        try appendU16(alloc, &big_chain, 0);
+    }
+    try std.testing.expectError(error.BadHandshake, srv_ok.parseClientCertificate(big_chain.items));
+
+    // 5. Two entries under RawPublicKey mode are rejected (RFC 7250 §3).
+    srv_ok.client_cert_type_rpk = true;
+    try std.testing.expectError(error.BadHandshake, srv_ok.parseClientCertificate(chain_body.items));
 }
 
 test "clientKeyFromCert parses an RSA-2048 leaf SPKI into modulus/exponent" {

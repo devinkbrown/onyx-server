@@ -56,6 +56,20 @@ pub fn isSeedOnlyPkcs8Der(der: []const u8) bool {
     return false;
 }
 
+/// Encode a canonical 54-byte RFC 9881 §6 seed-only PKCS#8 `PrivateKeyInfo`
+/// DER for ML-DSA-44/65/87. Takes `seed` by pointer to avoid extra copies.
+pub fn encodeSeedOnlyPkcs8Der(scheme: Scheme, seed: *const [seed_len]u8) Error![private_key_info_len]u8 {
+    switch (scheme) {
+        .mldsa44, .mldsa65, .mldsa87 => {},
+        else => return error.UnsupportedScheme,
+    }
+    var der: [private_key_info_len]u8 = undefined;
+    const prefix = privateKeyInfoPrefix(scheme);
+    @memcpy(der[0..private_key_info_prefix_len], &prefix);
+    @memcpy(der[private_key_info_prefix_len..private_key_info_len], seed);
+    return der;
+}
+
 pub const SigningKey = struct {
     scheme: Scheme,
     seed: [seed_len]u8,
