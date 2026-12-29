@@ -287,6 +287,7 @@ pub fn mapToServerConfig(cfg: config_format.Config, base: server.Config) server.
     if (cfg.listen.webtransport != 0) out.webtransport_port = cfg.listen.webtransport;
     out.proxy_protocol_enabled = cfg.listen.proxy_protocol;
     if (cfg.listen.trusted_proxies.len != 0) out.trusted_proxies = cfg.listen.trusted_proxies;
+    if (cfg.listen.allowed_origins.len != 0) out.allowed_origins = cfg.listen.allowed_origins;
     if (cfg.listen.ws != 0) {
         // Secure-WebSocket browser listener intent. The live listener only
         // stands up once main.zig has loaded the TLS certificate (or in the

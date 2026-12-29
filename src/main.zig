@@ -4531,6 +4531,11 @@ pub fn main(init: std.process.Init) !void {
             wt_listener = null;
             return err;
         };
+        wt_listener.?.allowed_origins = srv_cfg.allowed_origins;
+        if (onyx_server.daemon.webtransport_listener.webtransportUsesLoopbackProxy(srv_cfg.proxy_protocol_enabled, srv_cfg.trusted_proxies)) {
+            wt_listener.?.send_proxy_header = true;
+            wt_listener.?.proxy_v2_tls = true;
+        }
         if (comptime builtin.os.tag == .windows) wt_listener.?.irc_host = srv_cfg.host;
         // Bind on all interfaces, dual-stack: the listener's socket is AF_INET6
         // with IPV6_V6ONLY=0, so `any_be` binds [::] and serves both IPv6 and

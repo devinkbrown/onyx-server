@@ -45,6 +45,8 @@ fn expectHandshakeError(err: websocket.HandshakeError) void {
         error.InvalidUpgrade,
         error.InvalidConnection,
         error.InvalidKey,
+        error.InvalidOrigin,
+        error.ForbiddenOrigin,
         error.InvalidSubprotocol,
         error.UnsupportedVersion,
         error.OutputTooSmall,

@@ -105,7 +105,7 @@ pub const Controller = struct {
             .ed25519 => |*key| material.signing_key = key,
             .ecdsa_p256 => |*key| material.ecdsa_p256_signing_key = key,
             .rsa => |*key| material.rsa_signing_key = key,
-            .mldsa => return error.InvalidRuntime,
+            .mldsa => |*key| material.mldsa_signing_key = key,
         }
         return native_windows_tls_material.encodeSnapshot(allocator, .{ .default = material, .tls12_mode = .disabled });
     }
@@ -151,7 +151,17 @@ pub const Controller = struct {
     /// The candidate lives at main's final address before its dormant thread is
     /// spawned. Failure retracts the inert slot and every duplicate descriptor;
     /// no packet or IRC byte can be read before the server's no-fail commit.
-    pub fn prepareCandidate(self: *Controller, allocator: std.mem.Allocator, io: std.Io, ports: Ports, body: *const linux_wt_checkpoint.Body, tls: managed_wt.TlsConfig, policy: managed_wt.QuicPolicy) !void {
+    pub fn prepareCandidate(
+        self: *Controller,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        ports: Ports,
+        body: *const linux_wt_checkpoint.Body,
+        tls: managed_wt.TlsConfig,
+        policy: managed_wt.QuicPolicy,
+        use_loopback_proxy: bool,
+        allowed_origins: []const []const u8,
+    ) !void {
         if (comptime builtin.os.tag != .linux) return error.Unsupported;
         const slot = self.slot orelse return error.ConfiguredOwnerMismatch;
         if (slot.* != null or self.gate != null) return error.ConfiguredOwnerMismatch;
@@ -160,7 +170,7 @@ pub const Controller = struct {
         if (body.snapshot.base.socket.primary.port != ports.webtransport) return error.ConfiguredOwnerMismatch;
         try body.snapshot.base.validateConfiguration(tls, .{
             .irc_port = irc_port,
-            .send_proxy_header = expected.send_proxy_header,
+            .send_proxy_header = use_loopback_proxy,
             .echo_wt_datagrams = expected.echo_wt_datagrams,
             .max_connections = expected.max_connections,
             .retry_policy = expected.retry_policy,
@@ -173,6 +183,8 @@ pub const Controller = struct {
         const duplicate: linux.fd_t = @intCast(duplicate_rc);
         var candidate = try managed_wt.WebTransportListener.initInherited(allocator, tls, duplicate, null, &body.snapshot.base);
         errdefer candidate.deinit();
+        candidate.proxy_v2_tls = use_loopback_proxy;
+        candidate.allowed_origins = allowed_origins;
         // The successor serves new QUIC handshakes under its own configured
         // policy (fresh per-process ticket key); carried connections keep
         // their snapshot state.

@@ -47,6 +47,7 @@ const Allocator = std.mem.Allocator;
 const quic_conn = @import("quic_conn.zig");
 const qpack = @import("http3_qpack.zig");
 const webtransport = @import("webtransport.zig");
+const websocket = @import("websocket.zig");
 
 // ===========================================================================
 // HTTP/3 constants (RFC 9114, RFC 9220, RFC 9297)
@@ -284,6 +285,7 @@ pub const ConnectRequest = struct {
     scheme: []const u8 = "",
     authority: []const u8 = "",
     path: []const u8 = "",
+    origin: []const u8 = "",
 
     pub fn isWebTransport(self: ConnectRequest) bool {
         return std.mem.eql(u8, self.method, "CONNECT") and
@@ -313,6 +315,8 @@ pub fn decodeConnectHeaders(allocator: Allocator, header_block: []const u8) Erro
             req.authority = h.value;
         } else if (std.mem.eql(u8, h.name, ":path")) {
             req.path = h.value;
+        } else if (std.mem.eql(u8, h.name, "origin")) {
+            req.origin = h.value;
         }
     }
     return .{ .request = req, .section = section };
@@ -776,6 +780,13 @@ pub const Http3Conn = struct {
     /// whose slices produced them. At most one response is handled per scanned
     /// peer bidi stream, so this remains bounded for the connection lifetime.
     event_paths: std.ArrayList([]u8) = .empty,
+
+    /// Allowed browser Origin values for WebTransport Extended CONNECT. Empty
+    /// preserves permissive behavior; non-empty enforces exact match.
+    allowed_origins: []const []const u8 = &.{},
+    /// Test-only switch gating the deterministic `/big` HTTP/3 response route.
+    /// Always false in production to prevent amplification abuse.
+    allow_test_big_route: bool = false,
 
     /// Scratch read buffer for stream reads.
     read_scratch: [4096]u8 = undefined,
@@ -1323,6 +1334,26 @@ pub const Http3Conn = struct {
             } });
             return;
         }
+        if (req.origin.len != 0) {
+            if (!websocket.isValidOriginValue(req.origin)) {
+                try self.answerStatus(sid, "403");
+                try self.events.append(self.allocator, .{ .connect_rejected = .{
+                    .stream_id = sid,
+                    .status = "403",
+                } });
+                return;
+            }
+        }
+        if (self.allowed_origins.len != 0 and
+            !websocket.isOriginAllowed(if (req.origin.len != 0) req.origin else null, self.allowed_origins))
+        {
+            try self.answerStatus(sid, "403");
+            try self.events.append(self.allocator, .{ .connect_rejected = .{
+                .stream_id = sid,
+                .status = "403",
+            } });
+            return;
+        }
         if (self.session != null) {
             try self.answerStatus(sid, "409");
             try self.events.append(self.allocator, .{ .connect_rejected = .{
@@ -1395,7 +1426,9 @@ pub const Http3Conn = struct {
         // exercises the real flow-control + congestion-window + ACK machinery;
         // see `writeLargeResponse`. The size comes from `?n=<bytes>` (clamped to
         // a sane maximum so a client cannot ask us to produce unbounded output).
-        if (std.mem.eql(u8, target.path, "/big")) {
+        // Route `/big` is test-only (disabled in production to avoid response
+        // amplification); flow-control tests opt in via allow_test_big_route.
+        if (self.allow_test_big_route and std.mem.eql(u8, target.path, "/big")) {
             const n = parseSizeQuery(target.query);
             h3Dbg("HTTP/3 {s} {s} on stream {d} → 200 (big, {d} bytes)", .{ req.method, req.path, sid, n });
             try self.writeLargeResponse(sid, n);
@@ -2619,4 +2652,99 @@ test "h3 plain GET of an unknown path is answered 404" {
     try testing.expectEqualStrings("404", result.status[0..result.status_len]);
     try testing.expectEqualStrings("not found\n", result.body.items);
     try testing.expect(result.finished);
+}
+
+test "h3 default config disables /big route with 404 and allows opt-in" {
+    const alloc = testing.allocator;
+    {
+        const lb = try WtLoopback.init(alloc);
+        defer lb.deinit(alloc);
+        try driveHandshake(alloc, lb);
+        var server_h3 = Http3Conn.init(alloc, &lb.server);
+        defer server_h3.deinit();
+        var result = try runPlainRequest(alloc, lb, &server_h3, "GET", "/big?n=65536");
+        defer result.body.deinit(alloc);
+        try testing.expectEqualStrings("404", result.status[0..result.status_len]);
+        try testing.expect(result.finished);
+    }
+    {
+        const lb = try WtLoopback.init(alloc);
+        defer lb.deinit(alloc);
+        try driveHandshake(alloc, lb);
+        var server_h3 = Http3Conn.init(alloc, &lb.server);
+        defer server_h3.deinit();
+        server_h3.allow_test_big_route = true;
+        var result = try runPlainRequest(alloc, lb, &server_h3, "GET", "/big?n=128");
+        defer result.body.deinit(alloc);
+        try testing.expectEqualStrings("200", result.status[0..result.status_len]);
+        try testing.expectEqual(@as(usize, 128), result.body.items.len);
+        try testing.expect(result.finished);
+    }
+}
+
+test "wt CONNECT enforces allowed_origins and rejects malformed Origin with 403" {
+    const alloc = testing.allocator;
+    const cases = [_]struct { allowed: []const []const u8, origin: ?[]const u8, expect_ok: bool }{
+        .{ .allowed = &.{"https://chat.onyx.example"}, .origin = "https://evil.example", .expect_ok = false },
+        .{ .allowed = &.{"https://chat.onyx.example"}, .origin = null, .expect_ok = false },
+        .{ .allowed = &.{"https://chat.onyx.example"}, .origin = "https://CHAT.ONYX.EXAMPLE/", .expect_ok = true },
+        .{ .allowed = &.{}, .origin = "https://evil.example\r\nX: y", .expect_ok = false },
+    };
+    for (cases) |c| {
+        const lb = try WtLoopback.init(alloc);
+        defer lb.deinit(alloc);
+        try driveHandshake(alloc, lb);
+        var server_h3 = Http3Conn.init(alloc, &lb.server);
+        defer server_h3.deinit();
+        server_h3.allowed_origins = c.allowed;
+        try server_h3.service();
+
+        const ctl = try lb.client.openUniStream();
+        {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(alloc);
+            var vbuf: [8]u8 = undefined;
+            try out.appendSlice(alloc, try webtransport.encodeVarint(UniStreamType.control, &vbuf));
+            const body = try encodeSettingsBody(alloc, Settings.serverDefault());
+            defer alloc.free(body);
+            try encodeFrame(alloc, &out, FrameType.settings, body);
+            try lb.client.sendStream(ctl, out.items, false);
+        }
+        const cs = try lb.client.openStream();
+        {
+            var hdrs_buf: [6]qpack.Header = undefined;
+            hdrs_buf[0] = .{ .name = ":method", .value = "CONNECT" };
+            hdrs_buf[1] = .{ .name = ":protocol", .value = "webtransport" };
+            hdrs_buf[2] = .{ .name = ":scheme", .value = "https" };
+            hdrs_buf[3] = .{ .name = ":authority", .value = "irc.example" };
+            hdrs_buf[4] = .{ .name = ":path", .value = "/wt" };
+            const hdrs = if (c.origin) |o| blk: {
+                hdrs_buf[5] = .{ .name = "origin", .value = o };
+                break :blk hdrs_buf[0..6];
+            } else hdrs_buf[0..5];
+            const block = try qpack.encodeFieldSection(alloc, hdrs);
+            defer alloc.free(block);
+            var req: std.ArrayList(u8) = .empty;
+            defer req.deinit(alloc);
+            try encodeFrame(alloc, &req, FrameType.headers, block);
+            try lb.client.sendStream(cs, req.items, false);
+        }
+        var got_ok = false;
+        var got_403 = false;
+        var round: usize = 0;
+        while (round < 8 and !got_ok and !got_403) : (round += 1) {
+            try pumpBoth(alloc, lb);
+            try server_h3.service();
+            while (server_h3.nextEvent()) |ev| switch (ev) {
+                .session_established => got_ok = true,
+                .connect_rejected => |cr| {
+                    try testing.expectEqualStrings("403", cr.status);
+                    got_403 = true;
+                },
+                else => {},
+            };
+        }
+        try testing.expectEqual(c.expect_ok, got_ok);
+        try testing.expectEqual(!c.expect_ok, got_403);
+    }
 }

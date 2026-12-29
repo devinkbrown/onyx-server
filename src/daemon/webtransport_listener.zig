@@ -244,6 +244,18 @@ pub const QuicPolicy = struct {
     }
 };
 
+/// True when WebTransport should bridge over loopback using PROXY v2 +
+/// `PP2_TYPE_SSL` (so the IRC listener sees real peer IPs and `is_tls = true`).
+pub fn webtransportUsesLoopbackProxy(proxy_enabled: bool, trusted_proxies: []const []const u8) bool {
+    if (!proxy_enabled) return false;
+    for (trusted_proxies) |trusted| {
+        if (std.mem.eql(u8, trusted, "127.0.0.1") or
+            std.mem.eql(u8, trusted, "::1") or
+            std.ascii.eqlIgnoreCase(trusted, "::ffff:127.0.0.1")) return true;
+    }
+    return false;
+}
+
 /// Map a TLS named group to the QUIC handshake enum when supported by QUIC.
 pub fn quicGroupFor(group: supported_groups.NamedGroup) ?quic_handshake.KeyExchangeGroup {
     return switch (group) {
@@ -417,6 +429,14 @@ pub const WebTransportListener = struct {
     /// Prepend a PROXY-protocol v1 header carrying the real QUIC peer address.
     /// Off by default (loopback identity); see module doc.
     send_proxy_header: bool = false,
+    /// When `send_proxy_header` is true, emit PROXY protocol v2 with a
+    /// `PP2_TYPE_SSL` (`PP2_CLIENT_SSL`) TLV so the loopback IRC listener
+    /// recognizes the bridged WebTransport session as TLS-terminated.
+    proxy_v2_tls: bool = false,
+    /// Allowed browser Origin values for WebTransport Extended CONNECT.
+    allowed_origins: []const []const u8 = &.{},
+    /// Test-only switch forwarding the deterministic `/big` HTTP/3 response route.
+    allow_test_big_route: bool = false,
     /// Interop / echo mode: when set, every WebTransport datagram received on a
     /// session is echoed straight back to the peer (RFC 9297/9220 datagram leg).
     /// Off in production (the IRC bridge carries stream bytes, not datagrams);
@@ -1648,7 +1668,6 @@ pub const WebTransportListener = struct {
     /// TCP6 with a ::1 destination. The peer address is already a
     /// `TransportAddress`, so the family is just its `ip_len`.
     fn writeProxyHeader(self: *WebTransportListener, conn: *Connection, fd: TcpSocket) bool {
-        _ = self;
         var out: [proxy_protocol.v1_max_line_len]u8 = undefined;
         const peer = conn.peer;
         var dst_ip: [16]u8 = @splat(0);
@@ -1668,9 +1687,10 @@ pub const WebTransportListener = struct {
             .src_ip = peer.ip,
             .dst_ip = dst_ip,
             .src_port = peer.port,
-            .dst_port = 0,
+            .dst_port = if (self.proxy_v2_tls) self.irc_port else 0,
+            .tls = self.proxy_v2_tls,
         };
-        const line = proxy_protocol.buildV1(&out, hdr) catch return false;
+        const line = (if (self.proxy_v2_tls) proxy_protocol.buildV2(&out, hdr) else proxy_protocol.buildV1(&out, hdr)) catch return false;
         return writeAllFd(fd, line);
     }
 
@@ -1806,6 +1826,8 @@ pub const WebTransportListener = struct {
             return null;
         };
         h3.* = http3_conn.Http3Conn.init(self.allocator, qconn);
+        h3.allowed_origins = self.allowed_origins;
+        h3.allow_test_big_route = self.allow_test_big_route;
 
         conn.peer = from;
         conn.conn = qconn;
@@ -3645,6 +3667,7 @@ test "interop: curl --http3 large transfer + multi-request + Retry round-trip (d
             .signing_key = .{ .ed25519 = keys.kp },
         }, 0);
         defer lst.deinit();
+        lst.allow_test_big_route = true;
         lst.start(loopback_be, 0) catch |err| {
             dlog.log("interop-deep: bind failed ({s}); skipping\n", .{@errorName(err)});
             return error.SkipZigTest;

@@ -2663,6 +2663,9 @@ pub const Config = struct {
     proxy_protocol_enabled: bool = false,
     /// Source IP strings allowed to supply PROXY protocol headers.
     trusted_proxies: []const []const u8 = &.{},
+    /// Allowed browser Origin values for WebSocket and WebTransport upgrades.
+    /// Empty disables origin filtering.
+    allowed_origins: []const []const u8 = &.{},
     /// This node's sovereign mesh identity — the single id that keys the server
     /// registry, the CRDT replica lane, and gossip/routing. No legacy server-id
     /// (SID): one identity. MUST be unique per node and non-zero. The default is a
@@ -9752,10 +9755,20 @@ pub const LinuxServer = struct {
     }
 
     pub fn prepareLinuxWebTransportCandidate(self: *LinuxServer, body: *const linux_wt_checkpoint.Body, tls: managed_wt.TlsConfig) !void {
-        try self.linux_webtransport.prepareCandidate(self.allocator, self.config.crypto_io orelse return error.InvalidRuntime, .{
-            .irc = try self.boundPort(),
-            .webtransport = self.config.webtransport_port,
-        }, body, tls, self.config.webtransport_quic);
+        const use_proxy = managed_wt.webtransportUsesLoopbackProxy(self.config.proxy_protocol_enabled, self.config.trusted_proxies);
+        try self.linux_webtransport.prepareCandidate(
+            self.allocator,
+            self.config.crypto_io orelse return error.InvalidRuntime,
+            .{
+                .irc = try self.boundPort(),
+                .webtransport = self.config.webtransport_port,
+            },
+            body,
+            tls,
+            self.config.webtransport_quic,
+            use_proxy,
+            self.config.allowed_origins,
+        );
         const listener = self.linuxWebTransportOwner() orelse return error.InvalidRuntime;
         adoptQuicTicketKeys(listener, self.config.webtransport_quic.resumption, body.quic_ticket_keys) catch |err| {
             self.linux_webtransport.rollbackCandidate();
@@ -16146,6 +16159,8 @@ pub const LinuxServer = struct {
             return true;
         }
         if (proxyHeaderAddress(parsed.header)) |addr| self.applyAcceptedAddress(conn, addr);
+        // Only reached when shouldReadProxyHeader(conn) matched a trusted proxy.
+        if (parsed.header.tls and conn.accept_kind != .tls) conn.is_tls = true;
 
         conn.proxy_pending = false;
         const rest = bytes[parsed.consumed..];
@@ -20493,7 +20508,7 @@ pub const LinuxServer = struct {
         if (ws.phase == .handshake) {
             // The queued 101/refusal bytes are flushed by handleRecv's
             // armSendIfNeeded after this call returns.
-            rest = wsDriveHandshake(conn, ws, rest) orelse return;
+            rest = wsDriveHandshakeWithPolicy(conn, ws, rest, self.config.allowed_origins) orelse return;
             if (ws.phase != .open) return; // request head still incomplete
         }
         if (rest.len == 0) return;
@@ -55377,6 +55392,10 @@ pub fn wsAdmitsBinaryApplication(ws: *const WsState) bool {
 /// permessage-deflate is deliberately NOT negotiated: omitting the extension
 /// from the 101 is RFC 7692-compliant and clients fall back to plain frames.
 pub fn wsDriveHandshake(conn: *ConnState, ws: *WsState, bytes: []const u8) ?[]const u8 {
+    return wsDriveHandshakeWithPolicy(conn, ws, bytes, &.{});
+}
+
+pub fn wsDriveHandshakeWithPolicy(conn: *ConnState, ws: *WsState, bytes: []const u8, allowed_origins: []const []const u8) ?[]const u8 {
     if (ws.http_len + bytes.len > ws.http_buf.len) {
         wsRefuseHttp(conn, "400 Bad Request");
         return null;
@@ -55389,10 +55408,11 @@ pub fn wsDriveHandshake(conn: *ConnState, ws: *WsState, bytes: []const u8) ?[]co
     const request = ws.http_buf[0 .. head_end + 4];
 
     var response_buf: [websocket.MAX_RESPONSE_LEN]u8 = undefined;
-    const handshake = websocket.buildHandshakeResponseWithSelection(request, &response_buf) catch |err| {
+    const handshake = websocket.buildHandshakeResponseWithPolicy(request, allowed_origins, &response_buf) catch |err| {
         // A well-formed GET that simply isn't a WebSocket upgrade gets the
         // RFC 6455 §4.2.2 hint; everything else is a plain bad request.
         switch (err) {
+            error.ForbiddenOrigin => wsRefuseHttp(conn, "403 Forbidden"),
             error.MissingUpgrade,
             error.InvalidUpgrade,
             error.MissingConnection,

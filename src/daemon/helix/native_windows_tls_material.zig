@@ -16,6 +16,8 @@ const capsule = @import("capsule.zig");
 const live = @import("live.zig");
 const ecdsa_p256 = @import("../../crypto/ecdsa_p256.zig");
 const rsa_sign = @import("../../crypto/rsa_sign.zig");
+const tls_mldsa_sign = @import("../../crypto/tls_mldsa_sign.zig");
+const Scheme = @import("../../proto/tls_signature_scheme.zig").SignatureScheme;
 
 const Ed25519 = std.crypto.sign.Ed25519;
 pub const checkpoint_magic = [_]u8{ 'H', 'X', 'T', 'M' };
@@ -29,7 +31,7 @@ pub const max_component_bytes: usize = 16 * 1024;
 pub const max_checkpoint_bytes: usize = 2 * 1024 * 1024;
 pub const Error = error{ InvalidSnapshot, TooLarge, MissingCheckpoint, DuplicateCheckpoint } || std.mem.Allocator.Error;
 
-const KeyKind = enum(u8) { ed25519 = 1, ecdsa_p256 = 2, rsa = 3 };
+const KeyKind = enum(u8) { ed25519 = 1, ecdsa_p256 = 2, rsa = 3, mldsa = 4 };
 
 pub const Snapshot = struct {
     default: proof.Material,
@@ -104,9 +106,10 @@ pub fn freeEncoded(allocator: std.mem.Allocator, bytes: []u8) void {
 fn kindOf(material: proof.Material) error{InvalidSnapshot}!KeyKind {
     const n: u8 = @as(u8, @intFromBool(material.signing_key != null)) +
         @as(u8, @intFromBool(material.ecdsa_p256_signing_key != null)) +
-        @as(u8, @intFromBool(material.rsa_signing_key != null));
+        @as(u8, @intFromBool(material.rsa_signing_key != null)) +
+        @as(u8, @intFromBool(material.mldsa_signing_key != null));
     if (n != 1) return error.InvalidSnapshot;
-    return if (material.signing_key != null) .ed25519 else if (material.ecdsa_p256_signing_key != null) .ecdsa_p256 else .rsa;
+    return if (material.signing_key != null) .ed25519 else if (material.ecdsa_p256_signing_key != null) .ecdsa_p256 else if (material.rsa_signing_key != null) .rsa else .mldsa;
 }
 
 fn checkedAdd(total: *usize, n: usize) Error!void {
@@ -147,6 +150,7 @@ fn keyLength(material: proof.Material, kind: KeyKind) Error!usize {
             if (present != 0 and present != 5) return error.InvalidSnapshot;
             break :blk total;
         },
+        .mldsa => 2 + tls_mldsa_sign.seed_len,
     };
 }
 
@@ -206,6 +210,15 @@ pub fn encodeSnapshot(allocator: std.mem.Allocator, snapshot: Snapshot) ![]u8 {
             writeU32At(payload[pos..][0..4], @intCast(component.len));
             pos += 4;
             writeBytes(payload, &pos, component);
+        },
+        .mldsa => {
+            const key = snapshot.default.mldsa_signing_key.?;
+            var scheme_buf: [2]u8 = undefined;
+            std.mem.writeInt(u16, &scheme_buf, @backingInt(key.scheme), .big);
+            writeBytes(payload, &pos, &scheme_buf);
+            var secret = key.seed;
+            defer std.crypto.secureZero(u8, &secret);
+            writeBytes(payload, &pos, &secret);
         },
     }
     if (snapshot.generated_tls12) |leg| {
@@ -284,7 +297,7 @@ fn parseHeader(bytes: []const u8) error{InvalidSnapshot}!Header {
     if (chain13_count == 0 or chain13_count > max_chain_count or chain12_count > max_chain_count or
         (mode == .generated) != (chain12_count != 0) or
         (mode == .generated and kind != .ed25519) or
-        (mode == .shared_default and kind == .ed25519)) return error.InvalidSnapshot;
+        (mode == .shared_default and (kind == .ed25519 or kind == .mldsa))) return error.InvalidSnapshot;
     var source_digest: proof.Digest = undefined;
     @memcpy(&source_digest, payload[12..44]);
     const reload_retry_after_ms = readI64At(payload[44..52]);
@@ -336,6 +349,15 @@ pub fn validateCheckpoint(bytes: []const u8) error{InvalidSnapshot}!void {
         .ed25519 => _ = try reader.take(Ed25519.SecretKey.encoded_length),
         .ecdsa_p256 => _ = try reader.take(32),
         .rsa => _ = try readRsaFields(&reader),
+        .mldsa => {
+            const scheme_raw = try reader.take(2);
+            const scheme = std.enums.fromInt(Scheme, std.mem.readInt(u16, scheme_raw[0..2], .big)) orelse return error.InvalidSnapshot;
+            switch (scheme) {
+                .mldsa44, .mldsa65, .mldsa87 => {},
+                else => return error.InvalidSnapshot,
+            }
+            _ = try reader.take(tls_mldsa_sign.seed_len);
+        },
     }
     for (0..h.chain12_count) |_| _ = try reader.der();
     if (h.mode == .generated) _ = try reader.take(32);
@@ -373,6 +395,7 @@ pub fn decodeOwned(allocator: std.mem.Allocator, bytes: []const u8) !Owned {
             .ed25519 => .ed25519,
             .ecdsa_p256 => .ecdsa_p256,
             .rsa => .rsa,
+            .mldsa => .mldsa,
         },
     };
     errdefer result.deinit();
@@ -414,6 +437,15 @@ pub fn decodeOwned(allocator: std.mem.Allocator, bytes: []const u8) !Owned {
                 .dq = if (parts[6].len != 0) parts[6] else null,
                 .qinv = if (parts[7].len != 0) parts[7] else null,
             };
+        },
+        .mldsa => {
+            const scheme_raw = try reader.take(2);
+            const scheme = std.enums.fromInt(Scheme, std.mem.readInt(u16, scheme_raw[0..2], .big)) orelse return error.InvalidSnapshot;
+            const encoded = try reader.take(tls_mldsa_sign.seed_len);
+            var raw: [tls_mldsa_sign.seed_len]u8 = undefined;
+            @memcpy(&raw, encoded);
+            defer std.crypto.secureZero(u8, &raw);
+            loaded.mldsa_signing_key = try tls_mldsa_sign.SigningKey.fromSeed(scheme, raw);
         },
     };
     try proof.validateIdentity(proof.fromLoaded(&result.default.?));
@@ -743,4 +775,13 @@ test "HXTM RSA component shape requires all CRT fields together" {
     try std.testing.expectEqual(@as(usize, 8 * 4 + 11), try keyLength(.{ .cert_chain = &chain, .rsa_signing_key = &complete }, .rsa));
     const partial = rsa_sign.PrivateKey{ .n = "n", .e = "e", .d = "d", .p = "p" };
     try std.testing.expectError(error.InvalidSnapshot, keyLength(.{ .cert_chain = &chain, .rsa_signing_key = &partial }, .rsa));
+}
+
+test "HXTM ML-DSA key length and disabled TLS 1.2 policy" {
+    const allocator = std.testing.allocator;
+    const mldsa = try tls_mldsa_sign.SigningKey.fromSeed(.mldsa44, @splat(0x33));
+    const chain = [_][]const u8{"pq-leaf"};
+    const mat = proof.Material{ .cert_chain = &chain, .mldsa_signing_key = &mldsa };
+    try std.testing.expectEqual(@as(usize, 2 + tls_mldsa_sign.seed_len), try keyLength(mat, .mldsa));
+    try std.testing.expectError(error.InvalidMaterial, encodeSnapshot(allocator, .{ .default = mat, .tls12_mode = .shared_default, .tls12_serving = mat }));
 }

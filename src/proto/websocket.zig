@@ -34,6 +34,8 @@ pub const HandshakeError = error{
     InvalidUpgrade,
     InvalidConnection,
     InvalidKey,
+    InvalidOrigin,
+    ForbiddenOrigin,
     InvalidSubprotocol,
     UnsupportedVersion,
     OutputTooSmall,
@@ -147,7 +149,12 @@ pub const HandshakeResult = struct {
 };
 
 pub fn buildHandshakeResponseWithSelection(request: []const u8, out: []u8) HandshakeError!HandshakeResult {
+    return buildHandshakeResponseWithPolicy(request, &.{}, out);
+}
+
+pub fn buildHandshakeResponseWithPolicy(request: []const u8, allowed_origins: []const []const u8, out: []u8) HandshakeError!HandshakeResult {
     const handshake = try parseHandshakeRequest(request);
+    if (!isOriginAllowed(handshake.origin, allowed_origins)) return error.ForbiddenOrigin;
     var accept_buf: [ACCEPT_LEN]u8 = undefined;
     const accept = try computeAccept(handshake.key, &accept_buf);
     if (handshake.subprotocol) |subprotocol| {
@@ -536,7 +543,64 @@ fn requestHeaders(request: []const u8) HandshakeError![]const u8 {
 const ParsedHandshake = struct {
     key: []const u8,
     subprotocol: ?Subprotocol,
+    origin: ?[]const u8 = null,
 };
+
+pub const max_origin_len: usize = 256;
+
+/// Validate an HTTP(S) Origin header value (`scheme://host[:port]`, no path,
+/// query, fragment, whitespace, or control bytes).
+pub fn isValidOriginValue(origin: []const u8) bool {
+    if (origin.len == 0 or origin.len > max_origin_len) return false;
+    for (origin) |b| {
+        if (b <= 0x20 or b == 0x7f) return false;
+    }
+    const rest = if (std.ascii.startsWithIgnoreCase(origin, "https://"))
+        origin["https://".len..]
+    else if (std.ascii.startsWithIgnoreCase(origin, "http://"))
+        origin["http://".len..]
+    else
+        return false;
+    if (rest.len == 0) return false;
+    const authority = if (rest[rest.len - 1] == '/') rest[0 .. rest.len - 1] else rest;
+    if (authority.len == 0) return false;
+    if (std.mem.indexOfAny(u8, authority, "/?#\\@") != null) return false;
+    if (authority[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, authority, ']') orelse return false;
+        if (close <= 1) return false;
+        const after = authority[close + 1 ..];
+        if (after.len != 0) {
+            if (after[0] != ':' or after.len == 1) return false;
+            _ = std.fmt.parseInt(u16, after[1..], 10) catch return false;
+        }
+        return true;
+    }
+    const colon = std.mem.indexOfScalar(u8, authority, ':');
+    const host = if (colon) |c| authority[0..c] else authority;
+    if (host.len == 0) return false;
+    if (colon) |c| {
+        const port_str = authority[c + 1 ..];
+        if (port_str.len == 0 or std.mem.indexOfScalar(u8, port_str, ':') != null) return false;
+        _ = std.fmt.parseInt(u16, port_str, 10) catch return false;
+    }
+    return true;
+}
+
+/// True when `allowed_origins` is empty (origin enforcement disabled) or
+/// `origin` matches one configured entry ASCII case-insensitively (ignoring an
+/// optional single trailing `/`).
+pub fn isOriginAllowed(origin: ?[]const u8, allowed_origins: []const []const u8) bool {
+    if (allowed_origins.len == 0) return true;
+    const actual_raw = origin orelse return false;
+    if (!isValidOriginValue(actual_raw)) return false;
+    const actual = if (actual_raw[actual_raw.len - 1] == '/') actual_raw[0 .. actual_raw.len - 1] else actual_raw;
+    for (allowed_origins) |entry_raw| {
+        if (entry_raw.len == 0) continue;
+        const entry = if (entry_raw[entry_raw.len - 1] == '/') entry_raw[0 .. entry_raw.len - 1] else entry_raw;
+        if (std.ascii.eqlIgnoreCase(actual, entry)) return true;
+    }
+    return false;
+}
 
 pub const Subprotocol = enum(u8) {
     ircv3_text,
@@ -561,6 +625,8 @@ fn parseHandshakeRequest(request: []const u8) HandshakeError!ParsedHandshake {
     var saw_upgrade = false;
     var saw_connection = false;
     var saw_version = false;
+    var saw_origin = false;
+    var origin: ?[]const u8 = null;
     var subprotocol: ?Subprotocol = null;
 
     while (nextHeaderLine(headers, &cursor)) |line| {
@@ -589,6 +655,10 @@ fn parseHandshakeRequest(request: []const u8) HandshakeError!ParsedHandshake {
         } else if (std.ascii.eqlIgnoreCase(name, "sec-websocket-protocol")) {
             const offered = try firstSupportedSubprotocol(value);
             if (subprotocol == null) subprotocol = offered;
+        } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
+            if (saw_origin or !isValidOriginValue(value)) return error.InvalidOrigin;
+            saw_origin = true;
+            origin = value;
         }
     }
 
@@ -597,7 +667,7 @@ fn parseHandshakeRequest(request: []const u8) HandshakeError!ParsedHandshake {
     if (!saw_connection) return error.MissingConnection;
     if (key == null) return error.MissingKey;
     if (!saw_version) return error.MissingVersion;
-    return .{ .key = key.?, .subprotocol = subprotocol };
+    return .{ .key = key.?, .subprotocol = subprotocol, .origin = origin };
 }
 
 fn validateRequestLine(line: []const u8) HandshakeError!void {
@@ -1065,4 +1135,54 @@ test "irc line helper extracts complete lines only" {
     try std.testing.expectEqualStrings("NICK example", first.line);
     try std.testing.expectEqual(@as(usize, 14), first.consumed);
     try std.testing.expect(nextIrcLine("PRIVMSG #chan :partial") == null);
+}
+
+test "Origin validation and allowlist policy enforce exact scheme+host+port" {
+    try std.testing.expect(isValidOriginValue("https://chat.onyx.example"));
+    try std.testing.expect(isValidOriginValue("https://chat.onyx.example:8443/"));
+    try std.testing.expect(isValidOriginValue("http://[::1]:8080"));
+    try std.testing.expect(!isValidOriginValue("ftp://chat.onyx.example"));
+    try std.testing.expect(!isValidOriginValue("https://chat.onyx.example/path"));
+    try std.testing.expect(!isValidOriginValue("https://evil.example?a=1"));
+    try std.testing.expect(!isValidOriginValue("https://evil.example\r\nX: y"));
+    try std.testing.expect(!isValidOriginValue("null"));
+
+    const allowed = [_][]const u8{"https://chat.onyx.example"};
+    try std.testing.expect(isOriginAllowed("https://CHAT.ONYX.EXAMPLE/", &allowed));
+    try std.testing.expect(!isOriginAllowed("https://evil.example", &allowed));
+    try std.testing.expect(!isOriginAllowed(null, &allowed));
+    try std.testing.expect(isOriginAllowed(null, &.{}));
+
+    var out: [MAX_RESPONSE_LEN]u8 = undefined;
+    const req_bad =
+        "GET /irc HTTP/1.1\r\n" ++
+        "Host: irc.onyx.example\r\n" ++
+        "Upgrade: websocket\r\n" ++
+        "Connection: Upgrade\r\n" ++
+        "Origin: https://evil.example\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    try std.testing.expectError(error.ForbiddenOrigin, buildHandshakeResponseWithPolicy(req_bad, &allowed, &out));
+
+    const req_ok =
+        "GET /irc HTTP/1.1\r\n" ++
+        "Host: irc.onyx.example\r\n" ++
+        "Upgrade: websocket\r\n" ++
+        "Connection: Upgrade\r\n" ++
+        "Origin: https://chat.onyx.example\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    const ok = try buildHandshakeResponseWithPolicy(req_ok, &allowed, &out);
+    try std.testing.expect(std.mem.startsWith(u8, ok.response, "HTTP/1.1 101 Switching Protocols\r\n"));
+
+    const req_dup =
+        "GET /irc HTTP/1.1\r\n" ++
+        "Host: irc.onyx.example\r\n" ++
+        "Upgrade: websocket\r\n" ++
+        "Connection: Upgrade\r\n" ++
+        "Origin: https://chat.onyx.example\r\n" ++
+        "Origin: https://evil.example\r\n" ++
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    try std.testing.expectError(error.InvalidOrigin, buildHandshakeResponseWithPolicy(req_dup, &allowed, &out));
 }

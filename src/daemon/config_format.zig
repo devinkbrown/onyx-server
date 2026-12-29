@@ -349,6 +349,9 @@ pub const Config = struct {
         proxy_protocol: bool = false,
         /// Source IPs allowed to supply PROXY headers.
         trusted_proxies: []const []const u8 = &.{},
+        /// Allowed browser Origin values (`scheme://host[:port]`) for WebSocket
+        /// and WebTransport upgrades. Empty disables origin filtering.
+        allowed_origins: []const []const u8 = &.{},
         s2s: u16 = 0,
         /// UDP port for the media (SFU) transport plane; 0 = ephemeral.
         media: u16 = 0,
@@ -1207,6 +1210,7 @@ pub const Config = struct {
         freeStringList(allocator, self.wasm.disabled_plugins);
         allocator.free(self.listen.host);
         freeStringList(allocator, self.listen.trusted_proxies);
+        freeStringList(allocator, self.listen.allowed_origins);
         allocator.free(self.listen.media_host);
         for (self.opers) |oper| {
             allocator.free(oper.account);
@@ -1320,6 +1324,7 @@ pub const Config = struct {
 pub const TomlError = toml.ParseError || error{
     ParseError,
     @"listen.trusted_proxies",
+    @"listen.allowed_origins",
     /// `[quota]`: unknown key, wrong type, or a value outside its range.
     quota,
     /// Retired `[filter]` key names. They are refused rather than ignored so
@@ -1574,6 +1579,20 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
             if (std.Io.net.IpAddress.parseIp4(value, 0)) |_| continue else |_| {}
             if (std.Io.net.IpAddress.parseIp6(value, 0)) |_| continue else |_| {}
             return error.@"listen.trusted_proxies";
+        }
+    }
+    if (doc.get("listen.allowed_origins") != null) {
+        const ws_mod = @import("../proto/websocket.zig");
+        const arr = doc.getArray("listen.allowed_origins") orelse return error.@"listen.allowed_origins";
+        if (arr.len > 32) return error.@"listen.allowed_origins";
+        const resolved = ownStringArray(allocator, resolver, arr) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.@"listen.allowed_origins",
+        };
+        freeStringList(allocator, cfg.listen.allowed_origins);
+        cfg.listen.allowed_origins = resolved;
+        for (resolved) |value| {
+            if (!ws_mod.isValidOriginValue(value)) return error.@"listen.allowed_origins";
         }
     }
     cfg.listen.s2s = try portField(doc, "listen.s2s", cfg.listen.s2s);
@@ -6305,6 +6324,23 @@ test "trusted proxy configuration accepts only literal IP addresses" {
     var loaded = try @import("config_boot.zig").loadFromTextQuiet(a, valid, .{ .port = 6680 }, .{});
     defer loaded.deinit(a);
     try std.testing.expectEqual(@as(usize, 4), loaded.config.trusted_proxies.len);
+}
+
+test "allowed_origins configuration validates origin entries and maps to boot config" {
+    const a = std.testing.allocator;
+    const valid = "[node]\nid=1\n[listen]\nirc=6680\nallowed_origins = [\"https://chat.onyx.example\", \"http://127.0.0.1:8080\"]\n";
+    var loaded = try @import("config_boot.zig").loadFromTextQuiet(a, valid, .{ .port = 6680 }, .{});
+    defer loaded.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), loaded.config.allowed_origins.len);
+    try std.testing.expectEqualStrings("https://chat.onyx.example", loaded.config.allowed_origins[0]);
+
+    for ([_][]const u8{
+        "[node]\nid=1\n[listen]\nirc=6680\nallowed_origins = [\"not-an-origin\"]\n",
+        "[node]\nid=1\n[listen]\nirc=6680\nallowed_origins = [\"https://chat.onyx.example/path\"]\n",
+        "[node]\nid=1\n[listen]\nirc=6680\nallowed_origins = \"https://chat.onyx.example\"\n",
+    }) |bad| {
+        try std.testing.expectError(error.@"listen.allowed_origins", parseToml(a, bad, .{}));
+    }
 }
 
 fn trustedProxyInvalidAllocationProbe(allocator: std.mem.Allocator) !void {

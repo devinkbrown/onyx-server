@@ -10,6 +10,7 @@ const std = @import("std");
 const tls_certs = @import("../tls_certs.zig");
 const ecdsa_p256 = @import("../../crypto/ecdsa_p256.zig");
 const rsa_sign = @import("../../crypto/rsa_sign.zig");
+const tls_mldsa_sign = @import("../../crypto/tls_mldsa_sign.zig");
 const x509 = @import("../../crypto/x509.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -32,6 +33,7 @@ pub const Material = struct {
     signing_key: ?*const Ed25519.KeyPair = null,
     ecdsa_p256_signing_key: ?*const ecdsa_p256.KeyPair = null,
     rsa_signing_key: ?*const rsa_sign.PrivateKey = null,
+    mldsa_signing_key: ?*const tls_mldsa_sign.SigningKey = null,
 };
 
 pub const GeneratedTls12 = struct {
@@ -47,6 +49,7 @@ pub fn fromLoaded(loaded: *const tls_certs.Loaded) Material {
         .signing_key = if (loaded.signing_key) |*key| key else null,
         .ecdsa_p256_signing_key = if (loaded.ecdsa_p256_signing_key) |*key| key else null,
         .rsa_signing_key = if (loaded.rsa_signing_key) |*key| key else null,
+        .mldsa_signing_key = if (loaded.mldsa_signing_key) |*key| key else null,
     };
 }
 
@@ -55,7 +58,7 @@ pub fn digestLoaded(loaded: *const tls_certs.Loaded) Error!Digest {
         .ed25519 => if (loaded.signing_key == null) return error.InvalidMaterial,
         .ecdsa_p256 => if (loaded.ecdsa_p256_signing_key == null) return error.InvalidMaterial,
         .rsa => if (loaded.rsa_signing_key == null) return error.InvalidMaterial,
-        .mldsa => return error.InvalidMaterial,
+        .mldsa => if (loaded.mldsa_signing_key == null) return error.InvalidMaterial,
     }
     return digest(fromLoaded(loaded));
 }
@@ -67,7 +70,8 @@ pub fn digest(material: Material) Error!Digest {
     if (material.cert_chain.len == 0) return error.InvalidMaterial;
     const key_count: u8 = @as(u8, @intFromBool(material.signing_key != null)) +
         @as(u8, @intFromBool(material.ecdsa_p256_signing_key != null)) +
-        @as(u8, @intFromBool(material.rsa_signing_key != null));
+        @as(u8, @intFromBool(material.rsa_signing_key != null)) +
+        @as(u8, @intFromBool(material.mldsa_signing_key != null));
     if (key_count != 1) return error.InvalidMaterial;
 
     var hash = Sha256.init(.{});
@@ -111,6 +115,18 @@ pub fn digest(material: Material) Error!Digest {
             try recordBytes(&hash, &charged, key.dq.?);
             try recordBytes(&hash, &charged, key.qinv.?);
         }
+    } else if (material.mldsa_signing_key) |key| {
+        switch (key.scheme) {
+            .mldsa44, .mldsa65, .mldsa87 => {},
+            else => return error.InvalidMaterial,
+        }
+        hash.update(&.{4});
+        var scheme_be: [2]u8 = undefined;
+        std.mem.writeInt(u16, &scheme_be, @backingInt(key.scheme), .big);
+        hash.update(&scheme_be);
+        var secret = key.seed;
+        defer std.crypto.secureZero(u8, &secret);
+        try recordBytes(&hash, &charged, &secret);
     }
     return hash.finalResult();
 }
@@ -121,6 +137,11 @@ pub fn digest(material: Material) Error!Digest {
 pub fn validateIdentity(material: Material) !void {
     _ = try digest(material);
     const leaf = try x509.parse(material.cert_chain[0]);
+    if (material.mldsa_signing_key) |private| {
+        if (material.signing_key != null or material.ecdsa_p256_signing_key != null or material.rsa_signing_key != null or
+            !private.matchesLeafSpki(leaf.spki_der)) return error.TlsKeyMismatch;
+        return;
+    }
     const key = try x509.extractPublicKey(leaf.spki_der);
     switch (key) {
         .ed25519 => |public| {
@@ -175,6 +196,7 @@ pub fn validateGeneratedTls12(material: GeneratedTls12) !void {
 /// carried from the source and verified before the candidate serves clients.
 pub fn digestServing(default: Material, mode: Tls12Mode, generated: ?GeneratedTls12) Error!Digest {
     if ((mode == .generated) != (generated != null)) return error.InvalidMaterial;
+    if (default.mldsa_signing_key != null and mode != .disabled) return error.InvalidMaterial;
     if (mode == .shared_default and default.ecdsa_p256_signing_key == null and default.rsa_signing_key == null)
         return error.InvalidMaterial;
     if (mode == .generated and default.signing_key == null) return error.InvalidMaterial;
@@ -258,6 +280,23 @@ test "Windows live TLS proof rejects malformed key shape and missing chain" {
     try std.testing.expectError(error.InvalidMaterial, digest(.{ .cert_chain = &chain, .signing_key = &key, .rsa_signing_key = &rsa }));
     const partial = rsa_sign.PrivateKey{ .n = "n", .e = "e", .d = "d", .p = "p" };
     try std.testing.expectError(error.InvalidMaterial, digest(.{ .cert_chain = &chain, .rsa_signing_key = &partial }));
+}
+
+test "Windows live TLS proof hashes ML-DSA seeds/schemes and forbids TLS 1.2 serving" {
+    const mldsa_a = try tls_mldsa_sign.SigningKey.fromSeed(.mldsa44, @splat(0x11));
+    const mldsa_b = try tls_mldsa_sign.SigningKey.fromSeed(.mldsa44, @splat(0x12));
+    const mldsa_65 = try tls_mldsa_sign.SigningKey.fromSeed(.mldsa65, @splat(0x11));
+    const chain = [_][]const u8{"pq-leaf"};
+    const loaded = tls_certs.Loaded{ .cert_chain = @constCast(&chain), .key_kind = .mldsa, .mldsa_signing_key = mldsa_a };
+    const mat_a = Material{ .cert_chain = &chain, .mldsa_signing_key = &mldsa_a };
+    const d_loaded = try digestLoaded(&loaded);
+    try std.testing.expect(equal(d_loaded, try digest(mat_a)));
+    try std.testing.expect(!equal(d_loaded, try digest(.{ .cert_chain = &chain, .mldsa_signing_key = &mldsa_b })));
+    try std.testing.expect(!equal(d_loaded, try digest(.{ .cert_chain = &chain, .mldsa_signing_key = &mldsa_65 })));
+    _ = try digestServing(mat_a, .disabled, null);
+    try std.testing.expectError(error.InvalidMaterial, digestServing(mat_a, .shared_default, null));
+    const ec = try ecdsa_p256.keyPairFromSecretKey(try ecdsa_p256.SecretKey.fromBytes(@splat(0x22)));
+    try std.testing.expectError(error.InvalidMaterial, digestServing(mat_a, .generated, .{ .cert_chain = &chain, .signing_key = &ec }));
 }
 
 test "Windows dynamic TLS proof binds both static policy and live certificate" {
