@@ -88,6 +88,7 @@ pub fn persistSaccessMirror(self: anytype, entry: ircx_saccess.Entry) void {
         .entry_type = entry.entry_type.token(),
         .mask = entry.mask,
         .duration = entry.duration orelse 0,
+        .expires_at = entry.expires_at orelse 0,
         .reason = entry.reason orelse "",
     }, &scratch) catch {};
 }

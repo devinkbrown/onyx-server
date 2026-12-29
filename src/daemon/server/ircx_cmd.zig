@@ -239,6 +239,7 @@ pub fn handleModex(self: anytype, id: client_model.ClientId, conn: *ConnState, p
 
 fn handleServerAccessRequest(self: anytype, conn: *ConnState, req: ircx_saccess.Request) !void {
     if (!self.requirePriv(conn, .service_admin)) return;
+    _ = self.saccess.pruneExpired(self.accessNowSeconds());
     const ctx = ircx_saccess.ReplyContext{ .server_name = self.serverName(), .requester = conn.session.displayName() };
     var buf: [default_reply_bytes]u8 = undefined;
     switch (req) {
@@ -263,10 +264,18 @@ fn handleServerAccessRequest(self: anytype, conn: *ConnState, req: ircx_saccess.
                 try queueNumeric(conn, .ERR_TOOMANYACCESSES, &.{"*"}, "Cannot add SACCESS entry");
                 return;
             };
+            const stored = blk: {
+                var rows: [256]ircx_saccess.Entry = undefined;
+                const listed = self.saccess.list(entry.entry_type, &rows) catch break :blk entry;
+                for (listed) |row| {
+                    if (std.ascii.eqlIgnoreCase(row.mask, entry.mask)) break :blk row;
+                }
+                break :blk entry;
+            };
             // Durable mirror: persist AFTER the live add succeeds so the
-            // entry replays on the next boot.
-            self.persistSaccessMirror(entry);
-            if (ircx_saccess.buildAccessAdd(&buf, ctx, entry)) |line| {
+            // entry (including its absolute expires_at) replays on the next boot.
+            self.persistSaccessMirror(stored);
+            if (ircx_saccess.buildAccessAdd(&buf, ctx, stored)) |line| {
                 try appendToConn(conn, line);
             } else |_| {}
         },
@@ -611,26 +620,36 @@ fn handleAccessPreview(self: anytype, id: client_model.ClientId, conn: *ConnStat
     }
 }
 
-/// Q06: hourly reminder to the issuer of each ACCESS rule expiring
-/// within the next hour. Only the issuer is notified (they authored
-/// the rule, so its channel/level/mask are their own details); nobody
-/// else learns anything. Offline issuers are skipped silently.
+/// Q06: reminder sweep using `access_expiry_reminder.Ledger` so each distinct
+/// (rule, write, expiry) reminds its authorized issuer exactly once inside the
+/// lead window across 60s sweeps, while retrying offline/refused deliveries.
 pub fn remindAccessExpiringIssuers(self: anytype) void {
+    const reminder = server_mod.access_expiry_reminder;
     self.access.now_seconds = self.accessNowSeconds();
-    var expiring: [32]ircx_access_store.EntryView = undefined;
-    var expired: [0]ircx_access_store.EntryView = undefined;
-    const sweep = self.access.expirySweep(self.access.now_seconds, 3600, &expiring, &expired);
-    var line: [default_reply_bytes]u8 = undefined;
-    for (sweep.expiring) |entry| {
-        if (!explanationFieldSafe(entry.set_by) or !explanationFieldSafe(entry.channel) or !explanationFieldSafe(entry.mask)) continue;
-        const wid = self.world.findNick(entry.set_by) orelse continue;
-        const issuer_id = clientIdFromWorld(wid);
-        const issuer = self.connFor(issuer_id) orelse continue;
-        if (issuer.closing) continue;
-        if (!self.accessCanManage(issuer_id, issuer, entry.channel, entry.level)) continue;
-        const text = std.fmt.bufPrint(&line, "ACCESS EXPIRY channel={s} level={s} mask={s} expires_at={d}", .{ entry.channel, @tagName(entry.level), entry.mask, entry.expires_at orelse 0 }) catch continue;
-        self.deliverNoticeTo(issuer_id, issuer, text) catch continue;
-    }
+    const Deliverer = struct {
+        server: @TypeOf(self),
+        pub fn deliver(d: *@This(), due: reminder.Due) bool {
+            if (!explanationFieldSafe(due.set_by) or !explanationFieldSafe(due.channel) or !explanationFieldSafe(due.mask)) return false;
+            const wid = d.server.world.findNick(due.set_by) orelse return false;
+            const issuer_id = clientIdFromWorld(wid);
+            const issuer = d.server.connFor(issuer_id) orelse return false;
+            if (issuer.closing) return false;
+            if (!d.server.accessCanManage(issuer_id, issuer, due.channel, due.level)) return false;
+            var line: [default_reply_bytes]u8 = undefined;
+            const text = reminder.formatReminder(&line, due) catch return false;
+            d.server.deliverNoticeTo(issuer_id, issuer, text) catch return false;
+            return true;
+        }
+    };
+    var deliverer = Deliverer{ .server = self };
+    _ = reminder.sweep(
+        self.access.entries.items,
+        self.access.now_seconds,
+        reminder.default_lead_s,
+        &self.access_expiry_ledger,
+        reminder.max_sends_per_sweep,
+        &deliverer,
+    );
 }
 
 pub fn handleAccess(self: anytype, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView) !void {

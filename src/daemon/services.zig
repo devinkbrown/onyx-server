@@ -186,6 +186,7 @@ const akick_version = "K1";
 const verify_version = "V1";
 const ward_version = "W1";
 const saccess_version = "S1";
+const saccess_version_v2 = "S2";
 const access_prefix = "chanaccess:";
 const akick_prefix = "chanakick:";
 const verify_prefix = "acctverify:";
@@ -478,6 +479,7 @@ pub const ReplaySaccess = struct {
     entry_type: []const u8,
     mask: []const u8,
     duration: u64 = 0,
+    expires_at: u64 = 0,
     reason: []const u8 = "",
 };
 
@@ -3830,6 +3832,45 @@ pub const Services = struct {
         return out[0..count];
     }
 
+    /// Return the registered channel's founder and access-listed accounts
+    /// without requiring an admin actor. Used by internal notification fan-out
+    /// (WebPush) so closed-tab mentions/calls reach only authorized accounts.
+    pub fn listChannelNotificationAccounts(
+        self: *Services,
+        channel: []const u8,
+        out: []AccountName,
+    ) ServiceError![]AccountName {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+
+        const record = self.loadChannel(channel) catch return out[0..0];
+        var count: usize = 0;
+        if (count < out.len) {
+            out[count] = record.founder;
+            count += 1;
+        }
+        var prefix_buf: [key_max]u8 = undefined;
+        const prefix = try prefixedKey(access_prefix, record.name.asSlice(), "", &prefix_buf);
+        var it = self.store.maps[@backingInt(channel_access_family)].map.iterator();
+        while (it.next()) |entry| {
+            if (!std.mem.startsWith(u8, entry.key_ptr.*, prefix)) continue;
+            const access = decodeAccess(entry.value_ptr.*) catch continue;
+            if (!sameBytes(generation_len, &access.generation, &record.generation)) continue;
+            var dup = false;
+            for (out[0..count]) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing.asSlice(), access.account.asSlice())) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (count >= out.len) break;
+            out[count] = access.account;
+            count += 1;
+        }
+        return out[0..count];
+    }
+
     fn channelAccessUnlocked(
         self: *Services,
         channel: []const u8,
@@ -5856,7 +5897,7 @@ const saccess_type_max = 16;
 const saccess_mask_max = 256;
 const saccess_reason_max = 512;
 const saccess_key_max = saccess_prefix.len + saccess_type_max + 1 + saccess_mask_max;
-const saccess_value_max = saccess_version.len + 1 + saccess_type_max + 1 + saccess_mask_max + 1 + 20 + 1 + saccess_reason_max;
+const saccess_value_max = saccess_version_v2.len + 1 + saccess_type_max + 1 + saccess_mask_max + 1 + 20 + 1 + 20 + 1 + saccess_reason_max;
 const session_token_version = "T1";
 const session_token_key_prefix = "sessiontok:";
 const session_token_account_key_prefix = "sessiontokacct:";
@@ -6268,17 +6309,21 @@ fn encodeSaccess(entry: ReplaySaccess, out: []u8) ServiceError![]const u8 {
     try validateWardOptionalField(entry.reason, saccess_reason_max);
     return std.fmt.bufPrint(
         out,
-        "{s}|{s}|{s}|{d}|{s}",
-        .{ saccess_version, entry.entry_type, entry.mask, entry.duration, entry.reason },
+        "{s}|{s}|{s}|{d}|{d}|{s}",
+        .{ saccess_version_v2, entry.entry_type, entry.mask, entry.duration, entry.expires_at, entry.reason },
     ) catch error.BufferTooSmall;
 }
 
 fn decodeSaccess(value: []const u8) ServiceError!ReplaySaccess {
     var it = std.mem.splitScalar(u8, value, '|');
-    if (!std.mem.eql(u8, it.next() orelse return error.InvalidRecord, saccess_version)) return error.InvalidRecord;
+    const ver = it.next() orelse return error.InvalidRecord;
+    const is_v1 = std.mem.eql(u8, ver, saccess_version);
+    const is_v2 = std.mem.eql(u8, ver, saccess_version_v2);
+    if (!is_v1 and !is_v2) return error.InvalidRecord;
     const entry_type = it.next() orelse return error.InvalidRecord;
     const mask = it.next() orelse return error.InvalidRecord;
     const duration = it.next() orelse return error.InvalidRecord;
+    const expires_at = if (is_v2) (it.next() orelse return error.InvalidRecord) else "0";
     const reason = it.next() orelse "";
     if (it.next() != null) return error.InvalidRecord;
     try validateWardField(entry_type, saccess_type_max);
@@ -6288,6 +6333,7 @@ fn decodeSaccess(value: []const u8) ServiceError!ReplaySaccess {
         .entry_type = entry_type,
         .mask = mask,
         .duration = std.fmt.parseInt(u64, duration, 10) catch return error.InvalidRecord,
+        .expires_at = std.fmt.parseInt(u64, expires_at, 10) catch return error.InvalidRecord,
         .reason = reason,
     };
 }
@@ -9440,12 +9486,20 @@ test "SACCESS codec round-trips and rejects malformed records" {
     try std.testing.expectEqualStrings("saccess:DENY:bad!*@*", key);
 
     var val_buf: [saccess_value_max]u8 = undefined;
-    const encoded = try encodeSaccess(.{ .entry_type = "GAG", .mask = "x!*@*", .duration = 7, .reason = "hush" }, &val_buf);
+    const encoded = try encodeSaccess(.{ .entry_type = "GAG", .mask = "x!*@*", .duration = 7, .expires_at = 1_700_000_420, .reason = "hush" }, &val_buf);
     const decoded = try decodeSaccess(encoded);
     try std.testing.expectEqualStrings("GAG", decoded.entry_type);
     try std.testing.expectEqualStrings("x!*@*", decoded.mask);
     try std.testing.expectEqual(@as(u64, 7), decoded.duration);
+    try std.testing.expectEqual(@as(u64, 1_700_000_420), decoded.expires_at);
     try std.testing.expectEqualStrings("hush", decoded.reason);
+
+    // Legacy S1 records decode with expires_at = 0.
+    const legacy = try decodeSaccess("S1|DENY|old!*@*|5|legacy");
+    try std.testing.expectEqualStrings("DENY", legacy.entry_type);
+    try std.testing.expectEqual(@as(u64, 5), legacy.duration);
+    try std.testing.expectEqual(@as(u64, 0), legacy.expires_at);
+    try std.testing.expectEqualStrings("legacy", legacy.reason);
 
     // A pipe in a field would corrupt the delimiter; encode rejects it.
     try std.testing.expectError(error.InvalidValue, encodeSaccess(.{ .entry_type = "DENY", .mask = "a|b", .duration = 0, .reason = "" }, &val_buf));

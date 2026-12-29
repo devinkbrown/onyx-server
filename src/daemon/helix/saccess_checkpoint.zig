@@ -9,11 +9,11 @@ const saccess = @import("../../proto/ircx_saccess.zig");
 pub const max_entries: usize = 4096;
 pub const max_checkpoint_bytes: usize = 2 * 1024 * 1024;
 pub const checkpoint_magic = [_]u8{ 'S', 'A', 'C', 'S' };
-pub const checkpoint_version: u8 = 1;
+pub const checkpoint_version: u8 = 2;
 const header_len: usize = 4 + 1 + 3 + 4 + 4 + 8;
 const checksum_len: usize = 32;
-const row_header_len: usize = 1 + 1 + 1 + 2 + 8;
-const checksum_domain = "onyx-saccess-checkpoint-v1";
+const row_header_len: usize = 1 + 1 + 1 + 2 + 8 + 8;
+const checksum_domain = "onyx-saccess-checkpoint-v2";
 const identity_table_len = max_entries * 2;
 
 comptime {
@@ -90,10 +90,12 @@ pub fn encode(allocator: std.mem.Allocator, store: *const saccess.ServerAccessSt
         const entry = store.snapshotAt(index).?;
         writer.writeByte(typeToWire(entry.entry_type));
         writer.writeByte(@as(u8, @intFromBool(entry.duration != null)) |
-            (@as(u8, @intFromBool(entry.reason != null)) << 1));
+            (@as(u8, @intFromBool(entry.reason != null)) << 1) |
+            (@as(u8, @intFromBool(entry.expires_at != null)) << 2));
         writer.writeByte(@intCast(entry.mask.len));
         writer.writeU16(@intCast(if (entry.reason) |reason| reason.len else 0));
         writer.writeU64(entry.duration orelse 0);
+        writer.writeU64(entry.expires_at orelse 0);
         writer.writeBytes(entry.mask);
         if (entry.reason) |reason| writer.writeBytes(reason);
     }
@@ -150,14 +152,16 @@ fn parseHeader(bytes: []const u8) Error!Header {
 fn readEntry(reader: *Reader) Error!saccess.Entry {
     const entry_type = wireToType(try reader.readByte()) orelse return error.InvalidField;
     const flags = try reader.readByte();
-    if (flags & ~@as(u8, 3) != 0) return error.InvalidField;
+    if (flags & ~@as(u8, 7) != 0) return error.InvalidField;
     const mask_len: usize = try reader.readByte();
     const reason_len: usize = try reader.readU16();
     const duration_value = try reader.readU64();
+    const expires_at_value = try reader.readU64();
     if (mask_len == 0 or mask_len > saccess.DEFAULT_MAX_MASK_BYTES or
         reason_len > saccess.DEFAULT_MAX_REASON_BYTES or
         (flags & 1 == 0 and duration_value != 0) or
-        (flags & 2 == 0 and reason_len != 0)) return error.InvalidField;
+        (flags & 2 == 0 and reason_len != 0) or
+        (flags & 4 == 0 and expires_at_value != 0)) return error.InvalidField;
     const mask = try reader.take(mask_len);
     const reason_bytes = try reader.take(reason_len);
     const entry = saccess.Entry{
@@ -165,6 +169,7 @@ fn readEntry(reader: *Reader) Error!saccess.Entry {
         .mask = mask,
         .duration = if (flags & 1 != 0) duration_value else null,
         .reason = if (flags & 2 != 0) reason_bytes else null,
+        .expires_at = if (flags & 4 != 0) expires_at_value else null,
     };
     saccess.validateStoredEntry(entry) catch return error.InvalidField;
     return entry;
@@ -285,7 +290,7 @@ test "SACCESS checkpoint preserves physical match order and nullable values" {
     defer source.deinit();
     try source.add(.{ .entry_type = .deny, .mask = "*!*@host", .duration = 0, .reason = "" });
     try source.add(.{ .entry_type = .deny, .mask = "bad*", .duration = null, .reason = null });
-    try source.add(.{ .entry_type = .holdnick, .mask = "Nick*", .duration = 42, .reason = "held" });
+    try source.add(.{ .entry_type = .holdnick, .mask = "Nick*", .duration = 42, .reason = "held", .expires_at = 1_700_002_520 });
     const wire = try encode(std.testing.allocator, &source);
     defer std.testing.allocator.free(wire);
     try validateCheckpoint(wire);
@@ -296,6 +301,7 @@ test "SACCESS checkpoint preserves physical match order and nullable values" {
     const first = restored.snapshotAt(0).?;
     try std.testing.expectEqualStrings("*!*@host", first.mask);
     try std.testing.expectEqual(@as(?u64, 0), first.duration);
+    try std.testing.expect(first.expires_at == null);
     try std.testing.expect(first.reason != null and first.reason.?.len == 0);
     const second = restored.snapshotAt(1).?;
     try std.testing.expectEqualStrings("bad*", second.mask);
@@ -303,6 +309,7 @@ test "SACCESS checkpoint preserves physical match order and nullable values" {
     const matched = restored.matchHostmask(.deny, "bad!x@host") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(first.mask, matched.mask);
     try std.testing.expectEqualStrings("Nick*", restored.snapshotAt(2).?.mask);
+    try std.testing.expectEqual(@as(?u64, 1_700_002_520), restored.snapshotAt(2).?.expires_at);
 }
 
 test "SACCESS source replacement keeps first-match position and spelling" {
@@ -339,7 +346,7 @@ test "SACCESS checkpoint rejects malformed rows and duplicate identities" {
     bad[0] = 'X';
     try std.testing.expectError(error.BadMagic, validateCheckpoint(bad));
     @memcpy(bad, wire);
-    bad[4] = 2;
+    bad[4] = 3;
     try std.testing.expectError(error.UnsupportedVersion, validateCheckpoint(bad));
     @memcpy(bad, wire);
     bad[24] = 9;
@@ -354,7 +361,7 @@ test "SACCESS checkpoint rejects malformed rows and duplicate identities" {
     reseal(bad);
     try std.testing.expectError(error.InvalidField, validateCheckpoint(bad));
     @memcpy(bad, wire);
-    bad[52] = 'a'; // second two-byte mask becomes the first identity, ignoring case
+    bad[header_len + row_header_len + 2 + row_header_len] = 'a'; // second two-byte mask becomes the first identity, ignoring case
     reseal(bad);
     try std.testing.expectError(error.DuplicateIdentity, validateCheckpoint(bad));
     @memcpy(bad, wire);

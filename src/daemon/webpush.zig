@@ -245,11 +245,15 @@ fn isAllocatedPublicIp6(b: [16]u8) bool {
 /// arbitrary hosts / configured internal endpoints).
 const GuardedResolver = struct {
     inner: acme_runner.Resolver,
+    blocked_ssrf: bool = false,
 
     fn resolveThunk(ctx: *anyopaque, host: []const u8, port: u16) anyerror!net.IpAddress {
         const self: *GuardedResolver = @ptrCast(@alignCast(ctx));
         const addr = try self.inner.resolveFn(self.inner.ctx, host, port);
-        if (isDisallowedPushAddr(addr)) return error.DisallowedPushEndpoint;
+        if (isDisallowedPushAddr(addr)) {
+            self.blocked_ssrf = true;
+            return error.DisallowedPushEndpoint;
+        }
         return addr;
     }
 
@@ -410,12 +414,41 @@ pub fn endpointLogRef(endpoint: []const u8) EndpointLogRef {
 
 // ── Delivery worker ──────────────────────────────────────────────────────────
 
+pub const max_retry_attempts: u8 = 3;
+
+pub fn retryBackoffMs(attempt: u8) i64 {
+    return switch (attempt) {
+        0 => 2_000,
+        1 => 8_000,
+        else => 32_000,
+    };
+}
+
+fn isRetryableStatus(status: u16) bool {
+    return status == 429 or (status >= 500 and status <= 599);
+}
+
+fn isRetryableError(err: anyerror) bool {
+    return switch (err) {
+        error.ConnectFailed,
+        error.ConnectTimeout,
+        error.ConnectionClosed,
+        error.RecvTimeout,
+        error.ResolveTimeout,
+        error.NoNameservers,
+        => true,
+        else => false,
+    };
+}
+
 pub const Job = struct {
     endpoint: []u8,
     ua_public: [wp_crypto.ua_public_length]u8,
     auth: [wp_crypto.auth_secret_length]u8,
     /// Cleartext payload (JSON); encrypted per-job on the worker thread.
     payload: []u8,
+    attempts: u8 = 0,
+    next_attempt_ms: i64 = 0,
 
     fn deinit(self: *Job, allocator: Allocator) void {
         freeEndpoint(allocator, self.endpoint);
@@ -448,6 +481,7 @@ pub const Worker = struct {
     /// Native HTTPS loopback tests pin only the transport address. Production
     /// builds have no override and always pass through GuardedResolver.
     test_delivery_addr: if (builtin.is_test) ?net.IpAddress else void = if (builtin.is_test) null else {},
+    test_retry_backoff_ms: if (builtin.is_test) ?i64 else void = if (builtin.is_test) null else {},
 
     /// Delivery stats (worker-thread writes, oper-command reads are racy-read
     /// tolerable: monotonically increasing counters).
@@ -769,10 +803,19 @@ pub const Worker = struct {
         defer self.mutex.unlock();
         std.debug.assert(!self.delivery_inflight);
         if (self.queue.items.len == 0) return null;
+        const now = platform.monotonicMillis();
+        var ready_idx: ?usize = null;
+        for (self.queue.items, 0..) |candidate, idx| {
+            if (candidate.next_attempt_ms <= now) {
+                ready_idx = idx;
+                break;
+            }
+        }
+        const idx = ready_idx orelse return null;
         // Before dequeue or HTTP: failed admission leaves the exact job queued.
         try self.dead.ensureUnusedCapacity(self.allocator, 1);
         self.delivery_inflight = true;
-        const job = self.queue.orderedRemove(0);
+        const job = self.queue.orderedRemove(idx);
         // orderedRemove shifts the remaining jobs; erase the vacated auth copy.
         std.crypto.secureZero(u8, std.mem.asBytes(&self.queue.allocatedSlice()[self.queue.items.len]));
         return job;
@@ -782,6 +825,26 @@ pub const Worker = struct {
         defer self.mutex.unlock();
         std.debug.assert(self.delivery_inflight);
         self.delivery_inflight = false;
+    }
+
+    fn requeueForRetry(self: *Worker, job: *Job) bool {
+        if (job.attempts >= max_retry_attempts) return false;
+        lockSpin(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.stop_flag.load(.acquire) or self.producers.frozen) return false;
+        if (self.queue.items.len >= max_queued_jobs) return false;
+        const backoff = if (comptime builtin.is_test)
+            self.test_retry_backoff_ms orelse retryBackoffMs(job.attempts)
+        else
+            retryBackoffMs(job.attempts);
+        var next = job.*;
+        next.attempts += 1;
+        next.next_attempt_ms = platform.monotonicMillis() +| backoff;
+        self.queue.append(self.allocator, next) catch return false;
+        job.endpoint = &.{};
+        job.payload = &.{};
+        std.crypto.secureZero(u8, &job.auth);
+        return true;
     }
 
     fn run(self: *Worker) void {
@@ -799,13 +862,14 @@ pub const Worker = struct {
             };
             var job = maybe_job orelse {
                 if (self.stop_flag.load(.acquire)) return;
-                sleepMs(200);
+                sleepMs(50);
                 continue;
             };
             defer self.finishDelivery();
             defer job.deinit(self.allocator);
             if (builtin.is_test) if (self.delivery_fixture) |fixture| fixture.beforeDelivery();
             self.deliver(&job) catch |err| {
+                if (isRetryableError(err) and self.requeueForRetry(&job)) continue;
                 self.failed +|= 1;
                 const ref = endpointLogRef(job.endpoint);
                 dlog.log("webpush: delivery to host={s} ep={s} failed: {s}\n", .{ ref.host, &ref.hash_hex, @errorName(err) });
@@ -873,7 +937,7 @@ pub const Worker = struct {
                 .trust_anchors = self.trust_anchors,
                 .max_response_bytes = 64 * 1024,
             });
-        } else try acme_runner.httpsRequest(
+        } else acme_runner.httpsRequest(
             self.allocator,
             guard.resolver(),
             self.trust_anchors,
@@ -882,7 +946,10 @@ pub const Worker = struct {
             &extra,
             body,
             64 * 1024,
-        );
+        ) catch |err| {
+            if (guard.blocked_ssrf) return error.DisallowedPushEndpoint;
+            return err;
+        };
         defer self.allocator.free(raw);
 
         var header_scratch: [64]http1.Header = undefined;
@@ -906,6 +973,7 @@ pub const Worker = struct {
             self.failed +|= 1;
             return;
         }
+        if (isRetryableStatus(status) and self.requeueForRetry(job)) return;
         self.failed +|= 1;
         const ref = endpointLogRef(job.endpoint);
         dlog.log("webpush: host={s} ep={s} answered {d}\n", .{ ref.host, &ref.hash_hex, status });
@@ -1537,7 +1605,14 @@ fn clonePushJob(allocator: Allocator, job: Job) !Job {
     const endpoint = try allocator.dupe(u8, job.endpoint);
     errdefer freeEndpoint(allocator, endpoint);
     const payload = try allocator.dupe(u8, job.payload);
-    return .{ .endpoint = endpoint, .payload = payload, .ua_public = job.ua_public, .auth = job.auth };
+    return .{
+        .endpoint = endpoint,
+        .payload = payload,
+        .ua_public = job.ua_public,
+        .auth = job.auth,
+        .attempts = job.attempts,
+        .next_attempt_ms = job.next_attempt_ms,
+    };
 }
 
 fn freeEndpoint(allocator: Allocator, endpoint: []u8) void {
@@ -2096,6 +2171,67 @@ test "webpush registration rejects foreign control slot and owner without changi
     try worker.detachAfterJoined();
     try worker.runtime.requireDetached();
     try expectRetainedSeed(&worker);
+}
+
+test "webpush retries 429 and 5xx with bounded backoff and sends 410 straight to dead" {
+    var resolver: acme_runner.SystemResolver = .{ .allocator = testing.allocator, .io = testing.io };
+    var worker = try retainedTestWorker(testing.allocator, &resolver);
+    defer worker.shutdown();
+    worker.test_retry_backoff_ms = 20;
+    const key = worker.vapid.public_key.toUncompressedSec1();
+
+    // 429 retries up to max_retry_attempts, then counts as failed.
+    try testing.expectEqual(.queued, worker.enqueue("https://127.0.0.1/rl", key, @splat(2), "retry-me"));
+    var attempt: u8 = 0;
+    while (attempt <= max_retry_attempts) : (attempt += 1) {
+        {
+            var job = (try worker.beginDelivery()).?;
+            defer worker.finishDelivery();
+            defer job.deinit(testing.allocator);
+            try testing.expectEqual(attempt, job.attempts);
+            worker.recordResponseStatus(&job, 429);
+        }
+        if (attempt < max_retry_attempts) {
+            try testing.expectEqual(@as(usize, 0), worker.failed);
+            try testing.expectEqual(@as(usize, 1), worker.queue.items.len);
+            // Delayed retry job is not immediately eligible until backoff elapses.
+            try testing.expect((try worker.beginDelivery()) == null);
+            worker.queue.items[0].next_attempt_ms = platform.monotonicMillis() - 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), worker.failed);
+    try testing.expectEqual(@as(usize, 0), worker.queue.items.len);
+
+    // 503 requeues once, then succeeds on 201.
+    try testing.expectEqual(.queued, worker.enqueue("https://127.0.0.1/ok", key, @splat(3), "flaky"));
+    {
+        var job = (try worker.beginDelivery()).?;
+        defer worker.finishDelivery();
+        defer job.deinit(testing.allocator);
+        worker.recordResponseStatus(&job, 503);
+        try testing.expectEqual(@as(usize, 1), worker.queue.items.len);
+        worker.queue.items[0].next_attempt_ms = platform.monotonicMillis() - 1;
+    }
+    {
+        var job = (try worker.beginDelivery()).?;
+        defer worker.finishDelivery();
+        defer job.deinit(testing.allocator);
+        try testing.expectEqual(@as(u8, 1), job.attempts);
+        worker.recordResponseStatus(&job, 201);
+        try testing.expectEqual(@as(usize, 1), worker.sent);
+    }
+
+    // 410 goes straight to dead without retry.
+    try testing.expectEqual(.queued, worker.enqueue("https://127.0.0.1/gone", key, @splat(4), "dead"));
+    {
+        var job = (try worker.beginDelivery()).?;
+        defer worker.finishDelivery();
+        defer job.deinit(testing.allocator);
+        worker.recordResponseStatus(&job, 410);
+    }
+    try testing.expectEqual(@as(usize, 0), worker.queue.items.len);
+    try testing.expectEqual(@as(usize, 1), worker.dead.items.len);
+    try testing.expectEqual(@as(usize, 2), worker.failed);
 }
 
 test "webpush failed managed spawn retains its row until coordinator cancellation and detach" {

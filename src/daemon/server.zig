@@ -514,6 +514,7 @@ const bot_registry_mod = @import("bot_registry.zig");
 pub const ircx_create_cmd = @import("../proto/ircx_create_cmd.zig");
 pub const ircx_auth = @import("../proto/ircx_auth.zig");
 pub const ircx_saccess = @import("../proto/ircx_saccess.zig");
+pub const access_expiry_reminder = @import("../proto/access_expiry_reminder.zig");
 pub const elist = @import("../proto/elist.zig");
 const userip = @import("../proto/userip.zig");
 pub const server_stats = @import("server_stats.zig");
@@ -5910,6 +5911,7 @@ pub const LinuxServer = struct {
     /// Last ACCESS expiry-reminder sweep (ms). Hourly cadence with a one-hour
     /// lookahead window, so an expiring rule reminds its issuer about once.
     last_access_expiry_reminder_ms: i64 = 0,
+    access_expiry_ledger: access_expiry_reminder.Ledger = .{},
     history_author_accounts: std.StringHashMapUnmanaged([]u8) = .empty,
     history_author_ring: std.ArrayListUnmanaged([]u8) = .empty,
     history_author_head: usize = 0,
@@ -11392,8 +11394,9 @@ pub const LinuxServer = struct {
                 // is never due at boot (and short-lived test servers never
                 // observe one).
                 self.last_access_expiry_reminder_ms = now;
-            } else if (now - self.last_access_expiry_reminder_ms >= 3_600_000) {
+            } else if (now - self.last_access_expiry_reminder_ms >= access_expiry_reminder.sweep_interval_ms) {
                 self.last_access_expiry_reminder_ms = now;
+                _ = self.saccess.pruneExpired(self.accessNowSeconds());
                 self.remindAccessExpiringIssuers();
             }
             self.retryDirtySessionReplicaTokens();
@@ -46096,33 +46099,128 @@ pub const LinuxServer = struct {
         return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '[' or c == ']' or c == '\\' or c == '`' or c == '^' or c == '{' or c == '}' or c == '|';
     }
 
-    /// Closed-tab mention push for channel PRIVMSG (best-effort, local members).
-    pub fn webpushNotifyChannelMentions(self: *LinuxServer, channel: []const u8, from: []const u8, text: []const u8) void {
-        if (self.webpush_worker == null) return;
-        var members = self.world.memberIterator(channel) orelse return;
-        while (members.next()) |member| {
-            const id = clientIdFromWorld(member.*);
-            const mconn = self.connFor(id) orelse continue;
-            const nick = mconn.session.displayName();
-            if (std.ascii.eqlIgnoreCase(nick, from)) continue;
-            if (!textMentionsNick(text, nick)) continue;
-            const acct = mconn.session.account() orelse continue;
-            self.webpushNotifyKind(acct, "mention", from, text, channel);
+    fn webpushAccountSeen(seen: *[128][]const u8, count: *usize, account: []const u8) bool {
+        for (seen[0..count.*]) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing, account)) return true;
+        }
+        return false;
+    }
+
+    fn webpushRecordSeen(seen: *[128][]const u8, count: *usize, account: []const u8) void {
+        if (count.* < seen.len) {
+            seen[count.*] = account;
+            count.* += 1;
         }
     }
 
-    /// Closed-tab call invite when someone first joins media in a room.
+    fn detachedSnapshotInChannel(snap: *const migration_relay.Snapshot, channel: []const u8) bool {
+        for (snap.channels) |ch| {
+            if (std.ascii.eqlIgnoreCase(ch, channel)) return true;
+        }
+        return false;
+    }
+
+    fn webpushNotifyDetached(
+        self: *LinuxServer,
+        seen: *[128][]const u8,
+        seen_count: *usize,
+        channel: []const u8,
+        kind: []const u8,
+        from: []const u8,
+        text: []const u8,
+        require_mention: bool,
+    ) void {
+        const copies = self.sessions.copyPortableDetachedSnapshots(self.allocator) catch return;
+        defer {
+            for (copies) |*copy| copy.deinit(self.allocator);
+            self.allocator.free(copies);
+        }
+        for (copies) |copy| {
+            var snap = migration_relay.Snapshot.decode(self.allocator, copy.snapshot) catch continue;
+            defer snap.deinit(self.allocator);
+            if (!detachedSnapshotInChannel(&snap, channel)) continue;
+            if (std.ascii.eqlIgnoreCase(copy.account, from) or std.ascii.eqlIgnoreCase(snap.nick, from)) continue;
+            if (webpushAccountSeen(seen, seen_count, copy.account)) continue;
+            if (require_mention) {
+                if (!textMentionsNick(text, snap.nick) and !textMentionsNick(text, copy.account)) continue;
+            } else {
+                if (self.media_rooms.isParticipant(channel, snap.nick) or self.media_rooms.isParticipant(channel, copy.account)) continue;
+            }
+            webpushRecordSeen(seen, seen_count, copy.account);
+            self.webpushNotifyKind(copy.account, kind, from, text, channel);
+        }
+    }
+
+    /// Closed-tab mention push for channel PRIVMSG: notifies matching local
+    /// members plus offline/detached channel-authorized accounts (founder and
+    /// access list), deduplicated per account so private/secret rooms never
+    /// leak to unauthorized subscribers.
+    pub fn webpushNotifyChannelMentions(self: *LinuxServer, channel: []const u8, from: []const u8, text: []const u8) void {
+        if (self.webpush_worker == null) return;
+        var seen: [128][]const u8 = undefined;
+        var seen_count: usize = 0;
+        if (self.world.memberIterator(channel)) |members_init| {
+            var members = members_init;
+            while (members.next()) |member| {
+                const id = clientIdFromWorld(member.*);
+                const mconn = self.connFor(id) orelse continue;
+                const nick = mconn.session.displayName();
+                if (std.ascii.eqlIgnoreCase(nick, from)) continue;
+                if (!textMentionsNick(text, nick)) continue;
+                const acct = mconn.session.account() orelse continue;
+                if (webpushAccountSeen(&seen, &seen_count, acct)) continue;
+                webpushRecordSeen(&seen, &seen_count, acct);
+                self.webpushNotifyKind(acct, "mention", from, text, channel);
+            }
+        }
+        self.webpushNotifyDetached(&seen, &seen_count, channel, "mention", from, text, true);
+        if (self.account_services) |svc| {
+            var accounts: [64]services_mod.AccountName = undefined;
+            const authorized = svc.listChannelNotificationAccounts(channel, &accounts) catch accounts[0..0];
+            for (authorized) |*acct_name| {
+                const acct = acct_name.asSlice();
+                if (std.ascii.eqlIgnoreCase(acct, from)) continue;
+                if (webpushAccountSeen(&seen, &seen_count, acct)) continue;
+                if (!textMentionsNick(text, acct)) continue;
+                webpushRecordSeen(&seen, &seen_count, acct);
+                self.webpushNotifyKind(acct, "mention", from, text, channel);
+            }
+        }
+    }
+
+    /// Closed-tab call invite when someone first joins media in a room:
+    /// notifies local members plus offline/detached channel-authorized accounts
+    /// (founder and access list), deduplicated per account.
     pub fn webpushNotifyCallInvite(self: *LinuxServer, channel: []const u8, from: []const u8) void {
         if (self.webpush_worker == null) return;
-        var members = self.world.memberIterator(channel) orelse return;
-        while (members.next()) |member| {
-            const id = clientIdFromWorld(member.*);
-            const mconn = self.connFor(id) orelse continue;
-            const nick = mconn.session.displayName();
-            if (std.ascii.eqlIgnoreCase(nick, from)) continue;
-            if (self.media_rooms.isParticipant(channel, nick)) continue;
-            const acct = mconn.session.account() orelse continue;
-            self.webpushNotifyKind(acct, "call", from, "Voice/video call started", channel);
+        var seen: [128][]const u8 = undefined;
+        var seen_count: usize = 0;
+        if (self.world.memberIterator(channel)) |members_init| {
+            var members = members_init;
+            while (members.next()) |member| {
+                const id = clientIdFromWorld(member.*);
+                const mconn = self.connFor(id) orelse continue;
+                const nick = mconn.session.displayName();
+                if (std.ascii.eqlIgnoreCase(nick, from)) continue;
+                if (self.media_rooms.isParticipant(channel, nick)) continue;
+                const acct = mconn.session.account() orelse continue;
+                if (webpushAccountSeen(&seen, &seen_count, acct)) continue;
+                webpushRecordSeen(&seen, &seen_count, acct);
+                self.webpushNotifyKind(acct, "call", from, "Voice/video call started", channel);
+            }
+        }
+        self.webpushNotifyDetached(&seen, &seen_count, channel, "call", from, "Voice/video call started", false);
+        if (self.account_services) |svc| {
+            var accounts: [64]services_mod.AccountName = undefined;
+            const authorized = svc.listChannelNotificationAccounts(channel, &accounts) catch accounts[0..0];
+            for (authorized) |*acct_name| {
+                const acct = acct_name.asSlice();
+                if (std.ascii.eqlIgnoreCase(acct, from)) continue;
+                if (self.media_rooms.isParticipant(channel, acct)) continue;
+                if (webpushAccountSeen(&seen, &seen_count, acct)) continue;
+                webpushRecordSeen(&seen, &seen_count, acct);
+                self.webpushNotifyKind(acct, "call", from, "Voice/video call started", channel);
+            }
         }
     }
 

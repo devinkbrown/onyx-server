@@ -111,6 +111,7 @@ pub const Entry = struct {
     mask: []const u8,
     duration: ?u64 = null,
     reason: ?[]const u8 = null,
+    expires_at: ?u64 = null,
 };
 
 /// Parsed DELETE selector.
@@ -138,6 +139,7 @@ const StoredEntry = struct {
     mask: []u8,
     duration: ?u64 = null,
     reason: ?[]u8 = null,
+    expires_at: ?u64 = null,
 
     fn view(self: *const StoredEntry) Entry {
         return .{
@@ -145,6 +147,7 @@ const StoredEntry = struct {
             .mask = self.mask,
             .duration = self.duration,
             .reason = self.reason,
+            .expires_at = self.expires_at,
         };
     }
 
@@ -158,6 +161,8 @@ pub const ServerAccessStore = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayList(StoredEntry) = .empty,
     max_entries: usize = 256,
+    /// Current wall-clock unix seconds (0 = clock-agnostic; entries never expire).
+    now_seconds: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) ServerAccessStore {
         return .{ .allocator = allocator };
@@ -173,8 +178,46 @@ pub const ServerAccessStore = struct {
         self.* = undefined;
     }
 
+    fn isExpired(self: *const ServerAccessStore, entry: *const StoredEntry) bool {
+        if (self.now_seconds == 0) return false;
+        const exp = entry.expires_at orelse return false;
+        return self.now_seconds >= exp;
+    }
+
+    fn resolvedExpiry(self: *const ServerAccessStore, entry: Entry) ?u64 {
+        if (entry.expires_at) |exp| return exp;
+        const mins = entry.duration orelse return null;
+        if (mins == 0 or self.now_seconds == 0) return null;
+        return self.now_seconds +| (mins *| 60);
+    }
+
+    /// Advance `now_seconds` and remove all expired entries while preserving
+    /// physical first-match order.
+    pub fn pruneExpired(self: *ServerAccessStore, now_s: u64) usize {
+        self.now_seconds = now_s;
+        if (now_s == 0) return 0;
+        var removed_count: usize = 0;
+        var read_idx: usize = 0;
+        var write_idx: usize = 0;
+        while (read_idx < self.entries.items.len) : (read_idx += 1) {
+            const entry = self.entries.items[read_idx];
+            if (entry.expires_at) |exp| {
+                if (now_s >= exp) {
+                    entry.deinit(self.allocator);
+                    removed_count += 1;
+                    continue;
+                }
+            }
+            if (write_idx != read_idx) self.entries.items[write_idx] = entry;
+            write_idx += 1;
+        }
+        self.entries.shrinkRetainingCapacity(write_idx);
+        return removed_count;
+    }
+
     pub fn add(self: *ServerAccessStore, entry: Entry) StoreError!void {
         try validateEntryWith(.{}, entry);
+        const expires_at = self.resolvedExpiry(entry);
 
         if (self.findIndex(entry.entry_type, entry.mask)) |idx| {
             const reason_copy = if (entry.reason) |reason| try self.allocator.dupe(u8, reason) else null;
@@ -182,6 +225,7 @@ pub const ServerAccessStore = struct {
             if (self.entries.items[idx].reason) |old| self.allocator.free(old);
             self.entries.items[idx].reason = reason_copy;
             self.entries.items[idx].duration = entry.duration;
+            self.entries.items[idx].expires_at = expires_at;
             return;
         }
 
@@ -197,6 +241,7 @@ pub const ServerAccessStore = struct {
             .mask = mask_copy,
             .duration = entry.duration,
             .reason = reason_copy,
+            .expires_at = expires_at,
         });
     }
 
@@ -226,6 +271,7 @@ pub const ServerAccessStore = struct {
     pub fn list(self: *const ServerAccessStore, entry_type: ?EntryType, out: []Entry) SaccessError![]const Entry {
         var count: usize = 0;
         for (self.entries.items) |*entry| {
+            if (self.isExpired(entry)) continue;
             if (entry_type != null and entry.entry_type != entry_type.?) continue;
             if (count >= out.len) return error.OutputTooSmall;
             out[count] = entry.view();
@@ -246,6 +292,7 @@ pub const ServerAccessStore = struct {
 
     pub fn matchHostmaskWithCloak(self: *const ServerAccessStore, entry_type: EntryType, hostmask: []const u8, ctx: ?cloak_match.Context) ?Entry {
         for (self.entries.items) |*entry| {
+            if (self.isExpired(entry)) continue;
             if (entry.entry_type != entry_type) continue;
             if (cloak_match.match(entry.mask, hostmask, ctx)) return entry.view();
         }
@@ -254,6 +301,7 @@ pub const ServerAccessStore = struct {
 
     pub fn matchNick(self: *const ServerAccessStore, nick: []const u8) ?Entry {
         for (self.entries.items) |*entry| {
+            if (self.isExpired(entry)) continue;
             if (entry.entry_type != .nonick) continue;
             if (listx.globMatch(entry.mask, nick)) return entry.view();
         }
@@ -265,6 +313,7 @@ pub const ServerAccessStore = struct {
     /// holds the pattern for authorized use, unlike the flat NONICK forbid).
     pub fn matchHoldNick(self: *const ServerAccessStore, nick: []const u8) ?Entry {
         for (self.entries.items) |*entry| {
+            if (self.isExpired(entry)) continue;
             if (entry.entry_type != .holdnick) continue;
             if (listx.globMatch(entry.mask, nick)) return entry.view();
         }
@@ -273,6 +322,7 @@ pub const ServerAccessStore = struct {
 
     pub fn matchChannel(self: *const ServerAccessStore, channel: []const u8) ?Entry {
         for (self.entries.items) |*entry| {
+            if (self.isExpired(entry)) continue;
             if (entry.entry_type != .nochannel) continue;
             if (listx.globMatch(entry.mask, channel)) return entry.view();
         }
@@ -831,4 +881,27 @@ test "cloak SACCESS continuity keeps grant and deny independently matchable" {
     try std.testing.expect(store.matchHostmaskWithCloak(.grant, "Nick!u@current.onyx", ctx) != null);
     try std.testing.expect(store.matchHostmaskWithCloak(.deny, "Nick!u@current.onyx", ctx) == null);
     try std.testing.expect(store.matchHostmaskWithCloak(.grant, "Other!u@current.onyx", ctx) == null);
+}
+
+test "SACCESS expiry skips lapsed entries and pruneExpired preserves match order" {
+    var store = ServerAccessStore.init(std.testing.allocator);
+    defer store.deinit();
+    store.now_seconds = 1000;
+    try store.add(.{ .entry_type = .deny, .mask = "first!*@*", .duration = 1, .reason = "soon" }); // expires 1060
+    try store.add(.{ .entry_type = .deny, .mask = "perm!*@*", .reason = "forever" });
+    try store.add(.{ .entry_type = .deny, .mask = "last!*@*", .duration = 5, .reason = "later" }); // expires 1300
+
+    try std.testing.expect(store.matchHostmask(.deny, "first!u@h") != null);
+    store.now_seconds = 1060;
+    try std.testing.expect(store.matchHostmask(.deny, "first!u@h") == null);
+    var rows: [4]Entry = undefined;
+    const live = try store.list(.deny, &rows);
+    try std.testing.expectEqual(@as(usize, 2), live.len);
+    try std.testing.expectEqualStrings("perm!*@*", live[0].mask);
+    try std.testing.expectEqualStrings("last!*@*", live[1].mask);
+
+    try std.testing.expectEqual(@as(usize, 1), store.pruneExpired(1060));
+    try std.testing.expectEqual(@as(usize, 2), store.entries.items.len);
+    try std.testing.expectEqualStrings("perm!*@*", store.snapshotAt(0).?.mask);
+    try std.testing.expectEqualStrings("last!*@*", store.snapshotAt(1).?.mask);
 }

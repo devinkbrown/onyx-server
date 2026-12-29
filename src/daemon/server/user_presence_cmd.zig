@@ -1563,6 +1563,7 @@ pub fn replayServicesLiveStateFallible(self: anytype, svc: *services_mod.Service
                 .entry_type = entry_type,
                 .mask = replay.mask,
                 .duration = if (replay.duration != 0) replay.duration else null,
+                .expires_at = if (replay.expires_at != 0) replay.expires_at else null,
                 .reason = if (replay.reason.len != 0) replay.reason else null,
             }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
