@@ -179,6 +179,35 @@ live-fleet, client-repository, or foreign-kernel acceptance rows:
   OIDC release workflow, and multi-arch `packaging/Dockerfile` with
   `HEALTHCHECK`.
 
+### Batch 7 (Waves 37–42)
+
+- **Wave 37 (`8f2bca13`) — Honest media planner & kick eviction (`V03`/`V06`/`V08`):**
+  restricted `media_sfu_planner.planCodecs` to wired codecs (`opus`, `vp8`) with
+  `unsupported_tokens` tracking, kept `fec=none`/`fec_pct=0` and
+  `nack_rtx_throttled` recovery modes honest (`GAP-V7`), and added live `KICK`
+  media eviction + `media_e2ee_scope` clear verification.
+- **Wave 38 (`41c0d814`) — Credential redaction & offline diag bundle (`T08`/`Q08`):**
+  extended `credential_redaction.zig` with `x-onyx-upload-token:`, `x-api-key:`,
+  `RESETPASS`/`CHPASS`/`PASSWD`/`VERIFY`/`RECOVER`, `srm1.` envelopes, PHC
+  Argon2 hashes, and PEM private-key markers; redacted `server_name` and
+  `relay_v2_authoring` in `diagnostic_bundle.renderOfflineJson`.
+- **Wave 39 (`e896a81a`) — `server.zig` modularization round 2:** extracted
+  `status_json.zig`, `tls_reload.zig`, and `names_projection.zig` from
+  `src/daemon/server.zig` (`58,017` -> `57,344` lines, `-673` net lines).
+- **Wave 40 (`b04db927`) — Post-quantum CSR pipeline:** added RFC 9881
+  `algorithmIdentifierDer`, `publicKeyBytes`, and `encodeSpkiDer` to
+  `src/crypto/tls_mldsa_sign.zig` and ML-DSA-44/65/87 CSR signing to
+  `src/cli/req_cmd.zig` (keeping `-passin` `NotImplemented`, `enc_cmd.zig` and
+  `armor_main.zig` exit-3 holds untouched).
+- **Wave 41 (`16eb8ad0`) — Scale DST & `MONITOR` fanout (`M11`):** extended
+  `src/daemon/mesh_recovery_dst.zig` to `max_nodes = 32` / `max_origins = 32`
+  with deterministic 8-node dual-quad (bridge cut, crash/restore, skew) and
+  32-node chord-ring (loss, partition cut, heal) campaigns; un-quarantined the
+  `MONITOR` >64-watcher fanout test with 72 deterministic in-process watchers.
+- **Wave 42 — Batch 7 closeout sweep:** updated this ledger and executed the
+  cross-target, WASM, CLI, DST, Event Spine, Services, Session, Mesh, Media,
+  Helix, Exploit, and `gap_holds` gates on the committed tree.
+
 **Boundaries preserved unchanged:** the summary counts above remain
 **30 accepted, 25 partial, 43 open**. Live-fleet acceptance on `eshmaki.me` and
 `ircx.us`, external client-repository (`onyx`) work, and native execution on
