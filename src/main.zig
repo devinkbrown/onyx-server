@@ -1617,16 +1617,106 @@ fn initializeGuestIssuerOffline(init: std.process.Init, config_path: []const u8,
     defer issuer.deinit();
 }
 
+const FirstArgKind = enum {
+    windows_worker,
+    service_activation,
+    native_candidate,
+    windows_candidate,
+    upgrade_capability,
+    check_service_identity,
+    strict_existing_identity,
+    supervisor,
+    setup,
+    cloak_audit,
+    session_fences,
+    doctor,
+    init_private_dir,
+    initialize_guest_issuer,
+    diag_bundle,
+    check_config,
+    restore_drill,
+    acme_issue,
+    delegated_credential,
+    version,
+    help,
+    unknown_option,
+    config_path,
+};
+
+fn classifyFirstArg(first: []const u8) FirstArgKind {
+    if (windows_scm.isWorkerArg(first)) return .windows_worker;
+    if (std.mem.eql(u8, first, service_helper.activation_arg)) return .service_activation;
+    if (std.mem.eql(u8, first, onyx_server.daemon.helix.native_process.candidate_arg)) return .native_candidate;
+    if (std.mem.eql(u8, first, windows_process.candidate_arg)) return .windows_candidate;
+    if (std.mem.eql(u8, first, onyx_server.daemon.helix.live.upgrade_capability_arg)) return .upgrade_capability;
+    if (std.mem.eql(u8, first, "--check-service-identity")) return .check_service_identity;
+    if (std.mem.eql(u8, first, onyx_server.daemon.helix.live.strict_existing_identity_arg)) return .strict_existing_identity;
+    if (std.mem.eql(u8, first, "--supervisor")) return .supervisor;
+    if (std.mem.eql(u8, first, "setup")) return .setup;
+    if (std.mem.eql(u8, first, "cloak-audit")) return .cloak_audit;
+    if (std.mem.eql(u8, first, "session-fences")) return .session_fences;
+    if (std.mem.eql(u8, first, "doctor")) return .doctor;
+    if (std.mem.eql(u8, first, "--init-private-dir")) return .init_private_dir;
+    if (std.mem.eql(u8, first, "--initialize-guest-issuer")) return .initialize_guest_issuer;
+    if (std.mem.eql(u8, first, "--diag-bundle")) return .diag_bundle;
+    if (std.mem.eql(u8, first, "--check-config")) return .check_config;
+    if (std.mem.eql(u8, first, "--restore-drill")) return .restore_drill;
+    if (std.mem.eql(u8, first, "acme-issue")) return .acme_issue;
+    if (std.mem.eql(u8, first, "delegated-credential")) return .delegated_credential;
+    if (std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "-V")) return .version;
+    if (std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) return .help;
+    if (first.len > 0 and first[0] == '-') return .unknown_option;
+    return .config_path;
+}
+
 fn daemonOwnsTerminationSignals(first: ?[]const u8) bool {
     const arg = first orelse return true;
     // These branches exit before a reactor exists. Keep their ordinary signal
     // disposition so interactive stdin/network operations remain interruptible.
-    for ([_][]const u8{
-        "setup",              "cloak-audit",               "session-fences", "doctor",        "acme-issue",               "delegated-credential",
-        "--init-private-dir", "--initialize-guest-issuer", "--check-config", "--diag-bundle", "--check-service-identity", "--restore-drill",
-        "--version",          "-v",                        "-V",             "--help",        "-h",                       onyx_server.daemon.helix.live.upgrade_capability_arg,
-    }) |offline| if (std.mem.eql(u8, arg, offline)) return false;
-    return true;
+    return switch (classifyFirstArg(arg)) {
+        .setup,
+        .cloak_audit,
+        .session_fences,
+        .doctor,
+        .init_private_dir,
+        .initialize_guest_issuer,
+        .check_config,
+        .diag_bundle,
+        .check_service_identity,
+        .restore_drill,
+        .acme_issue,
+        .delegated_credential,
+        .version,
+        .help,
+        .upgrade_capability,
+        => false,
+        else => true,
+    };
+}
+
+test "first-arg CLI dispatch classifies --supervisor and every subcommand without fallthrough" {
+    try std.testing.expectEqual(FirstArgKind.supervisor, classifyFirstArg("--supervisor"));
+    try std.testing.expectEqual(FirstArgKind.diag_bundle, classifyFirstArg("--diag-bundle"));
+    try std.testing.expectEqual(FirstArgKind.check_config, classifyFirstArg("--check-config"));
+    try std.testing.expectEqual(FirstArgKind.strict_existing_identity, classifyFirstArg(onyx_server.daemon.helix.live.strict_existing_identity_arg));
+    try std.testing.expectEqual(FirstArgKind.upgrade_capability, classifyFirstArg(onyx_server.daemon.helix.live.upgrade_capability_arg));
+    try std.testing.expectEqual(FirstArgKind.check_service_identity, classifyFirstArg("--check-service-identity"));
+    try std.testing.expectEqual(FirstArgKind.init_private_dir, classifyFirstArg("--init-private-dir"));
+    try std.testing.expectEqual(FirstArgKind.initialize_guest_issuer, classifyFirstArg("--initialize-guest-issuer"));
+    try std.testing.expectEqual(FirstArgKind.restore_drill, classifyFirstArg("--restore-drill"));
+    try std.testing.expectEqual(FirstArgKind.setup, classifyFirstArg("setup"));
+    try std.testing.expectEqual(FirstArgKind.doctor, classifyFirstArg("doctor"));
+    try std.testing.expectEqual(FirstArgKind.cloak_audit, classifyFirstArg("cloak-audit"));
+    try std.testing.expectEqual(FirstArgKind.session_fences, classifyFirstArg("session-fences"));
+    try std.testing.expectEqual(FirstArgKind.acme_issue, classifyFirstArg("acme-issue"));
+    try std.testing.expectEqual(FirstArgKind.delegated_credential, classifyFirstArg("delegated-credential"));
+    try std.testing.expectEqual(FirstArgKind.version, classifyFirstArg("--version"));
+    try std.testing.expectEqual(FirstArgKind.version, classifyFirstArg("-v"));
+    try std.testing.expectEqual(FirstArgKind.version, classifyFirstArg("-V"));
+    try std.testing.expectEqual(FirstArgKind.help, classifyFirstArg("--help"));
+    try std.testing.expectEqual(FirstArgKind.help, classifyFirstArg("-h"));
+    try std.testing.expectEqual(FirstArgKind.unknown_option, classifyFirstArg("--bogus-flag"));
+    try std.testing.expectEqual(FirstArgKind.config_path, classifyFirstArg("/etc/onyx-server/onyx-server.toml"));
 }
 
 test "termination signal ownership excludes offline commands and retains daemon successors" {
@@ -1797,664 +1887,677 @@ pub fn main(init: std.process.Init) !void {
         // Private, side-effect-free Helix compatibility handshake. The running
         // predecessor executes the exact already-open target image with this
         // flag and refuses a hot handoff unless the complete token matches.
-        // This branch must stay ahead of all config, socket, and daemon setup.
-        if (windows_scm.isWorkerArg(first)) {
-            if (comptime builtin.os.tag != .windows) return error.Unsupported;
-        } else if (std.mem.eql(u8, first, service_helper.activation_arg)) {
-            if (comptime builtin.os.tag == .openbsd) {
-                if (!std.mem.eql(u8, args.next() orelse return error.InvalidManagedActivation, service_helper.managed_arg)) return error.InvalidManagedActivation;
-                const fd_text = args.next() orelse return error.InvalidManagedActivation;
-                if (!std.mem.eql(u8, fd_text, "3") or args.next() != null) return error.InvalidManagedActivation;
-                managed_prelude = service_helper.receiveManaged(allocator, init.io, 3, try std.math.add(i64, onyx_server.substrate.platform.monotonicMillis(), 30_000)) catch |err| {
-                    onyx_server.daemon.os_runtime.close(3);
-                    return err;
-                };
-                managed_spec = managed_prelude.?.spec();
-                if (!std.mem.eql(u8, srv_cfg.exe_path orelse return error.MissingExecutablePath, managed_spec.?.executable.bytes())) return error.ManagedExecutableMismatch;
-                config_path_arg = managed_spec.?.config.bytes();
-            } else return error.Unsupported;
-        } else if (std.mem.eql(u8, first, onyx_server.daemon.helix.native_process.candidate_arg)) {
-            if (comptime builtin.os.tag == .openbsd) {
-                const fd = try std.fmt.parseInt(i32, args.next() orelse return error.InvalidNativeCandidate, 10);
-                const parent_pid = try std.fmt.parseInt(i32, args.next() orelse return error.InvalidNativeCandidate, 10);
-                const generation = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidNativeCandidate, 10);
-                const id_text = args.next() orelse return error.InvalidNativeCandidate;
-                var identity: onyx_server.daemon.helix.native_exchange.Identity = .{ .generation = generation, .upgrade_id = undefined };
-                if (id_text.len != 32) return error.InvalidNativeCandidate;
-                _ = try std.fmt.hexToBytes(&identity.upgrade_id, id_text);
-                native_incoming = try onyx_server.daemon.helix.native_bootstrap.Incoming.receive(allocator, fd, parent_pid, identity);
-                if (args.next()) |path| if (path.len != 0) {
-                    config_path_arg = path;
-                };
-            } else return error.InvalidNativeCandidate;
-        } else if (std.mem.eql(u8, first, windows_process.candidate_arg)) {
-            if (comptime builtin.os.tag == .windows) {
-                const read_handle = try parseWindowsCandidateNumber(usize, args.next() orelse return error.InvalidWindowsCandidate);
-                const write_handle = try parseWindowsCandidateNumber(usize, args.next() orelse return error.InvalidWindowsCandidate);
-                const parent_process = try parseWindowsCandidateNumber(usize, args.next() orelse return error.InvalidWindowsCandidate);
-                const parent_pid = try parseWindowsCandidateNumber(u32, args.next() orelse return error.InvalidWindowsCandidate);
-                const path = args.next() orelse return error.InvalidWindowsCandidate;
-                const service_stop = args.next() orelse return error.InvalidWindowsCandidate;
-                const service_lease = args.next() orelse return error.InvalidWindowsCandidate;
-                if (path.len == 0 or path.len > windows_config_proof.max_path_bytes or
-                    std.mem.indexOfAny(u8, path, "\x00\r\n") != null or args.next() != null)
-                    return error.InvalidWindowsCandidate;
-                if (std.mem.eql(u8, service_stop, "0") and std.mem.eql(u8, service_lease, "0")) {
-                    // Foreground Helix has no SCM host or inherited service lease.
-                } else {
-                    windows_service_worker = try windows_scm.WorkerHandles.parse(service_stop, service_lease, null);
-                    try windows_service_worker.?.activate();
-                }
-                var handles = windows_process.CandidateHandles{
-                    .read_handle = read_handle,
-                    .write_handle = write_handle,
-                    .parent_process = parent_process,
-                };
-                defer handles.deinit();
-                windows_deadline = try std.math.add(i64, onyx_server.substrate.platform.monotonicMillis(), 30_000);
-                windows_child = try windows_process.accept(&handles, parent_pid, windows_deadline);
-                windows_transfer = windows_bootstrap.receive(allocator, &windows_child.?.endpoint, windows_deadline) catch |err| {
-                    // Return a bounded authenticated diagnostic before the
-                    // inert candidate exits; the predecessor remains live.
-                    windows_child.?.endpoint.send(.abort, @errorName(err), windows_deadline) catch {};
-                    windows_driver.candidateAbortNow();
-                };
-                const zero_digest: windows_config_proof.Digest = @splat(0);
-                if (std.crypto.timing_safe.eql(windows_config_proof.Digest, windows_transfer.?.source_digest, zero_digest))
-                    windows_driver.candidateAbortNow();
-                config_path_arg = path;
-            } else return error.InvalidWindowsCandidate;
-        } else if (std.mem.eql(u8, first, onyx_server.daemon.helix.live.upgrade_capability_arg)) {
-            // Advertise only the current exact contract. A pre-S2S-v5 writer
-            // cannot preserve authenticated partial frames, so its probe must
-            // refuse this target while the predecessor still serves clients.
-            // The advertisement is multi-line: the base token plus rolling
-            // state capabilities (tls-session-v4, quic-wide-key-update-v1)
-            // whose absence tells a predecessor to seal older row forms.
-            std.debug.print("{s}\n", .{onyx_server.daemon.helix.live.upgrade_capability_advertisement});
-            if (comptime builtin.os.tag == .linux)
-                std.debug.print("{s}\n", .{onyx_server.daemon.helix.live.boot_policy_capability_token});
-            return;
-        } else if (std.mem.eql(u8, first, "--check-service-identity")) {
-            if (comptime builtin.os.tag != .linux) std.process.exit(1);
-            const raw_path = args.next();
-            const extra = args.next();
-            const path = onyx_server.service_identity_preflight.strictPath(raw_path, extra) catch std.process.exit(1);
-            const resolver = onyx_server.daemon.config_format.Resolver{ .ctx = @ptrCast(&resolver_ctx), .env = envLookup, .file = fileLookup };
-            const owner = onyx_server.service_identity_preflight.loadPreparedBoot(allocator, init.io, std.Io.Dir.cwd(), path, srv_cfg, resolver) catch std.process.exit(1);
-            owner.deinit();
-            return;
-        } else if (std.mem.eql(u8, first, onyx_server.daemon.helix.live.strict_existing_identity_arg)) {
-            if (comptime builtin.os.tag != .linux) return error.UnsupportedServiceIdentity;
-            const raw_path = args.next();
-            const extra = args.next();
-            config_path_arg = try onyx_server.service_identity_preflight.strictPath(raw_path, extra);
-            strict_existing_identity = true;
-        } else
-        // `onyx-server --supervisor` is the Helix in-process-upgrade successor mode:
-        // a fresh image execve'd by an UPGRADE handoff. If the handoff env fds are
-        // present we resume from them (listener + client fds + sessions + live TLS
-        // state + mesh re-dial hints); otherwise it boots normally.
-        if (std.mem.eql(u8, first, "--supervisor")) {
-            if (comptime builtin.os.tag == .linux) {
-                if (onyx_server.daemon.helix.live.resumeFromEnvMap(init.environ_map)) |r| {
-                    if (r.listen_fd) |lfd| {
-                        // Adopt the inherited listening socket so the port stays
-                        // bound across the upgrade (no connection-refused window).
-                        srv_cfg.inherited_listener_fd = lfd;
-                        std.debug.print("onyx-server: Helix resume — adopting listen fd {d}\n", .{lfd});
+        // Exhaustive enum switch prevents a missing `else` from ever splitting
+        // dispatch and letting `--supervisor` fall through to unknown_option.
+        switch (classifyFirstArg(first)) {
+            .windows_worker => {
+                if (comptime builtin.os.tag != .windows) return error.Unsupported;
+            },
+            .service_activation => {
+                if (comptime builtin.os.tag == .openbsd) {
+                    if (!std.mem.eql(u8, args.next() orelse return error.InvalidManagedActivation, service_helper.managed_arg)) return error.InvalidManagedActivation;
+                    const fd_text = args.next() orelse return error.InvalidManagedActivation;
+                    if (!std.mem.eql(u8, fd_text, "3") or args.next() != null) return error.InvalidManagedActivation;
+                    managed_prelude = service_helper.receiveManaged(allocator, init.io, 3, try std.math.add(i64, onyx_server.substrate.platform.monotonicMillis(), 30_000)) catch |err| {
+                        onyx_server.daemon.os_runtime.close(3);
+                        return err;
+                    };
+                    managed_spec = managed_prelude.?.spec();
+                    if (!std.mem.eql(u8, srv_cfg.exe_path orelse return error.MissingExecutablePath, managed_spec.?.executable.bytes())) return error.ManagedExecutableMismatch;
+                    config_path_arg = managed_spec.?.config.bytes();
+                } else return error.Unsupported;
+            },
+            .native_candidate => {
+                if (comptime builtin.os.tag == .openbsd) {
+                    const fd = try std.fmt.parseInt(i32, args.next() orelse return error.InvalidNativeCandidate, 10);
+                    const parent_pid = try std.fmt.parseInt(i32, args.next() orelse return error.InvalidNativeCandidate, 10);
+                    const generation = try std.fmt.parseInt(u64, args.next() orelse return error.InvalidNativeCandidate, 10);
+                    const id_text = args.next() orelse return error.InvalidNativeCandidate;
+                    var identity: onyx_server.daemon.helix.native_exchange.Identity = .{ .generation = generation, .upgrade_id = undefined };
+                    if (id_text.len != 32) return error.InvalidNativeCandidate;
+                    _ = try std.fmt.hexToBytes(&identity.upgrade_id, id_text);
+                    native_incoming = try onyx_server.daemon.helix.native_bootstrap.Incoming.receive(allocator, fd, parent_pid, identity);
+                    if (args.next()) |path| if (path.len != 0) {
+                        config_path_arg = path;
+                    };
+                } else return error.InvalidNativeCandidate;
+            },
+            .windows_candidate => {
+                if (comptime builtin.os.tag == .windows) {
+                    const read_handle = try parseWindowsCandidateNumber(usize, args.next() orelse return error.InvalidWindowsCandidate);
+                    const write_handle = try parseWindowsCandidateNumber(usize, args.next() orelse return error.InvalidWindowsCandidate);
+                    const parent_process = try parseWindowsCandidateNumber(usize, args.next() orelse return error.InvalidWindowsCandidate);
+                    const parent_pid = try parseWindowsCandidateNumber(u32, args.next() orelse return error.InvalidWindowsCandidate);
+                    const path = args.next() orelse return error.InvalidWindowsCandidate;
+                    const service_stop = args.next() orelse return error.InvalidWindowsCandidate;
+                    const service_lease = args.next() orelse return error.InvalidWindowsCandidate;
+                    if (path.len == 0 or path.len > windows_config_proof.max_path_bytes or
+                        std.mem.indexOfAny(u8, path, "\x00\r\n") != null or args.next() != null)
+                        return error.InvalidWindowsCandidate;
+                    if (std.mem.eql(u8, service_stop, "0") and std.mem.eql(u8, service_lease, "0")) {
+                        // Foreground Helix has no SCM host or inherited service lease.
                     } else {
-                        std.debug.print("onyx-server: Helix resume (no listen fd; binding fresh)\n", .{});
+                        windows_service_worker = try windows_scm.WorkerHandles.parse(service_stop, service_lease, null);
+                        try windows_service_worker.?.activate();
                     }
-                    // Multi-shard predecessor: the full shard-ordered listener
-                    // list (entry 0 duplicates the singular fd above). Each
-                    // successor shard adopts its own; leftovers are closed at
-                    // server init. Copy into main's frame — the config slice
-                    // must outlive server init.
-                    if (r.listen_fd_count > 1) {
-                        inherited_listeners = r.listen_fds;
-                        srv_cfg.inherited_listener_fds = inherited_listeners[0..r.listen_fd_count];
-                        std.debug.print("onyx-server: Helix resume — adopting {d} per-shard listen fds\n", .{r.listen_fd_count});
-                    }
-                    // Hand the inherited state arena to the server, which reads it
-                    // after boot and re-attaches the carried-over client connections.
-                    if (r.arena_fd) |afd| srv_cfg.resume_arena_fd = afd;
-                    srv_cfg.inherited_state_fd_manifest_present = r.state_fd_manifest_present;
-                    srv_cfg.inherited_state_fd_manifest_valid = r.state_fd_manifest_valid;
-                    if (r.state_fd_count != 0) {
-                        inherited_state_fds = r.state_fds;
-                        srv_cfg.inherited_state_fds = inherited_state_fds[0..r.state_fd_count];
-                        std.debug.print("onyx-server: Helix resume — tracking {d} carried state fds\n", .{r.state_fd_count});
+                    var handles = windows_process.CandidateHandles{
+                        .read_handle = read_handle,
+                        .write_handle = write_handle,
+                        .parent_process = parent_process,
+                    };
+                    defer handles.deinit();
+                    windows_deadline = try std.math.add(i64, onyx_server.substrate.platform.monotonicMillis(), 30_000);
+                    windows_child = try windows_process.accept(&handles, parent_pid, windows_deadline);
+                    windows_transfer = windows_bootstrap.receive(allocator, &windows_child.?.endpoint, windows_deadline) catch |err| {
+                        // Return a bounded authenticated diagnostic before the
+                        // inert candidate exits; the predecessor remains live.
+                        windows_child.?.endpoint.send(.abort, @errorName(err), windows_deadline) catch {};
+                        windows_driver.candidateAbortNow();
+                    };
+                    const zero_digest: windows_config_proof.Digest = @splat(0);
+                    if (std.crypto.timing_safe.eql(windows_config_proof.Digest, windows_transfer.?.source_digest, zero_digest))
+                        windows_driver.candidateAbortNow();
+                    config_path_arg = path;
+                } else return error.InvalidWindowsCandidate;
+            },
+            .upgrade_capability => {
+                // Advertise only the current exact contract. A pre-S2S-v5 writer
+                // cannot preserve authenticated partial frames, so its probe must
+                // refuse this target while the predecessor still serves clients.
+                // The advertisement is multi-line: the base token plus rolling
+                // state capabilities (tls-session-v4, quic-wide-key-update-v1)
+                // whose absence tells a predecessor to seal older row forms.
+                std.debug.print("{s}\n", .{onyx_server.daemon.helix.live.upgrade_capability_advertisement});
+                if (comptime builtin.os.tag == .linux)
+                    std.debug.print("{s}\n", .{onyx_server.daemon.helix.live.boot_policy_capability_token});
+                return;
+            },
+            .check_service_identity => {
+                if (comptime builtin.os.tag != .linux) std.process.exit(1);
+                const raw_path = args.next();
+                const extra = args.next();
+                const path = onyx_server.service_identity_preflight.strictPath(raw_path, extra) catch std.process.exit(1);
+                const resolver = onyx_server.daemon.config_format.Resolver{ .ctx = @ptrCast(&resolver_ctx), .env = envLookup, .file = fileLookup };
+                const owner = onyx_server.service_identity_preflight.loadPreparedBoot(allocator, init.io, std.Io.Dir.cwd(), path, srv_cfg, resolver) catch std.process.exit(1);
+                owner.deinit();
+                return;
+            },
+            .strict_existing_identity => {
+                if (comptime builtin.os.tag != .linux) return error.UnsupportedServiceIdentity;
+                const raw_path = args.next();
+                const extra = args.next();
+                config_path_arg = try onyx_server.service_identity_preflight.strictPath(raw_path, extra);
+                strict_existing_identity = true;
+            },
+            // `onyx-server --supervisor` is the Helix in-process-upgrade successor mode:
+            // a fresh image execve'd by an UPGRADE handoff. If the handoff env fds are
+            // present we resume from them (listener + client fds + sessions + live TLS
+            // state + mesh re-dial hints); otherwise it boots normally.
+            .supervisor => {
+                if (comptime builtin.os.tag == .linux) {
+                    if (onyx_server.daemon.helix.live.resumeFromEnvMap(init.environ_map)) |r| {
+                        if (r.listen_fd) |lfd| {
+                            // Adopt the inherited listening socket so the port stays
+                            // bound across the upgrade (no connection-refused window).
+                            srv_cfg.inherited_listener_fd = lfd;
+                            std.debug.print("onyx-server: Helix resume — adopting listen fd {d}\n", .{lfd});
+                        } else {
+                            std.debug.print("onyx-server: Helix resume (no listen fd; binding fresh)\n", .{});
+                        }
+                        // Multi-shard predecessor: the full shard-ordered listener
+                        // list (entry 0 duplicates the singular fd above). Each
+                        // successor shard adopts its own; leftovers are closed at
+                        // server init. Copy into main's frame — the config slice
+                        // must outlive server init.
+                        if (r.listen_fd_count > 1) {
+                            inherited_listeners = r.listen_fds;
+                            srv_cfg.inherited_listener_fds = inherited_listeners[0..r.listen_fd_count];
+                            std.debug.print("onyx-server: Helix resume — adopting {d} per-shard listen fds\n", .{r.listen_fd_count});
+                        }
+                        // Hand the inherited state arena to the server, which reads it
+                        // after boot and re-attaches the carried-over client connections.
+                        if (r.arena_fd) |afd| srv_cfg.resume_arena_fd = afd;
+                        srv_cfg.inherited_state_fd_manifest_present = r.state_fd_manifest_present;
+                        srv_cfg.inherited_state_fd_manifest_valid = r.state_fd_manifest_valid;
+                        if (r.state_fd_count != 0) {
+                            inherited_state_fds = r.state_fds;
+                            srv_cfg.inherited_state_fds = inherited_state_fds[0..r.state_fd_count];
+                            std.debug.print("onyx-server: Helix resume — tracking {d} carried state fds\n", .{r.state_fd_count});
+                        }
+                    } else {
+                        std.debug.print("onyx-server: --supervisor with no Helix handoff env; normal boot\n", .{});
                     }
                 } else {
-                    std.debug.print("onyx-server: --supervisor with no Helix handoff env; normal boot\n", .{});
+                    std.debug.print("onyx-server: --supervisor is Linux-only\n", .{});
                 }
-            } else {
-                std.debug.print("onyx-server: --supervisor is Linux-only\n", .{});
-            }
-            // The successor carries its config path as the arg after --supervisor,
-            // so it boots with the SAME config (ports/certs/opers/cloak) as the
-            // predecessor — not the built-in defaults.
-            const path = args.next();
-            const flag = args.next();
-            const extra = if (flag != null) args.next() else null;
-            const selection = try onyx_server.service_identity_preflight.supervisorPath(path, flag, extra);
-            if (comptime builtin.os.tag != .linux) if (selection.strict) return error.UnsupportedServiceIdentity;
-            config_path_arg = selection.path;
-            strict_existing_identity = selection.strict;
-        } else
-        // Setup always exits before daemon/key/service activation.
-        if (std.mem.eql(u8, first, "setup")) {
-            var rest: std.ArrayList([]const u8) = .empty;
-            defer rest.deinit(allocator);
-            while (args.next()) |arg| try rest.append(allocator, arg);
-            return runSetup(init, srv_cfg, .{
-                .ctx = @ptrCast(&resolver_ctx),
-                .env = envLookup,
-                .file = fileLookup,
-            }, rest.items);
-        } else
-        // Offline audit exits before config, key derivation or daemon startup.
-        if (std.mem.eql(u8, first, "cloak-audit")) {
-            var rest: std.ArrayList([]const u8) = .empty;
-            defer rest.deinit(allocator);
-            while (args.next()) |arg| {
-                if (rest.items.len == 8) {
+                // The successor carries its config path as the arg after --supervisor,
+                // so it boots with the SAME config (ports/certs/opers/cloak) as the
+                // predecessor — not the built-in defaults.
+                const path = args.next();
+                const flag = args.next();
+                const extra = if (flag != null) args.next() else null;
+                const selection = try onyx_server.service_identity_preflight.supervisorPath(path, flag, extra);
+                if (comptime builtin.os.tag != .linux) if (selection.strict) return error.UnsupportedServiceIdentity;
+                config_path_arg = selection.path;
+                strict_existing_identity = selection.strict;
+            },
+            // Setup always exits before daemon/key/service activation.
+            .setup => {
+                var rest: std.ArrayList([]const u8) = .empty;
+                defer rest.deinit(allocator);
+                while (args.next()) |arg| try rest.append(allocator, arg);
+                return runSetup(init, srv_cfg, .{
+                    .ctx = @ptrCast(&resolver_ctx),
+                    .env = envLookup,
+                    .file = fileLookup,
+                }, rest.items);
+            },
+            // Offline audit exits before config, key derivation or daemon startup.
+            .cloak_audit => {
+                var rest: std.ArrayList([]const u8) = .empty;
+                defer rest.deinit(allocator);
+                while (args.next()) |arg| {
+                    if (rest.items.len == 8) {
+                        std.debug.print("{s}", .{cloak_audit_cli.usage});
+                        std.process.exit(2);
+                    }
+                    try rest.append(allocator, arg);
+                }
+                const opts = cloak_audit_cli.parse(rest.items) catch {
                     std.debug.print("{s}", .{cloak_audit_cli.usage});
                     std.process.exit(2);
+                };
+                cloak_audit_cli.run(allocator, init.io, opts, std.Io.File.stdout()) catch {
+                    std.debug.print("cloak-audit: audit refused\n", .{});
+                    std.process.exit(1);
+                };
+                return;
+            },
+            // Offline export owns only its private baseline and new output artifact.
+            .session_fences => {
+                var rest: std.ArrayList([]const u8) = .empty;
+                defer rest.deinit(allocator);
+                while (args.next()) |arg| {
+                    if (rest.items.len == 10) {
+                        std.debug.print("{s}", .{session_retirement_cli.usage});
+                        std.process.exit(2);
+                    }
+                    try rest.append(allocator, arg);
                 }
-                try rest.append(allocator, arg);
-            }
-            const opts = cloak_audit_cli.parse(rest.items) catch {
-                std.debug.print("{s}", .{cloak_audit_cli.usage});
-                std.process.exit(2);
-            };
-            cloak_audit_cli.run(allocator, init.io, opts, std.Io.File.stdout()) catch {
-                std.debug.print("cloak-audit: audit refused\n", .{});
-                std.process.exit(1);
-            };
-            return;
-        } else
-        // Offline export owns only its private baseline and new output artifact.
-        if (std.mem.eql(u8, first, "session-fences")) {
-            var rest: std.ArrayList([]const u8) = .empty;
-            defer rest.deinit(allocator);
-            while (args.next()) |arg| {
-                if (rest.items.len == 10) {
+                const opts = session_retirement_cli.parse(rest.items) catch {
                     std.debug.print("{s}", .{session_retirement_cli.usage});
                     std.process.exit(2);
-                }
-                try rest.append(allocator, arg);
-            }
-            const opts = session_retirement_cli.parse(rest.items) catch {
-                std.debug.print("{s}", .{session_retirement_cli.usage});
-                std.process.exit(2);
-            };
-            const result = session_retirement_cli.run(allocator, init.io, opts, .{
-                .ctx = @ptrCast(&resolver_ctx),
-                .env = envLookup,
-                .file = fileLookup,
-            }) catch |err| {
-                std.debug.print("session-fences: export refused ({s}); no policy content is printed\n", .{@errorName(err)});
-                std.process.exit(1);
-            };
-            var output: [256]u8 = undefined;
-            const digest = std.fmt.bytesToHex(result.sha256, .lower);
-            const summary = try std.fmt.bufPrint(&output, "{{\"mode\":\"retirement_policy_exported\",\"grants\":{d},\"sha256\":\"{s}\",\"source\":\"private_offline_baseline\"}}\n", .{ result.grants, digest });
-            try std.Io.File.stdout().writeStreamingAll(init.io, summary);
-            return;
-        } else
-        // GAP-O4 read-only doctor exits before daemon setup or any listener bind.
-        if (std.mem.eql(u8, first, "doctor")) {
-            var rest: std.ArrayList([]const u8) = .empty;
-            defer rest.deinit(allocator);
-            while (args.next()) |arg| try rest.append(allocator, arg);
-            const opts = parseDoctorArgs(rest.items) catch {
-                std.debug.print("usage: onyx-server doctor <config> [metrics-url | --peer-config <path>] [--json]\n", .{});
-                std.process.exit(2);
-            };
-            const resolver = onyx_server.daemon.config_format.Resolver{
-                .ctx = @ptrCast(&resolver_ctx),
-                .env = envLookup,
-                .file = fileLookup,
-            };
-            if (opts.peer_config != null) {
-                if (!try doctorCloakCompare(allocator, init.io, opts, srv_cfg, resolver)) std.process.exit(1);
+                };
+                const result = session_retirement_cli.run(allocator, init.io, opts, .{
+                    .ctx = @ptrCast(&resolver_ctx),
+                    .env = envLookup,
+                    .file = fileLookup,
+                }) catch |err| {
+                    std.debug.print("session-fences: export refused ({s}); no policy content is printed\n", .{@errorName(err)});
+                    std.process.exit(1);
+                };
+                var output: [256]u8 = undefined;
+                const digest = std.fmt.bytesToHex(result.sha256, .lower);
+                const summary = try std.fmt.bufPrint(&output, "{{\"mode\":\"retirement_policy_exported\",\"grants\":{d},\"sha256\":\"{s}\",\"source\":\"private_offline_baseline\"}}\n", .{ result.grants, digest });
+                try std.Io.File.stdout().writeStreamingAll(init.io, summary);
                 return;
-            }
-            const config_text = std.Io.Dir.cwd().readFileAlloc(init.io, opts.config, allocator, .limited(onyx_server.daemon.config_format.max_config_bytes)) catch |err| {
-                std.debug.print("doctor: cannot read candidate: {s}\n", .{@errorName(err)});
-                std.process.exit(1);
-            };
-            defer allocator.free(config_text);
-            var loaded = onyx_server.daemon.config_boot.loadFromTextQuiet(allocator, config_text, srv_cfg, resolver) catch |err| {
-                std.debug.print("doctor: cannot load candidate: {s}\n", .{@errorName(err)});
-                printTlsPolicyHint(err);
-                std.process.exit(1);
-            };
-            defer loaded.deinit(allocator);
-            const result = try onyx_server.daemon.doctor.report(allocator, init.io, &loaded, opts.metrics_url, null, onyx_server.daemon.doctor.fetchMetrics);
-            defer result.deinit(allocator);
-            try writeDoctorResult(allocator, init.io, result, opts.json);
-            if (result.failed) std.process.exit(1);
-            return;
-        } else
-        // Create the final owner-only, inheritable DACL at publication time.
-        // Reruns accept an existing directory only after the same object-level
-        // privacy check used by the account store. Never repair a broad ACL.
-        if (std.mem.eql(u8, first, "--init-private-dir")) {
-            const path = args.next() orelse {
-                std.debug.print("usage: onyx-server --init-private-dir <path>\n", .{});
-                std.process.exit(2);
-            };
-            if (args.next() != null) {
-                std.debug.print("usage: onyx-server --init-private-dir <path>\n", .{});
-                std.process.exit(2);
-            }
-            initPrivateDirectoryWindows(init.io, path) catch |err| {
-                std.debug.print("private directory ERROR for {s}: {s}\n", .{ path, @errorName(err) });
-                std.process.exit(1);
-            };
-            std.debug.print("private directory ready: {s}\n", .{path});
-            return;
-        } else if (std.mem.eql(u8, first, "--initialize-guest-issuer")) {
-            const path = args.next() orelse {
-                std.debug.print("usage: onyx-server --initialize-guest-issuer <config.toml>\n", .{});
-                std.process.exit(2);
-            };
-            if (args.next() != null) {
-                std.debug.print("usage: onyx-server --initialize-guest-issuer <config.toml>\n", .{});
-                std.process.exit(2);
-            }
-            initializeGuestIssuerOffline(init, path, srv_cfg, .{
-                .ctx = @ptrCast(&resolver_ctx),
-                .env = envLookup,
-                .file = fileLookup,
-            }) catch |err| {
-                std.debug.print("guest issuer initialization refused ({s})\n", .{@errorName(err)});
-                std.process.exit(1);
-            };
-            std.debug.print("guest issuer initialized\n", .{});
-            return;
-        } else if (std.mem.eql(u8, first, "--diag-bundle")) {
-            const path = args.next() orelse {
-                std.debug.print("usage: onyx-server --diag-bundle <config.toml>\n", .{});
-                std.process.exit(2);
-            };
-            if (args.next() != null) {
-                std.debug.print("usage: onyx-server --diag-bundle <config.toml>\n", .{});
-                std.process.exit(2);
-            }
-            const resolver = onyx_server.daemon.config_format.Resolver{
-                .ctx = @ptrCast(&resolver_ctx),
-                .env = envLookup,
-                .file = fileLookup,
-            };
-            const text = std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(onyx_server.daemon.config_format.max_config_bytes)) catch |err| {
-                std.debug.print("diag-bundle ERROR reading {s}: {s}\n", .{ path, @errorName(err) });
-                std.process.exit(1);
-            };
-            defer allocator.free(text);
-            var loaded = onyx_server.daemon.config_boot.loadFromText(allocator, text, srv_cfg, resolver) catch |err| {
-                std.debug.print("diag-bundle ERROR in {s}: {s}\n", .{ path, @errorName(err) });
-                std.process.exit(1);
-            };
-            defer loaded.deinit(allocator);
-            const json_bytes = try onyx_server.daemon.diagnostic_bundle.renderOfflineJson(allocator, .{
-                .server_name = loaded.config.server_name,
-                .node_id = loaded.parsed.node.id,
-                .num_shards = loaded.parsed.limits.num_shards,
-                .max_clients = @intCast(loaded.parsed.limits.max_clients),
-                .tls_enabled = loaded.parsed.tls.enabled,
-                .irc_port = loaded.parsed.listen.irc,
-                .tls_port = loaded.parsed.tls.port,
-                .ws_port = loaded.parsed.listen.ws,
-                .s2s_port = loaded.parsed.listen.s2s,
-                .media_enabled = loaded.parsed.media.enabled,
-                .mesh_require_secured = loaded.parsed.mesh.require_secured,
-                .mesh_require_pq_auth = loaded.parsed.mesh.require_pq_auth,
-                .relay_v2_authoring = @tagName(loaded.parsed.mesh.relay_v2_authoring),
-                .resource_memory_budget_bytes = loaded.config.resource_memory_budget_bytes,
-            });
-            defer allocator.free(json_bytes);
-            var stdout_buf: [4096]u8 = undefined;
-            var stdout = std.Io.File.stdout().writer(init.io, &stdout_buf);
-            try stdout.interface.writeAll(json_bytes);
-            try stdout.interface.writeByte('\n');
-            try stdout.interface.flush();
-            return;
-        } else
-        // `onyx-server --check-config <path> [--against <running.toml>]` parses a
-        // config and reports OK/ERROR WITHOUT booting (no ports bound, no mesh
-        // dialed) — safe pre-deploy validation. Exits 0 on success, 1 on any
-        // read/parse error. `--against` compares configured listeners with the
-        // file the running daemon booted, and refuses an add, removal, or port
-        // move before the operator sends SIGUSR2.
-        if (std.mem.eql(u8, first, "--check-config")) {
-            const path = args.next() orelse {
-                std.debug.print("usage: onyx-server --check-config <path> [--against <running.toml>]\n", .{});
-                std.process.exit(2);
-            };
-            const against_path: ?[]const u8 = if (args.next()) |extra| blk: {
-                if (!std.mem.eql(u8, extra, "--against")) {
-                    std.debug.print("usage: onyx-server --check-config <path> [--against <running.toml>]\n", .{});
+            },
+            // GAP-O4 read-only doctor exits before daemon setup or any listener bind.
+            .doctor => {
+                var rest: std.ArrayList([]const u8) = .empty;
+                defer rest.deinit(allocator);
+                while (args.next()) |arg| try rest.append(allocator, arg);
+                const opts = parseDoctorArgs(rest.items) catch {
+                    std.debug.print("usage: onyx-server doctor <config> [metrics-url | --peer-config <path>] [--json]\n", .{});
+                    std.process.exit(2);
+                };
+                const resolver = onyx_server.daemon.config_format.Resolver{
+                    .ctx = @ptrCast(&resolver_ctx),
+                    .env = envLookup,
+                    .file = fileLookup,
+                };
+                if (opts.peer_config != null) {
+                    if (!try doctorCloakCompare(allocator, init.io, opts, srv_cfg, resolver)) std.process.exit(1);
+                    return;
+                }
+                const config_text = std.Io.Dir.cwd().readFileAlloc(init.io, opts.config, allocator, .limited(onyx_server.daemon.config_format.max_config_bytes)) catch |err| {
+                    std.debug.print("doctor: cannot read candidate: {s}\n", .{@errorName(err)});
+                    std.process.exit(1);
+                };
+                defer allocator.free(config_text);
+                var loaded = onyx_server.daemon.config_boot.loadFromTextQuiet(allocator, config_text, srv_cfg, resolver) catch |err| {
+                    std.debug.print("doctor: cannot load candidate: {s}\n", .{@errorName(err)});
+                    printTlsPolicyHint(err);
+                    std.process.exit(1);
+                };
+                defer loaded.deinit(allocator);
+                const result = try onyx_server.daemon.doctor.report(allocator, init.io, &loaded, opts.metrics_url, null, onyx_server.daemon.doctor.fetchMetrics);
+                defer result.deinit(allocator);
+                try writeDoctorResult(allocator, init.io, result, opts.json);
+                if (result.failed) std.process.exit(1);
+                return;
+            },
+            // Create the final owner-only, inheritable DACL at publication time.
+            // Reruns accept an existing directory only after the same object-level
+            // privacy check used by the account store. Never repair a broad ACL.
+            .init_private_dir => {
+                const path = args.next() orelse {
+                    std.debug.print("usage: onyx-server --init-private-dir <path>\n", .{});
+                    std.process.exit(2);
+                };
+                if (args.next() != null) {
+                    std.debug.print("usage: onyx-server --init-private-dir <path>\n", .{});
                     std.process.exit(2);
                 }
-                break :blk args.next() orelse {
+                initPrivateDirectoryWindows(init.io, path) catch |err| {
+                    std.debug.print("private directory ERROR for {s}: {s}\n", .{ path, @errorName(err) });
+                    std.process.exit(1);
+                };
+                std.debug.print("private directory ready: {s}\n", .{path});
+                return;
+            },
+            .initialize_guest_issuer => {
+                const path = args.next() orelse {
+                    std.debug.print("usage: onyx-server --initialize-guest-issuer <config.toml>\n", .{});
+                    std.process.exit(2);
+                };
+                if (args.next() != null) {
+                    std.debug.print("usage: onyx-server --initialize-guest-issuer <config.toml>\n", .{});
+                    std.process.exit(2);
+                }
+                initializeGuestIssuerOffline(init, path, srv_cfg, .{
+                    .ctx = @ptrCast(&resolver_ctx),
+                    .env = envLookup,
+                    .file = fileLookup,
+                }) catch |err| {
+                    std.debug.print("guest issuer initialization refused ({s})\n", .{@errorName(err)});
+                    std.process.exit(1);
+                };
+                std.debug.print("guest issuer initialized\n", .{});
+                return;
+            },
+            .diag_bundle => {
+                const path = args.next() orelse {
+                    std.debug.print("usage: onyx-server --diag-bundle <config.toml>\n", .{});
+                    std.process.exit(2);
+                };
+                if (args.next() != null) {
+                    std.debug.print("usage: onyx-server --diag-bundle <config.toml>\n", .{});
+                    std.process.exit(2);
+                }
+                const resolver = onyx_server.daemon.config_format.Resolver{
+                    .ctx = @ptrCast(&resolver_ctx),
+                    .env = envLookup,
+                    .file = fileLookup,
+                };
+                const text = std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(onyx_server.daemon.config_format.max_config_bytes)) catch |err| {
+                    std.debug.print("diag-bundle ERROR reading {s}: {s}\n", .{ path, @errorName(err) });
+                    std.process.exit(1);
+                };
+                defer allocator.free(text);
+                var loaded = onyx_server.daemon.config_boot.loadFromText(allocator, text, srv_cfg, resolver) catch |err| {
+                    std.debug.print("diag-bundle ERROR in {s}: {s}\n", .{ path, @errorName(err) });
+                    std.process.exit(1);
+                };
+                defer loaded.deinit(allocator);
+                const json_bytes = try onyx_server.daemon.diagnostic_bundle.renderOfflineJson(allocator, .{
+                    .server_name = loaded.config.server_name,
+                    .node_id = loaded.parsed.node.id,
+                    .num_shards = loaded.parsed.limits.num_shards,
+                    .max_clients = @intCast(loaded.parsed.limits.max_clients),
+                    .tls_enabled = loaded.parsed.tls.enabled,
+                    .irc_port = loaded.parsed.listen.irc,
+                    .tls_port = loaded.parsed.tls.port,
+                    .ws_port = loaded.parsed.listen.ws,
+                    .s2s_port = loaded.parsed.listen.s2s,
+                    .media_enabled = loaded.parsed.media.enabled,
+                    .mesh_require_secured = loaded.parsed.mesh.require_secured,
+                    .mesh_require_pq_auth = loaded.parsed.mesh.require_pq_auth,
+                    .relay_v2_authoring = @tagName(loaded.parsed.mesh.relay_v2_authoring),
+                    .resource_memory_budget_bytes = loaded.config.resource_memory_budget_bytes,
+                });
+                defer allocator.free(json_bytes);
+                var stdout_buf: [4096]u8 = undefined;
+                var stdout = std.Io.File.stdout().writer(init.io, &stdout_buf);
+                try stdout.interface.writeAll(json_bytes);
+                try stdout.interface.writeByte('\n');
+                try stdout.interface.flush();
+                return;
+            },
+            // `onyx-server --check-config <path> [--against <running.toml>]` parses a
+            // config and reports OK/ERROR WITHOUT booting (no ports bound, no mesh
+            // dialed) — safe pre-deploy validation. Exits 0 on success, 1 on any
+            // read/parse error. `--against` compares configured listeners with the
+            // file the running daemon booted, and refuses an add, removal, or port
+            // move before the operator sends SIGUSR2.
+            .check_config => {
+                const path = args.next() orelse {
                     std.debug.print("usage: onyx-server --check-config <path> [--against <running.toml>]\n", .{});
                     std.process.exit(2);
                 };
-            } else null;
-            const resolver = onyx_server.daemon.config_format.Resolver{
-                .ctx = @ptrCast(&resolver_ctx),
-                .env = envLookup,
-                .file = fileLookup,
-            };
-            if (std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(onyx_server.daemon.config_format.max_config_bytes))) |text| {
-                defer allocator.free(text);
-                if (onyx_server.daemon.config_boot.loadFromText(allocator, text, srv_cfg, resolver)) |loaded| {
-                    var l = loaded;
-                    defer l.deinit(allocator);
-                    if (onyx_server.daemon.config_boot.portableTransportError(builtin.os.tag, l.parsed)) |why| {
-                        std.debug.print("config ERROR in {s}: {s}\n", .{ path, why });
-                        std.process.exit(1);
+                const against_path: ?[]const u8 = if (args.next()) |extra| blk: {
+                    if (!std.mem.eql(u8, extra, "--against")) {
+                        std.debug.print("usage: onyx-server --check-config <path> [--against <running.toml>]\n", .{});
+                        std.process.exit(2);
                     }
-                    if (l.parsed.logging.stderr_file) |log_path| {
-                        onyx_server.daemon.dlog.preflightPersistent(init.io, log_path) catch |err| {
-                            std.debug.print("config ERROR in {s}: logging destination: {s}\n", .{ path, @errorName(err) });
+                    break :blk args.next() orelse {
+                        std.debug.print("usage: onyx-server --check-config <path> [--against <running.toml>]\n", .{});
+                        std.process.exit(2);
+                    };
+                } else null;
+                const resolver = onyx_server.daemon.config_format.Resolver{
+                    .ctx = @ptrCast(&resolver_ctx),
+                    .env = envLookup,
+                    .file = fileLookup,
+                };
+                if (std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(onyx_server.daemon.config_format.max_config_bytes))) |text| {
+                    defer allocator.free(text);
+                    if (onyx_server.daemon.config_boot.loadFromText(allocator, text, srv_cfg, resolver)) |loaded| {
+                        var l = loaded;
+                        defer l.deinit(allocator);
+                        if (onyx_server.daemon.config_boot.portableTransportError(builtin.os.tag, l.parsed)) |why| {
+                            std.debug.print("config ERROR in {s}: {s}\n", .{ path, why });
                             std.process.exit(1);
-                        };
-                    }
-                    if (comptime builtin.os.tag == .windows) {
-                        if (l.config.sasl_enabled) if (l.parsed.sasl.account_db) |db| {
-                            onyx_server.daemon.os_runtime.requirePrivateDirectoryWindows(init.io, std.Io.Dir.cwd(), db) catch |err| {
-                                std.debug.print("config ERROR in {s}: account store directory for {s}: {s}\n", .{ path, db, @errorName(err) });
-                                std.process.exit(1);
-                            };
-                        };
-                        if (l.parsed.backup.dir.len != 0) {
-                            const backup_dir = onyx_server.daemon.os_runtime.openPrivateDirectoryWindows(init.io, std.Io.Dir.cwd(), l.parsed.backup.dir) catch |err| {
-                                std.debug.print("config ERROR in {s}: backup directory for {s}: {s}\n", .{ path, l.parsed.backup.dir, @errorName(err) });
-                                std.process.exit(1);
-                            };
-                            backup_dir.close(init.io);
                         }
-                        if (l.parsed.webpush.enabled) {
-                            onyx_server.daemon.os_runtime.requirePrivateDirectoryWindows(init.io, std.Io.Dir.cwd(), l.parsed.webpush.vapid_key_path) catch |err| {
-                                std.debug.print("config ERROR in {s}: VAPID key directory for {s}: {s}\n", .{ path, l.parsed.webpush.vapid_key_path, @errorName(err) });
+                        if (l.parsed.logging.stderr_file) |log_path| {
+                            onyx_server.daemon.dlog.preflightPersistent(init.io, log_path) catch |err| {
+                                std.debug.print("config ERROR in {s}: logging destination: {s}\n", .{ path, @errorName(err) });
                                 std.process.exit(1);
                             };
                         }
-                        validateWindowsCompanionInputs(allocator, init.io, l.parsed, null) catch |err| {
-                            std.debug.print("config ERROR in {s}: Windows companion preflight: {s}\n", .{ path, @errorName(err) });
-                            std.process.exit(1);
-                        };
-                    }
-                    // A meshed node with no shared [cloak] secret is a
-                    // misconfiguration, not merely a style nit: per-boot random
-                    // cloak keys differ per node and change on restart, so
-                    // host/subnet WARD bans neither federate nor persist. Fail
-                    // validation loudly so it is caught before deploy.
-                    if (l.parsed.meshCloakSecretMissing()) {
-                        std.debug.print("config ERROR in {s}: meshed node ([mesh] connect or [listen] s2s set) has no shared [cloak] secret; per-boot cloak keys break host/subnet ban federation and persistence — set the SAME [cloak] secret on every mesh node\n", .{path});
-                        std.process.exit(1);
-                    }
-                    if (l.parsed.meshPresenceStoreMissing()) {
-                        std.debug.print("config ERROR in {s}: active mesh requires [mesh].presence_store_path\n", .{path});
-                        std.process.exit(1);
-                    }
-                    // A public-key-only activation plan relies on the persisted
-                    // node seed used by normal boot. Validate that exact existing
-                    // identity without generating or changing the keyfile, so a
-                    // pre-deploy check cannot pass and then fail at restart.
-                    if (l.parsed.mesh.relay_v2_activation_epoch != 0 and
-                        l.parsed.node.secret_key == null)
-                    {
-                        const key_path = onyx_server.daemon.node_keyfile.derivePath(allocator, path) catch |err| {
-                            std.debug.print("config ERROR in {s}: cannot derive node keyfile path: {s}\n", .{ path, @errorName(err) });
-                            std.process.exit(1);
-                        };
-                        defer allocator.free(key_path);
-                        onyx_server.daemon.node_keyfile.validateExistingPublicKey(
-                            allocator,
-                            init.io,
-                            std.Io.Dir.cwd(),
-                            key_path,
-                            l.parsed.mesh.realm,
-                            l.parsed.node.public_key orelse unreachable,
-                        ) catch |err| {
-                            std.debug.print("config ERROR in {s}: activation node identity in {s}: {s}\n", .{ path, key_path, @errorName(err) });
-                            std.process.exit(1);
-                        };
-                    }
-                    if (onyx_server.daemon.config_boot.configCheckError(l.io)) |why| {
-                        std.debug.print("config ERROR in {s}: {s}\n", .{ path, why });
-                        std.process.exit(1);
-                    }
-                    if (onyx_server.daemon.config_boot.unsecuredMeshPeerError(
-                        l.parsed.mesh.connect.len,
-                        l.parsed.mesh.require_secured,
-                    )) |why| {
-                        std.debug.print("config ERROR in {s}: {s}\n", .{ path, why });
-                        std.process.exit(1);
-                    }
-                    if (l.ocg2.enabled) {
-                        if (!onyx_server.daemon.config_boot.ocg2RuntimeModeSupported(l.ocg2.mode)) {
-                            std.debug.print(
-                                "config ERROR in {s}: OCG2 {s} mode is reserved; this release exposes observation only\n",
-                                .{ path, @tagName(l.ocg2.mode) },
-                            );
-                            std.process.exit(1);
-                        }
-                        var check_identity = if (l.parsed.node.secret_key) |secret|
-                            onyx_server.daemon.node_identity.fromConfig(secret, l.parsed.mesh.realm) catch |err| {
-                                std.debug.print("config ERROR in {s}: OCG2 local node secret: {s}\n", .{ path, @errorName(err) });
-                                std.process.exit(1);
+                        if (comptime builtin.os.tag == .windows) {
+                            if (l.config.sasl_enabled) if (l.parsed.sasl.account_db) |db| {
+                                onyx_server.daemon.os_runtime.requirePrivateDirectoryWindows(init.io, std.Io.Dir.cwd(), db) catch |err| {
+                                    std.debug.print("config ERROR in {s}: account store directory for {s}: {s}\n", .{ path, db, @errorName(err) });
+                                    std.process.exit(1);
+                                };
+                            };
+                            if (l.parsed.backup.dir.len != 0) {
+                                const backup_dir = onyx_server.daemon.os_runtime.openPrivateDirectoryWindows(init.io, std.Io.Dir.cwd(), l.parsed.backup.dir) catch |err| {
+                                    std.debug.print("config ERROR in {s}: backup directory for {s}: {s}\n", .{ path, l.parsed.backup.dir, @errorName(err) });
+                                    std.process.exit(1);
+                                };
+                                backup_dir.close(init.io);
                             }
-                        else identity_blk: {
+                            if (l.parsed.webpush.enabled) {
+                                onyx_server.daemon.os_runtime.requirePrivateDirectoryWindows(init.io, std.Io.Dir.cwd(), l.parsed.webpush.vapid_key_path) catch |err| {
+                                    std.debug.print("config ERROR in {s}: VAPID key directory for {s}: {s}\n", .{ path, l.parsed.webpush.vapid_key_path, @errorName(err) });
+                                    std.process.exit(1);
+                                };
+                            }
+                            validateWindowsCompanionInputs(allocator, init.io, l.parsed, null) catch |err| {
+                                std.debug.print("config ERROR in {s}: Windows companion preflight: {s}\n", .{ path, @errorName(err) });
+                                std.process.exit(1);
+                            };
+                        }
+                        // A meshed node with no shared [cloak] secret is a
+                        // misconfiguration, not merely a style nit: per-boot random
+                        // cloak keys differ per node and change on restart, so
+                        // host/subnet WARD bans neither federate nor persist. Fail
+                        // validation loudly so it is caught before deploy.
+                        if (l.parsed.meshCloakSecretMissing()) {
+                            std.debug.print("config ERROR in {s}: meshed node ([mesh] connect or [listen] s2s set) has no shared [cloak] secret; per-boot cloak keys break host/subnet ban federation and persistence — set the SAME [cloak] secret on every mesh node\n", .{path});
+                            std.process.exit(1);
+                        }
+                        if (l.parsed.meshPresenceStoreMissing()) {
+                            std.debug.print("config ERROR in {s}: active mesh requires [mesh].presence_store_path\n", .{path});
+                            std.process.exit(1);
+                        }
+                        // A public-key-only activation plan relies on the persisted
+                        // node seed used by normal boot. Validate that exact existing
+                        // identity without generating or changing the keyfile, so a
+                        // pre-deploy check cannot pass and then fail at restart.
+                        if (l.parsed.mesh.relay_v2_activation_epoch != 0 and
+                            l.parsed.node.secret_key == null)
+                        {
                             const key_path = onyx_server.daemon.node_keyfile.derivePath(allocator, path) catch |err| {
-                                std.debug.print("config ERROR in {s}: cannot derive OCG2 node keyfile path: {s}\n", .{ path, @errorName(err) });
+                                std.debug.print("config ERROR in {s}: cannot derive node keyfile path: {s}\n", .{ path, @errorName(err) });
                                 std.process.exit(1);
                             };
                             defer allocator.free(key_path);
-                            var seed = onyx_server.daemon.node_keyfile.loadExisting(
+                            onyx_server.daemon.node_keyfile.validateExistingPublicKey(
                                 allocator,
                                 init.io,
                                 std.Io.Dir.cwd(),
                                 key_path,
+                                l.parsed.mesh.realm,
+                                l.parsed.node.public_key orelse unreachable,
                             ) catch |err| {
-                                std.debug.print("config ERROR in {s}: OCG2 requires existing node key {s}: {s}\n", .{ path, key_path, @errorName(err) });
+                                std.debug.print("config ERROR in {s}: activation node identity in {s}: {s}\n", .{ path, key_path, @errorName(err) });
                                 std.process.exit(1);
                             };
-                            defer std.crypto.secureZero(u8, &seed);
-                            break :identity_blk onyx_server.daemon.node_identity.fromSeed(seed, l.parsed.mesh.realm) catch |err| {
-                                std.debug.print("config ERROR in {s}: OCG2 node identity: {s}\n", .{ path, @errorName(err) });
-                                std.process.exit(1);
-                            };
-                        };
-                        defer check_identity.deinit();
-                        const role = onyx_server.daemon.config_boot.validateOcg2LocalIdentity(
-                            l.ocg2,
-                            &check_identity,
-                        ) catch |err| {
-                            std.debug.print("config ERROR in {s}: OCG2 authority identity: {s}\n", .{ path, @errorName(err) });
+                        }
+                        if (onyx_server.daemon.config_boot.configCheckError(l.io)) |why| {
+                            std.debug.print("config ERROR in {s}: {s}\n", .{ path, why });
                             std.process.exit(1);
-                        };
-                        std.debug.print("config OCG2: {s}\n", .{@tagName(role)});
-                    }
-                    // M12: a governor that is off is reported, never silent.
-                    // Invalid [quota] values were already refused by the loader.
-                    if (onyx_server.daemon.config_boot.workloadQuotaDisabledReason(l.parsed)) |why| {
-                        std.debug.print("config WARNING in {s}: {s}\n", .{ path, why });
-                    }
-                    // M05: classes whose SendQ cap is too small for a full-size
-                    // item of an output class. Warn only; existing small caps
-                    // keep booting with the per-class runtime behaviour named.
-                    var output_cap_buf: [onyx_server.daemon.config_boot.max_output_class_cap_warnings]onyx_server.daemon.config_boot.OutputClassCapWarning = undefined;
-                    for (onyx_server.daemon.config_boot.outputClassCapWarnings(l.parsed, &output_cap_buf)) |warning| {
-                        std.debug.print(
-                            "config WARNING in {s}: class {s} sendq {d} bytes leaves the {s} output ceiling at {d} bytes, below {d}: {s}\n",
-                            .{ path, warning.name, warning.sendq, @tagName(warning.class), warning.ceiling, warning.needed, warning.effect() },
-                        );
-                    }
-                    // W09: state what [resources] enforces (contradictions were
-                    // already refused by loadFromText with their reason).
-                    {
-                        var resources_buf: [onyx_server.daemon.config_boot.max_resources_report_bytes]u8 = undefined;
-                        const report = onyx_server.daemon.config_boot.resourcesCheckReport(l.parsed, &resources_buf) catch "config WARNING: [resources] report truncated\n";
-                        if (report.len != 0) std.debug.print("{s}", .{report});
-                    }
-                    if (against_path) |base_path| {
-                        const base_text = std.Io.Dir.cwd().readFileAlloc(init.io, base_path, allocator, .limited(onyx_server.daemon.config_format.max_config_bytes)) catch |err| {
-                            std.debug.print("config ERROR: cannot read {s}: {s}\n", .{ base_path, @errorName(err) });
-                            std.process.exit(1);
-                        };
-                        defer allocator.free(base_text);
-                        var base_loaded = onyx_server.daemon.config_boot.loadFromText(allocator, base_text, srv_cfg, resolver) catch |err| {
-                            std.debug.print("config ERROR in {s}: {s}\n", .{ base_path, @errorName(err) });
-                            printTlsPolicyHint(err);
-                            std.process.exit(1);
-                        };
-                        defer base_loaded.deinit(allocator);
-                        if (onyx_server.daemon.config_boot.listenerChangeError(
-                            onyx_server.daemon.config_boot.listenerSetFromParsed(base_loaded.parsed),
-                            onyx_server.daemon.config_boot.listenerSetFromParsed(l.parsed),
+                        }
+                        if (onyx_server.daemon.config_boot.unsecuredMeshPeerError(
+                            l.parsed.mesh.connect.len,
+                            l.parsed.mesh.require_secured,
                         )) |why| {
                             std.debug.print("config ERROR in {s}: {s}\n", .{ path, why });
                             std.process.exit(1);
                         }
-                        // Q07 preview: every changed field, classified
-                        // reloadable / restart_required / startup_only /
-                        // unclassified (counted as restart_required). Values
-                        // are never printed.
-                        const preview_lines = onyx_server.daemon.config_change_preview.renderTexts(allocator, "config preview", .{ .boot = base_text, .proposed = text }) catch {
-                            std.debug.print("config preview fields: unavailable (out of memory); treat every change as restart_required\n", .{});
-                            std.debug.print("config OK: {s}\n", .{path});
-                            return;
-                        };
-                        defer onyx_server.daemon.config_change_preview.freeLines(allocator, preview_lines);
-                        for (preview_lines) |line| std.debug.print("{s}\n", .{line});
+                        if (l.ocg2.enabled) {
+                            if (!onyx_server.daemon.config_boot.ocg2RuntimeModeSupported(l.ocg2.mode)) {
+                                std.debug.print(
+                                    "config ERROR in {s}: OCG2 {s} mode is reserved; this release exposes observation only\n",
+                                    .{ path, @tagName(l.ocg2.mode) },
+                                );
+                                std.process.exit(1);
+                            }
+                            var check_identity = if (l.parsed.node.secret_key) |secret|
+                                onyx_server.daemon.node_identity.fromConfig(secret, l.parsed.mesh.realm) catch |err| {
+                                    std.debug.print("config ERROR in {s}: OCG2 local node secret: {s}\n", .{ path, @errorName(err) });
+                                    std.process.exit(1);
+                                }
+                            else identity_blk: {
+                                const key_path = onyx_server.daemon.node_keyfile.derivePath(allocator, path) catch |err| {
+                                    std.debug.print("config ERROR in {s}: cannot derive OCG2 node keyfile path: {s}\n", .{ path, @errorName(err) });
+                                    std.process.exit(1);
+                                };
+                                defer allocator.free(key_path);
+                                var seed = onyx_server.daemon.node_keyfile.loadExisting(
+                                    allocator,
+                                    init.io,
+                                    std.Io.Dir.cwd(),
+                                    key_path,
+                                ) catch |err| {
+                                    std.debug.print("config ERROR in {s}: OCG2 requires existing node key {s}: {s}\n", .{ path, key_path, @errorName(err) });
+                                    std.process.exit(1);
+                                };
+                                defer std.crypto.secureZero(u8, &seed);
+                                break :identity_blk onyx_server.daemon.node_identity.fromSeed(seed, l.parsed.mesh.realm) catch |err| {
+                                    std.debug.print("config ERROR in {s}: OCG2 node identity: {s}\n", .{ path, @errorName(err) });
+                                    std.process.exit(1);
+                                };
+                            };
+                            defer check_identity.deinit();
+                            const role = onyx_server.daemon.config_boot.validateOcg2LocalIdentity(
+                                l.ocg2,
+                                &check_identity,
+                            ) catch |err| {
+                                std.debug.print("config ERROR in {s}: OCG2 authority identity: {s}\n", .{ path, @errorName(err) });
+                                std.process.exit(1);
+                            };
+                            std.debug.print("config OCG2: {s}\n", .{@tagName(role)});
+                        }
+                        // M12: a governor that is off is reported, never silent.
+                        // Invalid [quota] values were already refused by the loader.
+                        if (onyx_server.daemon.config_boot.workloadQuotaDisabledReason(l.parsed)) |why| {
+                            std.debug.print("config WARNING in {s}: {s}\n", .{ path, why });
+                        }
+                        // M05: classes whose SendQ cap is too small for a full-size
+                        // item of an output class. Warn only; existing small caps
+                        // keep booting with the per-class runtime behaviour named.
+                        var output_cap_buf: [onyx_server.daemon.config_boot.max_output_class_cap_warnings]onyx_server.daemon.config_boot.OutputClassCapWarning = undefined;
+                        for (onyx_server.daemon.config_boot.outputClassCapWarnings(l.parsed, &output_cap_buf)) |warning| {
+                            std.debug.print(
+                                "config WARNING in {s}: class {s} sendq {d} bytes leaves the {s} output ceiling at {d} bytes, below {d}: {s}\n",
+                                .{ path, warning.name, warning.sendq, @tagName(warning.class), warning.ceiling, warning.needed, warning.effect() },
+                            );
+                        }
+                        // W09: state what [resources] enforces (contradictions were
+                        // already refused by loadFromText with their reason).
+                        {
+                            var resources_buf: [onyx_server.daemon.config_boot.max_resources_report_bytes]u8 = undefined;
+                            const report = onyx_server.daemon.config_boot.resourcesCheckReport(l.parsed, &resources_buf) catch "config WARNING: [resources] report truncated\n";
+                            if (report.len != 0) std.debug.print("{s}", .{report});
+                        }
+                        if (against_path) |base_path| {
+                            const base_text = std.Io.Dir.cwd().readFileAlloc(init.io, base_path, allocator, .limited(onyx_server.daemon.config_format.max_config_bytes)) catch |err| {
+                                std.debug.print("config ERROR: cannot read {s}: {s}\n", .{ base_path, @errorName(err) });
+                                std.process.exit(1);
+                            };
+                            defer allocator.free(base_text);
+                            var base_loaded = onyx_server.daemon.config_boot.loadFromText(allocator, base_text, srv_cfg, resolver) catch |err| {
+                                std.debug.print("config ERROR in {s}: {s}\n", .{ base_path, @errorName(err) });
+                                printTlsPolicyHint(err);
+                                std.process.exit(1);
+                            };
+                            defer base_loaded.deinit(allocator);
+                            if (onyx_server.daemon.config_boot.listenerChangeError(
+                                onyx_server.daemon.config_boot.listenerSetFromParsed(base_loaded.parsed),
+                                onyx_server.daemon.config_boot.listenerSetFromParsed(l.parsed),
+                            )) |why| {
+                                std.debug.print("config ERROR in {s}: {s}\n", .{ path, why });
+                                std.process.exit(1);
+                            }
+                            // Q07 preview: every changed field, classified
+                            // reloadable / restart_required / startup_only /
+                            // unclassified (counted as restart_required). Values
+                            // are never printed.
+                            const preview_lines = onyx_server.daemon.config_change_preview.renderTexts(allocator, "config preview", .{ .boot = base_text, .proposed = text }) catch {
+                                std.debug.print("config preview fields: unavailable (out of memory); treat every change as restart_required\n", .{});
+                                std.debug.print("config OK: {s}\n", .{path});
+                                return;
+                            };
+                            defer onyx_server.daemon.config_change_preview.freeLines(allocator, preview_lines);
+                            for (preview_lines) |line| std.debug.print("{s}\n", .{line});
+                        }
+                        std.debug.print("config OK: {s}\n", .{path});
+                        return;
+                    } else |err| {
+                        std.debug.print("config ERROR in {s}: {s}\n", .{ path, @errorName(err) });
+                        printTlsPolicyHint(err);
+                        std.process.exit(1);
                     }
-                    std.debug.print("config OK: {s}\n", .{path});
-                    return;
                 } else |err| {
-                    std.debug.print("config ERROR in {s}: {s}\n", .{ path, @errorName(err) });
-                    printTlsPolicyHint(err);
+                    std.debug.print("config ERROR: cannot read {s}: {s}\n", .{ path, @errorName(err) });
                     std.process.exit(1);
                 }
-            } else |err| {
-                std.debug.print("config ERROR: cannot read {s}: {s}\n", .{ path, @errorName(err) });
-                std.process.exit(1);
-            }
-        } else
-        // GAP-D6 restore drill checks latest.json and reopens the account
-        // snapshot in a scratch directory. It does not boot, bind, or send mail.
-        if (std.mem.eql(u8, first, "--restore-drill")) {
-            const backup_dir = args.next() orelse {
-                std.debug.print("{s}\n", .{onyx_server.daemon.backup_set.drill_usage});
-                std.process.exit(2);
-            };
-            const into_flag = args.next() orelse {
-                std.debug.print("{s}\n", .{onyx_server.daemon.backup_set.drill_usage});
-                std.process.exit(2);
-            };
-            if (!std.mem.eql(u8, into_flag, "--into")) {
-                std.debug.print("{s}\n", .{onyx_server.daemon.backup_set.drill_usage});
-                std.process.exit(2);
-            }
-            const scratch_dir = args.next() orelse {
-                std.debug.print("{s}\n", .{onyx_server.daemon.backup_set.drill_usage});
-                std.process.exit(2);
-            };
-            if (args.next() != null) {
-                std.debug.print("{s}\n", .{onyx_server.daemon.backup_set.drill_usage});
-                std.process.exit(2);
-            }
-            onyx_server.daemon.backup_set.restoreDrill(allocator, init.io, backup_dir, scratch_dir) catch |err| {
-                std.debug.print("restore-drill failed: {s}\n", .{@errorName(err)});
-                std.process.exit(1);
-            };
-            std.debug.print("restore-drill OK: {s} -> {s}/restored.wal\n", .{ backup_dir, scratch_dir });
-            return;
-        } else
-        // `onyx-server acme-issue ...` runs an out-of-band ACME issuance and exits.
-        // Run issuance through the platform's HTTP-01 and HTTPS transports.
-        if (std.mem.eql(u8, first, "acme-issue")) {
-            if (comptime (builtin.os.tag == .linux or builtin.os.tag == .openbsd or builtin.os.tag == .windows)) {
+            },
+            // GAP-D6 restore drill checks latest.json and reopens the account
+            // snapshot in a scratch directory. It does not boot, bind, or send mail.
+            .restore_drill => {
+                const backup_dir = args.next() orelse {
+                    std.debug.print("{s}\n", .{onyx_server.daemon.backup_set.drill_usage});
+                    std.process.exit(2);
+                };
+                const into_flag = args.next() orelse {
+                    std.debug.print("{s}\n", .{onyx_server.daemon.backup_set.drill_usage});
+                    std.process.exit(2);
+                };
+                if (!std.mem.eql(u8, into_flag, "--into")) {
+                    std.debug.print("{s}\n", .{onyx_server.daemon.backup_set.drill_usage});
+                    std.process.exit(2);
+                }
+                const scratch_dir = args.next() orelse {
+                    std.debug.print("{s}\n", .{onyx_server.daemon.backup_set.drill_usage});
+                    std.process.exit(2);
+                };
+                if (args.next() != null) {
+                    std.debug.print("{s}\n", .{onyx_server.daemon.backup_set.drill_usage});
+                    std.process.exit(2);
+                }
+                onyx_server.daemon.backup_set.restoreDrill(allocator, init.io, backup_dir, scratch_dir) catch |err| {
+                    std.debug.print("restore-drill failed: {s}\n", .{@errorName(err)});
+                    std.process.exit(1);
+                };
+                std.debug.print("restore-drill OK: {s} -> {s}/restored.wal\n", .{ backup_dir, scratch_dir });
+                return;
+            },
+            // `onyx-server acme-issue ...` runs an out-of-band ACME issuance and exits.
+            // Run issuance through the platform's HTTP-01 and HTTPS transports.
+            .acme_issue => {
+                if (comptime (builtin.os.tag == .linux or builtin.os.tag == .openbsd or builtin.os.tag == .windows)) {
+                    var rest: std.ArrayList([]const u8) = .empty;
+                    defer rest.deinit(allocator);
+                    while (args.next()) |a| try rest.append(allocator, a);
+                    const opts = onyx_server.daemon.acme_cli.parseArgs(rest.items) orelse {
+                        onyx_server.daemon.acme_cli.usage();
+                        return;
+                    };
+                    _ = onyx_server.daemon.acme_cli.runIssue(allocator, init.io, opts) catch |err| {
+                        std.debug.print("acme-issue failed: {s}\n", .{@errorName(err)});
+                        std.process.exit(1);
+                    };
+                    return;
+                } else {
+                    std.debug.print("acme-issue is supported on Linux, OpenBSD, and Windows\n", .{});
+                    return;
+                }
+            },
+            // `onyx-server delegated-credential inspect|validate ...` inspects a raw RFC
+            // 9345 DelegatedCredential and optionally validates it against the leaf
+            // certificate that signed it. It never boots the daemon or binds ports.
+            .delegated_credential => {
                 var rest: std.ArrayList([]const u8) = .empty;
                 defer rest.deinit(allocator);
                 while (args.next()) |a| try rest.append(allocator, a);
-                const opts = onyx_server.daemon.acme_cli.parseArgs(rest.items) orelse {
-                    onyx_server.daemon.acme_cli.usage();
-                    return;
+                const opts = delegated_credential_cli.parseArgs(rest.items) catch |err| {
+                    std.debug.print("delegated-credential args error: {s}\n", .{@errorName(err)});
+                    delegated_credential_cli.usage();
+                    std.process.exit(2);
+                } orelse {
+                    delegated_credential_cli.usage();
+                    std.process.exit(2);
                 };
-                _ = onyx_server.daemon.acme_cli.runIssue(allocator, init.io, opts) catch |err| {
-                    std.debug.print("acme-issue failed: {s}\n", .{@errorName(err)});
+                if (!try delegated_credential_cli.run(allocator, init.io, opts)) {
                     std.process.exit(1);
-                };
+                }
                 return;
-            } else {
-                std.debug.print("acme-issue is supported on Linux, OpenBSD, and Windows\n", .{});
+            },
+            .version => {
+                // The version banner already printed above; exit WITHOUT booting.
+                // (Previously `--version` fell through to the config-path branch,
+                // failed to read a file named "--version", kept defaults, and booted
+                // a stray daemon on port 6680.)
                 return;
-            }
-        } else
-        // `onyx-server delegated-credential inspect|validate ...` inspects a raw RFC
-        // 9345 DelegatedCredential and optionally validates it against the leaf
-        // certificate that signed it. It never boots the daemon or binds ports.
-        if (std.mem.eql(u8, first, "delegated-credential")) {
-            var rest: std.ArrayList([]const u8) = .empty;
-            defer rest.deinit(allocator);
-            while (args.next()) |a| try rest.append(allocator, a);
-            const opts = delegated_credential_cli.parseArgs(rest.items) catch |err| {
-                std.debug.print("delegated-credential args error: {s}\n", .{@errorName(err)});
-                delegated_credential_cli.usage();
+            },
+            .help => {
+                std.debug.print(
+                    \\usage: onyx-server [CONFIG_PATH]
+                    \\       onyx-server --initialize-guest-issuer <config.toml>
+                    \\       onyx-server --check-config <path>
+                    \\       onyx-server --diag-bundle <config.toml>
+                    \\       onyx-server --check-service-identity <path>
+                    \\       onyx-server --strict-existing-identity <path>
+                    \\       onyx-server --init-private-dir <path>  (Windows)
+                    \\       {s}
+                    \\       onyx-server setup <config> [--service auto|openrc|systemd|foreground] [--json]
+                    \\       onyx-server setup --new [--profile private|community|media] [--interactive] [--export <new.toml> | --draft <new.json>]
+                    \\       onyx-server setup --resume <private-draft.json> [--interactive] [--export <new.toml>]
+                    \\       onyx-server doctor <config> [metrics-url | --peer-config <path>] [--json]
+                    \\       onyx-server session-fences export <config> --baseline <offline-dir> --issuer <key> --output <new-policy>
+                    \\       onyx-server cloak-audit --kind <access|saccess|akick|ward|world|akick-record|ward-record|saccess-record> --input <private-checkpoint> --witness <private-json> [--checkpoint-output <new-file>]
+                    \\       onyx-server --version
+                    \\       onyx-server acme-issue ...
+                    \\       onyx-server delegated-credential inspect|validate ...
+                    \\
+                , .{onyx_server.daemon.backup_set.drill_usage});
+                return;
+            },
+            .unknown_option => {
+                // An unrecognized dash-flag must NEVER be treated as a config path — a
+                // real config path never starts with '-'. Treating it as one silently
+                // boots the DEFAULT identity (wrong ports/certs/opers). Fail loudly.
+                std.debug.print("onyx-server: unknown option '{s}' (try --help)\n", .{first});
                 std.process.exit(2);
-            } orelse {
-                delegated_credential_cli.usage();
-                std.process.exit(2);
-            };
-            if (!try delegated_credential_cli.run(allocator, init.io, opts)) {
-                std.process.exit(1);
-            }
-            return;
-        } else if (std.mem.eql(u8, first, "--version") or
-            std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "-V"))
-        {
-            // The version banner already printed above; exit WITHOUT booting.
-            // (Previously `--version` fell through to the config-path branch,
-            // failed to read a file named "--version", kept defaults, and booted
-            // a stray daemon on port 6680.)
-            return;
-        } else if (std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h")) {
-            std.debug.print(
-                \\usage: onyx-server [CONFIG_PATH]
-                \\       onyx-server --initialize-guest-issuer <config.toml>
-                \\       onyx-server --check-config <path>
-                \\       onyx-server --diag-bundle <config.toml>
-                \\       onyx-server --check-service-identity <path>
-                \\       onyx-server --strict-existing-identity <path>
-                \\       onyx-server --init-private-dir <path>  (Windows)
-                \\       {s}
-                \\       onyx-server setup <config> [--service auto|openrc|systemd|foreground] [--json]
-                \\       onyx-server setup --new [--profile private|community|media] [--interactive] [--export <new.toml> | --draft <new.json>]
-                \\       onyx-server setup --resume <private-draft.json> [--interactive] [--export <new.toml>]
-                \\       onyx-server doctor <config> [metrics-url | --peer-config <path>] [--json]
-                \\       onyx-server session-fences export <config> --baseline <offline-dir> --issuer <key> --output <new-policy>
-                \\       onyx-server cloak-audit --kind <access|saccess|akick|ward|world|akick-record|ward-record|saccess-record> --input <private-checkpoint> --witness <private-json> [--checkpoint-output <new-file>]
-                \\       onyx-server --version
-                \\       onyx-server acme-issue ...
-                \\       onyx-server delegated-credential inspect|validate ...
-                \\
-            , .{onyx_server.daemon.backup_set.drill_usage});
-            return;
-        } else if (first.len > 0 and first[0] == '-') {
-            // An unrecognized dash-flag must NEVER be treated as a config path — a
-            // real config path never starts with '-'. Treating it as one silently
-            // boots the DEFAULT identity (wrong ports/certs/opers). Fail loudly.
-            std.debug.print("onyx-server: unknown option '{s}' (try --help)\n", .{first});
-            std.process.exit(2);
-        } else {
-            config_path_arg = first;
+            },
+            .config_path => {
+                config_path_arg = first;
+            },
         }
     }
 
