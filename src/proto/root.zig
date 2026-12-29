@@ -372,6 +372,7 @@ pub const whox = @import("whox.zig");
 pub const who = @import("who.zig");
 pub const wildcard_limit = @import("wildcard_limit.zig");
 pub const word_wrap = @import("word_wrap.zig");
+pub const x509_cert = @import("x509_cert.zig");
 pub const x509_name = @import("x509_name.zig");
 pub const x509_selfsign = @import("x509_selfsign.zig");
 pub const x509 = @import("x509.zig");
@@ -755,6 +756,7 @@ test {
     _ = who;
     _ = wildcard_limit;
     _ = word_wrap;
+    _ = x509_cert;
     _ = x509_name;
     _ = x509_selfsign;
     _ = x509;
