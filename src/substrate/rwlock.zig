@@ -36,18 +36,20 @@ pub const RwLock = struct {
 
     /// Acquire shared (read) access. Multiple readers may hold it at once.
     pub fn lockShared(self: *RwLock) void {
+        var spins: u8 = 0;
         while (true) {
             // Defer to any waiting writer so writers cannot be starved.
             if (self.writers_waiting.load(.acquire) != 0) {
-                std.Thread.yield() catch {};
+                backoffSpin(&spins);
                 continue;
             }
             const s = self.state.load(.monotonic);
             if (s & writer_bit != 0) {
-                std.Thread.yield() catch {};
+                backoffSpin(&spins);
                 continue;
             }
             if (self.state.cmpxchgWeak(s, s + 1, .acquire, .monotonic) == null) return;
+            backoffSpin(&spins);
         }
     }
 
@@ -58,11 +60,22 @@ pub const RwLock = struct {
     /// Acquire exclusive (write) access. Blocks until no readers or writer hold it.
     pub fn lockExclusive(self: *RwLock) void {
         _ = self.writers_waiting.fetchAdd(1, .acquire);
+        var spins: u8 = 0;
         while (self.state.cmpxchgWeak(0, writer_bit, .acquire, .monotonic) != null) {
-            std.Thread.yield() catch {};
+            backoffSpin(&spins);
         }
         _ = self.writers_waiting.fetchSub(1, .release);
         self.recordExclusiveOwner();
+    }
+
+    fn backoffSpin(spins: *u8) void {
+        if (spins.* < 16) {
+            spins.* += 1;
+            std.atomic.spinLoopHint();
+        } else {
+            spins.* = 0;
+            std.Thread.yield() catch {};
+        }
     }
 
     pub fn unlockExclusive(self: *RwLock) void {
@@ -305,5 +318,67 @@ test "concurrent writers see no lost updates under contention" {
 
     // No lost updates: every write-locked increment landed.
     try std.testing.expectEqual(writers * iters, counter);
+    try std.testing.expectEqual(writers * iters, lock.exclusive_generation.load(.monotonic));
+}
+
+test "Wave 25: RwLock bounded spin-pause preserves invariants and monotonic exclusive_generation" {
+    var lock = RwLock.init();
+    var seq_a: u64 = 0;
+    var seq_b: u64 = 0;
+    var torn: std.atomic.Value(bool) = .init(false);
+    const writers = 3;
+    const readers = 5;
+    const iters: u64 = 4000;
+
+    const Ctx = struct {
+        lock: *RwLock,
+        seq_a: *u64,
+        seq_b: *u64,
+        torn: *std.atomic.Value(bool),
+
+        fn writer(c: *@This()) void {
+            var last_gen: u64 = 0;
+            for (0..iters) |_| {
+                c.lock.lockExclusive();
+                const gen = c.lock.captureExclusiveAcquisitionForCurrentThread() catch {
+                    c.torn.store(true, .release);
+                    c.lock.unlockExclusive();
+                    return;
+                };
+                if (gen <= last_gen) c.torn.store(true, .release);
+                last_gen = gen;
+                c.seq_a.* += 1;
+                c.seq_b.* += 1;
+                c.lock.unlockExclusive();
+            }
+        }
+
+        fn reader(c: *@This()) void {
+            for (0..iters) |_| {
+                c.lock.lockShared();
+                const a = c.seq_a.*;
+                const b = c.seq_b.*;
+                if (a != b) c.torn.store(true, .release);
+                c.lock.unlockShared();
+            }
+        }
+    };
+    var ctx = Ctx{ .lock = &lock, .seq_a = &seq_a, .seq_b = &seq_b, .torn = &torn };
+    var threads: [writers + readers]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |t| t.join();
+    for (0..writers) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.writer, .{&ctx}) catch return error.SkipZigTest;
+        spawned += 1;
+    }
+    for (0..readers) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.reader, .{&ctx}) catch return error.SkipZigTest;
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |t| t.join();
+
+    try std.testing.expect(!torn.load(.acquire));
+    try std.testing.expectEqual(writers * iters, seq_a);
+    try std.testing.expectEqual(writers * iters, seq_b);
     try std.testing.expectEqual(writers * iters, lock.exclusive_generation.load(.monotonic));
 }

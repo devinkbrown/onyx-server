@@ -153,7 +153,16 @@ pub const Snapshot = struct {
 };
 
 fn lockSpin(mutex: *std.atomic.Mutex) void {
-    while (!mutex.tryLock()) std.Thread.yield() catch {};
+    var spins: u8 = 0;
+    while (!mutex.tryLock()) {
+        if (spins < 32) {
+            spins += 1;
+            std.atomic.spinLoopHint();
+        } else {
+            spins = 0;
+            std.Thread.yield() catch {};
+        }
+    }
 }
 
 var process_salt_atomic: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);

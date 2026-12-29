@@ -374,7 +374,16 @@ pub const Bridge = media_bridge_mod.ChannelBridge(native_media_mod.max_call_part
 /// Blocking acquire on the tryLock-only `std.atomic.Mutex` guarding the media
 /// bridge registry (rare register/leave vs. the native pump thread).
 pub fn lockSpin(m: *std.atomic.Mutex) void {
-    while (!m.tryLock()) std.Thread.yield() catch {};
+    var spins: u8 = 0;
+    while (!m.tryLock()) {
+        if (spins < 32) {
+            spins += 1;
+            std.atomic.spinLoopHint();
+        } else {
+            spins = 0;
+            std.Thread.yield() catch {};
+        }
+    }
 }
 
 /// Context for the native→WebRTC cross-leg send callback.
@@ -7964,8 +7973,8 @@ pub const LinuxServer = struct {
         if (comptime builtin.os.tag != .linux) return error.Unsupported;
         const owner = self.local_guest_bindings orelse return error.InvalidRuntime;
         {
-            self.world.lockWrite();
-            defer self.world.unlockWrite();
+            self.world.lockRead();
+            defer self.world.unlockRead();
             for (self.reactors) |*reactor| {
                 var entries = reactor.clients.iterator();
                 while (entries.next()) |entry| {
