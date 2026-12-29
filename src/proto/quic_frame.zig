@@ -23,11 +23,34 @@ pub const AckRange = struct {
     len: u64,
 };
 
+pub const EcnCounts = struct {
+    ect0: u64 = 0,
+    ect1: u64 = 0,
+    ecn_ce: u64 = 0,
+};
+
 pub const AckFrame = struct {
     largest: u64,
     delay: u64 = 0,
     first_range: u64 = 0,
     ranges: []const AckRange = &.{},
+    ecn: ?EcnCounts = null,
+};
+
+pub const NewConnectionIdFrame = struct {
+    sequence_number: u64,
+    retire_prior_to: u64,
+    cid_len: u8,
+    cid: [20]u8 = @splat(0),
+    stateless_reset_token: [16]u8 = @splat(0),
+
+    pub fn cidSlice(self: *const NewConnectionIdFrame) []const u8 {
+        return self.cid[0..self.cid_len];
+    }
+};
+
+pub const RetireConnectionIdFrame = struct {
+    sequence_number: u64,
 };
 
 pub const CryptoFrame = struct {
@@ -84,6 +107,10 @@ pub const Frame = union(enum) {
     /// MAX_STREAM_DATA (RFC 9000 §19.10, type 0x11): the peer raises the per-
     /// stream flow-control limit for `stream_id`.
     MAX_STREAM_DATA: struct { stream_id: u64, limit: u64 },
+    /// NEW_CONNECTION_ID (RFC 9000 §19.15, type 0x18).
+    NEW_CONNECTION_ID: NewConnectionIdFrame,
+    /// RETIRE_CONNECTION_ID (RFC 9000 §19.16, type 0x19).
+    RETIRE_CONNECTION_ID: RetireConnectionIdFrame,
     /// Any other well-formed transport frame we parse-and-skip rather than act
     /// on (RFC 9000 §12.4 requires every frame type to be processed, but a
     /// minimal endpoint MAY treat flow-control / connection-id management frames
@@ -109,7 +136,7 @@ pub const OtherFrame = struct {
 /// 0-RTT as a connection error of type PROTOCOL_VIOLATION.
 pub fn permittedInZeroRtt(frame: Frame) bool {
     return switch (frame) {
-        .ACK, .CRYPTO, .HANDSHAKE_DONE, .PATH_RESPONSE => false,
+        .ACK, .CRYPTO, .HANDSHAKE_DONE, .PATH_RESPONSE, .RETIRE_CONNECTION_ID => false,
         .OTHER => |o| o.frame_type != 0x07 and o.frame_type != 0x19,
         else => true,
     };
@@ -221,7 +248,7 @@ pub fn encodeFrame(out: *std.ArrayList(u8), allocator: std.mem.Allocator, frame:
         .PADDING => try out.append(allocator, 0x00),
         .PING => try out.append(allocator, 0x01),
         .ACK => |ack| {
-            try out.append(allocator, 0x02);
+            try out.append(allocator, if (ack.ecn != null) 0x03 else 0x02);
             try appendVarInt(out, allocator, ack.largest);
             try appendVarInt(out, allocator, ack.delay);
             try appendVarInt(out, allocator, ack.ranges.len);
@@ -229,6 +256,11 @@ pub fn encodeFrame(out: *std.ArrayList(u8), allocator: std.mem.Allocator, frame:
             for (ack.ranges) |range| {
                 try appendVarInt(out, allocator, range.gap);
                 try appendVarInt(out, allocator, range.len);
+            }
+            if (ack.ecn) |ecn| {
+                try appendVarInt(out, allocator, ecn.ect0);
+                try appendVarInt(out, allocator, ecn.ect1);
+                try appendVarInt(out, allocator, ecn.ecn_ce);
             }
         },
         .CRYPTO => |crypto| {
@@ -272,6 +304,20 @@ pub fn encodeFrame(out: *std.ArrayList(u8), allocator: std.mem.Allocator, frame:
             try out.appendSlice(allocator, &data);
         },
         .HANDSHAKE_DONE => try out.append(allocator, 0x1e),
+        .NEW_CONNECTION_ID => |ncid| {
+            if (ncid.retire_prior_to > ncid.sequence_number or ncid.cid_len == 0 or ncid.cid_len > 20)
+                return WireError.InvalidFrame;
+            try out.append(allocator, 0x18);
+            try appendVarInt(out, allocator, ncid.sequence_number);
+            try appendVarInt(out, allocator, ncid.retire_prior_to);
+            try out.append(allocator, ncid.cid_len);
+            try out.appendSlice(allocator, ncid.cid[0..ncid.cid_len]);
+            try out.appendSlice(allocator, &ncid.stateless_reset_token);
+        },
+        .RETIRE_CONNECTION_ID => |rcid| {
+            try out.append(allocator, 0x19);
+            try appendVarInt(out, allocator, rcid.sequence_number);
+        },
         // We never *originate* MAX_DATA / MAX_STREAM_DATA / OTHER frames here
         // (they only ever result from decoding an inbound frame); re-encoding one
         // is unsupported.
@@ -295,7 +341,7 @@ pub fn decodeFrame(allocator: std.mem.Allocator, input: []const u8) !DecodedFram
     switch (ty) {
         0x00 => return .{ .frame = .{ .PADDING = {} }, .len = 1 },
         0x01 => return .{ .frame = .{ .PING = {} }, .len = 1 },
-        0x02 => {
+        0x02, 0x03 => {
             const largest = try takeVarInt(input, &pos);
             const delay = try takeVarInt(input, &pos);
             const range_count = try takeVarInt(input, &pos);
@@ -313,6 +359,11 @@ pub fn decodeFrame(allocator: std.mem.Allocator, input: []const u8) !DecodedFram
                     .len = try takeVarInt(input, &pos),
                 };
             }
+            const ecn: ?EcnCounts = if (ty == 0x03) .{
+                .ect0 = try takeVarInt(input, &pos),
+                .ect1 = try takeVarInt(input, &pos),
+                .ecn_ce = try takeVarInt(input, &pos),
+            } else null;
 
             return .{
                 .frame = .{ .ACK = .{
@@ -320,6 +371,7 @@ pub fn decodeFrame(allocator: std.mem.Allocator, input: []const u8) !DecodedFram
                     .delay = delay,
                     .first_range = first_range,
                     .ranges = ranges,
+                    .ecn = ecn,
                 } },
                 .len = pos,
             };
@@ -381,23 +433,30 @@ pub fn decodeFrame(allocator: std.mem.Allocator, input: []const u8) !DecodedFram
             return .{ .frame = .{ .OTHER = .{ .frame_type = ty, .ack_eliciting = true } }, .len = pos };
         },
         // NEW_CONNECTION_ID (RFC 9000 §19.15): Seq, Retire Prior To, CID Length
-        // (1 byte), CID, 16-byte Stateless Reset Token. We keep one connection id
-        // per connection, so we acknowledge but do not act on these.
+        // (1 byte, 1..20), CID, 16-byte Stateless Reset Token.
         0x18 => {
-            _ = try takeVarInt(input, &pos); // sequence number
-            _ = try takeVarInt(input, &pos); // retire prior to
+            const seq = try takeVarInt(input, &pos);
+            const retire_prior_to = try takeVarInt(input, &pos);
+            if (retire_prior_to > seq) return WireError.InvalidFrame;
             if (pos >= input.len) return WireError.BufferTooShort;
             const cid_len = input[pos];
             pos += 1;
-            if (cid_len > 20) return WireError.InvalidFrame; // RFC 9000 §19.15
-            _ = try takeBytes(input, &pos, cid_len); // connection id
-            _ = try takeBytes(input, &pos, 16); // stateless reset token
-            return .{ .frame = .{ .OTHER = .{ .frame_type = ty, .ack_eliciting = true } }, .len = pos };
+            if (cid_len == 0 or cid_len > 20) return WireError.InvalidFrame; // RFC 9000 §19.15
+            const cid_bytes = try takeBytes(input, &pos, cid_len);
+            const token_bytes = try takeBytes(input, &pos, 16);
+            var ncid = NewConnectionIdFrame{
+                .sequence_number = seq,
+                .retire_prior_to = retire_prior_to,
+                .cid_len = cid_len,
+            };
+            @memcpy(ncid.cid[0..cid_len], cid_bytes);
+            @memcpy(&ncid.stateless_reset_token, token_bytes);
+            return .{ .frame = .{ .NEW_CONNECTION_ID = ncid }, .len = pos };
         },
         // RETIRE_CONNECTION_ID (RFC 9000 §19.16): a single varint (sequence).
         0x19 => {
-            _ = try takeVarInt(input, &pos);
-            return .{ .frame = .{ .OTHER = .{ .frame_type = ty, .ack_eliciting = true } }, .len = pos };
+            const seq = try takeVarInt(input, &pos);
+            return .{ .frame = .{ .RETIRE_CONNECTION_ID = .{ .sequence_number = seq } }, .len = pos };
         },
         // HANDSHAKE_DONE (RFC 9000 §19.20): no payload, ack-eliciting.
         0x1e => return .{ .frame = .{ .HANDSHAKE_DONE = {} }, .len = pos },
@@ -585,6 +644,7 @@ fn expectFrameEqual(expected: Frame, actual: Frame) !void {
             try std.testing.expectEqual(e.delay, a.delay);
             try std.testing.expectEqual(e.first_range, a.first_range);
             try std.testing.expectEqualSlices(AckRange, e.ranges, a.ranges);
+            try std.testing.expectEqualDeep(e.ecn, a.ecn);
         },
         .CRYPTO => |e| {
             const a = actual.CRYPTO;
@@ -628,6 +688,17 @@ fn expectFrameEqual(expected: Frame, actual: Frame) !void {
             try std.testing.expect(actual == .MAX_STREAM_DATA);
             try std.testing.expectEqual(e.stream_id, actual.MAX_STREAM_DATA.stream_id);
             try std.testing.expectEqual(e.limit, actual.MAX_STREAM_DATA.limit);
+        },
+        .NEW_CONNECTION_ID => |e| {
+            const a = actual.NEW_CONNECTION_ID;
+            try std.testing.expectEqual(e.sequence_number, a.sequence_number);
+            try std.testing.expectEqual(e.retire_prior_to, a.retire_prior_to);
+            try std.testing.expectEqual(e.cid_len, a.cid_len);
+            try std.testing.expectEqualSlices(u8, e.cid[0..e.cid_len], a.cid[0..a.cid_len]);
+            try std.testing.expectEqualSlices(u8, &e.stateless_reset_token, &a.stateless_reset_token);
+        },
+        .RETIRE_CONNECTION_ID => |e| {
+            try std.testing.expectEqual(e.sequence_number, actual.RETIRE_CONNECTION_ID.sequence_number);
         },
         .OTHER => |e| {
             const a = actual.OTHER;
@@ -848,4 +919,32 @@ test "packet number truncation encoding and reconstruction" {
     try std.testing.expectEqualSlices(u8, &.{ 0xe8, 0xbc }, buf[0..2]);
     try std.testing.expectEqual(@as(u64, 0xabe8bc), try decodePacketNumber(0xe8bc, 2, 0xabe700));
     try std.testing.expectError(WireError.InvalidPacketNumberLength, encodePacketNumber(1, 0, &buf));
+}
+
+test "ACK_ECN, NEW_CONNECTION_ID, and RETIRE_CONNECTION_ID round-trip and validation" {
+    const allocator = std.testing.allocator;
+    var cid: [20]u8 = @splat(0);
+    cid[0..4].* = .{ 0xde, 0xad, 0xbe, 0xef };
+    const token: [16]u8 = @splat(0x42);
+    const frames = [_]Frame{
+        .{ .ACK = .{ .largest = 10, .delay = 3, .first_range = 2, .ranges = &.{}, .ecn = .{ .ect0 = 5, .ect1 = 1, .ecn_ce = 2 } } },
+        .{ .NEW_CONNECTION_ID = .{ .sequence_number = 2, .retire_prior_to = 1, .cid_len = 4, .cid = cid, .stateless_reset_token = token } },
+        .{ .RETIRE_CONNECTION_ID = .{ .sequence_number = 1 } },
+    };
+    const encoded = try encodeFrames(allocator, &frames);
+    defer allocator.free(encoded);
+    var decoded = try decodeFrames(allocator, encoded);
+    defer decoded.deinit();
+    try std.testing.expectEqual(frames.len, decoded.frames.len);
+    try std.testing.expectEqualDeep(frames[0].ACK.ecn, decoded.frames[0].ACK.ecn);
+    try std.testing.expectEqual(@as(u64, 2), decoded.frames[1].NEW_CONNECTION_ID.sequence_number);
+    try std.testing.expectEqualSlices(u8, &.{ 0xde, 0xad, 0xbe, 0xef }, decoded.frames[1].NEW_CONNECTION_ID.cidSlice());
+    try std.testing.expectEqual(@as(u64, 1), decoded.frames[2].RETIRE_CONNECTION_ID.sequence_number);
+    try std.testing.expect(!permittedInZeroRtt(frames[2]));
+    try std.testing.expect(permittedInZeroRtt(frames[1]));
+
+    // Invalid NEW_CONNECTION_ID: retire_prior_to > sequence_number.
+    try std.testing.expectError(WireError.InvalidFrame, decodeFrame(allocator, &.{ 0x18, 0x01, 0x02, 0x04, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }));
+    // Invalid NEW_CONNECTION_ID: cid_len == 0.
+    try std.testing.expectError(WireError.InvalidFrame, decodeFrame(allocator, &.{ 0x18, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }));
 }

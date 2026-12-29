@@ -154,7 +154,7 @@ pub const AppTrafficSecrets = struct {
 };
 
 /// Key-exchange groups this QUIC server implements, for `Config.group_order`.
-pub const max_groups: usize = 7;
+pub const max_groups: usize = 8;
 pub const KeyExchangeGroup = enum {
     x25519mlkem768,
     secp256r1mlkem768,
@@ -163,6 +163,7 @@ pub const KeyExchangeGroup = enum {
     mlkem768,
     mlkem1024,
     x25519,
+    secp256r1,
 
     fn named(self: KeyExchangeGroup) supported_groups.NamedGroup {
         return switch (self) {
@@ -173,6 +174,7 @@ pub const KeyExchangeGroup = enum {
             .mlkem768 => .mlkem768,
             .mlkem1024 => .mlkem1024,
             .x25519 => .x25519,
+            .secp256r1 => .secp256r1,
         };
     }
 
@@ -185,6 +187,7 @@ pub const KeyExchangeGroup = enum {
             .mlkem768 => .mlkem768,
             .mlkem1024 => .mlkem1024,
             .x25519 => .x25519,
+            .secp256r1 => .secp256r1,
         };
     }
 
@@ -197,6 +200,7 @@ pub const KeyExchangeGroup = enum {
             .mlkem768 => .mlkem768,
             .mlkem1024 => .mlkem1024,
             .x25519 => .x25519,
+            .secp256r1 => .secp256r1,
             else => null,
         };
     }
@@ -468,11 +472,24 @@ fn addClientSignatureAlgorithms(
     );
 }
 
+/// SNI-selectable certificate chain, signing key, and optional OCSP staple.
+pub const SniCert = struct {
+    server_names: []const []const u8,
+    cert_chain: []const []const u8,
+    signing_key: SigningKey,
+    ocsp_staple: ?[]const u8 = null,
+};
+
 pub const Config = struct {
     /// DER certificate chain, leaf first; the leaf SPKI must match `signing_key`.
     cert_chain: []const []const u8,
-    /// The CertificateVerify signing key (Ed25519, ECDSA-P256, or RSA-PSS).
+    /// The CertificateVerify signing key (Ed25519, ECDSA-P256, RSA-PSS, or ML-DSA).
     signing_key: SigningKey,
+    /// Optional SNI-selected certificate entries (case-insensitive / single-label wildcard).
+    sni_certs: []const SniCert = &.{},
+    /// Optional DER OCSP response stapled to the default classical leaf when the
+    /// client sends `status_request`. Never attached to an ML-DSA leaf.
+    ocsp_staple: ?[]const u8 = null,
     /// ALPN protocols the server will select from, in preference order. QUIC
     /// requires ALPN (RFC 9001 §8.1); empty disables negotiation (test only).
     alpn_protocols: []const []const u8 = &.{},
@@ -616,12 +633,38 @@ pub const Server = struct {
     /// Post-handshake CRYPTO output (1-RTT level): the NewSessionTicket.
     out_application: std.ArrayList(u8) = .empty,
     ticket_issued: bool = false,
+    /// SNI selection index into `config.sni_certs` (null = default cert).
+    selected_sni_index: ?usize = null,
+    /// Whether the client offered RFC 6066 `status_request` (OCSP).
+    client_requested_ocsp: bool = false,
+
+    pub fn activeCertChain(self: *const Server) []const []const u8 {
+        if (self.selected_sni_index) |idx| return self.config.sni_certs[idx].cert_chain;
+        return self.config.cert_chain;
+    }
+
+    pub fn activeSigningKey(self: *const Server) *const SigningKey {
+        if (self.selected_sni_index) |idx| return &self.config.sni_certs[idx].signing_key;
+        return &self.config.signing_key;
+    }
+
+    pub fn activeOcspStaple(self: *const Server) ?[]const u8 {
+        if (self.selected_sni_index) |idx| return self.config.sni_certs[idx].ocsp_staple;
+        return self.config.ocsp_staple;
+    }
 
     pub fn init(allocator: Allocator, config: Config) Error!Server {
         if (config.cert_chain.len == 0) return error.NoCertificate;
         if (config.signing_key == .mldsa) {
             const cert = x509.Certificate.parse(config.cert_chain[0]) catch return error.BadConfig;
             if (!config.signing_key.mldsa.matchesLeafSpki(cert.spki_der)) return error.BadConfig;
+        }
+        for (config.sni_certs) |entry| {
+            if (entry.cert_chain.len == 0) return error.NoCertificate;
+            if (entry.signing_key == .mldsa) {
+                const cert = x509.Certificate.parse(entry.cert_chain[0]) catch return error.BadConfig;
+                if (!entry.signing_key.mldsa.matchesLeafSpki(cert.spki_der)) return error.BadConfig;
+            }
         }
         try validateGroupOrder(config.group_order);
         var seed: [kx.X25519Kx.seed_len]u8 = undefined;
@@ -641,7 +684,8 @@ pub const Server = struct {
             .allocator = allocator,
             .config = config,
             .x25519_pair = kx.X25519Kx.generateDeterministic(seed) catch return error.BadState,
-            .p256_pair = if (std.mem.indexOfScalar(KeyExchangeGroup, config.group_order, .secp256r1mlkem768) != null)
+            .p256_pair = if (std.mem.indexOfScalar(KeyExchangeGroup, config.group_order, .secp256r1mlkem768) != null or
+                std.mem.indexOfScalar(KeyExchangeGroup, config.group_order, .secp256r1) != null)
                 ecdh_p256.generate() catch return error.BadState
             else
                 null,
@@ -898,6 +942,7 @@ pub const Server = struct {
 
         var offered_tls13 = false;
         var x25519_share: ?[]const u8 = null;
+        var p256_share: ?[]const u8 = null;
         var hybrid_share: ?[]const u8 = null; // X25519MLKEM768 (post-quantum)
         var p256_hybrid_share: ?[]const u8 = null; // SecP256r1MLKEM768
         var p384_hybrid_share: ?[]const u8 = null; // SecP384r1MLKEM1024
@@ -914,6 +959,8 @@ pub const Server = struct {
         // 65536-bit set makes the check exact for every wire type value.
         var seen = std.bit_set.StaticBitSet(std.math.maxInt(u16) + 1).empty;
         self.selected_alpn = null;
+        self.selected_sni_index = null;
+        self.client_requested_ocsp = false;
         var it = tls_extension.Iterator.init(ext_block);
         while (try it.next()) |ext| {
             if (seen.isSet(ext.ext_type)) return error.BadHandshake;
@@ -937,6 +984,8 @@ pub const Server = struct {
                     while (shares.next() catch null) |entry| {
                         if (entry.group == .x25519 and entry.key_exchange.len == kx.X25519Kx.public_len) {
                             if (x25519_share == null) x25519_share = entry.key_exchange;
+                        } else if (entry.group == .secp256r1 and entry.key_exchange.len == ecdh_p256.public_length) {
+                            if (p256_share == null) p256_share = entry.key_exchange;
                         } else if (entry.group == .x25519mlkem768 and entry.key_exchange.len == hybrid_client_share_len) {
                             if (hybrid_share == null) hybrid_share = entry.key_exchange;
                         } else if (entry.group == .secp256r1mlkem768 and entry.key_exchange.len == p256_hybrid_client_share_len) {
@@ -953,6 +1002,13 @@ pub const Server = struct {
                     }
                 },
                 @backingInt(tls_extension.ExtensionType.alpn) => self.maybeSelectAlpn(ext.data),
+                @backingInt(tls_extension.ExtensionType.server_name) => {
+                    const host = try parseClientServerName(ext.data);
+                    if (host) |h| self.selected_sni_index = selectSniCertIndex(self.config.sni_certs, h);
+                },
+                @backingInt(tls_extension.ExtensionType.status_request) => {
+                    if (parseClientStatusRequest(ext.data)) self.client_requested_ocsp = true;
+                },
                 @backingInt(tls_extension.ExtensionType.psk_key_exchange_modes) => psk_dhe_ke = pskModesAllowDhe(ext.data),
                 @backingInt(tls_extension.ExtensionType.early_data) => {
                     // RFC 8446 §4.2.10: empty in ClientHello.
@@ -984,6 +1040,7 @@ pub const Server = struct {
             // RFC 8446 §4.1.2: the retried key_share must be exactly the group
             // the HRR selected; ignore shares for any other group.
             if (self.hrr_group != .x25519) x25519_share = null;
+            if (self.hrr_group != .secp256r1) p256_share = null;
             if (self.hrr_group != .x25519mlkem768) hybrid_share = null;
             if (self.hrr_group != .secp256r1mlkem768) p256_hybrid_share = null;
             if (self.hrr_group != .secp384r1mlkem1024) p384_hybrid_share = null;
@@ -1004,6 +1061,7 @@ pub const Server = struct {
                 .mlkem768 => mlkem768_share != null,
                 .mlkem1024 => mlkem1024_share != null,
                 .x25519 => x25519_share != null,
+                .secp256r1 => p256_share != null,
             };
             if (have) {
                 chosen = g;
@@ -1040,11 +1098,12 @@ pub const Server = struct {
         // signatures and never authorizes this proof.
         if (!self.resumed) {
             const algorithms = signature_algorithms orelse return error.MissingExtension;
-            if (!tls_signature_scheme.offers(algorithms, signingKeyScheme(&self.config.signing_key))) return error.BadHandshake;
+            if (!tls_signature_scheme.offers(algorithms, signingKeyScheme(self.activeSigningKey()))) return error.BadHandshake;
         }
 
         const selected_peer = switch (group) {
             .x25519 => x25519_share,
+            .secp256r1 => p256_share,
             .x25519mlkem768 => hybrid_share,
             .secp256r1mlkem768 => p256_hybrid_share,
             .secp384r1mlkem1024 => p384_hybrid_share,
@@ -1173,6 +1232,19 @@ pub const Server = struct {
                 var out = KexShared{ .len = 32 };
                 const ss = secret.declassify();
                 @memcpy(out.buf[0..32], &ss);
+                return out;
+            },
+            .secp256r1 => {
+                self.selected_group = .secp256r1;
+                if (self.p256_pair == null) {
+                    self.p256_pair = ecdh_p256.generate() catch return error.BadState;
+                }
+                const p256_pair = &self.p256_pair.?;
+                var ecdh_ss = ecdh_p256.sharedSecret(p256_pair.secret, peer[0..ecdh_p256.public_length].*) catch return error.BadHandshake;
+                defer secureZero(&ecdh_ss);
+                @memcpy(self.hybrid_keyshare[0..ecdh_p256.public_length], &p256_pair.public_sec1);
+                var out = KexShared{ .len = 32 };
+                @memcpy(out.buf[0..32], &ecdh_ss);
                 return out;
             },
         }
@@ -1446,6 +1518,7 @@ pub const Server = struct {
             .mlkem768 => try tls_keyshare.buildServerShare(&ks_buf, .{ .group = .mlkem768, .key_exchange = self.hybrid_keyshare[0..mlkem_ct_len] }),
             .mlkem1024 => try tls_keyshare.buildServerShare(&ks_buf, .{ .group = .mlkem1024, .key_exchange = self.hybrid_keyshare[0..mlkem1024_ct_len] }),
             .x25519 => try tls_keyshare.buildServerShare(&ks_buf, .{ .group = .x25519, .key_exchange = &self.x25519_pair.public_key }),
+            .secp256r1 => try tls_keyshare.buildServerShare(&ks_buf, .{ .group = .secp256r1, .key_exchange = self.hybrid_keyshare[0..ecdh_p256.public_length] }),
         };
         try ext_builder.addTyped(.key_share, ks);
         if (self.resumed) {
@@ -1495,10 +1568,27 @@ pub const Server = struct {
 
         var list: std.ArrayList(u8) = .empty;
         defer list.deinit(self.allocator);
-        for (self.config.cert_chain) |der| {
+        const chain = self.activeCertChain();
+        const signing_key = self.activeSigningKey();
+        const staple = if (self.client_requested_ocsp and signing_key.* != .mldsa) self.activeOcspStaple() else null;
+        for (chain, 0..) |der, i| {
             try appendU24(self.allocator, &list, der.len);
             try list.appendSlice(self.allocator, der);
-            try appendU16(self.allocator, &list, 0); // per-cert extensions: empty
+            if (i == 0 and staple != null and staple.?.len != 0) {
+                const ocsp = staple.?;
+                // CertificateEntry status_request extension (RFC 8446 §4.4.2.1):
+                // ext_type(5) + ext_len(4 + ocsp.len) + status_type(1) + u24(ocsp.len) + ocsp.
+                const ext_len = 4 + ocsp.len;
+                if (2 + 2 + ext_len > std.math.maxInt(u16)) return error.BadConfig;
+                try appendU16(self.allocator, &list, @intCast(2 + 2 + ext_len));
+                try appendU16(self.allocator, &list, @backingInt(tls_extension.ExtensionType.status_request));
+                try appendU16(self.allocator, &list, @intCast(ext_len));
+                try list.append(self.allocator, 1);
+                try appendU24(self.allocator, &list, ocsp.len);
+                try list.appendSlice(self.allocator, ocsp);
+            } else {
+                try appendU16(self.allocator, &list, 0); // per-cert extensions: empty
+            }
         }
         try appendU24(self.allocator, &body, list.items.len);
         try body.appendSlice(self.allocator, list.items);
@@ -1511,10 +1601,11 @@ pub const Server = struct {
         var in_buf: [cert_verify_input_max]u8 = undefined;
         const input = buildCertVerifyInput(&in_buf, server_cert_verify_context, th[0..th_len]);
 
+        const active_key = self.activeSigningKey();
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(self.allocator);
-        try appendU16(self.allocator, &body, signingKeyScheme(&self.config.signing_key).toInt());
-        switch (self.config.signing_key) {
+        try appendU16(self.allocator, &body, signingKeyScheme(active_key).toInt());
+        switch (active_key.*) {
             .ed25519 => |key| {
                 const sig = (key.sign(input, null) catch return error.SignatureFailed).toBytes();
                 try appendU16(self.allocator, &body, @intCast(sig.len));
@@ -2259,6 +2350,7 @@ pub const Client = struct {
     allocator: Allocator,
     suite: ?CipherSuite = null,
     x25519_pair: kx.X25519Kx.KeyPair,
+    p256_pair: ?ecdh_p256.KeyPair = null,
     hybrid_pair: ?kx.HybridKx.KeyPair = null,
     p256_mlkem_pair: ?*P256MlKemClientPair = null,
     p384_mlkem_pair: ?*P384MlKemClientPair = null,
@@ -2368,6 +2460,11 @@ pub const Client = struct {
             defer secureZero(&hybrid_seed);
             hybrid_pair = kx.HybridKx.generateDeterministic(hybrid_seed) catch return error.BadState;
         }
+        var p256_standalone_pair: ?ecdh_p256.KeyPair = null;
+        errdefer if (p256_standalone_pair) |*pair| secureZero(&pair.secret);
+        if (std.mem.indexOfScalar(tls_keyshare.NamedGroup, config.advertise_groups, .secp256r1) != null) {
+            p256_standalone_pair = ecdh_p256.generate() catch return error.BadState;
+        }
         var p256_mlkem_pair: ?*P256MlKemClientPair = null;
         errdefer if (p256_mlkem_pair) |pair| {
             pair.wipe();
@@ -2438,6 +2535,7 @@ pub const Client = struct {
         const client: Client = .{
             .allocator = allocator,
             .x25519_pair = kx.X25519Kx.generateDeterministic(seed) catch return error.BadState,
+            .p256_pair = p256_standalone_pair,
             .hybrid_pair = hybrid_pair,
             .p256_mlkem_pair = p256_mlkem_pair,
             .p384_mlkem_pair = p384_mlkem_pair,
@@ -2582,6 +2680,7 @@ pub const Client = struct {
 
     pub fn deinit(self: *Client) void {
         self.x25519_pair.wipe();
+        if (self.p256_pair) |*pair| secureZero(&pair.secret);
         if (self.hybrid_pair) |*pair| pair.wipe();
         if (self.p256_mlkem_pair) |pair| {
             pair.wipe();
@@ -2794,6 +2893,7 @@ pub const Client = struct {
     fn hasClientShareFor(self: *const Client, group: KeyExchangeGroup) bool {
         return switch (group) {
             .x25519 => true,
+            .secp256r1 => self.p256_pair != null,
             .x25519mlkem768 => self.offer_hybrid and self.hybrid_pair != null,
             .secp256r1mlkem768 => self.p256_mlkem_pair != null,
             .secp384r1mlkem1024 => self.p384_mlkem_pair != null,
@@ -2806,6 +2906,10 @@ pub const Client = struct {
     fn clientKeyShareEntry(self: *const Client, group: KeyExchangeGroup, hybrid_share: *[hybrid_client_share_len]u8) Error!tls_keyshare.Entry {
         return switch (group) {
             .x25519 => .{ .group = .x25519, .key_exchange = &self.x25519_pair.public_key },
+            .secp256r1 => if (self.p256_pair) |*pair|
+                .{ .group = .secp256r1, .key_exchange = &pair.public_sec1 }
+            else
+                error.UnsupportedGroup,
             .x25519mlkem768 => if (self.offer_hybrid) blk: {
                 hybrid_share.* = try self.hybridClientShare();
                 break :blk .{ .group = .x25519mlkem768, .key_exchange = hybrid_share };
@@ -3165,6 +3269,15 @@ pub const Client = struct {
                 defer secret.wipe();
                 var out = KexShared{ .len = kx.X25519Kx.shared_len };
                 out.buf[0..kx.X25519Kx.shared_len].* = secret.declassify();
+                return out;
+            },
+            .secp256r1 => {
+                if (peer.key_exchange.len != ecdh_p256.public_length) return error.BadHandshake;
+                const pair = if (self.p256_pair) |*v| v else return error.UnsupportedGroup;
+                var ecdh_ss = ecdh_p256.sharedSecret(pair.secret, peer.key_exchange[0..ecdh_p256.public_length].*) catch return error.BadHandshake;
+                defer secureZero(&ecdh_ss);
+                var out = KexShared{ .len = 32 };
+                @memcpy(out.buf[0..32], &ecdh_ss);
                 return out;
             },
             .x25519mlkem768 => {
@@ -5625,4 +5738,169 @@ test "quic key-update helpers match the SHA-256 quic_tls derivation and roll SHA
     const k1 = keyUpdateDirection(k0, &n48);
     try testing.expect(!std.mem.eql(u8, k0.keyBytes(), k1.keyBytes()));
     try testing.expectEqualSlices(u8, k0.hpBytes(), k1.hpBytes()); // hp never rolls
+}
+
+/// Parse RFC 6066 ClientHello `server_name` extension, returning the first
+/// `host_name` (type 0) or null if absent. Rejects malformed list framing.
+fn parseClientServerName(ext_data: []const u8) Error!?[]const u8 {
+    if (ext_data.len < 2) return error.BadHandshake;
+    const list_len = std.mem.readInt(u16, ext_data[0..2], .big);
+    if (list_len == 0 or 2 + @as(usize, list_len) != ext_data.len) return error.BadHandshake;
+    var off: usize = 2;
+    var host: ?[]const u8 = null;
+    while (off < ext_data.len) {
+        if (ext_data.len - off < 3) return error.BadHandshake;
+        const name_type = ext_data[off];
+        const name_len = std.mem.readInt(u16, ext_data[off + 1 ..][0..2], .big);
+        off += 3;
+        if (name_len == 0 or ext_data.len - off < name_len) return error.BadHandshake;
+        const value = ext_data[off .. off + name_len];
+        off += name_len;
+        if (name_type == 0) {
+            if (host != null) return error.BadHandshake;
+            host = value;
+        }
+    }
+    return host;
+}
+
+/// Parse RFC 6066 `status_request` (type 1 = OCSP). Returns true for valid OCSP requests.
+fn parseClientStatusRequest(ext_data: []const u8) bool {
+    if (ext_data.len < 5 or ext_data[0] != 1) return false;
+    const resp_len = std.mem.readInt(u16, ext_data[1..3], .big);
+    const req_off = 3 + @as(usize, resp_len);
+    if (req_off + 2 > ext_data.len) return false;
+    const exts_len = std.mem.readInt(u16, ext_data[req_off..][0..2], .big);
+    return req_off + 2 + @as(usize, exts_len) == ext_data.len;
+}
+
+fn sniPatternMatches(pattern: []const u8, host: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(pattern, host)) return true;
+    if (std.mem.startsWith(u8, pattern, "*.")) {
+        const suffix = pattern[1..]; // ".example.com"
+        if (host.len <= suffix.len) return false;
+        const dot = std.mem.indexOfScalar(u8, host, '.') orelse return false;
+        if (dot == 0) return false;
+        return std.ascii.eqlIgnoreCase(host[dot..], suffix);
+    }
+    return false;
+}
+
+fn selectSniCertIndex(sni_certs: []const SniCert, host: []const u8) ?usize {
+    for (sni_certs, 0..) |entry, idx| {
+        for (entry.server_names) |pattern| {
+            if (sniPatternMatches(pattern, host)) return idx;
+        }
+    }
+    return null;
+}
+
+test "quic standalone secp256r1 completes direct 1-RTT and HRR handshakes" {
+    const alloc = testing.allocator;
+    var fs: FeatServer = undefined;
+    try fs.init();
+    var cfg = fs.config();
+    cfg.group_order = &.{.secp256r1};
+
+    // Direct 1-RTT with secp256r1.
+    {
+        var server = try Server.init(alloc, cfg);
+        defer server.deinit();
+        var client = try featClient(alloc, .{ .advertise_groups = &.{.secp256r1} });
+        defer client.deinit();
+        try featPump(alloc, &server, &client);
+        try testing.expectEqual(KeyExchangeGroup.secp256r1, server.keyExchangeGroup());
+        try testing.expectEqual(@as(?KeyExchangeGroup, .secp256r1), client.keyExchangeGroup());
+        try testing.expect(!server.sentHelloRetryRequest());
+    }
+    // HRR fallback to secp256r1.
+    {
+        var server = try Server.init(alloc, cfg);
+        defer server.deinit();
+        var client = try featClient(alloc, .{ .offer_key_share = false, .advertise_groups = &.{ .x25519, .secp256r1 } });
+        defer client.deinit();
+        try featPump(alloc, &server, &client);
+        try testing.expect(server.sentHelloRetryRequest());
+        try testing.expectEqual(KeyExchangeGroup.secp256r1, server.keyExchangeGroup());
+        try testing.expectEqual(@as(?KeyExchangeGroup, .secp256r1), client.keyExchangeGroup());
+    }
+}
+
+test "quic SNI selection, OCSP staple gating, and PQ no-OCSP isolation" {
+    const alloc = testing.allocator;
+    var root_buf: [768]u8 = undefined;
+    var leaf_buf: [768]u8 = undefined;
+    const fx = try makeHandshakeTrustFixture(&root_buf, &leaf_buf);
+    const default_key = try Ed25519.KeyPair.generateDeterministic(@splat(0x71));
+    var def_buf: [768]u8 = undefined;
+    const def_cert = try x509_verify.mintEd25519CertExt(&def_buf, "QUIC Test Root", "default.test", default_key.public_key.toBytes(), fx.root_key, 1_704_067_200, 1_924_991_999, .{ .dns_names = &.{"default.test"}, .key_usage_digital_signature = true });
+    const fake_ocsp = [_]u8{ 0x30, 0x03, 0x0a, 0x01, 0x00 };
+    const sni_entries = [_]SniCert{.{
+        .server_names = &.{"*.example.test"},
+        .cert_chain = &.{fx.leaf},
+        .signing_key = .{ .ed25519 = fx.leaf_key },
+        .ocsp_staple = &fake_ocsp,
+    }};
+    var server = try Server.init(alloc, .{
+        .cert_chain = &.{def_cert},
+        .signing_key = .{ .ed25519 = default_key },
+        .alpn_protocols = &.{"h3"},
+        .transport_params = .{ .initial_source_connection_id = "s" },
+        .sni_certs = &sni_entries,
+        .ocsp_staple = &fake_ocsp,
+    });
+    defer server.deinit();
+
+    // Client requests *.example.test + status_request → SNI cert chosen + staple present.
+    const trust = ServerTrust{
+        .trust_anchors = &.{fx.root},
+        .server_name = "quic.example.test",
+        .now_unix_seconds = feat_now,
+        .issuer_policy = .ed25519_only,
+        .proof_schemes = &.{.ed25519},
+        .ocsp_policy = .request,
+    };
+    var client = try featClient(alloc, .{ .server_trust = trust });
+    defer client.deinit();
+    try client.startHandshake();
+    const ch = try client.takeFlight(.initial);
+    defer alloc.free(ch);
+    try server.feedCrypto(.initial, ch);
+    try testing.expectEqual(@as(?usize, 0), server.selected_sni_index);
+    try testing.expect(server.client_requested_ocsp);
+    const sh = try server.takeFlight(.initial);
+    defer alloc.free(sh);
+    const hs = try server.takeFlight(.handshake);
+    defer alloc.free(hs);
+    // CertificateEntry must carry the status_request extension with fake_ocsp bytes.
+    try testing.expect(std.mem.indexOf(u8, hs, &fake_ocsp) != null);
+
+    // Without status_request: no staple emitted even when configured.
+    var server2 = try Server.init(alloc, .{
+        .cert_chain = &.{def_cert},
+        .signing_key = .{ .ed25519 = default_key },
+        .alpn_protocols = &.{"h3"},
+        .transport_params = .{ .initial_source_connection_id = "s" },
+        .sni_certs = &sni_entries,
+        .ocsp_staple = &fake_ocsp,
+    });
+    defer server2.deinit();
+    var client2 = try featClient(alloc, .{});
+    defer client2.deinit();
+    try client2.startHandshake();
+    const ch2 = try client2.takeFlight(.initial);
+    defer alloc.free(ch2);
+    try server2.feedCrypto(.initial, ch2);
+    try testing.expect(!server2.client_requested_ocsp);
+    const sh2 = try server2.takeFlight(.initial);
+    defer alloc.free(sh2);
+    const hs2 = try server2.takeFlight(.handshake);
+    defer alloc.free(hs2);
+    try testing.expect(std.mem.indexOf(u8, hs2, &fake_ocsp) == null);
+
+    // Helper checks: single-label wildcard refuses nested subdomains and malformed SNI fails.
+    try testing.expect(sniPatternMatches("*.example.test", "API.EXAMPLE.TEST"));
+    try testing.expect(!sniPatternMatches("*.example.test", "a.b.example.test"));
+    try testing.expect(!sniPatternMatches("*.example.test", "example.test"));
+    try testing.expectError(error.BadHandshake, parseClientServerName(&.{ 0x00, 0x00 }));
 }

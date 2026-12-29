@@ -503,6 +503,67 @@ fn spaceIndex(level: EncryptionLevel) SpaceIndex {
     };
 }
 
+/// Integer-math RFC 9002 §7.7 token-bucket pacer for 1-RTT application data.
+/// Rate = 5 * cwnd / (4 * smoothed_rtt) bytes/ns once an RTT sample exists,
+/// with a burst allowance of `initial_window_packets * max_datagram` so small
+/// flights and tests proceed immediately.
+pub const Pacer = struct {
+    max_datagram: u64 = 1252,
+    tokens: u64 = initial_window_packets * 1252,
+    last_refill_ns: ?u64 = null,
+
+    pub fn init(max_datagram: u64) Pacer {
+        return .{ .max_datagram = max_datagram, .tokens = initial_window_packets * max_datagram };
+    }
+
+    fn burstCap(self: *const Pacer) u64 {
+        return initial_window_packets * self.max_datagram;
+    }
+
+    fn refill(self: *Pacer, now_ns: u64, cwnd: u64, has_rtt: bool, smoothed_rtt_ns: u64) void {
+        if (!has_rtt or smoothed_rtt_ns == 0) {
+            self.tokens = self.burstCap();
+            self.last_refill_ns = now_ns;
+            return;
+        }
+        const prev = self.last_refill_ns orelse {
+            self.tokens = self.burstCap();
+            self.last_refill_ns = now_ns;
+            return;
+        };
+        if (now_ns <= prev) return;
+        const dt = now_ns - prev;
+        // rate_bytes = dt * (5 * cwnd) / (4 * smoothed_rtt_ns) using u128 to avoid overflow.
+        const num: u128 = @as(u128, dt) * @as(u128, cwnd) * 5;
+        const den: u128 = @as(u128, smoothed_rtt_ns) * 4;
+        const added: u64 = @intCast(@min(@as(u128, self.burstCap()), num / den));
+        self.tokens = @min(self.burstCap(), self.tokens +| added);
+        self.last_refill_ns = now_ns;
+    }
+
+    pub fn canSend(self: *Pacer, now_ns: u64, bytes: u64, cwnd: u64, has_rtt: bool, smoothed_rtt_ns: u64) bool {
+        if (!has_rtt or smoothed_rtt_ns == 0) return true;
+        self.refill(now_ns, cwnd, has_rtt, smoothed_rtt_ns);
+        return self.tokens >= bytes;
+    }
+
+    pub fn nextSendNs(self: *Pacer, now_ns: u64, bytes: u64, cwnd: u64, has_rtt: bool, smoothed_rtt_ns: u64) u64 {
+        if (!has_rtt or smoothed_rtt_ns == 0) return now_ns;
+        self.refill(now_ns, cwnd, has_rtt, smoothed_rtt_ns);
+        if (self.tokens >= bytes) return now_ns;
+        const deficit: u128 = bytes - self.tokens;
+        const den: u128 = @max(@as(u128, 1), @as(u128, cwnd) * 5);
+        const wait_ns: u64 = @intCast((deficit * @as(u128, smoothed_rtt_ns) * 4 + den - 1) / den);
+        return now_ns +| @max(wait_ns, 1);
+    }
+
+    pub fn onPacketSent(self: *Pacer, now_ns: u64, bytes: u64, cwnd: u64, has_rtt: bool, smoothed_rtt_ns: u64) void {
+        if (!has_rtt or smoothed_rtt_ns == 0) return;
+        self.refill(now_ns, cwnd, has_rtt, smoothed_rtt_ns);
+        self.tokens -|= bytes;
+    }
+};
+
 /// The loss-recovery + congestion controller (RFC 9002). Owns the three
 /// per-space sent registries, the shared RTT estimator, the PTO backoff
 /// counter, and the NewReno congestion window. The driver calls:
@@ -521,6 +582,11 @@ pub const Recovery = struct {
 
     /// PTO exponential-backoff counter (§6.2.1): pto is scaled by 2^pto_count.
     pto_count: u32 = 0,
+
+    /// Counter of the highest ECN-CE mark seen per packet-number space (RFC 9002 §7.1).
+    ecn_ce_seen: [3]u64 = .{ 0, 0, 0 },
+    /// Integer-math 1-RTT packet pacer (RFC 9002 §7.7).
+    pacer: Pacer = .{},
 
     sent: [3]SentRegistry,
 
@@ -618,6 +684,7 @@ pub const Recovery = struct {
             .allocator = allocator,
             .rtt = RttEstimator.init(),
             .cc = Congestion.init(opts.max_datagram),
+            .pacer = Pacer.init(opts.max_datagram),
             .max_ack_delay_ns = opts.max_ack_delay_ns,
             .sent = .{
                 SentRegistry.init(opts.max_sent),
@@ -662,7 +729,32 @@ pub const Recovery = struct {
         const max_datagram = self.cc.max_datagram;
         self.cc = Congestion.init(max_datagram);
         self.rtt = RttEstimator.init();
+        self.pacer = Pacer.init(max_datagram);
+        self.ecn_ce_seen = .{ 0, 0, 0 };
         self.pto_count = 0;
+    }
+
+    /// Record an inbound ACK's ECN-CE count (RFC 9002 §7.1). When `ecn_ce`
+    /// strictly increases over the highest count observed in this packet-number
+    /// space, trigger one congestion event (rate-limited per recovery period).
+    pub fn onEcnCeCount(self: *Recovery, level: EncryptionLevel, ecn_ce: u64, sent_ns: u64, now_ns: u64) void {
+        const idx = @backingInt(spaceIndex(level));
+        if (ecn_ce > self.ecn_ce_seen[idx]) {
+            self.ecn_ce_seen[idx] = ecn_ce;
+            self.cc.onCongestionEvent(sent_ns, now_ns);
+        }
+    }
+
+    pub fn canPaceSend(self: *Recovery, now_ns: u64, bytes: u64) bool {
+        return self.pacer.canSend(now_ns, bytes, self.cc.congestion_window, self.rtt.has_sample, self.rtt.smoothed_rtt);
+    }
+
+    pub fn nextPaceSendNs(self: *Recovery, now_ns: u64, bytes: u64) u64 {
+        return self.pacer.nextSendNs(now_ns, bytes, self.cc.congestion_window, self.rtt.has_sample, self.rtt.smoothed_rtt);
+    }
+
+    pub fn onPacedPacketSent(self: *Recovery, now_ns: u64, bytes: u64) void {
+        self.pacer.onPacketSent(now_ns, bytes, self.cc.congestion_window, self.rtt.has_sample, self.rtt.smoothed_rtt);
     }
 
     // -----------------------------------------------------------------------
@@ -717,6 +809,18 @@ pub const Recovery = struct {
         ack_delay_ns: u64,
         now_ns: u64,
     ) Allocator.Error!AckOutcome {
+        return self.onAckReceivedWithEcn(level, newly_acked, largest_acked, ack_delay_ns, null, now_ns);
+    }
+
+    pub fn onAckReceivedWithEcn(
+        self: *Recovery,
+        level: EncryptionLevel,
+        newly_acked: []const u64,
+        largest_acked: u64,
+        ack_delay_ns: u64,
+        ecn_ce: ?u64,
+        now_ns: u64,
+    ) Allocator.Error!AckOutcome {
         self.lost_scratch.clearRetainingCapacity();
         self.acked_scratch.clearRetainingCapacity();
         const reg = self.registry(level);
@@ -750,6 +854,15 @@ pub const Recovery = struct {
                 const sample = now_ns - largest_send_ns;
                 self.rtt.update(sample, ack_delay_ns, self.max_ack_delay_ns, self.handshake_confirmed);
                 rtt_updated = true;
+            }
+        }
+
+        // ECN-CE congestion feedback (RFC 9002 §7.1): use the largest
+        // newly-acked packet's send time so duplicate CE marks inside one
+        // recovery period do not re-halve cwnd.
+        if (ecn_ce) |ce| {
+            if (largest_newly_acked != null) {
+                self.onEcnCeCount(level, ce, largest_send_ns, now_ns);
             }
         }
 
@@ -2089,6 +2202,33 @@ test "Recovery snapshot preserves padded non-ack-eliciting in-flight packet" {
     _ = try restored.onAckReceived(.initial, &.{0}, 0, 0, 20 * ms);
     try testing.expectEqual(@as(u64, 0), source.bytesInFlight());
     try testing.expectEqual(source.bytesInFlight(), restored.bytesInFlight());
+}
+
+test "Recovery ECN-CE feedback halves cwnd once per increase and Pacer gates bursts" {
+    const allocator = testing.allocator;
+    var rec = Recovery.init(allocator, .{ .max_datagram = 1252 });
+    defer rec.deinit();
+    const init_cwnd = rec.congestionWindow();
+    rec.onEcnCeCount(.application, 1, 10 * ms, 20 * ms);
+    try testing.expectEqual(init_cwnd / 2, rec.congestionWindow());
+    // Same ECN-CE count must not halve again.
+    rec.onEcnCeCount(.application, 1, 25 * ms, 30 * ms);
+    try testing.expectEqual(init_cwnd / 2, rec.congestionWindow());
+    // Higher ECN-CE outside prior recovery period halves again.
+    rec.onEcnCeCount(.application, 2, 25 * ms, 40 * ms);
+    try testing.expectEqual(init_cwnd / 4, rec.congestionWindow());
+
+    // Pacer allows initial burst, then waits after draining tokens with RTT known.
+    rec.rtt.update(100 * ms, 0, default_max_ack_delay_ns, true);
+    var sent: usize = 0;
+    while (rec.canPaceSend(100 * ms, 1252) and sent < 20) : (sent += 1) {
+        rec.onPacedPacketSent(100 * ms, 1252);
+    }
+    try testing.expectEqual(@as(usize, initial_window_packets), sent);
+    try testing.expect(!rec.canPaceSend(100 * ms, 1252));
+    const ready_at = rec.nextPaceSendNs(100 * ms, 1252);
+    try testing.expect(ready_at > 100 * ms);
+    try testing.expect(rec.canPaceSend(ready_at, 1252));
 }
 
 test "Recovery snapshot capture and atomic replacement survive every allocation failure" {

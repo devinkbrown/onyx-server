@@ -266,6 +266,7 @@ pub fn quicGroupFor(group: supported_groups.NamedGroup) ?quic_handshake.KeyExcha
         .mlkem768 => .mlkem768,
         .mlkem1024 => .mlkem1024,
         .x25519 => .x25519,
+        .secp256r1 => .secp256r1,
         else => null,
     };
 }
@@ -517,7 +518,7 @@ pub const WebTransportListener = struct {
     /// fields yet and they are not carried in `Snapshot` (integrator work).
     quic_enable_early_data: bool = false,
     /// Server key-exchange group order (HRR + key_share choice).
-    quic_group_order_buf: [quic_handshake.max_groups]quic_handshake.KeyExchangeGroup = .{ .x25519mlkem768, .x25519, .x25519, .x25519, .x25519, .x25519, .x25519 },
+    quic_group_order_buf: [quic_handshake.max_groups]quic_handshake.KeyExchangeGroup = .{ .x25519mlkem768, .x25519, .x25519, .x25519, .x25519, .x25519, .x25519, .x25519 },
     quic_group_order_len: usize = quic_handshake.default_group_order.len,
 
     /// Install the operator QUIC policy. Resumption draws a fresh random
@@ -1893,10 +1894,27 @@ pub const WebTransportListener = struct {
                 break;
             }
         }
-        // Remove both demux keys (free the owned key strings).
+        // Remove all demux keys belonging to this connection (including rotated SCIDs).
         self.unindexCid(conn.initDcidSlice());
         self.unindexCid(conn.scidSlice());
+        self.unindexConnectionCids(conn);
         self.destroyConnection(conn);
+    }
+
+    fn unindexConnectionCids(self: *WebTransportListener, conn: *const Connection) void {
+        for (conn.conn.local_cids) |entry| {
+            if (entry.active) self.unindexCid(entry.cid.slice());
+        }
+    }
+
+    pub fn indexRotatedScid(self: *WebTransportListener, conn: *Connection, cid: []const u8) !void {
+        for (self.conns.items, 0..) |slot, i| {
+            if (slot == conn) {
+                try self.indexCid(cid, i);
+                return;
+            }
+        }
+        return error.ConnectionNotFound;
     }
 
     fn unindexCid(self: *WebTransportListener, cid: []const u8) void {

@@ -749,7 +749,7 @@ const ServerHandshakeSnapshot = struct {
     }
 
     fn validate(self: *const ServerHandshakeSnapshot) SnapshotError!void {
-        if (self.selected_group > 6 or self.peer_params_wire.len > snapshot_max_handshake_bytes or
+        if (self.selected_group > 7 or self.peer_params_wire.len > snapshot_max_handshake_bytes or
             self.transcript.len > snapshot_max_handshake_bytes or self.recv.len > snapshot_max_handshake_bytes or
             self.out_initial.len > snapshot_max_handshake_bytes or self.out_handshake.len > snapshot_max_handshake_bytes)
             return error.SnapshotTooLarge;
@@ -1164,6 +1164,7 @@ fn captureServerHandshake(allocator: Allocator, source: *const quic_handshake.Se
         .mlkem512 => 4,
         .mlkem768 => 5,
         .mlkem1024 => 6,
+        .secp256r1 => 7,
     };
     const hybrid = if (group != 0) source.hybrid_keyshare else @as(@FieldType(quic_handshake.Server, "hybrid_keyshare"), @splat(0));
     const part: ServerHandshakeSnapshot = .{
@@ -1393,6 +1394,17 @@ pub const Conn = struct {
     /// here so the layer above (HTTP/3 / WebTransport) can consume it. Bounded.
     recv_datagrams: std.ArrayList(PendingDatagram),
     max_recv_datagrams: usize = 256,
+    /// Enable RFC 9002 §7.7 send pacing for 1-RTT STREAM/DATAGRAM bursts.
+    enable_pacing: bool = true,
+    /// Bounded local SCID rotation table (cap 8) and peer DCID pool (cap 8).
+    local_cids: [max_cid_entries]CidEntry = @splat(.{}),
+    peer_cids: [max_cid_entries]CidEntry = @splat(.{}),
+    local_cid_next_seq: u64 = 1,
+    pending_new_cids: [max_cid_entries]quic_frame.NewConnectionIdFrame = undefined,
+    pending_new_cid_len: usize = 0,
+    pending_retire_cids: [max_cid_entries]u64 = @splat(0),
+    pending_retire_cid_len: usize = 0,
+    peer_seq0_retired: bool = false,
     /// Next stream id this endpoint will assign for `openStream` (client bidi
     /// starts at 0, server bidi at 1 — RFC 9000 §2.1).
     next_bidi_stream: u64,
@@ -1537,6 +1549,126 @@ pub const Conn = struct {
         std.crypto.secureZero(u8, &self.initial_secret_dcid);
         self.discardRetryToken();
         self.* = undefined;
+    }
+
+    pub const max_cid_entries: usize = 8;
+    pub const CidEntry = struct {
+        active: bool = false,
+        seq: u64 = 0,
+        cid: ConnectionId = .{ .len = 0, .bytes = @splat(0) },
+        reset_token: [16]u8 = @splat(0),
+    };
+
+    pub fn issueNewConnectionId(self: *Conn, cid_bytes: []const u8, reset_token: [16]u8, retire_prior_to: u64) Error!u64 {
+        if (cid_bytes.len == 0 or cid_bytes.len > quic_packet.max_connection_id_len) return error.MalformedPacket;
+        const limit: usize = @intCast(@min(@as(u64, max_cid_entries), if (self.handshake.peerTransportParams()) |tp| (tp.active_connection_id_limit orelse 2) else 2));
+        var active_count: usize = 1; // seq 0 (initial scid) counted unless retired
+        for (self.local_cids) |entry| if (entry.active and entry.seq >= retire_prior_to) {
+            active_count += 1;
+        };
+        if (active_count >= limit or self.pending_new_cid_len >= max_cid_entries) return error.BufferExceeded;
+        const seq = self.local_cid_next_seq;
+        if (retire_prior_to > seq) return error.MalformedPacket;
+        var slot_idx: ?usize = null;
+        for (&self.local_cids, 0..) |*entry, i| {
+            if (!entry.active) {
+                slot_idx = i;
+                break;
+            }
+        }
+        const idx = slot_idx orelse return error.BufferExceeded;
+        var ncid = quic_frame.NewConnectionIdFrame{
+            .sequence_number = seq,
+            .retire_prior_to = retire_prior_to,
+            .cid_len = @intCast(cid_bytes.len),
+            .stateless_reset_token = reset_token,
+        };
+        @memcpy(ncid.cid[0..cid_bytes.len], cid_bytes);
+        self.local_cids[idx] = .{
+            .active = true,
+            .seq = seq,
+            .cid = ConnectionId.init(cid_bytes) catch return error.MalformedPacket,
+            .reset_token = reset_token,
+        };
+        self.pending_new_cids[self.pending_new_cid_len] = ncid;
+        self.pending_new_cid_len += 1;
+        self.local_cid_next_seq += 1;
+        return seq;
+    }
+
+    fn onNewConnectionId(self: *Conn, ncid: quic_frame.NewConnectionIdFrame) void {
+        if (ncid.retire_prior_to > ncid.sequence_number or ncid.cid_len == 0 or ncid.cid_len > 20) {
+            self.close(transport_error_protocol_violation);
+            return;
+        }
+        // Ignore duplicates for already stored seq.
+        for (&self.peer_cids) |*entry| {
+            if (entry.active and entry.seq == ncid.sequence_number) return;
+        }
+        var active_count: usize = 0;
+        var free_slot: ?usize = null;
+        for (&self.peer_cids, 0..) |*entry, i| {
+            if (entry.active) {
+                if (entry.seq < ncid.retire_prior_to) {
+                    entry.active = false;
+                    if (self.pending_retire_cid_len < max_cid_entries) {
+                        self.pending_retire_cids[self.pending_retire_cid_len] = entry.seq;
+                        self.pending_retire_cid_len += 1;
+                    }
+                    if (free_slot == null) free_slot = i;
+                } else {
+                    active_count += 1;
+                }
+            } else if (free_slot == null) {
+                free_slot = i;
+            }
+        }
+        const idx = free_slot orelse return;
+        if (active_count >= max_cid_entries) return;
+        const parsed = ConnectionId.init(ncid.cid[0..ncid.cid_len]) catch return;
+        self.peer_cids[idx] = .{
+            .active = true,
+            .seq = ncid.sequence_number,
+            .cid = parsed,
+            .reset_token = ncid.stateless_reset_token,
+        };
+        if (ncid.retire_prior_to > 0 and !self.peer_seq0_retired) {
+            self.peer_seq0_retired = true;
+            if (self.pending_retire_cid_len < max_cid_entries) {
+                self.pending_retire_cids[self.pending_retire_cid_len] = 0;
+                self.pending_retire_cid_len += 1;
+            }
+        }
+        if (ncid.retire_prior_to > 0) self.dcid = parsed;
+    }
+
+    fn onRetireConnectionId(self: *Conn, seq: u64) void {
+        if (seq >= self.local_cid_next_seq) {
+            self.close(transport_error_protocol_violation);
+            return;
+        }
+        var active_after: usize = 0;
+        var found = false;
+        for (&self.local_cids) |*entry| {
+            if (!entry.active) continue;
+            if (entry.seq == seq) {
+                entry.active = false;
+                found = true;
+            } else {
+                active_after += 1;
+            }
+        }
+        if (seq == 0 and !found) {
+            // Retiring seq 0 when no rotated SCID remains active violates RFC 9000 §19.16.
+            if (active_after == 0) {
+                self.close(transport_error_protocol_violation);
+                return;
+            }
+            return;
+        }
+        if (!found) {
+            self.close(transport_error_protocol_violation);
+        }
     }
 
     /// Capture the complete mutable state of an established server connection
@@ -1767,6 +1899,7 @@ pub const Conn = struct {
             4 => .mlkem512,
             5 => .mlkem768,
             6 => .mlkem1024,
+            7 => .secp256r1,
             else => return error.InvalidSnapshot,
         };
         hs.hybrid_keyshare = snapshot.handshake.hybrid_keyshare;
@@ -2726,6 +2859,8 @@ pub const Conn = struct {
                             self.peerInitialStreamDataLimit(m.stream_id);
                         self.peer_max_stream_data.put(self.allocator, m.stream_id, @max(cur, m.limit)) catch {};
                     },
+                    .NEW_CONNECTION_ID => |ncid| self.onNewConnectionId(ncid),
+                    .RETIRE_CONNECTION_ID => |rcid| self.onRetireConnectionId(rcid.sequence_number),
                     else => {},
                 }
             }
@@ -2742,7 +2877,7 @@ pub const Conn = struct {
         // and the engine has just advanced this space's `largest_acked`.
         if (result.newly_acked_count > 0) {
             if (self.engine.space(level).largest_acked) |la| {
-                try self.onAckProcessed(level, la, now);
+                try self.onAckProcessed(level, la, result.ecn_ce, now);
             }
         }
 
@@ -3473,12 +3608,26 @@ pub const Conn = struct {
             }
             self.pending_path_responses.clearRetainingCapacity();
         }
+        if (self.pending_new_cid_len > 0) {
+            for (self.pending_new_cids[0..self.pending_new_cid_len]) |ncid| {
+                try quic_frame.encodeFrame(&payload, self.allocator, .{ .NEW_CONNECTION_ID = ncid });
+                ack_eliciting = true;
+            }
+            self.pending_new_cid_len = 0;
+        }
+        if (self.pending_retire_cid_len > 0) {
+            for (self.pending_retire_cids[0..self.pending_retire_cid_len]) |seq| {
+                try quic_frame.encodeFrame(&payload, self.allocator, .{ .RETIRE_CONNECTION_ID = .{ .sequence_number = seq } });
+                ack_eliciting = true;
+            }
+            self.pending_retire_cid_len = 0;
+        }
 
         // Whether the congestion window still admits ack-eliciting data. ACKs are
         // not in flight, so an ACK-only packet always goes out; STREAM/DATAGRAM
-        // data is gated by `canSend` (RFC 9002 §7).
+        // data is gated by `canSend` (RFC 9002 §7) and optional RFC 9002 §7.7 pacing.
         const pto_probe = self.pto_probe_pending;
-        const cwnd_open = self.recovery.canSend(max_datagram) or pto_probe;
+        const cwnd_open = (self.recovery.canSend(max_datagram) and (!self.enable_pacing or self.recovery.canPaceSend(now, max_datagram))) or pto_probe;
         var send_txn = StreamSendTransaction.init(self);
 
         if (cwnd_open) {
@@ -3530,7 +3679,7 @@ pub const Conn = struct {
         // window admits more and data remains. `recovery.canSend` re-checks the
         // in-flight total after each recorded send, so this loop naturally stops
         // at one congestion window per call; the rest drains on later calls.
-        while (self.recovery.canSend(max_datagram) and self.anyStreamSendable() and recovery_checkpoint.canRecord(&self.recovery, .application)) {
+        while (self.recovery.canSend(max_datagram) and (!self.enable_pacing or self.recovery.canPaceSend(now, max_datagram)) and self.anyStreamSendable() and recovery_checkpoint.canRecord(&self.recovery, .application)) {
             switch (self.prepareAppPacket(now)) {
                 .allow => {},
                 .limit_close => {
@@ -3627,6 +3776,7 @@ pub const Conn = struct {
         };
 
         try self.recordSent(.application, pn, protected.len, ack_eliciting, frames, now, recovery_checkpoint);
+        if (ack_eliciting and self.enable_pacing) self.recovery.onPacedPacketSent(now, protected.len);
         self.engine.space(.application).onAckSent();
     }
 
@@ -4224,6 +4374,8 @@ pub const Conn = struct {
             (self.role == .server and self.handshake_done_pending) or
             (self.recovery.handshake_confirmed and self.send.crypto_application.pending() > 0) or
             self.pending_path_responses.items.len > 0 or
+            self.pending_new_cid_len > 0 or
+            self.pending_retire_cid_len > 0 or
             (data_window_open and (self.pending_datagrams.items.len > 0 or self.anyStreamSendable())) or
             self.pto_probe_pending;
     }
@@ -4324,13 +4476,14 @@ pub const Conn = struct {
     /// Feed an inbound ACK's newly-acked packet numbers to the recovery layer:
     /// sample RTT, detect loss, update the congestion window, and re-queue any
     /// lost frames for retransmission. `level` selects the packet-number space.
-    fn onAckProcessed(self: *Conn, level: EncryptionLevel, largest_acked: u64, now: u64) Error!void {
+    fn onAckProcessed(self: *Conn, level: EncryptionLevel, largest_acked: u64, ecn_ce: ?u64, now: u64) Error!void {
         const pto_count_before = self.recovery.pto_count;
-        const outcome = try self.recovery.onAckReceived(
+        const outcome = try self.recovery.onAckReceivedWithEcn(
             level,
             self.newly_acked.items,
             largest_acked,
             0, // ack_delay: our peer encodes 0 (we send delay=0); decoded ns = 0.
+            ecn_ce,
             now,
         );
         // RFC 9002 §6.2.1: a client does not reset PTO backoff on an ACK of an
@@ -8819,4 +8972,31 @@ test "quic security: forged unauthenticated Initial header before real server In
     var buf: [64]u8 = undefined;
     const n = lb.server.readStream(sid, &buf);
     try testing.expectEqualSlices(u8, "post-forged-initial-ok", buf[0..n]);
+}
+
+test "QUIC CID rotation exchanges NEW_CONNECTION_ID and RETIRE_CONNECTION_ID" {
+    const alloc = testing.allocator;
+    const lb = try Loopback.init(alloc);
+    defer lb.deinit(alloc);
+    try driveHandshake(alloc, lb);
+    try testing.expect(lb.server.isEstablished() and lb.client.isEstablished());
+
+    const new_cid = [_]u8{ 0xca, 0xfe, 0xba, 0xbe, 0x01, 0x02 };
+    const token: [16]u8 = @splat(0x7a);
+    // retire_prior_to=1 retires initial seq 0 on peer when sent.
+    const seq = try lb.server.issueNewConnectionId(&new_cid, token, 0);
+    try testing.expectEqual(@as(u64, 1), seq);
+    _ = try pump(alloc, &lb.server, &lb.client);
+    var found_peer = false;
+    for (lb.client.peer_cids) |entry| {
+        if (entry.active and entry.seq == 1 and std.mem.eql(u8, entry.cid.slice(), &new_cid)) {
+            found_peer = true;
+        }
+    }
+    try testing.expect(found_peer);
+
+    // Peer retiring an unknown sequence number must close with PROTOCOL_VIOLATION.
+    lb.server.onRetireConnectionId(99);
+    try testing.expect(lb.server.closing);
+    try testing.expectEqual(@as(?u64, transport_error_protocol_violation), lb.server.close_error);
 }

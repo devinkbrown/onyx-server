@@ -941,6 +941,8 @@ pub const IntakeResult = struct {
     /// Number of newly-acknowledged outbound packets appended to the caller's
     /// `newly_acked` list by inbound ACK processing.
     newly_acked_count: usize = 0,
+    /// Maximum ECN-CE count reported by any ACK_ECN frame in this packet.
+    ecn_ce: ?u64 = null,
     /// True when the packet number had already been received (or fell below the
     /// evicted replay floor), so the packet's frames were ignored.
     duplicate: bool = false,
@@ -1102,6 +1104,9 @@ pub const Engine = struct {
                         self.allocator,
                     );
                     result.newly_acked_count += newly_acked.items.len - before;
+                    if (ack.ecn) |ecn| {
+                        if (result.ecn_ce == null or ecn.ecn_ce > result.ecn_ce.?) result.ecn_ce = ecn.ecn_ce;
+                    }
                 },
                 .CRYPTO => |c| {
                     ack_eliciting = true;
@@ -1134,11 +1139,10 @@ pub const Engine = struct {
                     // the ACK; the driver acts on it if it cares.
                     ack_eliciting = true;
                 },
-                .MAX_DATA, .MAX_STREAM_DATA => {
-                    // RFC 9000 §13.2.1: ack-eliciting. The send-side flow-control
-                    // limits these raise are applied by the connection driver,
-                    // which re-walks the decoded frames; the engine only owes the
-                    // ACK here.
+                .MAX_DATA, .MAX_STREAM_DATA, .NEW_CONNECTION_ID, .RETIRE_CONNECTION_ID => {
+                    // RFC 9000 §13.2.1: ack-eliciting. Connection-id rotation and
+                    // flow-control updates are handled by the connection driver;
+                    // the engine only owes the ACK here.
                     ack_eliciting = true;
                 },
                 .OTHER => |o| {
