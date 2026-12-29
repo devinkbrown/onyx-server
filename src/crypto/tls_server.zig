@@ -4579,30 +4579,46 @@ fn sniEntrySigningKey(entry: SniCert) ?SigningKey {
     return null;
 }
 
-/// Whether `leaf_der`'s subjectPublicKey algorithm matches the type of `key`
-/// (the key that will produce this leaf's CertificateVerify). For ML-DSA keys
-/// the check is strict and verifies exact SPKI binding.
+/// Whether `leaf_der`'s subjectPublicKey algorithm and exact public key match
+/// `key` (the key that will produce this leaf's CertificateVerify). Fails
+/// closed on malformed certificates or unsupported SPKIs.
 fn leafKeyKindMatches(leaf_der: []const u8, key: SigningKey) bool {
+    const spki_der = if (x509.Certificate.parse(leaf_der)) |cert|
+        cert.spki_der
+    else |err| switch (err) {
+        // RFC 8737 tls-alpn-01 leaves carry the critical acmeIdentifier
+        // extension; still parse the TBS header strictly and match exact SPKI.
+        error.UnsupportedCriticalExtension => x509.extractSpkiDerForOwnLeaf(leaf_der) catch return false,
+        else => return false,
+    };
     switch (key) {
-        .mldsa => |mldsa| {
-            const cert = x509.Certificate.parse(leaf_der) catch return false;
-            return mldsa.matchesLeafSpki(cert.spki_der);
-        },
-        .composite => |comp| {
-            const cert = x509.Certificate.parse(leaf_der) catch return false;
-            return comp.matchesLeafSpki(cert.spki_der);
-        },
+        .mldsa => |mldsa| return mldsa.matchesLeafSpki(spki_der),
+        .composite => |comp| return comp.matchesLeafSpki(spki_der),
         else => {},
     }
-    const cert = x509.Certificate.parse(leaf_der) catch return true;
-    const pk = x509.extractPublicKey(cert.spki_der) catch return true;
-    const want: std.meta.Tag(x509.SubjectPublicKey) = switch (key) {
-        .rsa => .rsa,
-        .ecdsa_p256 => .ecdsa_p256,
-        .ed25519 => .ed25519,
+    const pk = x509.extractPublicKey(spki_der) catch return false;
+    return switch (key) {
+        .rsa => |rsa_key| switch (pk) {
+            .rsa => |rpk| std.mem.eql(u8, trimLeadingZeros(rpk.modulus), trimLeadingZeros(rsa_key.n)) and
+                std.mem.eql(u8, trimLeadingZeros(rpk.exponent), trimLeadingZeros(rsa_key.e)),
+            else => false,
+        },
+        .ecdsa_p256 => |ec_key| switch (pk) {
+            .ecdsa_p256 => |sec1| sec1.len == 65 and std.crypto.timing_safe.eql([65]u8, sec1[0..65].*, ec_key.public_key.toUncompressedSec1()),
+            else => false,
+        },
+        .ed25519 => |ed_key| switch (pk) {
+            .ed25519 => |raw| raw.len == 32 and std.crypto.timing_safe.eql([32]u8, raw[0..32].*, ed_key.public_key.toBytes()),
+            else => false,
+        },
         .mldsa, .composite => unreachable,
     };
-    return std.meta.activeTag(pk) == want;
+}
+
+fn trimLeadingZeros(bytes: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < bytes.len and bytes[i] == 0) i += 1;
+    return bytes[i..];
 }
 
 /// RFC 9345: whether `key` produces exactly the TLS 1.3 handshake-signature

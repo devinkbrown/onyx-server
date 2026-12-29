@@ -180,6 +180,7 @@ pub fn encodeVersion(allocator: std.mem.Allocator, snap: Snapshot, version: u16)
     if (!tls12_tail and !representableAsV3(snap)) return error.BadState;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
+    errdefer if (out.items.len != 0) std.crypto.secureZero(u8, out.items);
     try appendInt(&out, allocator, i32, snap.fd);
     switch (snap.state.engine) {
         .tls13 => |rs| {
@@ -287,6 +288,16 @@ fn decodeLayout(bytes: []const u8, tls12_tail: bool) Error!Snapshot {
         },
         else => return error.BadEngine,
     };
+    errdefer switch (state.engine) {
+        .tls13 => |*rs| {
+            std.crypto.secureZero(u8, &rs.client_app_secret);
+            std.crypto.secureZero(u8, &rs.server_app_secret);
+            std.crypto.secureZero(u8, &rs.exporter_master_secret);
+        },
+        .tls12 => |*rs| {
+            std.crypto.secureZero(u8, std.mem.asBytes(&rs.keys));
+        },
+    };
     state.pending_recv = try r.take(try r.int(u32));
     const pending_out = try r.take(try r.int(u32));
     const certfp = try r.take(try r.byte());
@@ -311,6 +322,7 @@ fn decodeLayout(bytes: []const u8, tls12_tail: bool) Error!Snapshot {
         @memcpy(&rs.ku_prefix, try r.take(4));
     }
     var channel_binding: ?[32]u8 = null;
+    errdefer if (channel_binding) |*cb| std.crypto.secureZero(u8, cb);
     if (state.engine == .tls12 and tls12_tail) {
         const present = try r.boolean();
         const value = (try r.take(32))[0..32].*;

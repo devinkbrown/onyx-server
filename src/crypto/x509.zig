@@ -439,6 +439,46 @@ pub fn ParsedCertificate(comptime max_dns_names: usize, comptime max_ip_addresse
 
 pub const Certificate = ParsedCertificate(DefaultMaxDnsNames, DefaultMaxIpAddresses);
 
+/// Extract `SubjectPublicKeyInfo` DER from a server's own leaf certificate
+/// without failing on critical extensions (e.g. RFC 8737 `acmeIdentifier`).
+/// Never use this for peer certificate validation; use `Certificate.parse`.
+pub fn extractSpkiDerForOwnLeaf(der: []const u8) Error![]const u8 {
+    if (der.len == 0) return error.EmptyInput;
+    if (der.len > MaxDerLen) return error.Oversize;
+
+    var top = DerReader.init(der);
+    const cert_seq = try top.readExpected(Tag.sequence);
+    try top.expectEmpty();
+
+    var body = try top.child(cert_seq);
+    const tbs = try body.readExpected(Tag.sequence);
+    const sig_alg = try body.readExpected(Tag.sequence);
+    _ = try parseAlgorithmOid(body, sig_alg);
+    const signature = try body.readExpected(Tag.bit_string);
+    if (signature.value.len == 0 or signature.value[0] != 0) return error.InvalidBitString;
+    _ = try parseBitString(signature);
+    try body.expectEmpty();
+
+    var tbs_reader = try body.child(tbs);
+    if (tbs_reader.hasRemaining() and try tbs_reader.peekTag() == Tag.context_0_constructed) {
+        try parseVersion(tbs_reader, try tbs_reader.readTlv());
+    }
+    const serial = try tbs_reader.readExpected(Tag.integer);
+    try validatePositiveInteger(serial.value);
+    const tbs_sig_alg = try tbs_reader.readExpected(Tag.sequence);
+    if (!std.mem.eql(u8, tbs_sig_alg.raw, sig_alg.raw)) return error.InvalidCertificate;
+    _ = try tbs_reader.readExpected(Tag.sequence); // issuer
+    const validity = try tbs_reader.readExpected(Tag.sequence);
+    var validity_reader = try tbs_reader.child(validity);
+    _ = try parseTime(try validity_reader.readTlv());
+    _ = try parseTime(try validity_reader.readTlv());
+    try validity_reader.expectEmpty();
+    _ = try tbs_reader.readExpected(Tag.sequence); // subject
+    const spki = try tbs_reader.readExpected(Tag.sequence);
+    try validateSpki(tbs_reader, spki);
+    return spki.raw;
+}
+
 pub fn parse(der: []const u8) Error!Certificate {
     return Certificate.parse(der);
 }

@@ -2948,9 +2948,11 @@ pub const Services = struct {
         try self.validateNewPassword(password);
 
         var salt: [salt_len]u8 = undefined;
+        defer secureZero(salt[0..]);
         self.store.io.randomSecure(&salt) catch self.store.io.random(&salt);
 
         var hash: [hash_len]u8 = undefined;
+        defer secureZero(hash[0..]);
         try hashPassword(&hash, password, &salt, self.cfg.pbkdf2_rounds);
 
         const record = AccountRecord{
@@ -5961,6 +5963,7 @@ fn hashPassword(out: *[hash_len]u8, password: []const u8, salt: *const [salt_len
 fn verifyPassword(record: AccountRecord, password: []const u8, rounds: u32) ServiceError!void {
     try validatePassword(password);
     var candidate: [hash_len]u8 = undefined;
+    defer secureZero(candidate[0..]);
     try hashPassword(&candidate, password, &record.salt, rounds);
     if (!std.crypto.timing_safe.eql([hash_len]u8, candidate, record.hash)) return error.AuthFailed;
 }
@@ -5968,6 +5971,7 @@ fn verifyPassword(record: AccountRecord, password: []const u8, rounds: u32) Serv
 fn rejectMissingAccount(password: []const u8, rounds: u32) ServiceError!void {
     try validatePassword(password);
     var candidate: [hash_len]u8 = undefined;
+    defer secureZero(candidate[0..]);
     try hashPassword(&candidate, password, &missing_account_salt, rounds);
 }
 

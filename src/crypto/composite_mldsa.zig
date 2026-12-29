@@ -14,6 +14,8 @@
 //! AlgorithmIdentifier parameters MUST be absent (not even ASN.1 NULL).
 const std = @import("std");
 const random_mod = @import("random.zig");
+const p256_ct = @import("p256_ct.zig");
+const p384_ct = @import("p384_ct.zig");
 
 const MLDSA44 = std.crypto.sign.mldsa.MLDSA44;
 const MLDSA65 = std.crypto.sign.mldsa.MLDSA65;
@@ -24,6 +26,8 @@ const EcdsaP256Sha512 = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P256, std.cry
 const EcdsaP384Sha512 = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P384, std.crypto.hash.sha2.Sha512);
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Sha512 = std.crypto.hash.sha2.Sha512;
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const HmacSha512 = std.crypto.auth.hmac.sha2.HmacSha512;
 
 pub const domain_prefix = "CompositeAlgorithmSignatures2025";
 pub const max_context_len: usize = 255;
@@ -160,21 +164,21 @@ pub const SigningKey = struct {
     mldsa_seed: [32]u8,
     trad_seed: [48]u8,
 
-    /// Hedged signing for live TLS/X.509 credentials using OS entropy for the
-    /// ML-DSA noise input (FIPS 204 §5.2).
+    /// Hedged signing for live TLS/X.509 credentials using OS entropy for both
+    /// ML-DSA noise (FIPS 204 §5.2) and ECDSA hedged nonce derivation.
     pub fn sign(self: *const SigningKey, message: []const u8, ctx: []const u8, out: []u8) Error!usize {
-        var noise: [32]u8 = undefined;
-        defer std.crypto.secureZero(u8, &noise);
-        random_mod.fillOsEntropy(&noise) catch return error.SigningFailed;
-        return self.signWithNoise(message, ctx, out, noise);
+        var entropy: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &entropy);
+        random_mod.fillOsEntropy(&entropy) catch return error.SigningFailed;
+        return self.signWithNoise(message, ctx, out, entropy[0..32].*, entropy[32..64].*);
     }
 
     /// Deterministic signing for test vectors and reproducible checks.
     pub fn signDeterministic(self: *const SigningKey, message: []const u8, ctx: []const u8, out: []u8) Error!usize {
-        return self.signWithNoise(message, ctx, out, null);
+        return self.signWithNoise(message, ctx, out, null, null);
     }
 
-    fn signWithNoise(self: *const SigningKey, message: []const u8, ctx: []const u8, out: []u8, mldsa_noise: ?[32]u8) Error!usize {
+    fn signWithNoise(self: *const SigningKey, message: []const u8, ctx: []const u8, out: []u8, mldsa_noise: ?[32]u8, ecdsa_noise: ?[32]u8) Error!usize {
         var mp_buf: [max_m_prime_len]u8 = undefined;
         const m_prime = try buildMPrime(&mp_buf, self.profile, message, ctx);
         const inner_ctx = self.profile.label();
@@ -188,9 +192,9 @@ pub const SigningKey = struct {
         };
         const t_len = switch (self.profile) {
             .mldsa44_ed25519_sha512, .mldsa65_ed25519_sha512 => try signEd25519(self.trad_seed[0..32].*, m_prime, out[m_len..]),
-            .mldsa44_ecdsa_p256_sha256 => try signEcdsa(EcdsaP256Sha256, self.trad_seed[0..32].*, m_prime, out[m_len..]),
-            .mldsa65_ecdsa_p256_sha512 => try signEcdsa(EcdsaP256Sha512, self.trad_seed[0..32].*, m_prime, out[m_len..]),
-            .mldsa65_ecdsa_p384_sha512, .mldsa87_ecdsa_p384_sha512 => try signEcdsa(EcdsaP384Sha512, self.trad_seed, m_prime, out[m_len..]),
+            .mldsa44_ecdsa_p256_sha256 => try signEcdsaP256Ct(Sha256, self.trad_seed[0..32].*, m_prime, ecdsa_noise, out[m_len..]),
+            .mldsa65_ecdsa_p256_sha512 => try signEcdsaP256Ct(Sha512, self.trad_seed[0..32].*, m_prime, ecdsa_noise, out[m_len..]),
+            .mldsa65_ecdsa_p384_sha512, .mldsa87_ecdsa_p384_sha512 => try signEcdsaP384Ct(self.trad_seed, m_prime, ecdsa_noise, out[m_len..]),
         };
         return m_len + t_len;
     }
@@ -311,13 +315,29 @@ fn ed25519MatchesSpki(seed: [32]u8, expected_pk: []const u8) bool {
 }
 
 fn ecdsaMatchesSpki(comptime EcdsaScheme: type, seed: [EcdsaScheme.SecretKey.encoded_length]u8, expected_pk: []const u8) bool {
-    var sk = EcdsaScheme.SecretKey.fromBytes(seed) catch return false;
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&sk));
-    var kp = EcdsaScheme.KeyPair.fromSecretKey(sk) catch return false;
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
-    const derived = kp.public_key.toUncompressedSec1();
-    if (expected_pk.len != derived.len) return false;
-    return std.crypto.timing_safe.eql([derived.len]u8, derived, expected_pk[0..derived.len].*);
+    if (comptime EcdsaScheme.SecretKey.encoded_length == 32) {
+        if (expected_pk.len != 65) return false;
+        var d = p256_ct.Scalar.fromBytes(seed) orelse return false;
+        defer d.wipe();
+        if (d.isZeroBit() == 1) return false;
+        var q = p256_ct.mulBaseCt(seed);
+        defer q.wipe();
+        const aff = q.affine() orelse return false;
+        const derived = [_]u8{0x04} ++ aff.x ++ aff.y;
+        return std.crypto.timing_safe.eql([65]u8, derived, expected_pk[0..65].*);
+    } else if (comptime EcdsaScheme.SecretKey.encoded_length == 48) {
+        if (expected_pk.len != 97) return false;
+        var d = p384_ct.Scalar.fromBytes(seed) orelse return false;
+        defer d.wipe();
+        if (d.isZeroBit() == 1) return false;
+        var q = p384_ct.mulBaseCt(seed);
+        defer q.wipe();
+        const aff = q.affine() orelse return false;
+        const derived = [_]u8{0x04} ++ aff.x ++ aff.y;
+        return std.crypto.timing_safe.eql([97]u8, derived, expected_pk[0..97].*);
+    } else {
+        @compileError("unsupported ECDSA curve size in composite_mldsa");
+    }
 }
 
 fn signMldsa(comptime Dsa: type, seed: [32]u8, msg: []const u8, ctx: []const u8, noise: ?[32]u8, out: []u8) Error!usize {
@@ -356,17 +376,166 @@ fn verifyEcdsa(comptime EcdsaScheme: type, pk_bytes: []const u8, msg: []const u8
     return true;
 }
 
-fn signEcdsa(comptime EcdsaScheme: type, seed: [EcdsaScheme.SecretKey.encoded_length]u8, msg: []const u8, out: []u8) Error!usize {
-    var sk = EcdsaScheme.SecretKey.fromBytes(seed) catch return error.SigningFailed;
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&sk));
-    var kp = EcdsaScheme.KeyPair.fromSecretKey(sk) catch return error.SigningFailed;
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
-    const sig = kp.sign(msg, null) catch return error.SigningFailed;
-    var der_buf: [EcdsaScheme.Signature.der_encoded_length_max]u8 = undefined;
-    const der = sig.toDer(&der_buf);
-    if (out.len < der.len) return error.OutputTooSmall;
-    @memcpy(out[0..der.len], der);
-    return der.len;
+fn deriveNonceCt(
+    comptime Hmac: type,
+    comptime scalar_len: usize,
+    comptime Scalar: type,
+    comptime h_len: usize,
+    h: [h_len]u8,
+    secret_key: [scalar_len]u8,
+    noise: ?[32]u8,
+) [scalar_len]u8 {
+    const v_len = Hmac.mac_length;
+    var key: [v_len]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &key);
+    var m: [v_len + 1 + 32 + scalar_len + h_len]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &m);
+    const m_v = m[0..v_len];
+    const m_i = &m[v_len];
+    @memset(m_v, 0x01);
+    m_i.* = 0x00;
+    if (noise) |n| @memcpy(m[v_len + 1 ..][0..32], &n);
+    @memcpy(m[v_len + 1 + 32 ..][0..scalar_len], &secret_key);
+    @memcpy(m[m.len - h_len ..], &h);
+
+    var tmp: [v_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &tmp);
+    Hmac.create(&tmp, &m, &key);
+    key = tmp;
+    Hmac.create(&tmp, m_v, &key);
+    m_v.* = tmp;
+    m_i.* = 0x01;
+    Hmac.create(&tmp, &m, &key);
+    key = tmp;
+    Hmac.create(&tmp, m_v, &key);
+    m_v.* = tmp;
+    while (true) {
+        Hmac.create(&tmp, m_v, &key);
+        m_v.* = tmp;
+        const cand_bytes: [scalar_len]u8 = m_v[0..scalar_len].*;
+        if (Scalar.fromBytes(cand_bytes)) |cand| {
+            if (cand.isZeroBit() == 0) return cand_bytes;
+        }
+        m_i.* = 0x00;
+        Hmac.create(&tmp, m[0 .. v_len + 1], &key);
+        key = tmp;
+        Hmac.create(&tmp, m_v, &key);
+        m_v.* = tmp;
+    }
+}
+
+fn encodeDerScalarPair(comptime scalar_len: usize, r: *const [scalar_len]u8, s: *const [scalar_len]u8, out: []u8) Error!usize {
+    var r_first: usize = 0;
+    while (r_first < scalar_len - 1 and r[r_first] == 0) r_first += 1;
+    const r_pad = @intFromBool(r[r_first] & 0x80 != 0);
+    const r_content = (scalar_len - r_first) + r_pad;
+
+    var s_first: usize = 0;
+    while (s_first < scalar_len - 1 and s[s_first] == 0) s_first += 1;
+    const s_pad = @intFromBool(s[s_first] & 0x80 != 0);
+    const s_content = (scalar_len - s_first) + s_pad;
+
+    const seq_body = 2 + r_content + 2 + s_content;
+    var seq_len_hdr: [3]u8 = undefined;
+    const hdr_len = encodeLen(&seq_len_hdr, seq_body);
+    const total = 1 + hdr_len + seq_body;
+    if (out.len < total) return error.OutputTooSmall;
+
+    var pos: usize = 0;
+    out[pos] = 0x30;
+    pos += 1;
+    @memcpy(out[pos..][0..hdr_len], seq_len_hdr[0..hdr_len]);
+    pos += hdr_len;
+
+    out[pos] = 0x02;
+    out[pos + 1] = @intCast(r_content);
+    pos += 2;
+    if (r_pad != 0) {
+        out[pos] = 0;
+        pos += 1;
+    }
+    @memcpy(out[pos..][0 .. scalar_len - r_first], r[r_first..]);
+    pos += scalar_len - r_first;
+
+    out[pos] = 0x02;
+    out[pos + 1] = @intCast(s_content);
+    pos += 2;
+    if (s_pad != 0) {
+        out[pos] = 0;
+        pos += 1;
+    }
+    @memcpy(out[pos..][0 .. scalar_len - s_first], s[s_first..]);
+    pos += scalar_len - s_first;
+    return pos;
+}
+
+fn signEcdsaP256Ct(comptime Hash: type, seed: [32]u8, msg: []const u8, noise: ?[32]u8, out: []u8) Error!usize {
+    var d = p256_ct.Scalar.fromBytes(seed) orelse return error.SigningFailed;
+    defer d.wipe();
+    if (d.isZeroBit() == 1) return error.SigningFailed;
+
+    var digest: [Hash.digest_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &digest);
+    Hash.hash(msg, &digest, .{});
+    const Hmac = if (comptime Hash.digest_length == 32) HmacSha256 else HmacSha512;
+    var k_bytes = deriveNonceCt(Hmac, 32, p256_ct.Scalar, Hash.digest_length, digest, seed, noise);
+    defer std.crypto.secureZero(u8, &k_bytes);
+
+    var k = p256_ct.Scalar.fromBytes(k_bytes) orelse return error.SigningFailed;
+    defer k.wipe();
+    if (k.isZeroBit() == 1) return error.SigningFailed;
+
+    var big_r = p256_ct.mulBaseCt(k_bytes);
+    defer big_r.wipe();
+    const r_aff = big_r.affine() orelse return error.SigningFailed;
+    const r = p256_ct.Scalar.fromBytesReduce(r_aff.x);
+    if (r.isZeroBit() == 1) return error.SigningFailed;
+
+    const e = p256_ct.Scalar.fromBytesReduce(digest[0..32].*);
+    var k_inv = k.invert();
+    defer k_inv.wipe();
+    var rd = r.mul(d);
+    defer rd.wipe();
+    const s = k_inv.mul(e.add(rd));
+    if (s.isZeroBit() == 1) return error.SigningFailed;
+
+    const r_bytes = r.toBytes();
+    const s_bytes = s.toBytes();
+    return encodeDerScalarPair(32, &r_bytes, &s_bytes, out);
+}
+
+fn signEcdsaP384Ct(seed: [48]u8, msg: []const u8, noise: ?[32]u8, out: []u8) Error!usize {
+    var d = p384_ct.Scalar.fromBytes(seed) orelse return error.SigningFailed;
+    defer d.wipe();
+    if (d.isZeroBit() == 1) return error.SigningFailed;
+
+    var digest: [Sha512.digest_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &digest);
+    Sha512.hash(msg, &digest, .{});
+    var k_bytes = deriveNonceCt(HmacSha512, 48, p384_ct.Scalar, Sha512.digest_length, digest, seed, noise);
+    defer std.crypto.secureZero(u8, &k_bytes);
+
+    var k = p384_ct.Scalar.fromBytes(k_bytes) orelse return error.SigningFailed;
+    defer k.wipe();
+    if (k.isZeroBit() == 1) return error.SigningFailed;
+
+    var big_r = p384_ct.mulBaseCt(k_bytes);
+    defer big_r.wipe();
+    const r_aff = big_r.affine() orelse return error.SigningFailed;
+    const r = p384_ct.Scalar.fromBytesReduce(r_aff.x);
+    if (r.isZeroBit() == 1) return error.SigningFailed;
+
+    const e = p384_ct.Scalar.fromBytesReduce(digest[0..48].*);
+    var k_inv = k.invert();
+    defer k_inv.wipe();
+    var rd = r.mul(d);
+    defer rd.wipe();
+    const s = k_inv.mul(e.add(rd));
+    if (s.isZeroBit() == 1) return error.SigningFailed;
+
+    const r_bytes = r.toBytes();
+    const s_bytes = s.toBytes();
+    return encodeDerScalarPair(48, &r_bytes, &s_bytes, out);
 }
 
 const Tlv = struct { body: []const u8, rest: []const u8 };
@@ -548,4 +717,22 @@ test "composite_mldsa: all 6 RFC 10073 profiles round-trip, reject independent t
     // Reject non-canonical multi-byte DER lengths (e.g. 0x82 0x00 0x01).
     try testing.expectError(error.InvalidDer, readTlv(&.{ 0x30, 0x82, 0x00, 0x01, 0x00 }, 0x30));
     try testing.expectError(error.InvalidDer, readTlv(&.{ 0x30, 0x83, 0x00, 0x01, 0x00 }, 0x30));
+
+    // Reject zero and >= n scalars in constant-time ECDSA SPKI matching and signing.
+    var zero_sk = SigningKey{ .profile = .mldsa44_ecdsa_p256_sha256, .mldsa_seed = @splat(0x21), .trad_seed = @splat(0) };
+    defer zero_sk.wipe();
+    var out_buf: [max_signature_len]u8 = undefined;
+    var zero_p256: [65]u8 = @splat(0);
+    zero_p256[0] = 0x04;
+    var zero_p384: [97]u8 = @splat(0);
+    zero_p384[0] = 0x04;
+    try testing.expectError(error.SigningFailed, zero_sk.signDeterministic(msg, "", &out_buf));
+    try testing.expect(!ecdsaMatchesSpki(EcdsaP256Sha256, @splat(0), &zero_p256));
+    try testing.expect(!ecdsaMatchesSpki(EcdsaP384Sha512, @splat(0), &zero_p384));
+    var p256_n: [32]u8 = undefined;
+    std.mem.writeInt(u256, &p256_n, p256_ct.n_int, .big);
+    try testing.expect(!ecdsaMatchesSpki(EcdsaP256Sha256, p256_n, &zero_p256));
+    var p384_n: [48]u8 = undefined;
+    std.mem.writeInt(u384, &p384_n, p384_ct.n_int, .big);
+    try testing.expect(!ecdsaMatchesSpki(EcdsaP384Sha512, p384_n, &zero_p384));
 }

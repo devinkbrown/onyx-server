@@ -279,6 +279,7 @@ pub const TlsConn = struct {
         self.send_buf.deinit(self.allocator);
         self.discardUnpublished();
         self.unpublished.deinit(self.allocator);
+        if (self.plain_buf.items.len != 0) std.crypto.secureZero(u8, self.plain_buf.items);
         self.plain_buf.deinit(self.allocator);
         self.write_buf.deinit(self.allocator);
         if (self.ocsp_owned12) |bytes| self.allocator.free(bytes);
@@ -310,6 +311,12 @@ pub const TlsConn = struct {
         cfg.ecdsa_p256_signing_key = validation.lease.key_pair;
         cfg.signing_key = null;
         cfg.rsa_signing_key = null;
+        cfg.mldsa_signing_key = null;
+        cfg.composite_signing_key = null;
+        cfg.pq_cert_chain = &.{};
+        cfg.pq_signing_key = null;
+        cfg.ech_keys = &.{};
+        cfg.ech_retry_config_list = &.{};
         cfg.alpn_protocols = &acme_alpn_protocols;
         cfg.sni_certs = &.{};
         cfg.ocsp_staple = &.{};
@@ -3676,4 +3683,50 @@ test "RFC 8737 tls-alpn-01: only a live challenge overrides the listener's ALPN 
         }
         try std.testing.expect(!conn.isAcmeTlsAlpn01());
     }
+}
+
+test "RFC 8737 tls-alpn-01: acmeConfig13 clears PQ, composite, and ECH fields" {
+    const alloc = std.testing.allocator;
+    const composite_mldsa = @import("../crypto/composite_mldsa.zig");
+    const tls_mldsa_sign = @import("../crypto/tls_mldsa_sign.zig");
+    const fake_ech_key = [_]tls_server.EchKey{.{
+        .config = "placeholder-ech-config",
+        .private_key = @splat(0x33),
+    }};
+    const fake_pq_chain = [_][]const u8{"placeholder-pq-leaf"};
+    const base: tls_server.Config = .{
+        .cert_chain = &.{"placeholder-leaf"},
+        .signing_key = try Ed25519.KeyPair.generateDeterministic(@splat(0x41)),
+        .mldsa_signing_key = try tls_mldsa_sign.SigningKey.fromSeed(.mldsa65, @splat(0x42)),
+        .composite_signing_key = composite_mldsa.SigningKey{
+            .profile = .mldsa65_ed25519_sha512,
+            .mldsa_seed = @splat(0x43),
+            .trad_seed = @splat(0x44),
+        },
+        .pq_cert_chain = &fake_pq_chain,
+        .pq_signing_key = try tls_mldsa_sign.SigningKey.fromSeed(.mldsa65, @splat(0x45)),
+        .ech_keys = &fake_ech_key,
+        .ech_retry_config_list = "placeholder-retry",
+    };
+    var challenge_buf: [acme_challenge.max_tls_alpn01_cert_len]u8 = undefined;
+    var minted = try acme_runner.mintTlsAlpn01(std.testing.io, &challenge_buf, "pq.example.test", "tok.thumb", 1_735_689_600);
+    defer ecdsa_p256.wipeKeyPair(&minted.key_pair);
+    var validation: TlsConn.AcmeValidation = .{
+        .lease = .{ .cert_len = @intCast(minted.der.len), .cert = @splat(0), .key_pair = minted.key_pair },
+        .chain = .{minted.der},
+    };
+    @memcpy(validation.lease.cert[0..minted.der.len], minted.der);
+    validation.chain[0] = validation.lease.certDer();
+    const acme_cfg = TlsConn.acmeConfig13(base, &validation);
+    try std.testing.expect(acme_cfg.signing_key == null);
+    try std.testing.expect(acme_cfg.rsa_signing_key == null);
+    try std.testing.expect(acme_cfg.mldsa_signing_key == null);
+    try std.testing.expect(acme_cfg.composite_signing_key == null);
+    try std.testing.expectEqual(@as(usize, 0), acme_cfg.pq_cert_chain.len);
+    try std.testing.expect(acme_cfg.pq_signing_key == null);
+    try std.testing.expectEqual(@as(usize, 0), acme_cfg.ech_keys.len);
+    try std.testing.expectEqual(@as(usize, 0), acme_cfg.ech_retry_config_list.len);
+    try std.testing.expect(acme_cfg.ecdsa_p256_signing_key != null);
+    var srv = try tls_server.Server.init(alloc, acme_cfg);
+    defer srv.deinit();
 }

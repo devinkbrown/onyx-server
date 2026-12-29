@@ -85,10 +85,12 @@ pub fn handleRegister(self: anytype, conn: *ConnState, parsed: *const irc_line.L
         if (self.config.mail_sender) |ms| {
             if (self.config.crypto_io) |io| {
                 var tok_bytes: [16]u8 = undefined;
+                defer std.crypto.secureZero(u8, &tok_bytes);
                 io.random(&tok_bytes);
                 const now_u: u64 = @intCast(@max(0, self.nowMs()));
                 if (svc.beginEmailVerification(&self.account_verifies, account, email, &tok_bytes, now_u, &scratch)) |token| {
                     var body_buf: [512]u8 = undefined;
+                    defer std.crypto.secureZero(u8, &body_buf);
                     const body = std.fmt.bufPrint(&body_buf, "Hello {s},\r\n\r\nYour verification code for {s} is: {s}\r\n\r\nConfirm it on IRC with:  VERIFY {s}\r\n\r\nIf you did not request this, ignore this message.\r\n", .{ account, self.serverName(), token, token }) catch "";
                     if (body.len != 0) ms.enqueue(email, "Verify your account", body);
                     try channelNotice(conn, "A verification code was emailed to {s}; confirm it with: VERIFY <code>", .{email});
@@ -1000,8 +1002,10 @@ pub fn handleResetpass(self: anytype, conn: *ConnState, parsed: *const irc_line.
     }
 
     var rand_bytes: [reset_token_hex_len / 2]u8 = undefined;
+    defer std.crypto.secureZero(u8, &rand_bytes);
     io.random(&rand_bytes);
     var token_buf: [reset_token_hex_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &token_buf);
     const hex = "0123456789abcdef";
     for (rand_bytes, 0..) |b, i| {
         token_buf[i * 2] = hex[b >> 4];
@@ -1012,6 +1016,7 @@ pub fn handleResetpass(self: anytype, conn: *ConnState, parsed: *const irc_line.
     // `email` borrows `ai`, which lives until this function returns; enqueue
     // dupes it, so no separate copy is needed.
     var body_buf: [640]u8 = undefined;
+    defer std.crypto.secureZero(u8, &body_buf);
     const body = std.fmt.bufPrint(&body_buf, "Hello {s},\r\n\r\nA password reset was requested for your account on {s}.\r\n\r\nReset code: {s}\r\n\r\nSet a new password on IRC with:\r\n  RESETPASS {s} {s} <new-password>\r\n\r\nThis code expires in 15 minutes. If you did not request this, ignore this message.\r\n", .{ account, self.serverName(), token_buf[0..], account, token_buf[0..] }) catch "";
     if (body.len != 0) ms.enqueue(email, "Password reset code", body);
     try resetGenericReply(self, conn);
