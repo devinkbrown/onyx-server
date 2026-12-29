@@ -1219,8 +1219,10 @@ pub fn build(b: *std.Build) void {
     // freestanding).
     const wasm_cadencevox = b.createModule(.{ .root_source_file = b.path("src/substrate/cadencevox_adpcm.zig"), .target = wasm_target, .optimize = optimize_release_small, .strip = true });
     const wasm_cadencevis = b.createModule(.{ .root_source_file = b.path("src/substrate/cadencevis_delta.zig"), .target = wasm_target, .optimize = optimize_release_small, .strip = true });
+    const wasm_cadence_dsp = b.createModule(.{ .root_source_file = b.path("src/wasm/cadence_dsp.zig"), .target = wasm_target, .optimize = optimize_release_small, .strip = true });
     wasm_mod.addImport("cadencevox_adpcm", wasm_cadencevox);
     wasm_mod.addImport("cadencevis_delta", wasm_cadencevis);
+    wasm_mod.addImport("cadence_dsp", wasm_cadence_dsp);
     const wasm = b.addExecutable(.{ .name = "cadence", .root_module = wasm_mod });
     wasm.entry = .disabled; // a library of exports, not an entry-point program
     wasm.rdynamic = true; // keep the `export fn`s in the final module

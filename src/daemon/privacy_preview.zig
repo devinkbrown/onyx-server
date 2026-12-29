@@ -294,13 +294,37 @@ pub fn evaluate(server: anytype, conn: anytype, req: Request) EvaluateError!Prev
     }
 }
 
+/// Render a single versioned machine-readable line for clients (P07 schema v=1).
+pub fn formatStructured(preview: *const Preview, out: []u8) ![]const u8 {
+    var rot_buf: [24]u8 = undefined;
+    const rot_text: []const u8 = if (preview.rotation_days) |d|
+        std.fmt.bufPrint(&rot_buf, "{d}", .{d}) catch "none"
+    else
+        "none";
+    return std.fmt.bufPrint(
+        out,
+        "PRIVACY SCHEMA v=1 kind={s} host={s} source={s} linkability={s} real_addr={s} oper_visible={s} rotation_days={s}",
+        .{
+            preview.kind.token(),
+            preview.publicHost(),
+            preview.source_label,
+            preview.linkability.token(),
+            if (preview.real_address_hidden) "hidden" else "exposed",
+            if (preview.oper_real_host_visible) "true" else "false",
+            rot_text,
+        },
+    );
+}
+
 pub fn handle(server: anytype, conn: anytype, args: []const []const u8) !void {
-    const req = parseSubcommand(args) catch {
+    const structured = args.len != 0 and std.ascii.eqlIgnoreCase(args[0], "STRUCTURED");
+    const sub_args = if (structured) args[1..] else args;
+    const req = parseSubcommand(sub_args) catch {
         try server.failReply(
             conn,
             "PRIVACY",
             "INVALID_USAGE",
-            "Usage: PRIVACY [CURRENT|OFF|DEFAULT|PERSONA <name>|LOGIN <account>|HOST <host>]",
+            "Usage: PRIVACY [STRUCTURED] [CURRENT|OFF|DEFAULT|PERSONA <name>|LOGIN <account>|HOST <host>]",
         );
         return;
     };
@@ -319,13 +343,19 @@ pub fn handle(server: anytype, conn: anytype, args: []const []const u8) !void {
         return;
     };
 
+    var line_buf: [512]u8 = undefined;
+    if (structured) {
+        const line = formatStructured(&preview, &line_buf) catch return;
+        try server.noticeTo(conn, line);
+        return;
+    }
+
     var rot_buf: [24]u8 = undefined;
     const rot_text: []const u8 = if (preview.rotation_days) |d|
         std.fmt.bufPrint(&rot_buf, "{d}", .{d}) catch "none"
     else
         "none";
 
-    var line_buf: [512]u8 = undefined;
     const summary = std.fmt.bufPrint(
         &line_buf,
         "PRIVACY PREVIEW kind={s} host={s} source={s} linkability={s} real_addr={s} oper_visible={s} rotation_days={s}",
@@ -492,4 +522,65 @@ test "privacy_preview: PERSONA and HOST previews enforce ownership, syntax, and 
     alice_conn.out.clearRetainingCapacity();
     try handle(&srv, &alice_conn, &.{"OFF"});
     try std.testing.expect(std.mem.indexOf(u8, alice_conn.out.items, "kind=default host=alice.users.onyx source=account_cloak linkability=account_linked") != null);
+}
+
+test "Wave 30: structured P07, P08, and Q01 client schema contract consistency" {
+    const a = std.testing.allocator;
+    const ward_preview = @import("ward_preview.zig");
+    const existence_privacy = @import("existence_privacy.zig");
+
+    // P07: PRIVACY STRUCTURED emits exactly one versioned key=value line with zero prose.
+    var srv = MockServer.init(a);
+    defer srv.deinit();
+    var conn = MockConn{
+        .session = .{
+            .acct = null,
+            .vis_host = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.opq4.onyx",
+            .real_host = "203.0.113.99",
+        },
+        .host_presentation = .{ .source = .generated_address },
+    };
+    defer conn.out.deinit(a);
+    try handle(&srv, &conn, &.{"STRUCTURED"});
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, conn.out.items, "\n"));
+    try std.testing.expectEqualStrings(
+        "NOTICE :PRIVACY SCHEMA v=1 kind=current host=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.opq4.onyx source=anonymous_cloak linkability=none real_addr=hidden oper_visible=true rotation_days=14\r\n",
+        conn.out.items,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, conn.out.items, "203.0.113.99") == null);
+
+    // P08: ward_preview.formatStructuredSummary emits versioned key=value fields matching evaluated preview.
+    var rows: [4]ward_preview.Row = undefined;
+    const prop = ward_preview.Proposal{ .match = .host, .pattern = "*.bad.example", .scope = .mesh, .action = .quarantine };
+    const result = try ward_preview.evaluate(prop, .{}, 1000, &.{
+        .{ .label = "s1", .facets = .{ .host = "x.bad.example" } },
+        .{ .label = "s2", .facets = .{ .host = "good.example" } },
+    }, &rows);
+    var wbuf: [256]u8 = undefined;
+    const wline = try ward_preview.formatStructuredSummary(prop, result, &wbuf);
+    try std.testing.expectEqualStrings(
+        "WARD SCHEMA v=1 match=host scope=mesh action=quarantine two_person=true permanent=true expired=false matched=1 total=2 close=0 quarantine=1 auth_pass=0 exempt=0 inert=0",
+        wline,
+    );
+
+    // Q01: concealed non-member denial stays byte-equivalent to missing channel.
+    const missing = existence_privacy.concealNonMemberDenial(.{
+        .exists = false,
+        .concealment = .{ .secret = false, .private = false, .hidden = false },
+        .member = false,
+    }, .cannot_send);
+    const concealed = existence_privacy.concealNonMemberDenial(.{
+        .exists = true,
+        .concealment = .{ .secret = true, .private = false, .hidden = false },
+        .member = false,
+    }, .cannot_send);
+    try std.testing.expectEqual(missing, concealed);
+    try std.testing.expectEqualStrings(
+        existence_privacy.outcomeReply(missing).text,
+        existence_privacy.outcomeReply(concealed).text,
+    );
+    try std.testing.expectEqualStrings(
+        existence_privacy.outcomeNextStep(missing),
+        existence_privacy.outcomeNextStep(concealed),
+    );
 }

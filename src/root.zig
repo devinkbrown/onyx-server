@@ -39,6 +39,7 @@ pub const wasm_host = @import("wasm/host/root.zig");
 /// in-page WASM client). The `wasm32-freestanding` export wrapper lives in
 /// `wasm/transport_shim.zig`; this is the std-only, natively-tested core (#32).
 pub const browser_transport = @import("wasm/browser_transport.zig");
+pub const cadence_dsp = @import("wasm/cadence_dsp.zig");
 
 test "standalone build roots and scratch files are never onyx_server exports" {
     // build.zig compiles the production Helix exec helpers as custom
@@ -86,4 +87,5 @@ test {
     // gen:tests:end
     _ = wasm_host;
     _ = browser_transport;
+    _ = cadence_dsp;
 }

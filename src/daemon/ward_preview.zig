@@ -373,6 +373,30 @@ fn auditReason(buf: []u8, p: Proposal) []const u8 {
     return std.fmt.bufPrint(buf, "WARD PREVIEW {s} live", .{p.match.token()}) catch unreachable;
 }
 
+/// Render a single versioned machine-readable summary line for clients (P08 schema v=1).
+pub fn formatStructuredSummary(p: Proposal, result: Preview, out: []u8) ![]const u8 {
+    const c = result.counts;
+    return std.fmt.bufPrint(
+        out,
+        "WARD SCHEMA v=1 match={s} scope={s} action={s} two_person={s} permanent={s} expired={s} matched={d} total={d} close={d} quarantine={d} auth_pass={d} exempt={d} inert={d}",
+        .{
+            p.match.token(),
+            p.scope.token(),
+            p.action.token(),
+            if (result.requires_two_person) "true" else "false",
+            if (result.expiry.permanent) "true" else "false",
+            if (result.expiry.expired) "true" else "false",
+            c.matched,
+            c.total,
+            c.close,
+            c.quarantine,
+            c.auth_pass,
+            c.exempt,
+            c.inert,
+        },
+    );
+}
+
 /// Command body for `WARD PREVIEW …`; `args` excludes the `PREVIEW` token.
 /// Reads `self.warden` (params, capacity, existing entry) and never mutates
 /// it. The server may expose `wardPreviewLiveSubjects(self, *Accumulator)`
