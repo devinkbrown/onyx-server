@@ -2166,3 +2166,86 @@ test "workload_quota: valid explicit overrides take effect and keep unset fields
     var gov: Governor = undefined;
     try gov.init(small);
 }
+
+test "Wave 48: 500-tick AIMD storm protects mesh_recovery sub-reserve, client floor, and session headroom" {
+    var cfg = (try resolve(64, .{
+        .recovery_reserve_slots = 12,
+        .mesh_reserve_slots = 6,
+        .admission_floor_slots = 16,
+        .max_recovery_inflight_per_peer = 2,
+    })).enabled;
+    cfg.verify_slots = 64;
+    cfg.recovery_reserve_verify = 12;
+    cfg.mesh_reserve_verify = 6;
+    cfg.admission_floor_verify = 16;
+
+    var gov: Governor = undefined;
+    try initGov(&gov, cfg);
+
+    var now_ms: u64 = 1_000;
+    var mesh_granted_during_storm: usize = 0;
+    var flapper_refused: usize = 0;
+    var client_floor_held = true;
+    var session_headroom_held = true;
+
+    // Phase 1 (250 ticks): client reconnect storm + flapping peer 99 + healthy peer redials.
+    for (0..250) |tick| {
+        now_ms += 100;
+        var held_clients: [64]Ticket = undefined;
+        var client_n: usize = 0;
+        while (client_n < held_clients.len) {
+            switch (gov.tryAcquire(.client_admission, .slot, tick, now_ms)) {
+                .granted => |t| {
+                    held_clients[client_n] = t;
+                    client_n += 1;
+                },
+                .refused => break,
+            }
+        }
+        if (gov.slots.admission_share < cfg.admission_floor_slots) client_floor_held = false;
+        if (gov.slots.used(.client_admission) > cfg.capacity - cfg.recovery_reserve_slots) client_floor_held = false;
+
+        // Healthy identified peer must always succeed inside mesh sub-reserve Rm.
+        switch (gov.tryAcquire(.mesh_recovery, .slot, 1000 + tick, now_ms)) {
+            .granted => |mt| {
+                mesh_granted_during_storm += 1;
+                // Session recovery still retains R - Rm headroom when mesh holds only 1 unit.
+                switch (gov.tryAcquire(.session_recovery, .slot, 2000 + tick, now_ms)) {
+                    .granted => |st| gov.release(st),
+                    .refused => session_headroom_held = false,
+                }
+                gov.release(mt);
+            },
+            .refused => {},
+        }
+
+        // Flapping peer 99 tries to hoard > max_recovery_inflight_per_peer.
+        var flap: [4]Ticket = undefined;
+        var flap_n: usize = 0;
+        for (0..4) |_| {
+            switch (gov.tryAcquire(.mesh_recovery, .slot, 99, now_ms)) {
+                .granted => |t| {
+                    flap[flap_n] = t;
+                    flap_n += 1;
+                },
+                .refused => flapper_refused += 1,
+            }
+        }
+        for (flap[0..flap_n]) |t| gov.release(t);
+        gov.observe(.{ .occupancy = @intCast(client_n), .recovery_backlog = 8, .verify_queue = 8, .p99_admit_latency_ms = 50 });
+        for (held_clients[0..client_n]) |t| gov.release(t);
+    }
+
+    const storm_share = gov.slots.admission_share;
+    try testing.expect(client_floor_held);
+    try testing.expect(session_headroom_held);
+    try testing.expectEqual(@as(usize, 250), mesh_granted_during_storm);
+    try testing.expect(flapper_refused > 0);
+
+    // Phase 2 (250 idle ticks): admission share recovers back toward C - R.
+    for (0..250) |_| {
+        gov.observe(.{ .occupancy = 0, .recovery_backlog = 0, .verify_queue = 0, .p99_admit_latency_ms = 0 });
+    }
+    try testing.expect(gov.slots.admission_share > storm_share);
+    try testing.expectEqual(cfg.capacity - cfg.recovery_reserve_slots, gov.slots.admission_share);
+}

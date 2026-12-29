@@ -1473,3 +1473,40 @@ test "mesh backpressure: retained-row DST: slow C withholding ACKs under seeded 
         try dstExpectPressure(result, sched);
     }
 }
+
+test "Wave 48: PeerWindows init OOM sweep and saturated 32-slot stale-entry reclaim" {
+    const InitSweep = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var pw = try PeerWindows.init(alloc, .{ .max_peers = 8 });
+            defer pw.deinit();
+            try std.testing.expectEqual(@as(usize, 0), pw.peerCount());
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, InitSweep.run, .{});
+
+    var pw = try PeerWindows.init(std.testing.allocator, .{ .max_peers = 4 });
+    defer pw.deinit();
+
+    const t0: u64 = 1_000;
+    for (0..per_peer_window_cap) |i| {
+        var id: RelayId = @splat(0);
+        std.mem.writeInt(u64, id[0..8], @intCast(i + 1), .little);
+        try std.testing.expectEqual(EmitDecision.emit, pw.shouldEmit(7, id, t0));
+        pw.noteEmitted(7, id, t0);
+    }
+    try std.testing.expectEqual(per_peer_window_cap, pw.inFlightCount(7));
+
+    var extra: RelayId = @splat(0);
+    std.mem.writeInt(u64, extra[0..8], 999, .little);
+    // While fresh, a 33rd head defers cleanly.
+    try std.testing.expectEqual(EmitDecision.window_full, pw.shouldEmit(7, extra, t0 + 10));
+    try std.testing.expectEqual(@as(u64, 1), pw.window_full_deferred);
+
+    // After retry_cap_ms (plus base retry), a stale entry is reclaimed for the fresh head.
+    const t_reclaim = t0 + default_base_retry_ms + retry_cap_ms + 1;
+    try std.testing.expectEqual(EmitDecision.emit, pw.shouldEmit(7, extra, t_reclaim));
+    pw.noteEmitted(7, extra, t_reclaim);
+    try std.testing.expect(pw.containsInFlight(7, extra));
+    try std.testing.expect(pw.idle_reclaimed >= 1);
+    try std.testing.expectEqual(per_peer_window_cap, pw.inFlightCount(7));
+}

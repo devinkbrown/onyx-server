@@ -651,3 +651,34 @@ test "output class budget: metrics render rolls back on every allocation failure
     } else return error.TestUnexpectedResult;
     try testing.expect(failures > 100);
 }
+
+test "Wave 48: output class budget checkAllAllocationFailures and extreme SendQ cap ladder" {
+    const Run = struct {
+        fn f(alloc: std.mem.Allocator) !void {
+            var counters: Counters = .{};
+            counters.bump(.media, .shed);
+            counters.bump(.replay, .defer_retry);
+            counters.bump(.chat, .admit);
+            counters.bump(.control, .admit);
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(alloc);
+            try out.appendSlice(alloc, "hdr\n");
+            const before_len = out.items.len;
+            counters.writePrometheus(alloc, &out) catch |err| {
+                try testing.expectEqual(before_len, out.items.len);
+                return err;
+            };
+            try testing.expect(out.items.len > before_len);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Run.f, .{});
+
+    const caps = [_]u64{ 64 * 1024, 256 * 1024, 1 * mib, 16 * mib, 64 * mib };
+    for (caps) |cap| {
+        const c = ceilings(.default, cap);
+        try testing.expect(c.media < c.replay);
+        try testing.expect(c.replay < c.chat);
+        try testing.expect(c.chat < c.control);
+        try testing.expect(c.control <= cap);
+    }
+}
