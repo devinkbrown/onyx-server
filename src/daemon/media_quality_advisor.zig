@@ -407,3 +407,53 @@ test "media_quality_advisor plans adaptive layouts and content profiles" {
     const mot = recommendContentProfile(.motion);
     try testing.expectEqual(@as(u8, 60), mot.target_fps);
 }
+
+test "media_quality_advisor emits plain-language V11 advice without peer addresses" {
+    const testing = std.testing;
+    const advice_cases = [_]SoundcheckReport{
+        evaluateSoundcheck(.{ .peak_dbfs = -10, .noise_floor_dbfs = -58, .rtt_ms = 25, .jitter_ms = 4, .loss_pct = 0 }),
+        evaluateSoundcheck(.{ .peak_dbfs = -1 }),
+        evaluateSoundcheck(.{ .peak_dbfs = -55 }),
+        evaluateSoundcheck(.{ .loss_pct = 10 }),
+        evaluateSoundcheck(.{ .peak_dbfs = -20, .noise_floor_dbfs = -30 }),
+        evaluateSoundcheck(.{ .rtt_ms = 300 }),
+        evaluateSoundcheck(.{ .jitter_ms = 50 }),
+    };
+    const expected = [_][]const u8{ "ready", "clipping", "too_quiet", "high_loss", "noisy_mic", "high_rtt", "high_jitter" };
+    for (advice_cases, expected) |rep, exp| {
+        try testing.expectEqualStrings(exp, rep.advice);
+        try testing.expect(std.mem.indexOfScalar(u8, rep.advice, ':') == null);
+        try testing.expect(std.mem.indexOfScalar(u8, rep.advice, '.') == null);
+    }
+
+    const health_cases = [_]HealthReport{
+        evaluateParticipantHealth(.{ .quality = .{ .loss_pct = 0, .rtt_ms = 30, .bitrate_kbps = 900 } }),
+        evaluateParticipantHealth(.{ .quality = .{ .loss_pct = 1, .rtt_ms = 100, .bitrate_kbps = 300 } }),
+        evaluateParticipantHealth(.{ .quality = .{ .loss_pct = 4, .rtt_ms = 90 } }),
+        evaluateParticipantHealth(.{ .quality = .{ .loss_pct = 10, .rtt_ms = 90 } }),
+        evaluateParticipantHealth(.{ .quality = .{ .loss_pct = 0, .rtt_ms = 400 } }),
+        evaluateParticipantHealth(.{ .quality = .{}, .abr = .{ .suppressed_keyframes = 3 } }),
+        evaluateParticipantHealth(.{ .quality = .{}, .abr = .{ .rate_limited_reports = 5 } }),
+    };
+    for (health_cases) |rep| {
+        try testing.expect(rep.advice.len > 0);
+        try testing.expect(std.mem.indexOfScalar(u8, rep.advice, ':') == null);
+        try testing.expect(std.mem.indexOfScalar(u8, rep.advice, '.') == null);
+    }
+
+    // Rendered SOUNDCHECK/HEALTH/LAYOUT replies must contain only symbolic health tokens.
+    var buf: [256]u8 = undefined;
+    const sc = evaluateSoundcheck(.{ .rtt_ms = 300 });
+    const sc_line = try std.fmt.bufPrint(&buf, "grade={s} snr_db={d} advice={s}", .{ sc.grade.label(), sc.snr_db, sc.advice });
+    try testing.expect(std.mem.indexOfScalar(u8, sc_line, '.') == null);
+    try testing.expect(std.mem.indexOfScalar(u8, sc_line, ':') == null);
+    const lay = planLayout(.{ .mode = .stage, .video_publishers = 3, .budget_kbps = 900 });
+    const lay_line = try std.fmt.bufPrint(&buf, "mode={s} tiles={d} per_tile_kbps={d} audio_only={s}", .{
+        lay.effective_mode.label(),
+        lay.visible_tiles,
+        lay.per_tile_kbps,
+        if (lay.audio_only_fallback) "true" else "false",
+    });
+    try testing.expect(std.mem.indexOfScalar(u8, lay_line, '.') == null);
+    try testing.expect(std.mem.indexOfScalar(u8, lay_line, ':') == null);
+}

@@ -92,16 +92,23 @@ pub const Controller = struct {
         prefix_buf[channel.len] = 0;
         const prefix = prefix_buf[0 .. channel.len + 1];
 
-        var to_remove: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer to_remove.deinit(self.allocator);
-        var it = self.receivers.keyIterator();
-        while (it.next()) |key| {
-            if (std.mem.startsWith(u8, key.*, prefix)) {
-                to_remove.append(self.allocator, key.*) catch break;
+        // Stack-batched removal: strictly allocation-free and infallible even
+        // under complete OOM so departing channels never leak receiver entries.
+        while (true) {
+            var batch: [32][]const u8 = undefined;
+            var count_found: usize = 0;
+            var it = self.receivers.keyIterator();
+            while (it.next()) |key| {
+                if (std.mem.startsWith(u8, key.*, prefix)) {
+                    batch[count_found] = key.*;
+                    count_found += 1;
+                    if (count_found == batch.len) break;
+                }
             }
-        }
-        for (to_remove.items) |key| {
-            if (self.receivers.fetchRemove(key)) |kv| self.allocator.free(kv.key);
+            if (count_found == 0) break;
+            for (batch[0..count_found]) |key| {
+                if (self.receivers.fetchRemove(key)) |kv| self.allocator.free(kv.key);
+            }
         }
     }
 
@@ -119,6 +126,12 @@ pub const Controller = struct {
             targetBps(hint.target_bitrate_kbps);
 
         const state = try self.ensureReceiver(channel, nick, now_ms);
+
+        // Clamp stale timestamps on backward clock jumps so a step-back never
+        // permanently locks out rate limits, upgrades, or keyframe requests.
+        if (now_ms < state.last_report_ms) state.last_report_ms = now_ms;
+        if (now_ms < state.last_downgrade_ms) state.last_downgrade_ms = now_ms;
+        if (now_ms < state.last_keyframe_ms) state.last_keyframe_ms = now_ms;
 
         // Rate-limit non-emergency report spam before doing upgrade transitions
         // or admitting keyframes. Downgrades and pauses bypass the rate limit
@@ -388,5 +401,128 @@ test "media_abr: bounded receiver capacity and case-insensitive participant/chan
     ctrl.removeParticipant("#rooma", "BOB");
     try std.testing.expectEqual(@as(usize, 1), ctrl.count());
     ctrl.removeChannel("#roomb");
+    try std.testing.expectEqual(@as(usize, 0), ctrl.count());
+}
+
+test "media_abr: removeChannel is infallible under OOM and handles clock step-back" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const alloc = failing.allocator();
+    var ctrl = Controller.init(alloc, .{ .max_receivers = 64 });
+    defer ctrl.deinit();
+
+    const hint = undertow_media.AbrHint{
+        .action = .hold,
+        .target_bitrate_kbps = 700,
+        .fec_level = 0,
+        .request_keyframe = false,
+    };
+    var nick_buf: [16]u8 = undefined;
+    for (0..45) |i| {
+        const nick = try std.fmt.bufPrint(&nick_buf, "u{d}", .{i});
+        _ = try ctrl.evaluate(&test_layers, "#BigRoom", nick, hint, 5_000 + @as(i64, @intCast(i)));
+    }
+    _ = try ctrl.evaluate(&test_layers, "#Other", "stay", hint, 6_000);
+    try std.testing.expectEqual(@as(usize, 46), ctrl.count());
+
+    // Refuse every allocation while removing >32 participants (multiple stack batches).
+    failing.fail_index = failing.alloc_index;
+    ctrl.removeChannel("#bigroom");
+    try std.testing.expectEqual(@as(usize, 1), ctrl.count());
+    try std.testing.expect(ctrl.stateOf("#other", "stay") != null);
+    failing.fail_index = std.math.maxInt(usize);
+
+    // Clock step-back must not freeze upgrade dwell or keyframe cooldown.
+    _ = try ctrl.evaluate(&test_layers, "#clock", "alice", .{
+        .action = .hold,
+        .target_bitrate_kbps = 1_500,
+        .fec_level = 0,
+        .request_keyframe = false,
+    }, 49_000);
+    _ = try ctrl.evaluate(&test_layers, "#clock", "alice", .{
+        .action = .decrease,
+        .target_bitrate_kbps = 200,
+        .fec_level = 0,
+        .request_keyframe = true,
+    }, 50_000);
+    const after_jump = try ctrl.evaluate(&test_layers, "#clock", "alice", .{
+        .action = .increase,
+        .target_bitrate_kbps = 1_500,
+        .fec_level = 0,
+        .request_keyframe = true,
+    }, 10_000);
+    try std.testing.expect(after_jump.rate_limited);
+    try std.testing.expectEqual(@as(u8, 0), after_jump.selection.spatial);
+    try std.testing.expect(after_jump.keyframe_suppressed);
+    const after_rl = try ctrl.evaluate(&test_layers, "#clock", "alice", .{
+        .action = .increase,
+        .target_bitrate_kbps = 1_500,
+        .fec_level = 0,
+        .request_keyframe = true,
+    }, 10_300);
+    try std.testing.expect(!after_rl.rate_limited);
+    try std.testing.expect(after_rl.upgrade_held_by_dwell);
+    try std.testing.expect(after_rl.keyframe_suppressed);
+    const after_dwell = try ctrl.evaluate(&test_layers, "#clock", "alice", .{
+        .action = .increase,
+        .target_bitrate_kbps = 1_500,
+        .fec_level = 0,
+        .request_keyframe = true,
+    }, 12_500);
+    try std.testing.expectEqual(@as(u8, 2), after_dwell.selection.spatial);
+    try std.testing.expect(!after_dwell.upgrade_held_by_dwell);
+    try std.testing.expect(after_dwell.request_keyframe);
+}
+
+test "media_abr: evaluate is leak-free under checkAllAllocationFailures" {
+    const Run = struct {
+        fn f(alloc: std.mem.Allocator) !void {
+            var ctrl = Controller.init(alloc, .{ .max_receivers = 4 });
+            defer ctrl.deinit();
+            const hint = undertow_media.AbrHint{
+                .action = .hold,
+                .target_bitrate_kbps = 800,
+                .fec_level = 0,
+                .request_keyframe = true,
+            };
+            _ = try ctrl.evaluate(&test_layers, "#oom", "a", hint, 1_000);
+            _ = try ctrl.evaluate(&test_layers, "#oom", "b", hint, 1_500);
+            ctrl.removeChannel("#oom");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.f, .{});
+}
+
+test "media_abr: 2000-cycle churn endurance bounds receivers, keyframes, and upgrades" {
+    var ctrl = Controller.init(std.testing.allocator, .{
+        .hysteresis_bps = 50_000,
+        .upgrade_dwell_ms = 2_000,
+        .keyframe_cooldown_ms = 1_500,
+        .min_report_interval_ms = 250,
+        .max_receivers = 16,
+    });
+    defer ctrl.deinit();
+
+    var now_ms: i64 = 1_000;
+    var keyframes_admitted: u64 = 0;
+    var nick_buf: [16]u8 = undefined;
+    for (0..2_000) |step| {
+        const idx: usize = if (step % 29 == 0) 16 + (step % 8) else step % 12;
+        const nick = try std.fmt.bufPrint(&nick_buf, "p{d}", .{idx});
+        const osc_kbps: u32 = if ((step / 12) % 2 == 0) 200 else 1_400;
+        const ev = try ctrl.evaluate(&test_layers, "#endurance", nick, .{
+            .action = if ((step / 12) % 2 == 0) .decrease else .increase,
+            .target_bitrate_kbps = osc_kbps,
+            .fec_level = 0,
+            .request_keyframe = true,
+        }, now_ms);
+        if (ev.request_keyframe) keyframes_admitted += 1;
+        if (step % 97 == 0) ctrl.removeParticipant("#endurance", nick);
+        try std.testing.expect(ctrl.count() <= 16);
+        now_ms += 40;
+    }
+    try std.testing.expect(ctrl.total_keyframes_suppressed > 0);
+    try std.testing.expect(ctrl.total_upgrades_held > 0);
+    try std.testing.expect(keyframes_admitted < 2_000);
+    ctrl.removeChannel("#endurance");
     try std.testing.expectEqual(@as(usize, 0), ctrl.count());
 }
