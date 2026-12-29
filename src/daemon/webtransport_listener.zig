@@ -820,6 +820,27 @@ pub const WebTransportListener = struct {
         if (self.by_cid.count() != result.cidCount()) return invalidActiveSnapshot("CID registry count");
         return result;
     }
+    pub fn hasLiveWorker(self: *WebTransportListener) bool {
+        lockSpin(&self.worker_mutex);
+        defer self.worker_mutex.unlock();
+        return self.thread != null or self.runtime.view != null;
+    }
+
+    /// Publish a new serving certificate on an unstarted, idle listener when
+    /// no QUIC connection can borrow the previous generation. The caller keeps
+    /// replacement storage alive for this listener's full lifetime.
+    pub fn replaceTlsUnstartedIdle(self: *WebTransportListener, replacement: TlsConfig) !void {
+        lockSpin(&self.worker_mutex);
+        defer self.worker_mutex.unlock();
+        if (self.legacy_joining or self.thread != null or self.worker_id != null or self.runtime.view != null) return error.NotQuiescent;
+        try validateTls(replacement);
+        var prior = try self.captureIdle(.unstarted);
+        defer prior.deinit();
+        self.tls = replacement;
+        if (self.derived_reset_key) |*k| std.crypto.secureZero(u8, k);
+        self.derived_reset_key = null;
+    }
+
     /// Publish a new serving certificate only while the pump is parked and no
     /// QUIC connection can still borrow the previous generation. The caller
     /// keeps replacement storage alive for this listener's full lifetime.

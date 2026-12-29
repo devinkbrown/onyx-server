@@ -12275,3 +12275,69 @@ test "retirement packets: accepted native egress queued before PART cannot cross
     // must observe B/C, never the authenticated A packet accepted pre-cut.
     try fixture.proveRetired(3);
 }
+
+test "Wave 24: windowsRehashEligibleParsed admits live TLS process knobs without widening excluded fields" {
+    var boot = config_format.Config{};
+    boot.network.name = "Onyx";
+    boot.limits.max_clones_per_ip = 2;
+    boot.tls.debug_log = false;
+    boot.tls.mooring_max_meshpass_len = 256;
+
+    var live = boot;
+    live.limits.max_clones_per_ip = 8;
+    live.tls.debug_log = true;
+    live.tls.mooring_max_meshpass_len = 512;
+    try std.testing.expect(LinuxServer.windowsRehashEligibleParsed(&boot, &live));
+
+    var cleared = boot;
+    cleared.tls.mooring_max_meshpass_len = null;
+    try std.testing.expect(LinuxServer.windowsRehashEligibleParsed(&boot, &cleared));
+
+    var bad = live;
+    bad.tls.cert_path = "other.pem";
+    try std.testing.expect(!LinuxServer.windowsRehashEligibleParsed(&boot, &bad));
+    bad = live;
+    bad.tls.key_path = "other.key";
+    try std.testing.expect(!LinuxServer.windowsRehashEligibleParsed(&boot, &bad));
+    bad = live;
+    bad.tls.dns_name = "other.test";
+    try std.testing.expect(!LinuxServer.windowsRehashEligibleParsed(&boot, &bad));
+    bad = live;
+    bad.limits.max_clones_per_net = 10;
+    try std.testing.expect(!LinuxServer.windowsRehashEligibleParsed(&boot, &bad));
+}
+
+test "Wave 24: reapRetiredMediaRecorders clears retired blocker while active recorder stays blocked" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const server = try alloc.create(Server);
+    defer alloc.destroy(server);
+    server.initInPlace(alloc, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    server_mod.current_reactor = &server.reactors[0];
+    defer server_mod.current_reactor = null;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rec_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/recordings", .{tmp.sub_path});
+    defer alloc.free(rec_dir);
+    server.config.crypto_io = std.testing.io;
+    server.config.media_recording_dir = rec_dir;
+    server.config.media_recording_enabled = true;
+
+    try std.testing.expect(server.startMediaRecorder("#active"));
+    try std.testing.expect(server.startMediaRecorder("#retired"));
+    try std.testing.expect(server.stopMediaRecorder("#retired"));
+    server.reapRetiredMediaRecorders();
+    try std.testing.expect(server.media_recorders.get("#retired") == null);
+    try std.testing.expect(server.media_recorders.get("#active") != null);
+    try std.testing.expectEqual(Server.UpgradeContinuityBlocker.media_recording, server.upgradeContinuityBlockerLocked().?);
+
+    try std.testing.expect(server.stopMediaRecorder("#active"));
+    server.reapRetiredMediaRecorders();
+    try std.testing.expect(server.media_recorder_head == null);
+    try std.testing.expect(server.upgradeContinuityBlockerLocked() == null);
+}

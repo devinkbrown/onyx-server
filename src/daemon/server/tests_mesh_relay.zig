@@ -13729,3 +13729,70 @@ test "REHASH cert hot-reload: not configured when TLS is absent" {
         try std.testing.expectEqual(@as(usize, 0), server.config.tls_cert_chain.len);
     } else return error.SkipZigTest;
 }
+
+test "Wave 24: reloadTlsCerts rotates registered Linux WebTransportListener certificate" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var leaf_a_buf: [1024]u8 = undefined;
+    const leaf_a = try mintRehashTlsLeaf(&leaf_a_buf, 0x71, "wt-reload.test");
+    const chain_a = [_][]const u8{leaf_a.der};
+    var leaf_b_buf: [1024]u8 = undefined;
+    const leaf_b = try mintRehashTlsLeaf(&leaf_b_buf, 0x72, "wt-reload.test");
+    const chain_b = [_][]const u8{leaf_b.der};
+
+    const server = try allocator.create(Server);
+    defer allocator.destroy(server);
+    server.initInPlace(allocator, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .tls_port = 0,
+        .tls_cert_chain = &chain_a,
+        .tls_signing_key = leaf_a.kp,
+        .crypto_io = std.testing.io,
+    }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+
+    const managed_wt = @import("../webtransport_listener.zig");
+    var wt_slot: ?managed_wt.WebTransportListener = managed_wt.WebTransportListener.init(
+        allocator,
+        .{ .cert_chain = &chain_a, .signing_key = .{ .ed25519 = leaf_a.kp } },
+        6680,
+    );
+    try wt_slot.?.prepareColdResources(std.testing.io, .{ .v4_mapped = .{ 127, 0, 0, 1 } }, 0);
+    defer if (wt_slot) |*l| l.deinit();
+    try server.linux_webtransport.register(&wt_slot);
+    defer server.linux_webtransport.register(null) catch unreachable;
+
+    const ed25519_pkcs8 = @import("../../proto/ed25519_pkcs8.zig");
+    const pem = @import("../../proto/pem.zig");
+    const seed_b = @as([std.crypto.sign.Ed25519.KeyPair.seed_length]u8, @splat(0x72));
+    var key_der_buf: [ed25519_pkcs8.der_len]u8 = undefined;
+    const key_der = try ed25519_pkcs8.encode(&key_der_buf, seed_b);
+    var cert_pem_buf: [4096]u8 = undefined;
+    const cert_pem = try pem.encode(&cert_pem_buf, "CERTIFICATE", leaf_b.der);
+    var key_pem_buf: [4096]u8 = undefined;
+    const key_pem = try pem.encode(&key_pem_buf, "PRIVATE KEY", key_der);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.pem", .data = cert_pem });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.key", .data = key_pem });
+    const cert_path = try rehashTmpPath(allocator, tmp, "b.pem");
+    defer allocator.free(cert_path);
+    const key_path = try rehashTmpPath(allocator, tmp, "b.key");
+    defer allocator.free(key_path);
+    const tls_b = config_format.Config.Tls{
+        .enabled = true,
+        .cert_path = cert_path,
+        .key_path = key_path,
+        .dns_name = "wt-reload.test",
+    };
+
+    try std.testing.expectEqual(LinuxServer.TlsReloadOutcome.reloaded, try server.reloadTlsCerts(std.testing.io, &tls_b));
+    try std.testing.expect(try server.linux_webtransport.tlsMatches(.{
+        .cert_chain = &chain_b,
+        .signing_key = .{ .ed25519 = leaf_b.kp },
+    }));
+}

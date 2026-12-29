@@ -68,6 +68,70 @@ pub const Controller = struct {
         self.slot.?.* = null;
     }
 
+    pub fn deinit(self: *Controller) void {
+        if (self.tls) |*material| material.deinit();
+        self.tls = null;
+    }
+
+    pub fn tlsMatches(self: *const Controller, candidate: managed_wt.TlsConfig) !bool {
+        const slot = self.slot orelse return error.ConfiguredOwnerMismatch;
+        const listener = if (slot.*) |*l| l else return error.ConfiguredOwnerMismatch;
+        const current_digest = try native_windows_tls_proof.digest(proofMaterial(listener.tls));
+        const candidate_digest = try native_windows_tls_proof.digest(proofMaterial(candidate));
+        return native_windows_tls_proof.equal(current_digest, candidate_digest);
+    }
+
+    fn proofMaterial(tls: managed_wt.TlsConfig) native_windows_tls_proof.Material {
+        return .{
+            .cert_chain = tls.cert_chain,
+            .signing_key = switch (tls.signing_key) {
+                .ed25519 => |*k| k,
+                else => null,
+            },
+            .ecdsa_p256_signing_key = switch (tls.signing_key) {
+                .ecdsa_p256 => |*k| k,
+                else => null,
+            },
+            .rsa_signing_key = switch (tls.signing_key) {
+                .rsa => |*k| k,
+                else => null,
+            },
+            .mldsa_signing_key = switch (tls.signing_key) {
+                .mldsa => |*k| k,
+                else => null,
+            },
+        };
+    }
+
+    /// Rotate the registered Linux WebTransport listener's TLS material with
+    /// an independent owned copy prepared before pausing. Refuses active QUIC
+    /// connections fail-closed (`error.ActiveQuicContinuityUnsupported`).
+    pub fn rotateTls(self: *Controller, allocator: std.mem.Allocator, io: std.Io, replacement: managed_wt.TlsConfig) !void {
+        if (comptime builtin.os.tag != .linux) return error.Unsupported;
+        const listener = self.owner() orelse return error.ConfiguredOwnerMismatch;
+        const encoded = try encodeTls(allocator, replacement);
+        defer native_windows_tls_material.freeEncoded(allocator, encoded);
+        var owned = try native_windows_tls_material.decodeOwned(allocator, encoded);
+        errdefer owned.deinit();
+        const next_tls = try retainedTls(&owned);
+
+        if (listener.hasLiveWorker()) {
+            const epoch = std.math.add(u64, self.pause_epoch, 1) catch return error.InvalidRuntime;
+            const token = try listener.requestPause(epoch);
+            self.pause_epoch = epoch;
+            defer listener.resumePaused(token) catch @panic("Linux WebTransport TLS reload pause could not resume");
+            try listener.awaitPaused(token, std.Io.Clock.Timestamp.fromNow(io, .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(2_000),
+            }));
+            try listener.replaceTlsPausedIdle(token, next_tls);
+        } else {
+            try listener.replaceTlsUnstartedIdle(next_tls);
+        }
+        if (self.tls) |*prior| prior.deinit();
+        self.tls = owned;
+    }
+
     /// Transfer complete TLS custody at the whole-server no-fail commit edge.
     /// Fresh QUIC admissions use this source generation as well as carried ones.
     pub fn commitTls(self: *Controller, material: *?native_windows_tls_material.Owned) void {
@@ -210,3 +274,67 @@ pub const Controller = struct {
         self.gate = gate;
     }
 };
+
+test "Wave 24: Controller.rotateTls rotates idle Linux WebTransportListener cleanly and refuses active QUIC" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const x509_selfsign = @import("../proto/x509_selfsign.zig");
+
+    const kp_a = try Ed25519.KeyPair.generateDeterministic(@splat(0x21));
+    const kp_b = try Ed25519.KeyPair.generateDeterministic(@splat(0x22));
+    var buf_a: [1024]u8 = undefined;
+    var buf_b: [1024]u8 = undefined;
+    const der_a = try x509_selfsign.buildSelfSigned(&buf_a, .{
+        .common_name = "wt-a.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{0x01},
+        .key_pair = kp_a,
+    });
+    const der_b = try x509_selfsign.buildSelfSigned(&buf_b, .{
+        .common_name = "wt-b.test",
+        .not_before = 1_704_067_200,
+        .not_after = 4_102_444_800,
+        .serial = &.{0x02},
+        .key_pair = kp_b,
+    });
+    const chain_a = [_][]const u8{der_a};
+    const chain_b = [_][]const u8{der_b};
+    const tls_a: managed_wt.TlsConfig = .{ .cert_chain = &chain_a, .signing_key = .{ .ed25519 = kp_a } };
+    const tls_b: managed_wt.TlsConfig = .{ .cert_chain = &chain_b, .signing_key = .{ .ed25519 = kp_b } };
+
+    var slot: ?managed_wt.WebTransportListener = managed_wt.WebTransportListener.init(testing.allocator, tls_a, 6680);
+    try slot.?.prepareColdResources(testing.io, .{ .v4_mapped = .{ 127, 0, 0, 1 } }, 0);
+    defer if (slot) |*l| l.deinit();
+
+    var controller: Controller = .{};
+    try controller.register(&slot);
+    defer {
+        controller.register(null) catch unreachable;
+        controller.deinit();
+    }
+    try testing.expect(try controller.tlsMatches(tls_a));
+    try testing.expect(!(try controller.tlsMatches(tls_b)));
+
+    try controller.rotateTls(testing.allocator, testing.io, tls_b);
+    try testing.expect(try controller.tlsMatches(tls_b));
+    try testing.expect(!(try controller.tlsMatches(tls_a)));
+
+    // Rotate back to A to verify prior owned generation frees cleanly without dangling.
+    try controller.rotateTls(testing.allocator, testing.io, tls_a);
+    try testing.expect(try controller.tlsMatches(tls_a));
+
+    // Active connection slot refuses rotation fail-closed and preserves tls_a.
+    try slot.?.conns.append(testing.allocator, null);
+    const fake_cid = try testing.allocator.dupe(u8, &.{ 1, 2, 3, 4 });
+    errdefer testing.allocator.free(fake_cid);
+    try slot.?.by_cid.put(testing.allocator, fake_cid, 0);
+    defer {
+        _ = slot.?.by_cid.fetchRemove(fake_cid);
+        testing.allocator.free(fake_cid);
+        slot.?.conns.clearRetainingCapacity();
+    }
+    try testing.expectError(error.ActiveQuicContinuityUnsupported, controller.rotateTls(testing.allocator, testing.io, tls_b));
+    try testing.expect(try controller.tlsMatches(tls_a));
+}

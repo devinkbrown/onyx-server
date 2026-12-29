@@ -10312,6 +10312,7 @@ pub const LinuxServer = struct {
         self.session_replica_store.deinit();
         if (self.session_attachment_revoke_state) |state| self.allocator.destroy(state);
         self.session_credential_churn.deinit();
+        self.linux_webtransport.deinit();
         self.session_replica_routes.deinit(self.allocator);
         self.session_replica_identities.deinit(self.allocator);
         self.session_replica_nicks.deinit(self.allocator);
@@ -11919,7 +11920,7 @@ pub const LinuxServer = struct {
         return true;
     }
 
-    fn reapRetiredMediaRecorders(self: *LinuxServer) void {
+    pub fn reapRetiredMediaRecorders(self: *LinuxServer) void {
         // Detach one bounded batch. Retry failures on a later tick, allowing
         // every other retired recorder to progress despite one failing disk.
         var batch: ?*ActiveMediaRecorder = null;
@@ -13018,6 +13019,7 @@ pub const LinuxServer = struct {
         var owns_quiesce = true;
         errdefer if (owns_quiesce) self.resumeSiblingReactors();
 
+        self.reapRetiredMediaRecorders();
         self.world.lockWrite();
         self.sweepSessionDropTransactions();
         if (self.upgradeContinuityBlockerLocked()) |blocker| {
@@ -34324,6 +34326,7 @@ pub const LinuxServer = struct {
         defer self.resumeSiblingReactors();
         var frozen_guest = try self.freezeLocalGuestForUpgrade();
         defer frozen_guest.deinit();
+        self.reapRetiredMediaRecorders();
         self.world.lockWrite();
         defer self.world.unlockWrite();
         // Native candidates may already own duplicate sockets by any later
@@ -49883,17 +49886,25 @@ pub const LinuxServer = struct {
     }
 
     /// The exact per-IP clone count is tracked even while its cap is disabled.
-    /// All other parsed fields, including listener/shard topology and limits
-    /// with reset or optional state, must equal boot before Windows can advance
-    /// its Helix source proof. A separate monotonic-cap gate below prevents the
-    /// successor from rejecting an already-attached client during adoption.
-    /// The recursive comparison follows slice contents rather than allocator
-    /// addresses, including secrets resolved through env:/@file: indirection.
+    /// `tls.debug_log` and `tls.mooring_max_meshpass_len` are pure process-wide
+    /// knobs applied live by `applyTlsProcessKnobs` on REHASH (and on Windows
+    /// successor boot in `main.zig`), touching no external files, checkpoint
+    /// parameters, admission caps, or TLS material proof. All other parsed
+    /// fields, including listener/shard topology and limits with reset or
+    /// optional state, must equal boot before Windows can advance its Helix
+    /// source proof. A separate monotonic-cap gate below prevents the successor
+    /// from rejecting an already-attached client during adoption. The recursive
+    /// comparison follows slice contents rather than allocator addresses,
+    /// including secrets resolved through env:/@file: indirection.
     pub fn windowsRehashEligibleParsed(boot: *const config_format.Config, proposed: *const config_format.Config) bool {
         var before = boot.*;
         var after = proposed.*;
         before.limits.max_clones_per_ip = 0;
         after.limits.max_clones_per_ip = 0;
+        before.tls.debug_log = false;
+        after.tls.debug_log = false;
+        before.tls.mooring_max_meshpass_len = null;
+        after.tls.mooring_max_meshpass_len = null;
         return rehashDeepEqual(config_format.Config, before, after);
     }
 
@@ -50840,6 +50851,32 @@ pub const LinuxServer = struct {
                 }
                 return err;
             };
+        }
+
+        if (comptime builtin.os.tag == .linux) {
+            if (self.linuxWebTransportOwner() != null) {
+                const wt_signing_key: @TypeOf(self.linuxWebTransportOwner().?.tls.signing_key) = switch (loaded.key_kind) {
+                    .ecdsa_p256 => .{ .ecdsa_p256 = loaded.ecdsa_p256_signing_key orelse return error.InvalidRuntime },
+                    .ed25519 => .{ .ed25519 = loaded.signing_key orelse return error.InvalidRuntime },
+                    .rsa => .{ .rsa = loaded.rsa_signing_key orelse return error.InvalidRuntime },
+                    .mldsa => .{ .mldsa = loaded.mldsa_signing_key orelse return error.InvalidRuntime },
+                };
+                const wt_candidate: managed_wt.TlsConfig = .{ .cert_chain = loaded.cert_chain, .signing_key = wt_signing_key };
+                if (!(try self.linux_webtransport.tlsMatches(wt_candidate))) {
+                    self.linux_webtransport.rotateTls(self.allocator, io, wt_candidate) catch |err| {
+                        if (err == error.ActiveQuicContinuityUnsupported and unchanged_tls_proven and
+                            tls.cert_path == null and tls.key_path == null)
+                        {
+                            if (new_ech) |*e| e.deinit(self.allocator);
+                            if (new_sni) |*g| g.deinit(self.allocator);
+                            if (new_tls12) |*side| side.deinit(self.allocator);
+                            loaded.deinit(self.allocator);
+                            return .unchanged;
+                        }
+                        return err;
+                    };
+                }
+            }
         }
 
         // Commit the live config after reserving any retired-generation custody.
