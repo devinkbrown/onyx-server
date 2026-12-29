@@ -42,6 +42,32 @@ const sendq = server_mod.sendq;
 const services_mod = server_mod.services_mod;
 const shouldWindowsPinnedAAAAFallback = server_mod.shouldWindowsPinnedAAAAFallback;
 
+fn filterVisibleHistory(
+    self: anytype,
+    conn: *const ConnState,
+    target: []const u8,
+    rows: []const lotus.Message,
+    out: []lotus.Message,
+    topic_filter: ?[]const u8,
+    limit: usize,
+) []const lotus.Message {
+    const floor = self.ephemeralFloorMs(target);
+    var kept: usize = 0;
+    for (rows) |msg| {
+        if (kept >= limit or kept >= out.len) break;
+        if (msg.timestamp < floor) continue;
+        if (!server_mod.LinuxServer.historyMessageVisibleTo(&conn.session, msg)) continue;
+        if (topic_filter) |want| {
+            var mbuf: [topic_tag.max_label_len]u8 = undefined;
+            const have = if (msg.client_tags) |ct| topic_tag.labelFromTags(ct, &mbuf) else null;
+            if (have == null or !std.mem.eql(u8, have.?, want)) continue;
+        }
+        out[kept] = msg;
+        kept += 1;
+    }
+    return out[0..kept];
+}
+
 pub fn handleChathistory(self: anytype, id: client_model.ClientId, conn: *ConnState, parsed: *const irc_line.LineView, line: []const u8) !void {
     if (!conn.session.hasCap(.chathistory)) {
         try self.failReply(conn, "CHATHISTORY", "NEED_REGISTRATION", "You must negotiate the draft/chathistory capability");
@@ -101,41 +127,50 @@ pub fn handleChathistory(self: anytype, id: client_model.ClientId, conn: *ConnSt
             var key_buf: [320]u8 = undefined;
             const store_target = self.historyKeyForTarget(conn, target, &key_buf);
             const n = @min(@as(usize, r.limit), buf.len);
-            switch (chathistory_cmd.latestMode(r)) {
-                .unbounded => found = self.history.latest(store_target, n, buf[0..n]) catch buf[0..0],
-                .before_bound => if (self.resolveSelector(store_target, r.lower_bound.?)) |ts| {
-                    found = self.history.beforePosition(store_target, ts, n, buf[0..n]) catch buf[0..0];
-                },
-            }
+            const raw = switch (chathistory_cmd.latestMode(r)) {
+                .unbounded => self.history.latest(store_target, buf.len, buf) catch buf[0..0],
+                .after_bound => if (self.resolveSelector(store_target, r.lower_bound.?)) |ts|
+                    self.history.latestAfterPosition(store_target, ts, buf.len, buf) catch buf[0..0]
+                else
+                    buf[0..0],
+            };
+            found = filterVisibleHistory(self, conn, target, raw, buf, topic_filter, n);
         },
         .before => |r| {
             target = r.target;
             var key_buf: [320]u8 = undefined;
             const store_target = self.historyKeyForTarget(conn, target, &key_buf);
             const n = @min(@as(usize, r.limit), buf.len);
-            if (self.resolveSelector(store_target, r.selector)) |ts| {
-                found = self.history.beforePosition(store_target, ts, n, buf[0..n]) catch buf[0..0];
-            }
+            const raw = if (self.resolveSelector(store_target, r.selector)) |ts|
+                self.history.beforePosition(store_target, ts, buf.len, buf) catch buf[0..0]
+            else
+                buf[0..0];
+            found = filterVisibleHistory(self, conn, target, raw, buf, topic_filter, n);
         },
         .after => |r| {
             target = r.target;
             var key_buf: [320]u8 = undefined;
             const store_target = self.historyKeyForTarget(conn, target, &key_buf);
             const n = @min(@as(usize, r.limit), buf.len);
-            if (self.resolveSelector(store_target, r.selector)) |ts| {
-                found = self.history.afterPosition(store_target, ts, false, n, buf[0..n]) catch buf[0..0];
-            }
+            const raw = if (self.resolveSelector(store_target, r.selector)) |ts|
+                self.history.afterPosition(store_target, ts, false, buf.len, buf) catch buf[0..0]
+            else
+                buf[0..0];
+            found = filterVisibleHistory(self, conn, target, raw, buf, topic_filter, n);
         },
         .between => |r| {
             target = r.target;
             var key_buf: [320]u8 = undefined;
             const store_target = self.historyKeyForTarget(conn, target, &key_buf);
             const n = @min(@as(usize, r.limit), buf.len);
-            if (self.resolveSelector(store_target, r.start)) |s| {
-                if (self.resolveSelector(store_target, r.end)) |e| {
-                    found = self.history.betweenPositions(store_target, s, e, n, buf[0..n]) catch buf[0..0];
-                }
-            }
+            const raw = if (self.resolveSelector(store_target, r.start)) |s|
+                if (self.resolveSelector(store_target, r.end)) |e|
+                    self.history.betweenPositions(store_target, s, e, buf.len, buf) catch buf[0..0]
+                else
+                    buf[0..0]
+            else
+                buf[0..0];
+            found = filterVisibleHistory(self, conn, target, raw, buf, topic_filter, n);
         },
         .around => |r| {
             target = r.target;
@@ -149,11 +184,11 @@ pub fn handleChathistory(self: anytype, id: client_model.ClientId, conn: *ConnSt
                 const half = total / 2;
                 const before_buf = scratch[chathistory_reply_max .. 2 * chathistory_reply_max];
                 const after_buf = scratch[2 * chathistory_reply_max ..];
-                const bn = @min(half, before_buf.len);
-                const before_part = self.history.beforePosition(store_target, center, bn, before_buf[0..bn]) catch before_buf[0..0];
+                const before_raw = self.history.beforePosition(store_target, center, before_buf.len, before_buf) catch before_buf[0..0];
+                const before_part = filterVisibleHistory(self, conn, target, before_raw, before_buf, topic_filter, half);
                 const remaining = total - before_part.len;
-                const an = @min(remaining, after_buf.len);
-                const after_part = self.history.afterPosition(store_target, center, true, an, after_buf[0..an]) catch after_buf[0..0];
+                const after_raw = self.history.afterPosition(store_target, center, true, after_buf.len, after_buf) catch after_buf[0..0];
+                const after_part = filterVisibleHistory(self, conn, target, after_raw, after_buf, topic_filter, remaining);
                 var k: usize = 0;
                 var i: usize = before_part.len; // before_part is newest-first; emit reversed
                 while (i > 0 and k < buf.len) {

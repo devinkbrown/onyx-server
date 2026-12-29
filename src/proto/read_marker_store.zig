@@ -266,6 +266,14 @@ pub fn buildTimestampResponse(target: []const u8, timestamp: Timestamp, out: []u
     return buildResponse(target, .{ .timestamp = timestamp }, out);
 }
 
+pub fn buildServerResponse(server_name: []const u8, target: []const u8, marker: Marker, out: []u8) ReadMarkerStoreError![]const u8 {
+    return wire.writeServerResponse(server_name, target, marker, out);
+}
+
+pub fn buildServerTimestampResponse(server_name: []const u8, target: []const u8, timestamp: Timestamp, out: []u8) ReadMarkerStoreError![]const u8 {
+    return buildServerResponse(server_name, target, .{ .timestamp = timestamp }, out);
+}
+
 fn parseMarkerParam(raw: []const u8) ReadMarkerStoreError!Marker {
     if (std.mem.eql(u8, raw, "*")) return .unset;
     return .{ .timestamp = try Timestamp.parseParam(raw) };

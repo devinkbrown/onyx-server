@@ -975,7 +975,7 @@ pub fn routeMultiline(
                 try self.failReply(conn, "BATCH", "MULTILINE_INVALID", "Invalid multiline batch");
                 return true;
             };
-            try deliverMultiline(self, id, conn, msg.command, msg.target, msg.value);
+            try deliverMultiline(self, id, conn, msg.command, msg.target, msg.value, ms.clientTags());
             abortMultiline(self, conn); // batch closed; release the buffer
             return true;
         }
@@ -1019,15 +1019,21 @@ pub fn routeMultiline(
             try self.failReply(conn, "BATCH", "MULTILINE_INVALID", "Invalid multiline batch");
             return true;
         }
+        if (parsed.tags_raw) |raw| {
+            const trimmed = if (raw.len != 0 and raw[0] == '@') raw[1..] else raw;
+            const clean = clientOnlyTags(trimmed, &ms.client_tags_buf);
+            ms.client_tags_len = clean.len;
+        }
         conn.multiline = ms;
         return true;
     }
     return false;
 }
 
-/// Deliver a reassembled multiline message as the existing per-newline
-/// PRIVMSG/NOTICE events. Reject an overlong concatenated segment before
-/// any event is minted: outbound multiline BATCH fan-out is not implemented.
+/// Deliver a reassembled multiline message, preserving opening client-only
+/// tags. Recipients that negotiated both `draft/multiline` and `batch` receive
+/// an outbound `BATCH +<ref> draft/multiline <target>` envelope; all other
+/// recipients receive the fallback per-newline PRIVMSG/NOTICE lines.
 pub fn deliverMultiline(
     self: anytype,
     id: client_model.ClientId,
@@ -1035,12 +1041,14 @@ pub fn deliverMultiline(
     command: multiline.PayloadCommand,
     target: []const u8,
     value: []const u8,
+    client_tags: ?[]const u8,
 ) !void {
     if (senderSilenced(self, conn)) return;
     const cmd = command.token();
     const is_notice = command == .notice;
     const bare_target = stripStatusMsgPrefix(target);
-    if (world_model.isChannelName(bare_target) and self.channelConcealedOrMissing(id, bare_target, overrideActive(conn))) {
+    const is_channel = world_model.isChannelName(bare_target);
+    if (is_channel and self.channelConcealedOrMissing(id, bare_target, overrideActive(conn))) {
         if (!is_notice) try queueNumeric(conn, .ERR_NOSUCHCHANNEL, &.{target}, "No such channel");
         return;
     }
@@ -1054,15 +1062,180 @@ pub fn deliverMultiline(
         try self.failReply(conn, "BATCH", "MULTILINE_INVALID", "Multiline target exceeds the IRC line limit");
         return;
     };
+    var seg_count: usize = 0;
     var it = std.mem.splitScalar(u8, value, '\n');
     while (it.next()) |segment| {
         if (segment.len > budget) {
             try self.failReply(conn, "BATCH", "MULTILINE_INVALID", "Multiline segment exceeds the IRC line limit");
             return;
         }
+        seg_count += 1;
     }
+
+    const min_rank: u8 = if (target.len >= 2 and is_channel) statusPrefixRank(target[0]) else 0;
+    const wants_batch_fanout = multilineHasBatchRecipient(self, id, conn, target, bare_target, is_channel, min_rank);
+    const skip_batch = wants_batch_fanout and !self.authoredRelayV2Configured();
+
+    var delivered_segments: std.ArrayList([]const u8) = .empty;
+    defer delivered_segments.deinit(self.allocator);
+    var first_msgid_buf: [msgid_mod.id_len]u8 = undefined;
+    var first_msgid_len: usize = 0;
+    var first_time_ms: u64 = 0;
+
     var deliver_it = std.mem.splitScalar(u8, value, '\n');
-    while (deliver_it.next()) |segment| try messageOneLong(self, id, conn, cmd, target, segment, null);
+    while (deliver_it.next()) |segment| {
+        var delivered = false;
+        var seg_time_ms: u64 = 0;
+        var seg_msgid_buf: [msgid_mod.id_len]u8 = undefined;
+        var seg_msgid_len: usize = 0;
+        try messageOneLongOpts(self, id, conn, cmd, target, segment, client_tags, .{
+            .skip_multiline_batch = skip_batch,
+            .out_delivered = &delivered,
+            .out_event_time_ms = &seg_time_ms,
+            .out_msgid = &seg_msgid_buf,
+            .out_msgid_len = &seg_msgid_len,
+        });
+        if (delivered and skip_batch) {
+            if (delivered_segments.items.len == 0) {
+                first_time_ms = seg_time_ms;
+                first_msgid_len = seg_msgid_len;
+                @memcpy(first_msgid_buf[0..seg_msgid_len], seg_msgid_buf[0..seg_msgid_len]);
+            }
+            delivered_segments.append(self.allocator, segment) catch {};
+        }
+    }
+
+    if (!skip_batch or delivered_segments.items.len == 0) return;
+
+    var ref_buf: [24]u8 = undefined;
+    const ref = buildMultilineBatchRef(first_msgid_buf[0..first_msgid_len], first_time_ms, &ref_buf);
+    var prefix_buf: ClientPrefixBuffer = undefined;
+    const sender_prefix = clientPrefix(conn, &prefix_buf);
+    var time_buf: [40]u8 = undefined;
+    var clean_tag_buf: [irc_line.max_client_tags_raw_len]u8 = undefined;
+    const clean_tags: ?[]const u8 = if (client_tags) |raw| blk: {
+        const clean = clientOnlyTags(raw, &clean_tag_buf);
+        break :blk if (clean.len == 0) null else clean;
+    } else null;
+    const open_tags = MsgTags{
+        .time_value = serverTimeValueAt(&time_buf, first_time_ms),
+        .account = conn.session.account(),
+        .client_tags = clean_tags,
+        .msgid = if (first_msgid_len != 0) first_msgid_buf[0..first_msgid_len] else null,
+        .is_bot = conn.session.isBot(),
+    };
+    var open_line_buf: [default_reply_bytes]u8 = undefined;
+    const open_line = std.fmt.bufPrint(&open_line_buf, ":{s} BATCH +{s} {s} {s}\r\n", .{
+        sender_prefix,
+        ref,
+        multiline.draft_multiline_batch,
+        target,
+    }) catch return;
+    var close_line_buf: [160]u8 = undefined;
+    const close_line = std.fmt.bufPrint(&close_line_buf, ":{s} BATCH -{s}\r\n", .{ sender_prefix, ref }) catch return;
+
+    const echo = conn.session.hasCap(.echo_message);
+    if (is_channel) {
+        var members = self.world.memberIterator(bare_target) orelse return;
+        const strip_fmt = self.channelEncryptionPolicy(bare_target) != .required and
+            self.world.channelHasExtFlag(bare_target, .noformat);
+        while (members.next()) |member| {
+            if (min_rank != 0) {
+                const modes = self.world.memberModes(bare_target, member.*) orelse continue;
+                if (modes.rank() < min_rank) continue;
+            }
+            const rid = clientIdFromWorld(member.*);
+            if (rid.eql(id) and !echo) continue;
+            if (!self.recipientWantsMultilineBatch(rid)) continue;
+            emitMultilineBatchTo(self, rid, open_tags, open_line, ref, sender_prefix, cmd, target, delivered_segments.items, strip_fmt, close_line);
+        }
+    } else {
+        if (self.world.findNick(target)) |recipient| {
+            const rid = clientIdFromWorld(recipient);
+            if (!rid.eql(id) and self.recipientWantsMultilineBatch(rid)) {
+                emitMultilineBatchTo(self, rid, open_tags, open_line, ref, sender_prefix, cmd, target, delivered_segments.items, false, close_line);
+            }
+        }
+        if (echo and self.recipientWantsMultilineBatch(id)) {
+            emitMultilineBatchTo(self, id, open_tags, open_line, ref, sender_prefix, cmd, target, delivered_segments.items, false, close_line);
+        }
+    }
+}
+
+fn multilineHasBatchRecipient(
+    self: anytype,
+    id: client_model.ClientId,
+    conn: *ConnState,
+    target: []const u8,
+    bare_target: []const u8,
+    is_channel: bool,
+    min_rank: u8,
+) bool {
+    const echo = conn.session.hasCap(.echo_message);
+    if (is_channel) {
+        var members = self.world.memberIterator(bare_target) orelse return false;
+        while (members.next()) |member| {
+            if (min_rank != 0) {
+                const modes = self.world.memberModes(bare_target, member.*) orelse continue;
+                if (modes.rank() < min_rank) continue;
+            }
+            const rid = clientIdFromWorld(member.*);
+            if (rid.eql(id) and !echo) continue;
+            if (self.recipientWantsMultilineBatch(rid)) return true;
+        }
+        return false;
+    }
+    if (self.world.findNick(target)) |recipient| {
+        const rid = clientIdFromWorld(recipient);
+        if (!rid.eql(id) and self.recipientWantsMultilineBatch(rid)) return true;
+    }
+    return echo and self.recipientWantsMultilineBatch(id);
+}
+
+fn buildMultilineBatchRef(msgid: []const u8, time_ms: u64, out: *[24]u8) []const u8 {
+    var n: usize = 0;
+    for (msgid) |c| {
+        if (n >= 16) break;
+        if (std.ascii.isAlphanumeric(c) or c == '-') {
+            out[n] = c;
+            n += 1;
+        }
+    }
+    if (n != 0) return out[0..n];
+    return std.fmt.bufPrint(out, "ml{x}", .{time_ms}) catch "ml0";
+}
+
+fn emitMultilineBatchTo(
+    self: anytype,
+    rid: client_model.ClientId,
+    open_tags: MsgTags,
+    open_line: []const u8,
+    ref: []const u8,
+    sender_prefix: []const u8,
+    cmd: []const u8,
+    target: []const u8,
+    segments: []const []const u8,
+    strip_fmt: bool,
+    close_line: []const u8,
+) void {
+    const rconn = self.connFor(rid) orelse return;
+    if (rconn.closing) return;
+    var tagbuf: [server_mod.LinuxServer.max_delivery_prefix_bytes]u8 = undefined;
+    const open_prefix = server_mod.buildTagPrefix(&rconn.session, open_tags, &tagbuf);
+    self.deliverPrefixed(rid, open_prefix, open_line) catch return;
+    var line_buf: [default_reply_bytes]u8 = undefined;
+    var strip_buf: [default_reply_bytes]u8 = undefined;
+    for (segments) |seg| {
+        const body = if (strip_fmt and color_strip.hasFormatting(seg))
+            stripFormattingPreserveNonEmpty(seg, &strip_buf)
+        else
+            seg;
+        const msg = formatMessage(&line_buf, sender_prefix, cmd, &.{target}, body) catch continue;
+        var btag_buf: [64]u8 = undefined;
+        const btag = std.fmt.bufPrint(&btag_buf, "@batch={s} ", .{ref}) catch continue;
+        self.deliverPrefixed(rid, btag, msg) catch return;
+    }
+    self.deliverPrefixed(rid, "", close_line) catch {};
 }
 
 /// Free and clear a connection's open multiline batch state, if any.
@@ -1131,6 +1304,14 @@ pub fn ordinaryMessageTextBudget(conn: *ConnState, command: []const u8, target: 
     return if (fixed_bytes <= 512) 512 - fixed_bytes else null;
 }
 
+pub const MessageOneLongOpts = struct {
+    skip_multiline_batch: bool = false,
+    out_delivered: ?*bool = null,
+    out_event_time_ms: ?*u64 = null,
+    out_msgid: ?*[msgid_mod.id_len]u8 = null,
+    out_msgid_len: ?*usize = null,
+};
+
 pub fn messageOneLong(
     self: anytype,
     id: client_model.ClientId,
@@ -1139,6 +1320,19 @@ pub fn messageOneLong(
     target: []const u8,
     text_in: []const u8,
     client_tags: ?[]const u8,
+) !void {
+    return messageOneLongOpts(self, id, conn, command, target, text_in, client_tags, .{});
+}
+
+pub fn messageOneLongOpts(
+    self: anytype,
+    id: client_model.ClientId,
+    conn: *ConnState,
+    command: []const u8,
+    target: []const u8,
+    text_in: []const u8,
+    client_tags: ?[]const u8,
+    opts: MessageOneLongOpts,
 ) !void {
     // Spamtrap: a non-oper messaging an operator-designated honeypot nick
     // trips the trap (channel honeypots trip on JOIN instead). Lock-free
@@ -1354,30 +1548,40 @@ pub fn messageOneLong(
         {
             defer if (!is_notice) self.recordElapsedLatency(.privmsg_fanout, fanout_started_at_ms);
             if (min_rank == 0) {
-                try self.broadcastChannelTagged(
+                try self.broadcastChannelTaggedOpts(
                     chan,
                     ctags,
                     eff_msg,
                     id,
                     delivery_mode,
+                    0,
+                    opts.skip_multiline_batch,
                 );
             } else {
-                try self.broadcastChannelMinRank(
+                try self.broadcastChannelTaggedOpts(
                     chan,
                     ctags,
                     eff_msg,
                     id,
-                    min_rank,
                     delivery_mode,
+                    min_rank,
+                    opts.skip_multiline_batch,
                 );
             }
         }
-        if (echo) try self.deliverTaggedMode(
+        if (echo and !(opts.skip_multiline_batch and self.recipientWantsMultilineBatch(id))) try self.deliverTaggedMode(
             id,
             ctags,
             eff_msg,
             delivery_mode,
         );
+        if (opts.out_delivered) |d| d.* = true;
+        if (opts.out_event_time_ms) |t| t.* = event_time_ms;
+        if (opts.out_msgid) |m| {
+            const copy_len = @min(message_id.len, m.len);
+            @memcpy(m[0..copy_len], message_id[0..copy_len]);
+            if (opts.out_msgid_len) |l| l.* = copy_len;
+        }
         // Era 3 C3: closed-tab Web Push for nick mentions (best-effort).
         if (!is_notice and min_rank == 0) {
             self.webpushNotifyChannelMentions(chan, conn.session.displayName(), eff_text);
@@ -1856,12 +2060,22 @@ pub fn messageOneLong(
     // Every exact recipient attachment participates independently. A full or
     // closing owner's queue cannot prevent its siblings from receiving the
     // event. Same-account/same-nick DIFFERENT tokens are absent by design.
-    for (recipient_ids.items) |logical_id| self.deliverTaggedMode(
-        logical_id,
-        dtags,
-        msg,
-        direct_delivery_mode,
-    ) catch {};
+    for (recipient_ids.items) |logical_id| {
+        if (opts.skip_multiline_batch and self.recipientWantsMultilineBatch(logical_id)) continue;
+        self.deliverTaggedMode(
+            logical_id,
+            dtags,
+            msg,
+            direct_delivery_mode,
+        ) catch {};
+    }
+    if (opts.out_delivered) |d| d.* = true;
+    if (opts.out_event_time_ms) |t| t.* = event_time_ms;
+    if (opts.out_msgid) |m| {
+        const copy_len = @min(message_id.len, m.len);
+        @memcpy(m[0..copy_len], message_id[0..copy_len]);
+        if (opts.out_msgid_len) |l| l.* = copy_len;
+    }
     const sender_account = conn.session.account();
     const same_account = if (sender_account) |sa|
         if (recipient_account) |ra| std.ascii.eqlIgnoreCase(sa, ra) else false
@@ -1870,6 +2084,7 @@ pub fn messageOneLong(
     if (!same_logical_session) {
         for (sender_ids.items) |logical_id| {
             if (logical_id.eql(id) and !echo) continue;
+            if (opts.skip_multiline_batch and self.recipientWantsMultilineBatch(logical_id)) continue;
             self.deliverTaggedMode(
                 logical_id,
                 dtags,

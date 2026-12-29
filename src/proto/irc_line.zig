@@ -188,8 +188,9 @@ fn appendParam(view: *LineView, param: []const u8) ParseError!void {
 }
 
 fn validTagKey(key: []const u8) bool {
-    if (key.len == 0) return false;
-    for (key) |ch| {
+    const rest = if (key.len != 0 and key[0] == '+') key[1..] else key;
+    if (rest.len == 0) return false;
+    for (rest) |ch| {
         switch (ch) {
             'a'...'z', 'A'...'Z', '0'...'9', '-', '.', '/', '_' => {},
             else => return false,

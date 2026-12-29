@@ -20,15 +20,11 @@ pub const max_results: usize = 50;
 /// (AND). Excess words are ignored, keeping the per-query cost bounded.
 pub const max_query_words: usize = 8;
 
-/// Look up a single history message in `store_target` by its exact msgid,
-/// newest-first. Returns null when no live (non-tombstoned) entry matches.
+/// Look up a single history message in `store_target` by its exact msgid
+/// anywhere in the target ring. Returns null when no live (non-tombstoned)
+/// entry matches.
 fn historyMessageExact(self: anytype, store_target: []const u8, msgid: []const u8) ?lotus.Message {
-    var buf: [256]lotus.Message = undefined;
-    const found = self.history.latest(store_target, buf.len, &buf) catch return null;
-    for (found) |message| {
-        if (std.mem.eql(u8, message.msgid, msgid)) return message;
-    }
-    return null;
+    return self.history.findMessage(store_target, msgid);
 }
 
 /// AND semantics: whether `msgid` is in the index hit list for every word in
@@ -263,8 +259,8 @@ test "search_cmd: enforces historyPolicyAllows and gated-bot history grants" {
             }
         } = .{},
         history: struct {
-            pub fn latest(_: *const @This(), _: []const u8, _: usize, out: []lotus.Message) ![]const lotus.Message {
-                return out[0..0];
+            pub fn findMessage(_: *const @This(), _: []const u8, _: []const u8) ?lotus.Message {
+                return null;
             }
         } = .{},
         mesh_search_peers: struct {

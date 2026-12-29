@@ -13014,7 +13014,7 @@ test "threaded server: CHATHISTORY message ID cursors preserve equal-time rows" 
 
     const queries = [_]struct { command: []const u8, body: []const u8 }{
         .{ .command = "CHATHISTORY BEFORE #ties msgid=middle 1\r\n", .body = "first row" },
-        .{ .command = "CHATHISTORY LATEST #ties msgid=middle 1\r\n", .body = "first row" },
+        .{ .command = "CHATHISTORY LATEST #ties msgid=middle 1\r\n", .body = "last row" },
         .{ .command = "CHATHISTORY AFTER #ties msgid=middle 1\r\n", .body = "last row" },
         .{ .command = "CHATHISTORY BETWEEN #ties msgid=last msgid=first 4\r\n", .body = "middle row" },
         .{ .command = "CHATHISTORY AROUND #ties msgid=middle 1\r\n", .body = "middle row" },

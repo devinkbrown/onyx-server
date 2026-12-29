@@ -380,6 +380,14 @@ pub fn Lotus(comptime params: types.Params) type {
             return collect(&log, n, out, true, null, anchor, false);
         }
 
+        /// Return up to `n` visible entries strictly after `anchor`, newest first.
+        pub fn latestAfterPosition(self: *const Self, target: []const u8, anchor: Position, n: usize, out: []types.Message) types.Error![]const types.Message {
+            try validateTarget(target);
+            try validateOutput(n, out);
+            const log = self.targets.get(target) orelse return out[0..0];
+            return collect(&log, n, out, true, anchor, null, false);
+        }
+
         pub fn afterPosition(self: *const Self, target: []const u8, anchor: Position, inclusive: bool, n: usize, out: []types.Message) types.Error![]const types.Message {
             try validateTarget(target);
             try validateOutput(n, out);
@@ -413,6 +421,16 @@ pub fn Lotus(comptime params: types.Params) type {
             entry.text = owned_text;
             entry.hash = retained.hashText(new_text);
             self.checkpoint_body_len = new_body_len;
+        }
+
+        /// Resolve the newest non-tombstoned message matching `msgid` anywhere
+        /// in `target`'s ring. The borrowed view dies at the next mutation.
+        pub fn findMessage(self: *const Self, target: []const u8, msgid: []const u8) ?types.Message {
+            const log = self.targets.get(target) orelse return null;
+            const index = findNewestIndex(&log, msgid) orelse return null;
+            const entry = log.entry(index);
+            if (entry.tombstone) return null;
+            return entry.view();
         }
 
         /// Resolve even a redacted pivot while it remains in this target ring.

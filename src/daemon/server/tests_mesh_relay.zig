@@ -291,14 +291,21 @@ test "threaded server: MARKREAD set then get" {
     try writeAllFd(fd_a, "CAP REQ :draft/read-marker\r\nNICK A\r\nUSER alice 0 * :Alice\r\nCAP END\r\n");
     try recvUntil(&a, " 001 A ", 200);
 
-    // SET advances the marker and echoes it.
+    // SET advances the marker and echoes it with the server prefix.
     a.reset();
     try writeAllFd(fd_a, "MARKREAD #c timestamp=2026-06-04T12:00:00.000Z\r\n");
-    try recvUntil(&a, "MARKREAD #c timestamp=2026-06-04T12:00:00.000Z\r\n", 200);
-    // GET returns the stored marker.
+    try recvUntil(&a, ":onyx.local MARKREAD #c timestamp=2026-06-04T12:00:00.000Z\r\n", 200);
+    // GET returns the stored marker with the server prefix.
     a.reset();
     try writeAllFd(fd_a, "MARKREAD #c\r\n");
-    try recvUntil(&a, "MARKREAD #c timestamp=2026-06-04T12:00:00.000Z\r\n", 200);
+    try recvUntil(&a, ":onyx.local MARKREAD #c timestamp=2026-06-04T12:00:00.000Z\r\n", 200);
+    // Client-supplied `*` is rejected and does not clear or spoof the stored marker.
+    a.reset();
+    try writeAllFd(fd_a, "MARKREAD #c *\r\n");
+    try recvUntil(&a, "FAIL MARKREAD INVALID_PARAMS", 200);
+    a.reset();
+    try writeAllFd(fd_a, "MARKREAD #c\r\n");
+    try recvUntil(&a, ":onyx.local MARKREAD #c timestamp=2026-06-04T12:00:00.000Z\r\n", 200);
 }
 
 test "threaded server: JOIN pushes stored MARKREAD marker" {

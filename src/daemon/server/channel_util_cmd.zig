@@ -781,14 +781,17 @@ pub fn handleMarkread(self: anytype, conn: *ConnState, parsed: *const irc_line.L
         .get => |target| blk: {
             const ts = self.read_markers.get(owner, target) catch null;
             break :blk if (ts) |t|
-                (read_marker_store.buildTimestampResponse(target, t, &out_buf) catch return)
+                (read_marker_store.buildServerTimestampResponse(self.serverName(), target, t, &out_buf) catch return)
             else
-                (read_marker_store.buildResponse(target, .unset, &out_buf) catch return);
+                (read_marker_store.buildServerResponse(self.serverName(), target, .unset, &out_buf) catch return);
         },
         .set => |sr| blk: {
             const ts = switch (sr.marker) {
                 .timestamp => |t| t,
-                .unset => break :blk (read_marker_store.buildResponse(sr.target, .unset, &out_buf) catch return),
+                .unset => {
+                    try self.failReply(conn, "MARKREAD", "INVALID_PARAMS", "Read marker timestamp cannot be *");
+                    return;
+                },
             };
             const res = if (conn.session.account() != null)
                 self.commitAccountReadMarker(owner, sr.target, ts) catch {
@@ -800,7 +803,7 @@ pub fn handleMarkread(self: anytype, conn: *ConnState, parsed: *const irc_line.L
             if (res.changed and conn.session.account() != null) {
                 self.publishAccountReadMarker(owner, sr.target, res.timestamp, conn);
             }
-            break :blk (read_marker_store.buildTimestampResponse(sr.target, res.timestamp, &out_buf) catch return);
+            break :blk (read_marker_store.buildServerTimestampResponse(self.serverName(), sr.target, res.timestamp, &out_buf) catch return);
         },
     };
     try appendToConn(conn, line);
@@ -966,7 +969,7 @@ pub fn pushMarkreadOnJoin(self: anytype, conn: *ConnState, channel: []const u8) 
     const owner = readMarkerOwner(conn, &owner_buf) catch return;
     const ts = (self.read_markers.get(owner, channel) catch null) orelse return;
     var out_buf: [default_reply_bytes]u8 = undefined;
-    const line = read_marker_store.buildTimestampResponse(channel, ts, &out_buf) catch return;
+    const line = read_marker_store.buildServerTimestampResponse(self.serverName(), channel, ts, &out_buf) catch return;
     try appendToConn(conn, line);
 }
 

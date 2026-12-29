@@ -461,3 +461,14 @@ test "rejects invalid tags and targets inside the batch" {
         assemble(.{}, "BATCH +abc draft/multiline #c", &blank_concat, "BATCH -abc", &out),
     );
 }
+
+test "begin accepts single-plus client tags and rejects double-plus or batch tags" {
+    var assembler = Assembler(.{}).init();
+    try assembler.begin("@+draft/reply=orig123 BATCH +ref draft/multiline #chan");
+    try std.testing.expectEqualStrings("ref", assembler.reference());
+    try std.testing.expectEqualStrings("#chan", assembler.target());
+
+    var bad = Assembler(.{}).init();
+    try std.testing.expectError(error.MalformedTags, bad.begin("@++bad=x BATCH +ref draft/multiline #chan"));
+    try std.testing.expectError(error.InvalidBatchOpen, bad.begin("@batch=x BATCH +ref draft/multiline #chan"));
+}

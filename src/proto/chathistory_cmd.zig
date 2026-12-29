@@ -81,7 +81,7 @@ pub const Request = union(enum) {
 
 pub const LatestMode = enum {
     unbounded,
-    before_bound,
+    after_bound,
 };
 
 pub const RangeDirection = enum {
@@ -100,7 +100,7 @@ pub fn requestTarget(request: Request) []const u8 {
 }
 
 pub fn latestMode(latest: Latest) LatestMode {
-    return if (latest.lower_bound == null) .unbounded else .before_bound;
+    return if (latest.lower_bound == null) .unbounded else .after_bound;
 }
 
 pub fn rangeDirection(start: u64, end: u64) RangeDirection {
@@ -564,7 +564,7 @@ test "latest mode honors selector bound" {
     try std.testing.expectEqual(LatestMode.unbounded, latestMode(latest_star.latest));
 
     const latest_ts = try parse("CHATHISTORY LATEST #channel timestamp=2015-06-26T19:40:31.230Z 10");
-    try std.testing.expectEqual(LatestMode.before_bound, latestMode(latest_ts.latest));
+    try std.testing.expectEqual(LatestMode.after_bound, latestMode(latest_ts.latest));
 }
 
 test "between range direction preserves requested order" {

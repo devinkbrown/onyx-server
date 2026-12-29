@@ -289,6 +289,43 @@ test "ownership remains leak free across fills evictions edits and deinit" {
     try support.expectMsg(got[0], "m22", 22, "edited-body");
 }
 
+test "latestAfterPosition returns newest visible entries strictly after anchor" {
+    const Store = history.Lotus(.{ .max_targets = 1, .max_per_target = 6, .max_text = 32 });
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    try support.appendForTest(&store, "#lotus", "m1", 1, "one");
+    try support.appendForTest(&store, "#lotus", "m2", 2, "two");
+    try support.appendForTest(&store, "#lotus", "m3", 3, "three");
+    try support.appendForTest(&store, "#lotus", "m4", 4, "four");
+    try support.appendForTest(&store, "#lotus", "m5", 5, "five");
+    try store.redact("#lotus", "m4");
+
+    var out: [5]types.Message = undefined;
+    const anchor = store.positionOf("#lotus", "m2").?;
+    try support.expectIds(try store.latestAfterPosition("#lotus", anchor, 5, &out), &.{ "m5", "m3" });
+    try support.expectIds(try store.latestAfterPosition("#lotus", anchor, 1, &out), &.{"m5"});
+    try support.expectIds(try store.latestAfterPosition("#lotus", .{ .timestamp = 5 }, 5, &out), &.{});
+}
+
+test "findMessage searches past 256 entries and skips tombstones" {
+    const Store = history.Lotus(.{ .max_targets = 1, .max_per_target = 300, .max_text = 32 });
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    var id_buf: [16]u8 = undefined;
+    for (0..300) |i| {
+        const id = try std.fmt.bufPrint(&id_buf, "m{d}", .{i});
+        try support.appendForTest(&store, "#lotus", id, i, "body");
+    }
+
+    const deep = store.findMessage("#lotus", "m10").?;
+    try support.expectMsg(deep, "m10", 10, "body");
+    try std.testing.expectEqual(@as(?types.Message, null), store.findMessage("#lotus", "missing"));
+    try store.redact("#lotus", "m10");
+    try std.testing.expectEqual(@as(?types.Message, null), store.findMessage("#lotus", "m10"));
+}
+
 test "rings grow on demand past their first allocation and keep order through wrap" {
     const Store = history.Lotus(.{ .max_targets = 2, .max_per_target = 40, .max_text = 32 });
     var store = Store.init(std.testing.allocator);

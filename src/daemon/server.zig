@@ -2941,6 +2941,13 @@ const MultilineAssembler = multiline.Assembler(multiline_cfg);
 pub const MultilineState = struct {
     assembler: MultilineAssembler = MultilineAssembler.init(),
     out: []u8,
+    client_tags_buf: [irc_line.max_client_tags_raw_len]u8 = undefined,
+    client_tags_len: usize = 0,
+
+    pub fn clientTags(self: *const MultilineState) ?[]const u8 {
+        if (self.client_tags_len == 0) return null;
+        return self.client_tags_buf[0..self.client_tags_len];
+    }
 };
 
 /// Per-connection WebSocket adapter for a `[listen] ws` browser client. Sits
@@ -17227,13 +17234,13 @@ pub const LinuxServer = struct {
         return .{ .shard = reactor.shard_id, .slot = @intCast(slot_index), .gen = gen };
     }
 
-    const max_delivery_prefix_bytes: usize = 256;
+    pub const max_delivery_prefix_bytes: usize = 256;
     pub const max_prefixed_delivery_bytes: usize = default_reply_bytes + max_delivery_prefix_bytes;
 
     /// Submit one logical IRC line as one delivery record. Prefix and body are
     /// never admitted separately: a full SendQ/fabric therefore cannot retain a
     /// syntactically valid-looking `@tag ` prefix after rejecting its body.
-    fn deliverPrefixed(
+    pub fn deliverPrefixed(
         self: *LinuxServer,
         id: client_model.ClientId,
         prefix: []const u8,
@@ -18015,7 +18022,20 @@ pub const LinuxServer = struct {
         except: ?client_model.ClientId,
         mode: TaggedDeliveryMode,
     ) !void {
-        try self.broadcastTagged(channel, tags, bytes, except, mode, 0);
+        try self.broadcastTaggedOpts(channel, tags, bytes, except, mode, 0, false);
+    }
+
+    pub fn broadcastChannelTaggedOpts(
+        self: *LinuxServer,
+        channel: []const u8,
+        tags: MsgTags,
+        bytes: []const u8,
+        except: ?client_model.ClientId,
+        mode: TaggedDeliveryMode,
+        min_rank: u8,
+        skip_multiline_batch: bool,
+    ) !void {
+        try self.broadcastTaggedOpts(channel, tags, bytes, except, mode, min_rank, skip_multiline_batch);
     }
 
     pub fn broadcastTagged(
@@ -18026,6 +18046,26 @@ pub const LinuxServer = struct {
         except: ?client_model.ClientId,
         mode: TaggedDeliveryMode,
         min_rank: u8,
+    ) !void {
+        try self.broadcastTaggedOpts(channel, tags, bytes, except, mode, min_rank, false);
+    }
+
+    pub fn recipientWantsMultilineBatch(self: *LinuxServer, id: client_model.ClientId) bool {
+        if (self.attachmentHasReusableSession(id)) return false;
+        const conn = self.connFor(id) orelse return false;
+        if (conn.closing) return false;
+        return conn.session.hasCap(.multiline) and conn.session.hasCap(.batch);
+    }
+
+    fn broadcastTaggedOpts(
+        self: *LinuxServer,
+        channel: []const u8,
+        tags: MsgTags,
+        bytes: []const u8,
+        except: ?client_model.ClientId,
+        mode: TaggedDeliveryMode,
+        min_rank: u8,
+        skip_multiline_batch: bool,
     ) !void {
         var members = self.world.memberIterator(channel) orelse return error.NoSuchChannel;
         const chatter = channelChatterOf(bytes);
@@ -18051,6 +18091,7 @@ pub const LinuxServer = struct {
                 if (id.eql(skip)) continue;
             }
             if (self.memberSkipsChatter(id, chatter)) continue;
+            if (skip_multiline_batch and self.recipientWantsMultilineBatch(id)) continue;
             if (batch_ordinary and self.attachmentHasReusableSession(id)) {
                 const conn = self.connFor(id) orelse continue;
                 if (conn.closing) continue;
@@ -28414,7 +28455,7 @@ pub const LinuxServer = struct {
 
     pub fn publishAccountReadMarker(self: *LinuxServer, account: []const u8, target: []const u8, timestamp: read_marker_store.Timestamp, excluded: ?*ConnState) void {
         var line_buf: [default_reply_bytes]u8 = undefined;
-        const line = read_marker_store.buildTimestampResponse(target, timestamp, &line_buf) catch return;
+        const line = read_marker_store.buildServerTimestampResponse(self.serverName(), target, timestamp, &line_buf) catch return;
         for (self.reactors) |*reactor| {
             for (reactor.clients.slots.items, 0..) |*slot, i| {
                 if (!slot.occupied or slot.value.closing or slot.value.s2s != null or slot.value.s2s_secured != null) continue;
@@ -28989,12 +29030,8 @@ pub const LinuxServer = struct {
     }
 
     pub fn historyMessageByMsgid(self: *LinuxServer, store_target: []const u8, msgid: []const u8) ?lotus.Message {
-        var buf: [256]lotus.Message = undefined;
-        const found = self.history.latest(store_target, buf.len, &buf) catch return null;
-        for (found) |message| {
-            if (msgedit.authorizationKeyMatches(message.msgid, msgid)) return message;
-        }
-        return null;
+        if (!msgedit.isValidMsgid(msgid)) return null;
+        return self.history.findMessage(store_target, msgid);
     }
 
     pub fn historyEntryIsTagmsg(command: []const u8) bool {
@@ -29350,7 +29387,7 @@ pub const LinuxServer = struct {
 
     /// The oldest message timestamp (epoch ms) still visible in `channel`, or 0
     /// when the channel is not ephemeral. Messages before this are expired.
-    fn ephemeralFloorMs(self: *LinuxServer, channel: []const u8) u64 {
+    pub fn ephemeralFloorMs(self: *LinuxServer, channel: []const u8) u64 {
         const ttl_ms = self.channelEphemeralTtlMs(channel);
         if (ttl_ms == 0) return 0;
         const now_i = platform.realtimeMillis();

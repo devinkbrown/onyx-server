@@ -9422,6 +9422,68 @@ test "threaded server: draft/multiline batch reassembles + splits to recipient" 
     try recvUntil(&b, ":A!alice@localhost PRIVMSG #m :Line2\r\n", 200);
 }
 
+test "threaded server: draft/multiline emits BATCH and preserves client tags for capable recipients" {
+    var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    const port = try server.boundPort();
+
+    var run = std.atomic.Value(bool).init(true);
+    var thr = try std.Thread.spawn(.{}, Server.runThreaded, .{ &server, &run });
+    defer {
+        run.store(false, .release);
+        if (connectLoopback(port)) |wfd| closeFd(wfd) else |_| {}
+        thr.join();
+    }
+
+    const fd_a = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd_a);
+    const fd_b = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd_b);
+    const fd_c = connectLoopback(port) catch return error.SkipZigTest;
+    defer closeFd(fd_c);
+    var a = LiveClient{ .fd = fd_a };
+    var b = LiveClient{ .fd = fd_b };
+    var c = LiveClient{ .fd = fd_c };
+
+    try writeAllFd(fd_a, "CAP REQ :draft/multiline batch message-tags\r\nNICK A\r\nUSER alice 0 * :Alice\r\nCAP END\r\n");
+    try recvUntil(&a, "CAP * ACK :draft/multiline batch message-tags\r\n", 200);
+    try recvUntil(&a, " 001 A ", 200);
+    try writeAllFd(fd_b, "CAP REQ :draft/multiline batch message-tags server-time\r\nNICK B\r\nUSER bob 0 * :Bob\r\nCAP END\r\n");
+    try recvUntil(&b, "CAP * ACK :draft/multiline batch message-tags server-time\r\n", 200);
+    try recvUntil(&b, " 001 B ", 200);
+    try writeAllFd(fd_c, "CAP REQ :message-tags\r\nNICK C\r\nUSER carol 0 * :Carol\r\nCAP END\r\n");
+    try recvUntil(&c, "CAP * ACK :message-tags\r\n", 200);
+    try recvUntil(&c, " 001 C ", 200);
+    try writeAllFd(fd_a, "JOIN #m\r\n");
+    try recvUntil(&a, " 366 A #m ", 200);
+    try writeAllFd(fd_b, "JOIN #m\r\n");
+    try recvUntil(&b, " 366 B #m ", 200);
+    try writeAllFd(fd_c, "JOIN #m\r\n");
+    try recvUntil(&c, " 366 C #m ", 200);
+
+    b.reset();
+    c.reset();
+    try writeAllFd(fd_a, "@+draft/reply=orig123 BATCH +z draft/multiline #m\r\n" ++
+        "@batch=z PRIVMSG #m :First\r\n" ++
+        "@batch=z PRIVMSG #m :Second\r\n" ++
+        "BATCH -z\r\n");
+    try recvUntil(&b, "draft/multiline #m\r\n", 200);
+    try recvUntil(&b, "BATCH -", 200);
+    try expectContains(b.written(), "+draft/reply=orig123");
+    try expectContains(b.written(), "PRIVMSG #m :First\r\n");
+    try expectContains(b.written(), "PRIVMSG #m :Second\r\n");
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(b.written(), "PRIVMSG #m :First\r\n"));
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(b.written(), "PRIVMSG #m :Second\r\n"));
+
+    try recvUntil(&c, "PRIVMSG #m :First\r\n", 200);
+    try recvUntil(&c, "PRIVMSG #m :Second\r\n", 200);
+    try expectContains(c.written(), "+draft/reply=orig123");
+    try std.testing.expect(std.mem.indexOf(u8, c.written(), "BATCH +") == null);
+}
+
 test "threaded server: overlong multiline concat rejects before delivery and history" {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
     var server = Server.init(std.testing.allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
