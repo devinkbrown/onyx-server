@@ -17864,6 +17864,74 @@ pub const LinuxServer = struct {
         self.drainAttachmentSpoolForCurrentReactor();
     }
 
+    /// Bounded O(1)-amortized set of 64-bit `ClientId` values for channel and
+    /// direct delivery deduplication. Zero heap allocations for <= 128 IDs;
+    /// promotes to `AutoHashMapUnmanaged` for larger fanouts.
+    pub const DeliveryIdSet = struct {
+        const linear_cap: usize = 16;
+        const hash_cap: usize = 256;
+        const hash_promote_at: usize = 128;
+
+        linear: [linear_cap]u64 = undefined,
+        linear_len: usize = 0,
+        using_hash: bool = false,
+        using_map: bool = false,
+        occupied: [hash_cap]bool = @splat(false),
+        keys: [hash_cap]u64 = undefined,
+        hash_len: usize = 0,
+        map: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+        pub fn deinit(self: *DeliveryIdSet, allocator: std.mem.Allocator) void {
+            if (self.using_map) self.map.deinit(allocator);
+        }
+
+        fn hashSlot(key: u64) usize {
+            return @truncate((key *% 0x9e3779b97f4a7c15) >> 56);
+        }
+
+        fn insertHash(self: *DeliveryIdSet, key: u64) bool {
+            var idx = hashSlot(key);
+            while (self.occupied[idx]) : (idx = (idx + 1) & (hash_cap - 1)) {
+                if (self.keys[idx] == key) return false;
+            }
+            self.occupied[idx] = true;
+            self.keys[idx] = key;
+            self.hash_len += 1;
+            return true;
+        }
+
+        /// Returns true if `id` was newly inserted, false if already present.
+        pub fn insert(self: *DeliveryIdSet, allocator: std.mem.Allocator, id: client_model.ClientId) std.mem.Allocator.Error!bool {
+            const key: u64 = @bitCast(id);
+            if (self.using_map) {
+                const gop = try self.map.getOrPut(allocator, key);
+                return !gop.found_existing;
+            }
+            if (!self.using_hash) {
+                for (self.linear[0..self.linear_len]) |existing| {
+                    if (existing == key) return false;
+                }
+                if (self.linear_len < linear_cap) {
+                    self.linear[self.linear_len] = key;
+                    self.linear_len += 1;
+                    return true;
+                }
+                self.using_hash = true;
+                for (self.linear[0..self.linear_len]) |existing| _ = self.insertHash(existing);
+            }
+            if (self.hash_len >= hash_promote_at) {
+                var idx: usize = 0;
+                while (idx < hash_cap) : (idx += 1) {
+                    if (self.occupied[idx]) try self.map.put(allocator, self.keys[idx], {});
+                }
+                self.using_map = true;
+                const gop = try self.map.getOrPut(allocator, key);
+                return !gop.found_existing;
+            }
+            return self.insertHash(key);
+        }
+    };
+
     pub fn appendUniqueDeliveryId(
         self: *LinuxServer,
         out: *std.ArrayList(client_model.ClientId),
@@ -17922,7 +17990,29 @@ pub const LinuxServer = struct {
         out: *std.ArrayList(client_model.ClientId),
         chatter: ChannelChatter,
     ) std.mem.Allocator.Error!void {
+        const count = self.world.memberCount(channel);
+        if (count == 0) return;
         var members = self.world.memberIterator(channel) orelse return;
+        if (out.items.len == 0) {
+            // `world.memberIterator` walks unique hash-map keys, so when `out`
+            // starts empty we can append directly in O(N) with one reservation.
+            try out.ensureUnusedCapacity(self.allocator, count);
+            while (members.next()) |member| {
+                if (min_rank != 0) {
+                    const modes = self.world.memberModes(channel, member.*) orelse continue;
+                    if (modes.rank() < min_rank) continue;
+                }
+                const id = clientIdFromWorld(member.*);
+                if (excluded) |skip| if (id.eql(skip)) continue;
+                if (self.memberSkipsChatter(id, chatter)) continue;
+                if (!self.deliveryVisibleForClientTags(id, visible_client_tags)) continue;
+                out.appendAssumeCapacity(id);
+            }
+            return;
+        }
+        var seen: DeliveryIdSet = .{};
+        defer seen.deinit(self.allocator);
+        for (out.items) |existing| _ = try seen.insert(self.allocator, existing);
         while (members.next()) |member| {
             if (min_rank != 0) {
                 const modes = self.world.memberModes(channel, member.*) orelse continue;
@@ -17932,7 +18022,7 @@ pub const LinuxServer = struct {
             if (excluded) |skip| if (id.eql(skip)) continue;
             if (self.memberSkipsChatter(id, chatter)) continue;
             if (!self.deliveryVisibleForClientTags(id, visible_client_tags)) continue;
-            try self.appendUniqueDeliveryId(out, id);
+            if (try seen.insert(self.allocator, id)) try out.append(self.allocator, id);
         }
     }
 
@@ -17945,14 +18035,17 @@ pub const LinuxServer = struct {
         visible_client_tags: ?[]const u8,
         out: *std.ArrayList(client_model.ClientId),
     ) std.mem.Allocator.Error!void {
+        var seen: DeliveryIdSet = .{};
+        defer seen.deinit(self.allocator);
+        for (out.items) |existing| _ = try seen.insert(self.allocator, existing);
         for (recipients) |id| {
             if (!self.deliveryVisibleForClientTags(id, visible_client_tags)) continue;
-            try self.appendUniqueDeliveryId(out, id);
+            if (try seen.insert(self.allocator, id)) try out.append(self.allocator, id);
         }
         for (sender_attachments) |id| {
             if (id.eql(sender) and !echo_sender) continue;
             if (!self.deliveryVisibleForClientTags(id, visible_client_tags)) continue;
-            try self.appendUniqueDeliveryId(out, id);
+            if (try seen.insert(self.allocator, id)) try out.append(self.allocator, id);
         }
     }
 
@@ -25084,9 +25177,14 @@ pub const LinuxServer = struct {
         defer recipients.deinit(self.allocator);
         try self.collectChannelDeliveryIds(channel, 0, null, null, &recipients, channelChatterOf(plain));
         if (legacy) |prepared| {
+            var seen: DeliveryIdSet = .{};
+            defer seen.deinit(self.allocator);
+            for (recipients.items) |existing| _ = try seen.insert(self.allocator, existing);
             for (prepared.groups.items) |group| {
                 if (!group.removing and std.ascii.eqlIgnoreCase(group.channel, channel)) {
-                    for (prepared.clients.items[group.begin..group.end]) |id| try self.appendUniqueDeliveryId(&recipients, id);
+                    for (prepared.clients.items[group.begin..group.end]) |id| {
+                        if (try seen.insert(self.allocator, id)) try recipients.append(self.allocator, id);
+                    }
                 }
             }
         }
@@ -25258,6 +25356,8 @@ pub const LinuxServer = struct {
 
         var recipients: std.ArrayList(client_model.ClientId) = .empty;
         defer recipients.deinit(self.allocator);
+        var seen: DeliveryIdSet = .{};
+        defer seen.deinit(self.allocator);
         var channels = self.world.channelIterator();
         while (channels.next()) |channel| {
             const trigger_channel = !isPresenceChannel(ch.channel) and
@@ -25268,7 +25368,9 @@ pub const LinuxServer = struct {
                 const recipient = clientIdFromWorld(member.*);
                 const conn = self.connFor(recipient) orelse continue;
                 if (conn.s2s != null or conn.s2s_secured != null) continue;
-                self.appendUniqueDeliveryId(&recipients, recipient) catch return;
+                if (seen.insert(self.allocator, recipient) catch return) {
+                    recipients.append(self.allocator, recipient) catch return;
+                }
             }
         }
 

@@ -1071,9 +1071,37 @@ pub const TlsConn = struct {
         };
     }
 
-    /// Encrypt into adapter-owned scratch. Replace the previous scratch only
-    /// after preparation has succeeded; publishing the new buffer cannot fail.
+    /// Encrypt into adapter-owned scratch without per-record heap churn once
+    /// `write_buf` is warm. Previous scratch stays untouched if sealing fails.
     pub fn write(self: *TlsConn, plaintext: []const u8) Error![]const u8 {
+        if (!self.outputBoundaryClean() or !self.handshakeDone() or self.hasPreparedWrite()) return error.BadState;
+        if (plaintext.len <= tls_record.max_plaintext_len) {
+            var staged: std.ArrayList(u8) = .empty;
+            // Fast path: reuse `self.write_buf` when its capacity covers the
+            // single-record wire size (header + explicit nonce/inner type + tag).
+            const est_wire = plaintext.len + tls_record.record_header_len + 24;
+            if (self.write_buf.capacity >= est_wire) {
+                var scratch = self.write_buf;
+                scratch.items.len = 0;
+                switch (self.engine) {
+                    .tls13 => |*engine| try engine.encryptAppInto(&.{plaintext}, &scratch, self.allocator),
+                    .tls12 => |*engine| try engine.encryptAppInto(&.{plaintext}, &scratch, self.allocator),
+                    .undecided => return error.BadState,
+                }
+                self.write_buf = scratch;
+                return self.write_buf.items;
+            }
+            defer staged.deinit(self.allocator);
+            switch (self.engine) {
+                .tls13 => |*engine| try engine.encryptAppInto(&.{plaintext}, &staged, self.allocator),
+                .tls12 => |*engine| try engine.encryptAppInto(&.{plaintext}, &staged, self.allocator),
+                .undecided => return error.BadState,
+            }
+            self.write_buf.deinit(self.allocator);
+            self.write_buf = staged;
+            staged = .empty;
+            return self.write_buf.items;
+        }
         var prepared = try self.prepareWriteBatch(&.{plaintext});
         defer prepared.deinit();
         prepared.commit();
@@ -1113,22 +1141,20 @@ pub const TlsConn = struct {
         }
     }
 
-    /// Decrypt one complete application_data record into `plain_buf`.
+    /// Decrypt one complete application_data record into `plain_buf` without
+    /// per-record heap allocation once `plain_buf` has capacity.
     fn decryptRecord(self: *TlsConn, record: []const u8, allow_requested: bool) Error!bool {
-        const opened = switch (self.engine) {
-            .tls13 => |*s| blk: {
+        switch (self.engine) {
+            .tls13 => |*s| {
                 const policy: tls_server.Server.ControlPolicy = if (!allow_requested) .hold_requested else .software_reply;
-                switch (try s.decryptWithControlPolicy(record, policy)) {
-                    .held_request => return false,
-                    .plaintext => |owned| break :blk owned,
-                }
+                return try s.decryptWithControlPolicyInto(record, policy, &self.plain_buf, self.allocator);
             },
-            .tls12 => |*s| try s.decrypt(record),
+            .tls12 => |*s| {
+                try s.decryptInto(record, &self.plain_buf, self.allocator);
+                return true;
+            },
             .undecided => return error.BadState,
-        };
-        defer self.allocator.free(opened);
-        try self.plain_buf.appendSlice(self.allocator, opened);
-        return true;
+        }
     }
 
     const Detected = enum { need_more, tls12, tls13 };
@@ -3729,4 +3755,61 @@ test "RFC 8737 tls-alpn-01: acmeConfig13 clears PQ, composite, and ECH fields" {
     try std.testing.expect(acme_cfg.ecdsa_p256_signing_key != null);
     var srv = try tls_server.Server.init(alloc, acme_cfg);
     defer srv.deinit();
+}
+
+test "Wave 26: steady-state TLS 1.3 and TLS 1.2 write and decryptRecord perform zero heap allocations" {
+    const a = std.testing.allocator;
+    inline for ([_]Version{ .tls13, .tls12 }) |version| {
+        const pair = try PreparedOutputTestPair.create(version);
+        defer pair.destroy();
+
+        const warm_tx = try pair.conn.write("warm-up-payload-0123456789abcdef");
+        const warm_rx = try pair.consume(warm_tx);
+        defer a.free(warm_rx);
+        try std.testing.expectEqualStrings("warm-up-payload-0123456789abcdef", warm_rx);
+
+        const warm_client_rec = switch (pair.client) {
+            inline else => |*c| try c.encrypt("warm-up-inbound-0123456789abcdef"),
+        };
+        defer a.free(warm_client_rec);
+        try std.testing.expect(try pair.conn.decryptRecord(warm_client_rec, true));
+        try std.testing.expectEqualStrings("warm-up-inbound-0123456789abcdef", pair.conn.plain_buf.items);
+        pair.conn.plain_buf.clearRetainingCapacity();
+
+        // Pre-prepare 10 client inbound records outside the zero-alloc check.
+        var client_recs: [10][]u8 = undefined;
+        var built: usize = 0;
+        defer for (client_recs[0..built]) |rec| a.free(rec);
+        for (0..10) |i| {
+            var msg_buf: [32]u8 = undefined;
+            const msg = try std.fmt.bufPrint(&msg_buf, "inbound-rec-{d:0>2}-ok", .{i});
+            client_recs[i] = switch (pair.client) {
+                inline else => |*c| try c.encrypt(msg),
+            };
+            built += 1;
+        }
+
+        // With capacity warm, ANY allocation inside write or decryptRecord fails immediately.
+        var no_alloc = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        pair.allocatorForWrite(no_alloc.allocator());
+        defer pair.allocatorForWrite(a);
+        pair.conn.allocator = no_alloc.allocator();
+        defer pair.conn.allocator = a;
+
+        for (0..10) |i| {
+            var msg_buf: [32]u8 = undefined;
+            const tx_msg = try std.fmt.bufPrint(&msg_buf, "outbound-rec-{d:0>2}-ok", .{i});
+            const wire = try pair.conn.write(tx_msg);
+            const got_tx = try pair.consume(wire);
+            defer a.free(got_tx);
+            try std.testing.expectEqualStrings(tx_msg, got_tx);
+
+            try std.testing.expect(try pair.conn.decryptRecord(client_recs[i], true));
+            var rx_buf: [32]u8 = undefined;
+            const rx_msg = try std.fmt.bufPrint(&rx_buf, "inbound-rec-{d:0>2}-ok", .{i});
+            try std.testing.expectEqualStrings(rx_msg, pair.conn.plain_buf.items);
+            pair.conn.plain_buf.clearRetainingCapacity();
+        }
+        try std.testing.expectEqual(@as(usize, 0), no_alloc.allocated_bytes);
+    }
 }

@@ -1876,6 +1876,128 @@ pub const Server = struct {
         return prepared.takeBytes();
     }
 
+    /// Seal application chunks directly into `out` (zero steady-state heap
+    /// allocation once `out` has capacity). Delegates to `prepareAppWrite` only
+    /// on the rare automatic KeyUpdate boundary so rotation stays single-path.
+    pub fn encryptAppInto(
+        self: *Server,
+        chunks: []const []const u8,
+        out: *std.ArrayList(u8),
+        out_allocator: std.mem.Allocator,
+    ) Error!void {
+        if (self.read_failed or self.close_notify_sent or self.state != .connected or self.app_write_active != null)
+            return error.BadState;
+        if (self.app_write_generation == std.math.maxInt(u64)) return error.BadState;
+        const suite = self.selected_suite orelse return error.BadState;
+        const limit = tls_record.recordContentLimit(self.peer_record_size_limit);
+        const tag_len = suite.tagLen();
+        var records: u64 = 0;
+        var total_wire: usize = 0;
+        for (chunks) |chunk| {
+            const count: usize = if (chunk.len == 0) 1 else 1 + (chunk.len - 1) / limit;
+            records = std.math.add(u64, records, @intCast(count)) catch return error.SequenceExhausted;
+            const per_rec_overhead = tls_record.record_header_len + 1 + tag_len;
+            const overhead = std.math.mul(usize, count, per_rec_overhead) catch return error.RecordOverflow;
+            total_wire = std.math.add(usize, total_wire, chunk.len) catch return error.RecordOverflow;
+            total_wire = std.math.add(usize, total_wire, overhead) catch return error.RecordOverflow;
+        }
+        const rotate = try tls_record.needsKeyUpdate(self.app_write_seq, records, try self.writeLimit(suite));
+        if (rotate) {
+            var prepared = try self.prepareAppWrite(chunks);
+            defer prepared.deinit();
+            try out.appendSlice(out_allocator, prepared.bytes());
+            prepared.commit();
+            return;
+        }
+        // Validate sequence headroom before touching `out`.
+        var check_seq = self.app_write_seq;
+        for (0..@intCast(records)) |_| check_seq = (try tls_record.reserveAppSeq(check_seq)) + 1;
+
+        try out.ensureUnusedCapacity(out_allocator, total_wire);
+        const saved_len = out.items.len;
+        const dest = out.allocatedSlice()[saved_len .. saved_len + total_wire];
+        var seq = self.app_write_seq;
+        var written: usize = 0;
+        for (chunks) |chunk| {
+            var off: usize = 0;
+            while (true) {
+                const n = @min(limit, chunk.len - off);
+                const reserved = try tls_record.reserveAppSeq(seq);
+                const sealed = try sealRecordInto(suite, &self.server_app_keys, reserved, .application_data, chunk[off..][0..n], dest[written..]);
+                written += sealed.len;
+                seq += 1;
+                off += n;
+                if (off == chunk.len) break;
+            }
+        }
+        std.debug.assert(written == total_wire);
+        out.items.len = saved_len + written;
+        self.app_write_seq = seq;
+    }
+
+    /// Zero-steady-state-allocation counterpart to `decryptWithControlPolicy`.
+    /// Appends decrypted application plaintext directly into `out`; returns
+    /// `false` on a held KeyUpdate request without advancing `app_read_seq`.
+    pub fn decryptWithControlPolicyInto(
+        self: *Server,
+        record: []const u8,
+        policy: ControlPolicy,
+        out: *std.ArrayList(u8),
+        out_allocator: std.mem.Allocator,
+    ) Error!bool {
+        if (self.read_failed or self.app_write_active != null or self.state != .connected) return error.BadState;
+        const saved_len = out.items.len;
+        return self.decryptCandidateInto(record, policy, out, out_allocator) catch |err| {
+            out.items.len = saved_len;
+            if (err != error.OutOfMemory) self.read_failed = true;
+            if (err == error.TlsAlert) self.discardPendingOutput();
+            return err;
+        };
+    }
+
+    fn decryptCandidateInto(
+        self: *Server,
+        record: []const u8,
+        policy: ControlPolicy,
+        out: *std.ArrayList(u8),
+        out_allocator: std.mem.Allocator,
+    ) Error!bool {
+        const suite = self.selected_suite orelse return error.BadState;
+        const seq = try tls_record.reserveAppSeq(self.app_read_seq);
+        var inner_scratch: [tls_record.max_ciphertext_len]u8 = undefined;
+        const opened = try openRecordInto(suite, &self.client_app_keys, seq, record, &inner_scratch);
+        defer secureZero(inner_scratch[0..opened.inner_len]);
+        if (self.record_size_limit_offered and opened.inner_len > self.receive_record_size_limit) return error.RecordOverflow;
+        if (self.post_handshake_recv_len != 0 and opened.content_type != .handshake and opened.content_type != .alert) return error.BadHandshake;
+        if (opened.content_type == .alert) {
+            const alert = tls_alert.parse(opened.content) catch return error.BadRecord;
+            self.peer_alert = alert;
+            switch (alert.tls13Disposition()) {
+                .user_canceled => {
+                    self.app_read_seq = seq + 1;
+                    return true;
+                },
+                .close_notify, .fatal => return error.TlsAlert,
+            }
+        }
+        if (opened.content_type == .handshake) {
+            const total = @as(usize, self.post_handshake_recv_len) + opened.content.len;
+            if (opened.content.len == 0 or total > 5) return error.BadHandshake;
+            var candidate: [5]u8 = @splat(0);
+            @memcpy(candidate[0..self.post_handshake_recv_len], self.post_handshake_recv[0..self.post_handshake_recv_len]);
+            @memcpy(candidate[self.post_handshake_recv_len..][0..opened.content.len], opened.content);
+            const header = [_]u8{ 24, 0, 0, 1 };
+            if (!std.mem.eql(u8, candidate[0..@min(total, 4)], header[0..@min(total, 4)]) or (total == 5 and candidate[4] > 1)) return error.BadHandshake;
+            if (total == 5 and candidate[4] == 1 and policy == .hold_requested) return false;
+            try self.handlePostHandshake(opened.content, seq + 1);
+            return true;
+        }
+        if (opened.content_type != .application_data) return error.BadRecord;
+        try out.appendSlice(out_allocator, opened.content);
+        self.app_read_seq = seq + 1;
+        return true;
+    }
+
     pub const ControlPolicy = enum { software_reply, hold_requested };
     pub const Decrypted = union(enum) { plaintext: []u8, held_request };
 
@@ -5305,6 +5427,43 @@ fn sealRecordAlloc(allocator: Allocator, suite: CipherSuite, keys: *const Traffi
         },
     }
     return out;
+}
+
+fn sealRecordInto(suite: CipherSuite, keys: *const TrafficKeys, seq: u64, typ: tls_record.ContentType, plaintext: []const u8, out: []u8) Error![]u8 {
+    if (plaintext.len > tls_record.max_plaintext_len) return error.RecordOverflow;
+    var inner: [tls_record.max_plaintext_len + 1]u8 = undefined;
+    defer secureZero(inner[0 .. plaintext.len + 1]);
+    const encoded = try tls_record.encodeInnerPlaintext(typ, plaintext, 0, &inner);
+    switch (suite) {
+        inline else => |s| {
+            const alg = comptime recordAeadAlg(s);
+            const A = tls_record.Aead(alg);
+            var cipher = A.init(keys.key[0..A.key_length].*);
+            defer cipher.deinit();
+            return try tls_record.sealEncodedRecord(alg, &cipher, keys.iv, seq, encoded, out);
+        },
+    }
+}
+
+fn openRecordInto(suite: CipherSuite, keys: *const TrafficKeys, seq: u64, record: []const u8, inner_out: []u8) Error!OpenedRecord {
+    const parsed = try tls_record.parseCiphertext(record);
+    if (parsed.encrypted_record.len < suite.tagLen()) return error.RecordAuthenticationFailed;
+    const clen = parsed.encrypted_record.len - suite.tagLen();
+    if (clen > inner_out.len) return error.RecordOverflow;
+    errdefer secureZero(inner_out[0..clen]);
+    const opened = switch (suite) {
+        inline else => |s| blk: {
+            const alg = comptime recordAeadAlg(s);
+            const A = tls_record.Aead(alg);
+            var cipher = A.init(keys.key[0..A.key_length].*);
+            defer cipher.deinit();
+            break :blk tls_record.openParsedRecord(alg, &cipher, keys.iv, seq, parsed, inner_out[0..clen]) catch |err| return switch (err) {
+                error.AuthFailed => error.RecordAuthenticationFailed,
+                else => err,
+            };
+        },
+    };
+    return .{ .content_type = opened.content_type, .content = opened.content, .inner_len = clen };
 }
 
 fn openRecordAlloc(allocator: Allocator, suite: CipherSuite, keys: *const TrafficKeys, seq: u64, record: []const u8) Error!OpenedRecord {

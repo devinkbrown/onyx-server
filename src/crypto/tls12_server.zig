@@ -891,6 +891,94 @@ pub const Server = struct {
         return prepared.takeBytes();
     }
 
+    /// Seal application chunks directly into `out` (zero steady-state heap
+    /// allocation once `out` has capacity).
+    pub fn encryptAppInto(
+        self: *Server,
+        chunks: []const []const u8,
+        out: *std.ArrayList(u8),
+        out_allocator: std.mem.Allocator,
+    ) Error!void {
+        if (self.read_failed or self.close_notify_sent or self.state != .connected or self.app_write_active != null)
+            return error.BadState;
+        if (self.app_write_generation == std.math.maxInt(u64)) return error.BadState;
+        const suite = self.selected_suite orelse return error.BadState;
+        const limit = tls_record.recordContentLimit12(self.peer_record_size_limit);
+        const per_rec_overhead = tls12.record_header_len + suite.explicitNonceLen() + suite.tagLen();
+        var records: u64 = 0;
+        var total_wire: usize = 0;
+        for (chunks) |chunk| {
+            const count: usize = if (chunk.len == 0) 1 else 1 + (chunk.len - 1) / limit;
+            records = std.math.add(u64, records, @intCast(count)) catch return error.SequenceExhausted;
+            const overhead = std.math.mul(usize, count, per_rec_overhead) catch return error.RecordOverflow;
+            total_wire = std.math.add(usize, total_wire, chunk.len) catch return error.RecordOverflow;
+            total_wire = std.math.add(usize, total_wire, overhead) catch return error.RecordOverflow;
+        }
+        try tls_record.checkRecordBudget(self.app_write_seq, records, outboundRecordLimit12(suite), 1);
+        var check_seq = self.app_write_seq;
+        for (0..@intCast(records)) |_| check_seq = (try tls12.reserveAppSeq(check_seq)) + 1;
+
+        try out.ensureUnusedCapacity(out_allocator, total_wire);
+        const saved_len = out.items.len;
+        const dest = out.allocatedSlice()[saved_len .. saved_len + total_wire];
+        var seq = self.app_write_seq;
+        var written: usize = 0;
+        for (chunks) |chunk| {
+            var off: usize = 0;
+            while (true) {
+                const n = @min(limit, chunk.len - off);
+                const reserved = try tls12.reserveAppSeq(seq);
+                const sealed = try tls12.sealRecordInto(suite, &self.keys.server_write, reserved, .application_data, chunk[off..][0..n], dest[written..]);
+                written += sealed.len;
+                seq += 1;
+                off += n;
+                if (off == chunk.len) break;
+            }
+        }
+        std.debug.assert(written == total_wire);
+        out.items.len = saved_len + written;
+        self.app_write_seq = seq;
+    }
+
+    /// Zero-steady-state-allocation counterpart to `decrypt`.
+    pub fn decryptInto(
+        self: *Server,
+        record: []const u8,
+        out: *std.ArrayList(u8),
+        out_allocator: std.mem.Allocator,
+    ) Error!void {
+        if (self.read_failed or self.app_write_active != null or self.state != .connected) return error.BadState;
+        const saved_len = out.items.len;
+        self.decryptCandidateInto(record, out, out_allocator) catch |err| {
+            out.items.len = saved_len;
+            if (err != error.OutOfMemory) self.read_failed = true;
+            return err;
+        };
+    }
+
+    fn decryptCandidateInto(
+        self: *Server,
+        record: []const u8,
+        out: *std.ArrayList(u8),
+        out_allocator: std.mem.Allocator,
+    ) Error!void {
+        const suite = self.selected_suite orelse return error.BadState;
+        const seq = try tls12.reserveAppSeq(self.app_read_seq);
+        var scratch: [tls12.max_plaintext_len]u8 = undefined;
+        const opened = try tls12.openRecordInto(suite, &self.keys.client_write, seq, record, &scratch);
+        defer std.crypto.secureZero(u8, scratch[0..opened.plaintext.len]);
+        if (opened.plaintext.len > tls_record.max_plaintext_len or (self.client_offered_record_size_limit and opened.plaintext.len > self.receive_record_size_limit))
+            return error.RecordOverflow;
+        if (opened.content_type == .alert) {
+            self.app_read_seq += 1;
+            self.peer_alert = tls_alert.parse(opened.plaintext) catch return error.BadRecord;
+            return error.TlsAlert;
+        }
+        if (opened.content_type != .application_data) return error.BadHandshake;
+        try out.appendSlice(out_allocator, opened.plaintext);
+        self.app_read_seq += 1;
+    }
+
     pub fn decrypt(self: *Server, record: []const u8) Error![]u8 {
         if (self.read_failed or self.app_write_active != null or self.state != .connected) return error.BadState;
         return self.decryptCandidate(record) catch |err| {

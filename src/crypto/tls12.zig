@@ -557,6 +557,123 @@ pub fn openRecordAlloc(
     return .{ .content_type = parsed.content_type, .plaintext = plaintext };
 }
 
+/// Zero-allocation counterpart to `sealRecordAlloc`. `out` must have length at
+/// least `record_header_len + suite.explicitNonceLen() + plaintext.len + suite.tagLen()`.
+pub fn sealRecordInto(
+    suite: CipherSuite,
+    keys: *const DirectionKeys,
+    seq: u64,
+    content_type: ContentType,
+    plaintext: []const u8,
+    out: []u8,
+) Error![]u8 {
+    if (seq == std.math.maxInt(u64)) return error.SequenceExhausted;
+    if (plaintext.len > max_plaintext_len) return error.PlaintextTooLong;
+    const tag_len = suite.tagLen();
+    const explicit_len = suite.explicitNonceLen();
+    const fragment_len = explicit_len + plaintext.len + tag_len;
+    if (fragment_len > max_ciphertext_len) return error.CiphertextTooLong;
+    const wire_len = record_header_len + fragment_len;
+    if (out.len < wire_len) return error.BadRecord;
+
+    out[0] = @backingInt(content_type);
+    std.mem.writeInt(u16, out[1..3], tls_version, .big);
+    std.mem.writeInt(u16, out[3..5], @intCast(fragment_len), .big);
+
+    const nonce = makeNonce(suite, keys.iv, seq);
+    var aad = makeAad(seq, content_type, @intCast(plaintext.len));
+    const ciphertext = out[record_header_len + explicit_len ..][0..plaintext.len];
+    const tag_out = out[record_header_len + explicit_len + plaintext.len ..][0..tag_len];
+    if (explicit_len != 0) out[record_header_len..][0..8].* = gcmExplicitNonce(seq);
+
+    switch (suite.aead()) {
+        .aes_128_gcm => {
+            var key: [Aes128Gcm.key_length]u8 = undefined;
+            @memcpy(&key, keys.key[0..Aes128Gcm.key_length]);
+            defer std.crypto.secureZero(u8, &key);
+            var tag: [Aes128Gcm.tag_length]u8 = undefined;
+            Aes128Gcm.encrypt(ciphertext, &tag, plaintext, &aad, nonce, key);
+            @memcpy(tag_out, &tag);
+        },
+        .aes_256_gcm => {
+            var key: [Aes256Gcm.key_length]u8 = undefined;
+            @memcpy(&key, keys.key[0..Aes256Gcm.key_length]);
+            defer std.crypto.secureZero(u8, &key);
+            var tag: [Aes256Gcm.tag_length]u8 = undefined;
+            Aes256Gcm.encrypt(ciphertext, &tag, plaintext, &aad, nonce, key);
+            @memcpy(tag_out, &tag);
+        },
+        .chacha20_poly1305 => {
+            var key: [ChaCha20Poly1305.key_length]u8 = undefined;
+            @memcpy(&key, keys.key[0..ChaCha20Poly1305.key_length]);
+            defer std.crypto.secureZero(u8, &key);
+            var tag: [ChaCha20Poly1305.tag_length]u8 = undefined;
+            ChaCha20Poly1305.encrypt(ciphertext, &tag, plaintext, &aad, nonce, key);
+            @memcpy(tag_out, &tag);
+        },
+    }
+    return out[0..wire_len];
+}
+
+/// Zero-allocation counterpart to `openRecordAlloc`. On auth failure the
+/// caller's scratch prefix is wiped before returning.
+pub fn openRecordInto(
+    suite: CipherSuite,
+    keys: *const DirectionKeys,
+    seq: u64,
+    record: []const u8,
+    plaintext_out: []u8,
+) Error!OpenedRecord {
+    if (seq == std.math.maxInt(u64)) return error.SequenceExhausted;
+    const parsed = (try completeRecord(record)) orelse return error.BadRecord;
+    if (parsed.wire_len != record.len) return error.BadRecord;
+    const tag_len = suite.tagLen();
+    const explicit_len = suite.explicitNonceLen();
+    if (parsed.fragment.len < explicit_len + tag_len) return error.AeadAuthFailed;
+    const cipher_len = parsed.fragment.len - explicit_len - tag_len;
+    if (cipher_len > max_plaintext_len) return error.RecordOverflow;
+    if (plaintext_out.len < cipher_len) return error.BadRecord;
+    const ciphertext = parsed.fragment[explicit_len .. explicit_len + cipher_len];
+    const tag = parsed.fragment[explicit_len + cipher_len ..];
+    const nonce = if (explicit_len != 0) blk: {
+        var n: [12]u8 = undefined;
+        @memcpy(n[0..4], keys.iv[0..4]);
+        @memcpy(n[4..12], parsed.fragment[0..8]);
+        break :blk n;
+    } else makeNonce(suite, keys.iv, seq);
+    var aad = makeAad(seq, parsed.content_type, @intCast(cipher_len));
+    const plaintext = plaintext_out[0..cipher_len];
+    errdefer std.crypto.secureZero(u8, plaintext);
+
+    switch (suite.aead()) {
+        .aes_128_gcm => {
+            var key: [Aes128Gcm.key_length]u8 = undefined;
+            @memcpy(&key, keys.key[0..Aes128Gcm.key_length]);
+            defer std.crypto.secureZero(u8, &key);
+            var tag_arr: [Aes128Gcm.tag_length]u8 = undefined;
+            @memcpy(&tag_arr, tag);
+            Aes128Gcm.decrypt(plaintext, ciphertext, tag_arr, &aad, nonce, key) catch return error.AeadAuthFailed;
+        },
+        .aes_256_gcm => {
+            var key: [Aes256Gcm.key_length]u8 = undefined;
+            @memcpy(&key, keys.key[0..Aes256Gcm.key_length]);
+            defer std.crypto.secureZero(u8, &key);
+            var tag_arr: [Aes256Gcm.tag_length]u8 = undefined;
+            @memcpy(&tag_arr, tag);
+            Aes256Gcm.decrypt(plaintext, ciphertext, tag_arr, &aad, nonce, key) catch return error.AeadAuthFailed;
+        },
+        .chacha20_poly1305 => {
+            var key: [ChaCha20Poly1305.key_length]u8 = undefined;
+            @memcpy(&key, keys.key[0..ChaCha20Poly1305.key_length]);
+            defer std.crypto.secureZero(u8, &key);
+            var tag_arr: [ChaCha20Poly1305.tag_length]u8 = undefined;
+            @memcpy(&tag_arr, tag);
+            ChaCha20Poly1305.decrypt(plaintext, ciphertext, tag_arr, &aad, nonce, key) catch return error.AeadAuthFailed;
+        },
+    }
+    return .{ .content_type = parsed.content_type, .plaintext = plaintext };
+}
+
 /// The 8-byte GCM explicit nonce (RFC 5288 §3 `GCMNonce.nonce_explicit`) this
 /// engine sends for record sequence `seq`: exactly `seq` big-endian, as RFC 5288
 /// §3 recommends. Nonces are therefore unique per (key, sequence) with no

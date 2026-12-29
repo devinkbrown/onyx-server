@@ -6222,3 +6222,47 @@ test "REHASH applies [tls].mooring_max_meshpass_len and debug_log live and reset
     try std.testing.expectEqual(mooring_handshake.default_max_meshpass_len, mooring_handshake.max_meshpass_len);
     try std.testing.expect(!tls_client_mod.debug_log);
 }
+
+test "Wave 26: DeliveryIdSet promotes cleanly past inline and hash tiers with zero duplicates" {
+    const alloc = std.testing.allocator;
+    var set: LinuxServer.DeliveryIdSet = .{};
+    defer set.deinit(alloc);
+    var out: std.ArrayList(client_model.ClientId) = .empty;
+    defer out.deinit(alloc);
+
+    // Insert 320 unique IDs twice each (including the zero ClientId sentinel).
+    for (0..2) |_| {
+        for (0..320) |i| {
+            const id: client_model.ClientId = .{ .shard = @intCast(i % 4), .slot = @intCast(i), .gen = @intCast(i) };
+            if (try set.insert(alloc, id)) try out.append(alloc, id);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 320), out.items.len);
+    try std.testing.expect(set.using_hash and set.using_map);
+
+    // Verify collectChannelDeliveryIds handles > 300 members (both empty-out and pre-seeded-out paths).
+    const server = createTestServer(alloc, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        alloc.destroy(server);
+    }
+    for (0..305) |i| {
+        var nick_buf: [24]u8 = undefined;
+        const nick = try std.fmt.bufPrint(&nick_buf, "fan{d}", .{i});
+        const id = try addTestLocalClient(server, nick, null);
+        _ = try server.world.join("#fanout", worldIdFromClient(id));
+    }
+    var empty_out: std.ArrayList(client_model.ClientId) = .empty;
+    defer empty_out.deinit(alloc);
+    try server.collectChannelDeliveryIds("#fanout", 0, null, null, &empty_out, .speech);
+    try std.testing.expectEqual(@as(usize, 305), empty_out.items.len);
+
+    var seeded_out: std.ArrayList(client_model.ClientId) = .empty;
+    defer seeded_out.deinit(alloc);
+    try seeded_out.append(alloc, empty_out.items[0]);
+    try server.collectChannelDeliveryIds("#fanout", 0, null, null, &seeded_out, .speech);
+    try std.testing.expectEqual(@as(usize, 305), seeded_out.items.len);
+}
