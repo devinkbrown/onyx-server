@@ -194,9 +194,10 @@ pub const registry = [_]Descriptor{
     // adopting both historical v1 shapes (a pre-bump predecessor's next USR2 into
     // this binary must not netsplit); `tls_snapshot.decode` is version-aware (the
     // v1 arm tolerates the flags being absent OR present, v2 requires them).
-    // v4 (2026-11): TLS 1.2 rows carry the RFC 9266 channel-binding tail and
-    // may be kTLS-offloaded. v3 rows (no tail, never offloaded) still decode;
-    // their TLS 1.2 binding is absent, so -PLUS is not offered for them.
+    // v4 (2026-11): TLS 1.2 rows carry the RFC 9266 channel-binding tail. v3
+    // rows (no tail) still decode; their TLS 1.2 binding is absent, so -PLUS is
+    // not offered for them. Rows from builds that supported kernel TLS offload
+    // still decode but are refused fail-closed on adoption (offload removed).
     .{ .kind = .tls_session, .schema_id = 0x4854_4c53, .current_version = 4, .min_supported = 3, .max_supported = 4 },
     .{ .kind = .mooring_ratchet, .schema_id = 0x4856_4549, .current_version = 1, .min_supported = 1, .max_supported = 1 },
     // v2 (2026-07) introduces exact property-state checkpoints. Ordinary
@@ -719,7 +720,7 @@ test "mesh checkpoint v2 keeps ordinary pieces compatible and exact pieces fail 
     try std.testing.expectEqual(@as(u32, 1), exact_capsule.fields[0].ordinal);
 }
 
-// Updated for tls_session v4 (TLS 1.2 channel-binding tail + TLS 1.2 kTLS):
+// Updated for tls_session v4 (TLS 1.2 channel-binding tail):
 // the previous form asserted the v3-only descriptor this change replaces.
 test "tls_session writes v4, still adopts canonical v3, and rejects older descriptors" {
     const d = descriptor(.tls_session);

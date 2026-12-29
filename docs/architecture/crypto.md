@@ -594,13 +594,11 @@ handshake, master, traffic, exporter, and Finished secrets over typed
 types, maps auth failure to an explicit error, and provides counter nonces that
 refuse to wrap before reuse (`src/crypto/hkdf_tls13.zig`, `src/crypto/aead.zig`).
 
-The [Linux kTLS adapter](../../src/daemon/tls_conn.zig) can export keys for
-completed TLS 1.3 and eligible TLS 1.2 AEAD sessions. The [kernel interface](../../src/daemon/ktls.zig)
-probes the TLS ULP and encodes the version-specific parameters for AES-128-GCM,
-AES-256-GCM or ChaCha20-Poly1305. The transmit and receive paths can have
-different owners. A TLS 1.3 KeyUpdate changes the corresponding direction.
-An installation failure closes the connection. TLS 1.2 requires a new
-connection at the sending limit. See the [record budgets and handoff tests](../audit/armor-roadmap-validation.md#sender-record-accounting).
+All record protection runs in Armor ([`tls_conn.zig`](../../src/daemon/tls_conn.zig)).
+Kernel TLS offload (kTLS) was removed because of kernel TLS vulnerabilities
+(CVE-2026-145930, CVE-2026-143188), so there is a single owner for each
+direction. A TLS 1.3 KeyUpdate changes the corresponding direction. TLS 1.2
+requires a new connection at the sending limit. See the [record budgets and handoff tests](../audit/armor-roadmap-validation.md#sender-record-accounting).
 
 ### X.509, OCSP, SCT, and CRL parsing
 

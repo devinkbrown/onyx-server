@@ -57,7 +57,6 @@ pub const PreparedMediaOutput = struct {
             write: tls_conn.TlsConn.PreparedWrite,
             queue: sendq.PreparedAppend(*ConnState),
         },
-        kernel: sendq.PreparedAppend(*ConnState),
         deferred: sendq.PreparedDeferred(*ConnState),
     },
 
@@ -78,21 +77,13 @@ pub const PreparedMediaOutput = struct {
         deferred_capacity: usize,
         deferred_charge: usize,
         control_charge: usize,
-        kernel_prefix: u64,
         overflow_allocator: std.mem.Allocator,
         ws: ?*WsState,
-        tx_offloaded: bool,
-        rx_offloaded: bool,
         version: ?tls_conn.Version,
         read_sequence: u64,
         write_sequence: u64,
         control_phase: tls_conn.ControlBarrierPhase,
         held_len: u32,
-        reply_pending: bool,
-        reply_sent: u8,
-        open_control: u8,
-        alert_prefix_len: u8,
-        alert_prefix_byte: u8,
 
         pub fn capture(c: *const ConnState, t: *const tls_conn.TlsConn) Snapshot {
             return .{
@@ -112,11 +103,8 @@ pub const PreparedMediaOutput = struct {
                 .deferred_capacity = c.tls_deferred_plain.capacity,
                 .deferred_charge = c.tls_deferred_charge,
                 .control_charge = c.tls_control_charge,
-                .kernel_prefix = c.tls_kernel_prefix_remaining,
                 .overflow_allocator = c.overflow_allocator,
                 .ws = c.ws,
-                .tx_offloaded = c.tls_tx_offloaded,
-                .rx_offloaded = c.tls_rx_offloaded,
                 .version = t.negotiatedVersion(),
                 .read_sequence = switch (t.engine) {
                     inline .tls12, .tls13 => |*s| s.app_read_seq,
@@ -128,11 +116,6 @@ pub const PreparedMediaOutput = struct {
                 },
                 .control_phase = t.control_phase,
                 .held_len = t.held_record_len,
-                .reply_pending = t.tx_ku_reply_pending,
-                .reply_sent = t.tx_ku_reply_sent,
-                .open_control = t.rx_open_control_type,
-                .alert_prefix_len = t.alert_prefix_len,
-                .alert_prefix_byte = t.alert_prefix_byte,
             };
         }
     };
@@ -142,9 +125,7 @@ pub const PreparedMediaOutput = struct {
         if (conn.output_barrier_server != null) return error.OutputBarrierPending;
         if (conn.fd < 0) return error.BadState;
         const t = conn.tls orelse return error.BadState;
-        if (!t.handshakeDone() or t.terminal_error != null or t.control_turn_active or
-            t.unpublished.items.len != 0 or conn.tls_tx_offloaded != t.ktls_tx_offloaded or
-            conn.tls_rx_offloaded != t.ktls_rx_offloaded) return error.BadState;
+        if (!t.handshakeDone() or t.terminal_error != null or t.unpublished.items.len != 0) return error.BadState;
         if (conn.ws) |ws| if (ws.phase != .open) return error.BadState;
         return t;
     }
@@ -153,13 +134,6 @@ pub const PreparedMediaOutput = struct {
         const t = try requireCaller(server, id, conn, channel);
         if (channel.len > 128 or final_plaintext.len == 0 or !std.mem.endsWith(u8, final_plaintext, "\r\n") or
             t.hasPreparedWrite()) return error.BadState;
-        // Backend observation is outside the final routing cut. The original
-        // owner retains this exact fd/adapter turn through publication. Kernel
-        // sequence may advance under an armed SEND; its key epoch may not.
-        if (conn.tls_tx_offloaded) {
-            try t.validateKernelTxEpoch(conn.fd);
-            try tls_conn.validateKernelTxPrefix(true, t.control_phase, t.tx_ku_reply_pending, @intCast(conn.tls_control_charge), conn.tls_kernel_prefix_remaining, sendq.wireBacklog(conn));
-        }
         const allocator = server.allocator;
         const plaintext = try allocator.dupe(u8, final_plaintext);
         errdefer {
@@ -180,18 +154,10 @@ pub const PreparedMediaOutput = struct {
             if (framed.?.tail().len != 0 or framed.?.frameChunks().len == 0) return error.BadState;
         }
         const plaintext_chunks: []const []const u8 = if (framed) |*frames| frames.frameChunks() else &.{plaintext};
-        const wire_plaintext = if (framed) |*frames| frames.bytes() else plaintext;
-        const holding = t.control_phase == .userspace_requested_ku_held or t.control_phase == .kernel_control_read_held;
+        const holding = t.control_phase == .userspace_requested_ku_held;
         var funded = false;
         errdefer if (funded) sendq.cancelControlReservation(conn);
-        const custody: @FieldType(PreparedMediaOutput, "custody") = if (conn.tls_tx_offloaded) blk: {
-            if (holding and conn.tls_control_charge == 0) {
-                var credit = try sendq.prepareControlReservation(conn, 5);
-                credit.commit();
-                funded = true;
-            }
-            break :blk .{ .kernel = try sendq.prepareAppend(conn, wire_plaintext.len) };
-        } else if (t.applicationOutputDeferred() or conn.tls_deferred_plain.items.len != 0) blk: {
+        const custody: @FieldType(PreparedMediaOutput, "custody") = if (t.applicationOutputDeferred() or conn.tls_deferred_plain.items.len != 0) blk: {
             const charge = try t.deferredAppendCharge(conn.tls_deferred_plain.items, plaintext_chunks);
             if (holding and conn.tls_control_charge == 0 and charge != 0) {
                 var credit = try sendq.prepareControlReservation(conn, 27);
@@ -234,10 +200,6 @@ pub const PreparedMediaOutput = struct {
         }
         switch (self.custody) {
             .software => |*prepared| if (!prepared.write.canCommit()) return error.BadState,
-            .kernel => {
-                if (self.adapter.hasPreparedWrite()) return error.BadState;
-                try tls_conn.validateKernelTxPrefix(true, self.adapter.control_phase, self.adapter.tx_ku_reply_pending, @intCast(self.conn.tls_control_charge), self.conn.tls_kernel_prefix_remaining, sendq.wireBacklog(self.conn));
-            },
             .deferred => |*prepared| {
                 if (self.adapter.hasPreparedWrite() or try self.adapter.deferredAppendCharge(self.conn.tls_deferred_plain.items, self.chunks()) != prepared.charge) return error.BadState;
             },
@@ -257,7 +219,6 @@ pub const PreparedMediaOutput = struct {
                 prepared.queue.commit(prepared.write.bytes());
                 prepared.write.commit();
             },
-            .kernel => |*queue| queue.commit(if (self.framed) |*frames| frames.bytes() else self.plaintext),
             .deferred => |*retained| retained.commitRetainingMetadata(self.chunks()),
         }
         if (self.framed) |*frames| frames.commitTail(self.conn.ws.?);
@@ -272,7 +233,6 @@ pub const PreparedMediaOutput = struct {
                 if (!self.done) prepared.queue.abort();
                 prepared.write.deinit();
             },
-            .kernel => |*queue| if (!self.done) queue.abort(),
             .deferred => |*retained| retained.deinit(),
         }
         if (!self.done and self.newly_funded_control) sendq.cancelControlReservation(self.conn);
@@ -477,7 +437,7 @@ pub const PreparedPublicMediaOutput = struct {
             const capture_sink = if (comptime builtin.is_test) conn.test_sendq_capture else false;
             if (!capture_sink) return error.BadState;
         }
-        if (conn.tls_tx_offloaded or conn.tls_rx_offloaded or conn.tls_control_charge != 0 or conn.tls_deferred_charge != 0 or conn.tls_deferred_plain.items.len != 0) return error.BadState;
+        if (conn.tls_control_charge != 0 or conn.tls_deferred_charge != 0 or conn.tls_deferred_plain.items.len != 0) return error.BadState;
         const owned = try server.allocator.dupe(u8, bytes);
         errdefer server.allocator.free(owned);
         var framed: ?ws_output.Prepared = null;
@@ -502,7 +462,7 @@ pub const PreparedPublicMediaOutput = struct {
         const plain = if (self.plain) |*owned| owned else return error.BadState;
         const conn = plain.conn;
         try plain.server.requireMediaCaller(plain.id, conn, plain.channel_buf[0..plain.channel_len]);
-        if (plain.done or conn.fd != plain.fd or !std.meta.eql(conn.token, plain.token) or conn.tls != null or conn.tls_tx_offloaded or conn.tls_rx_offloaded or conn.tls_control_charge != 0 or conn.tls_deferred_charge != 0 or conn.tls_deferred_plain.items.len != 0 or conn.send_len != plain.send_len or conn.send_offset != plain.send_offset or conn.send_overflow.items.len != plain.overflow_len or @intFromPtr(conn.send_overflow.items.ptr) != plain.overflow_ptr or conn.send_overflow.capacity != plain.overflow_capacity or conn.sendq_cap != plain.cap or conn.ws != plain.ws or conn.overflow_allocator.ptr != plain.overflow_allocator.ptr or conn.overflow_allocator.vtable != plain.overflow_allocator.vtable or conn.send_armed != plain.send_armed or conn.send_submitted_len != plain.submitted_len or conn.send_submitted_offset != plain.submitted_offset) return error.BadState;
+        if (plain.done or conn.fd != plain.fd or !std.meta.eql(conn.token, plain.token) or conn.tls != null or conn.tls_control_charge != 0 or conn.tls_deferred_charge != 0 or conn.tls_deferred_plain.items.len != 0 or conn.send_len != plain.send_len or conn.send_offset != plain.send_offset or conn.send_overflow.items.len != plain.overflow_len or @intFromPtr(conn.send_overflow.items.ptr) != plain.overflow_ptr or conn.send_overflow.capacity != plain.overflow_capacity or conn.sendq_cap != plain.cap or conn.ws != plain.ws or conn.overflow_allocator.ptr != plain.overflow_allocator.ptr or conn.overflow_allocator.vtable != plain.overflow_allocator.vtable or conn.send_armed != plain.send_armed or conn.send_submitted_len != plain.submitted_len or conn.send_submitted_offset != plain.submitted_offset) return error.BadState;
         if (plain.framed) |*frames| {
             const ws = conn.ws orelse return error.BadState;
             if (ws.phase != .open or ws.tx_len != frames.initial.len or !std.mem.eql(u8, ws.tx_buf[0..ws.tx_len], frames.initial)) return error.BadState;

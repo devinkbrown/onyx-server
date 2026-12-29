@@ -56,7 +56,6 @@ const invite = server_mod.invite;
 const irc_line = server_mod.irc_line;
 const ircx_prop_store = server_mod.ircx_prop_store;
 const kick = server_mod.kick;
-const ktls = server_mod.ktls;
 const linux = server_mod.linux;
 const list = server_mod.list;
 const listenSocket = server_mod.listenSocket;
@@ -1889,260 +1888,21 @@ pub fn tls3ServerCapture(conn: *ConnState) ![]u8 {
 
 pub fn tls3ServerCaptureWithAllocator(conn: *ConnState, a: std.mem.Allocator) ![]u8 {
     var captured = try conn.tls.?.prepareCapture(a, .{
-        .fd = conn.fd,
-        .tx_offloaded = conn.tls_tx_offloaded,
-        .rx_offloaded = conn.tls_rx_offloaded,
         .wire_chunks = &.{ conn.send_buf[conn.send_offset..conn.send_len], conn.send_overflow.items },
         .deferred_plain = conn.tls_deferred_plain.items,
         .deferred_ciphertext_charge = conn.tls_deferred_charge,
         .control_charge = @intCast(conn.tls_control_charge),
         .queue_cap = conn.sendq_cap,
-        .kernel_tx_prefix_remaining = conn.tls_kernel_prefix_remaining,
     });
     defer captured.deinit();
     return tls_snapshot.encode(a, .{
-        .kernel_tx_prefix_remaining = captured.kernel_tx_prefix_remaining,
         .fd = conn.fd,
         .state = captured.state,
         .pending_out = captured.pending_out,
-        .tx_offloaded = conn.tls_tx_offloaded,
-        .rx_offloaded = conn.tls_rx_offloaded,
         .control_charge = @intCast(conn.tls_control_charge),
         .deferred_ciphertext_charge = conn.tls_deferred_charge,
         .deferred_plain = conn.tls_deferred_plain.items,
     });
-}
-
-pub fn tls3ServerAssertKernelTupleT(comptime KS: type, fd: i32, direction: ktls.Direction, cipher: ktls.Cipher, peer_secret: []const u8, sequence: u64) !void {
-    var raw: [KS.hash_len]u8 = undefined;
-    @memcpy(&raw, peer_secret[0..KS.hash_len]);
-    defer std.crypto.secureZero(u8, &raw);
-    var secret = KS.SecretBytes.init(raw);
-    defer secret.wipe();
-    var key: [32]u8 = @splat(0);
-    defer std.crypto.secureZero(u8, &key);
-    var iv: [12]u8 = undefined;
-    defer std.crypto.secureZero(u8, &iv);
-    try KS.hkdfExpandLabel(&secret, "key", "", key[0..cipher.keyLen()]);
-    try KS.hkdfExpandLabel(&secret, "iv", "", &iv);
-    const info = try ktls.tls13CryptoInfo(cipher, &iv, key[0..cipher.keyLen()], sequence);
-    var encoded: [ktls.max_crypto_info_len]u8 = undefined;
-    defer std.crypto.secureZero(u8, &encoded);
-    var actual = try ktls.getTuple(fd, direction, cipher);
-    defer actual.wipe();
-    try std.testing.expectEqualSlices(u8, try info.encode(&encoded), actual.encoded());
-}
-
-pub fn tls3ServerAssertKernelTuple(suite: u16, fd: i32, direction: ktls.Direction, peer_secret: []const u8, sequence: u64) !void {
-    const hkdf = @import("../../crypto/hkdf_tls13.zig");
-    const cipher: ktls.Cipher = switch (suite) {
-        0x1301 => .aes_gcm_128,
-        0x1302 => .aes_gcm_256,
-        0x1303 => .chacha20_poly1305,
-        else => unreachable,
-    };
-    if (suite == 0x1302) return tls3ServerAssertKernelTupleT(hkdf.Sha384, fd, direction, cipher, peer_secret, sequence);
-    return tls3ServerAssertKernelTupleT(hkdf.Sha256, fd, direction, cipher, peer_secret, sequence);
-}
-
-pub fn tls3ServerPumpPrefix(fixture: *Tls3ServerFixture, owner: *Server, conn: *ConnState, expected: []const u8) !void {
-    const a = std.testing.allocator;
-    server_mod.current_reactor = &owner.reactors[0];
-    conn.test_sendq_capture = false;
-    try owner.armSendIfNeeded(conn);
-    var handler: CompletionHandler = .{ .server = owner };
-    var completions: [8]reactor_backend.CompletionBuffer = undefined;
-    var cipher: std.ArrayList(u8) = .empty;
-    defer cipher.deinit(a);
-    var plain: std.ArrayList(u8) = .empty;
-    defer plain.deinit(a);
-    var scratch: [1024]u8 = undefined;
-    var complete = false;
-    for (0..2000) |_| {
-        _ = try owner.rx().ring.submit();
-        _ = try owner.rx().ring.reapCompletions(&completions, 0, &handler);
-        if (handler.err) |err| return err;
-        _ = try owner.activatePendingSocketIo();
-        var ready = [_]posix.pollfd{.{ .fd = fixture.peer_fd, .events = posix.POLL.IN, .revents = 0 }};
-        if (try posix.poll(&ready, 1) != 0) {
-            const n = try readFd(fixture.peer_fd, &scratch);
-            if (n == 0) return error.TestUnexpectedResult;
-            try cipher.appendSlice(a, scratch[0..n]);
-        }
-        while (cipher.items.len >= 5) {
-            const len = 5 + @as(usize, std.mem.readInt(u16, cipher.items[3..5], .big));
-            if (cipher.items.len < len) break;
-            switch (try fixture.pair.client.tls13.decryptApp(cipher.items[0..len])) {
-                .application_data => |bytes| {
-                    defer a.free(bytes);
-                    try plain.appendSlice(a, bytes);
-                },
-                .control => return error.TestUnexpectedResult,
-            }
-            std.mem.copyForwards(u8, cipher.items[0 .. cipher.items.len - len], cipher.items[len..]);
-            cipher.shrinkRetainingCapacity(cipher.items.len - len);
-        }
-        if (!conn.send_armed and conn.tls_kernel_prefix_remaining == 0 and
-            conn.tls.?.engine.tls13.post_handshake_recv_len == 2 and
-            plain.items.len == expected.len and cipher.items.len == 0)
-        {
-            complete = true;
-            break;
-        }
-    }
-    try std.testing.expect(complete);
-    try std.testing.expectEqualSlices(u8, expected, plain.items);
-    try std.testing.expectEqual(tls_conn.ControlBarrierPhase.kernel_control_read_held, conn.tls.?.control_phase);
-}
-
-pub fn tls3ServerKernelAdopt(suite: u16, kernel_tx: bool) !void {
-    defer server_mod.current_reactor = null;
-    const a = std.testing.allocator;
-    var fixture = try Tls3ServerFixture.createTransport(suite, true);
-    defer fixture.deinit();
-    server_mod.current_reactor = &fixture.server.reactors[0];
-    const original = fixture.connection();
-    const fd = original.fd;
-    const t = original.tls.?;
-    try t.enableKtlsRx(fd);
-    original.tls_rx_offloaded = true;
-    if (kernel_tx) {
-        try t.enableKtlsTx(fd);
-        original.tls_tx_offloaded = true;
-    }
-    const old_rx = fixture.pair.client.tls13.client_app_secret;
-    const old_tx = fixture.pair.client.tls13.server_app_secret;
-    var exporter: [32]u8 = undefined;
-    try t.channelBindingTlsExporter(&exporter);
-    try appendSecuredToConn(original, "old before native cursor");
-    original.sendq_cap = @intCast(sendq.wireBacklog(original));
-    try fixture.pair.client.tls13.sendKeyUpdateFragmentsForTest(true, &.{ 2, 3 });
-    const request = (try fixture.pair.client.tls13.takePendingSend()).?;
-    defer a.free(request);
-    const first_len = 5 + @as(usize, std.mem.readInt(u16, request[3..5], .big));
-    try writeAllFd(fixture.peer_fd, request[0..first_len]);
-    var ready = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    if (try posix.poll(&ready, 2000) == 0) return error.TestTimeout;
-    const rc = linux.recvfrom(fd, original.recv_buf[0..].ptr, original.recv_buf.len, linux.MSG.DONTWAIT, null, null);
-    try std.testing.expectEqual(posix.E.IO, posix.errno(rc));
-    try std.testing.expectEqual(Server.KtlsRxDrain.survived, try fixture.server.handleKtlsRxControl(fixture.id, original));
-    try std.testing.expectEqual(tls_conn.ControlBarrierPhase.kernel_control_read_held, t.control_phase);
-    try std.testing.expectEqual(@as(usize, 0), original.tls_control_charge);
-    const initial = try tls3ServerCapture(original);
-    defer a.free(initial);
-    const ts1 = try tls_snapshot.decodeCurrent(initial);
-    try std.testing.expectEqual(if (kernel_tx) sendq.wireBacklog(original) else @as(u64, 0), ts1.kernel_tx_prefix_remaining);
-    try tls3ServerAssertKernelTuple(suite, fd, .rx, &old_rx, ts1.state.engine.tls13.app_read_seq);
-    const successor1 = try createTestServer(a, fixture.server.config);
-    defer a.destroy(successor1);
-    defer successor1.deinit();
-    server_mod.current_reactor = &successor1.reactors[0];
-    var client1 = original.session.snapshot();
-    client1.fd = fd;
-    client1.was_secured = true;
-    var wrong = ts1;
-    wrong.state.engine.tls13.client_app_secret[0] ^= 1;
-    try std.testing.expect(!successor1.adoptInheritedClient(client1, wrong, null, false));
-    try std.testing.expectEqual(@as(usize, 0), successor1.reactors[0].clients.len());
-    try std.testing.expect(successor1.world.findNick("Tls3Owner") == null);
-    try tls3ServerAssertKernelTuple(suite, fd, .rx, &old_rx, ts1.state.engine.tls13.app_read_seq);
-    try std.testing.expect(successor1.adoptInheritedClient(client1, ts1, null, false));
-    original.fd = -1;
-    var first_it = successor1.reactors[0].clients.iterator();
-    const c1 = first_it.next().?.value;
-    try std.testing.expectEqual(fd, c1.fd);
-    try std.testing.expect(!c1.recv_armed and !c1.send_armed);
-    try std.testing.expectEqualSlices(u8, &exporter, &c1.tls_exporter_buf);
-    // The suffix gains complete custody after funding credit; it is never
-    // included in the inherited old-prefix cursor, even in the same inline buf.
-    try appendSecuredToConn(c1, "suffix after two inherited cursors");
-    const funded = try tls3ServerCapture(c1);
-    defer a.free(funded);
-    const funded_state = try tls_snapshot.decodeCurrent(funded);
-    try std.testing.expectEqual(@as(u32, if (kernel_tx) 5 else 27), funded_state.control_charge);
-    if (kernel_tx) {
-        try std.testing.expect(funded_state.kernel_tx_prefix_remaining != 0);
-        try std.testing.expect(funded_state.kernel_tx_prefix_remaining < funded_state.pending_out.len);
-    }
-    try tls3ServerPumpPrefix(&fixture, successor1, c1, "old before native cursor");
-    try std.testing.expectEqual(@as(u3, 2), c1.tls.?.engine.tls13.post_handshake_recv_len);
-    const partial = try tls3ServerCapture(c1);
-    defer a.free(partial);
-    const ts2 = try tls_snapshot.decodeCurrent(partial);
-    try std.testing.expectEqual(@as(u3, 2), ts2.state.engine.tls13.ku_prefix_len);
-    try std.testing.expectEqualSlices(u8, request[0..0], ts2.state.pending_recv); // kernel owns the remaining wire
-    try std.testing.expectEqual(@as(u64, 0), ts2.kernel_tx_prefix_remaining);
-    try tls3ServerAssertKernelTuple(suite, fd, .rx, &old_rx, ts2.state.engine.tls13.app_read_seq);
-    const successor2 = try createTestServer(a, fixture.server.config);
-    defer a.destroy(successor2);
-    defer successor2.deinit();
-    server_mod.current_reactor = &successor2.reactors[0];
-    var client2 = c1.session.snapshot();
-    client2.fd = fd;
-    client2.was_secured = true;
-    try std.testing.expect(successor2.adoptInheritedClient(client2, ts2, null, false));
-    c1.fd = -1;
-    var second_it = successor2.reactors[0].clients.iterator();
-    const c2 = second_it.next().?.value;
-    c2.test_sendq_capture = false;
-    try std.testing.expectEqual(fd, c2.fd);
-    try std.testing.expectEqualSlices(u8, &exporter, &c2.tls_exporter_buf);
-    try tls3ServerAssertKernelTuple(suite, fd, .rx, &old_rx, ts2.state.engine.tls13.app_read_seq);
-    if (kernel_tx) try tls3ServerAssertKernelTuple(suite, fd, .tx, &old_tx, ts2.state.engine.tls13.app_write_seq);
-    try writeAllFd(fixture.peer_fd, request[first_len..]);
-    var handler: CompletionHandler = .{ .server = successor2 };
-    var completions: [8]reactor_backend.CompletionBuffer = undefined;
-    var cipher: std.ArrayList(u8) = .empty;
-    defer cipher.deinit(a);
-    var plain: std.ArrayList(u8) = .empty;
-    defer plain.deinit(a);
-    var replies: usize = 0;
-    var scratch: [1024]u8 = undefined;
-    var complete = false;
-    for (0..2000) |_| {
-        _ = try successor2.activatePendingSocketIo();
-        _ = try successor2.rx().ring.submit();
-        _ = try successor2.rx().ring.reapCompletions(&completions, 0, &handler);
-        if (handler.err) |err| return err;
-        var peer_ready = [_]posix.pollfd{.{ .fd = fixture.peer_fd, .events = posix.POLL.IN, .revents = 0 }};
-        if (try posix.poll(&peer_ready, 1) != 0) {
-            const n = try readFd(fixture.peer_fd, &scratch);
-            if (n == 0) return error.TestUnexpectedResult;
-            try cipher.appendSlice(a, scratch[0..n]);
-        }
-        while (cipher.items.len >= 5) {
-            const len = 5 + @as(usize, std.mem.readInt(u16, cipher.items[3..5], .big));
-            if (cipher.items.len < len) break;
-            switch (try fixture.pair.client.tls13.decryptApp(cipher.items[0..len])) {
-                .application_data => |bytes| {
-                    defer a.free(bytes);
-                    try std.testing.expectEqual(@as(usize, 1), replies);
-                    try plain.appendSlice(a, bytes);
-                },
-                .control => {
-                    try std.testing.expectEqual(@as(usize, 0), plain.items.len);
-                    replies += 1;
-                },
-            }
-            std.mem.copyForwards(u8, cipher.items[0 .. cipher.items.len - len], cipher.items[len..]);
-            cipher.shrinkRetainingCapacity(cipher.items.len - len);
-        }
-        if (!c2.send_armed and sendq.wireBacklog(c2) == 0 and c2.tls_deferred_charge == 0 and
-            c2.tls.?.control_phase == .none and !c2.tls.?.tx_ku_reply_pending and
-            plain.items.len == "suffix after two inherited cursors".len and replies == 1 and cipher.items.len == 0)
-        {
-            complete = true;
-            break;
-        }
-    }
-    try std.testing.expect(complete);
-    try std.testing.expectEqualStrings("suffix after two inherited cursors", plain.items);
-    try std.testing.expectEqualSlices(u8, &fixture.pair.client.tls13.client_app_secret, &c2.tls.?.engine.tls13.client_app_secret);
-    try std.testing.expectEqualSlices(u8, &fixture.pair.client.tls13.server_app_secret, &c2.tls.?.engine.tls13.server_app_secret);
-    try tls3ServerAssertKernelTuple(suite, fd, .rx, &fixture.pair.client.tls13.client_app_secret, 0);
-    if (kernel_tx) try tls3ServerAssertKernelTuple(suite, fd, .tx, &fixture.pair.client.tls13.server_app_secret, 1);
-    try std.testing.expectEqual(@as(usize, 0), c2.tls_control_charge);
-    try std.testing.expect(!c2.closing);
 }
 
 pub fn assertNoInjectedWireLine(captured: []const u8) !void {
@@ -3805,7 +3565,7 @@ pub const RetirementTlsPeer = struct {
 
     fn logRetirementFailure(self: *@This(), operation: []const u8, err: anyerror) void {
         if (self.server.connFor(self.id)) |conn| {
-            std.debug.print("retirement fixture {s} failed id={d}:{d}:{d} error={s} fd={d} closing={} send={} zc={} cancel={} len={} off={} overflow={} tls={} tx={} rx={} control={} deferred={} ku_pending={} ku_sent={} prefix={}\n", .{
+            std.debug.print("retirement fixture {s} failed id={d}:{d}:{d} error={s} fd={d} closing={} send={} zc={} cancel={} len={} off={} overflow={} tls={} control={} deferred={}\n", .{
                 operation,
                 self.id.shard,
                 self.id.slot,
@@ -3820,13 +3580,8 @@ pub const RetirementTlsPeer = struct {
                 conn.send_offset,
                 conn.send_overflow.items.len,
                 conn.tls != null,
-                conn.tls_tx_offloaded,
-                conn.tls_rx_offloaded,
                 conn.tls_control_charge,
                 conn.tls_deferred_charge,
-                if (conn.tls) |t| t.tx_ku_reply_pending else false,
-                if (conn.tls) |t| t.tx_ku_reply_sent else @as(u3, 0),
-                conn.tls_kernel_prefix_remaining,
             });
         } else {
             std.debug.print("retirement fixture {s} failed id={d}:{d}:{d} error={s} row=retired peer_fd={d}\n", .{

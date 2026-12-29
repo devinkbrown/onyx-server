@@ -2302,12 +2302,14 @@ pub fn collectMeshDigestRows(self: anytype, conn: *ConnState, family: mesh_diges
                     // TLS, class, rDNS) changes the row.
                     if (whoisLinkSupportsProfile(conn)) {
                         var whois_buf: [whois_profile.max_encoded_len]u8 = undefined;
-                        var whois_legacy_buf: [whois_profile.max_encoded_len]u8 = undefined;
-                        const wires = self.encodeUserWhoisPair(mc, whoisLinkOperInfo(conn), 1, &whois_buf, &whois_legacy_buf);
-                        h.flag(wires != null);
-                        if (wires) |w| {
-                            h.bytes(w.full);
-                            h.optBytes(w.legacy);
+                        const wire = self.encodeUserWhois(mc, whoisLinkOperInfo(conn), 1, &whois_buf);
+                        h.flag(wire != null);
+                        if (wire) |w| {
+                            h.bytes(w);
+                            // Reserved slot (formerly the legacy-profile
+                            // fallback): kept so the row digest stays
+                            // byte-identical with older mesh peers.
+                            h.optBytes(null);
                         }
                     }
                     try addMeshDigestContentRow(rows, &h);

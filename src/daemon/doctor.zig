@@ -225,10 +225,8 @@ pub fn report(allocator: std.mem.Allocator, io: std.Io, loaded: *const config_bo
     errdefer checks.deinit(allocator);
     var failed = false;
 
-    const io_reason = config_boot.configCheckError(loaded.io, .off);
+    const io_reason = config_boot.configCheckError(loaded.io);
     try line(&out, &checks, allocator, &failed, if (io_reason == null) "pass" else "fail", "sqpoll_defer_taskrun", "src/daemon/config_boot.zig", io_reason orelse "configCheckError allowed io flags");
-    const ktls_reason = config_boot.configCheckError(.{}, loaded.tls.ktls);
-    try line(&out, &checks, allocator, &failed, if (ktls_reason == null) "pass" else "fail", "ktls_txrx", "src/daemon/config_boot.zig", ktls_reason orelse "configCheckError allowed kTLS mode");
     const mesh_reason = config_boot.unsecuredMeshPeerError(loaded.parsed.mesh.connect.len, loaded.parsed.mesh.require_secured);
     try line(&out, &checks, allocator, &failed, if (mesh_reason == null) "pass" else "fail", "mesh_security", "mesh.require_secured", mesh_reason orelse "configured peer security requirement satisfied");
     try line(&out, &checks, allocator, &failed, if (loaded.parsed.meshCloakSecretMissing()) "fail" else "pass", "mesh_cloak", "cloak.secret", if (loaded.parsed.meshCloakSecretMissing()) "meshed nodes require the same configured cloak secret" else "static cloak configuration requirement satisfied; cross-node equality not verified");
@@ -493,13 +491,12 @@ test "GAP-O4 branch=doctor read-only fixed checks" {
 
 test "GAP-O4 config failures, missing gauges, and parsed OCSP leaf" {
     const allocator = std.testing.allocator;
-    var loaded = try config_boot.loadFromText(allocator, "[node]\nid=1\n[listen]\nirc=6680\n[io]\nsqpoll=true\ndefer_taskrun=true\n[tls]\nktls=\"txrx\"\n[ocsp]\nenabled=true\n", .{ .port = 6680 }, .{});
+    var loaded = try config_boot.loadFromText(allocator, "[node]\nid=1\n[listen]\nirc=6680\n[io]\nsqpoll=true\ndefer_taskrun=true\n[ocsp]\nenabled=true\n", .{ .port = 6680 }, .{});
     defer loaded.deinit(allocator);
     const missing = try report(allocator, std.testing.io, &loaded, null, "onyx_s2s_tcp_active 1\n", null);
     defer missing.deinit(allocator);
     try std.testing.expect(missing.failed);
     try std.testing.expect(std.mem.indexOf(u8, missing.lines, config_boot.sqpoll_defer_taskrun_reason) != null);
-    try std.testing.expect(std.mem.indexOf(u8, missing.lines, "doctor pass ktls_txrx src/daemon/config_boot.zig configCheckError allowed kTLS mode") != null);
     try std.testing.expect(std.mem.indexOf(u8, missing.lines, "doctor fail ocsp_leaf_uri tls.cert_path missing leaf") != null);
     try std.testing.expect(std.mem.indexOf(u8, missing.lines, "doctor skipped s2s_handshake onyx_s2s_links_active missing gauge") != null);
 

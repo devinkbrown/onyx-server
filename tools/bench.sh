@@ -104,7 +104,7 @@ emit() {
   echo '## Interpretation'
   echo
   echo 'See `docs/dev/benchmarks.md` for what each row measures, what it'
-  echo 'deliberately does NOT measure (TLS/kTLS, RSS per connection, `num_shards`'
+  echo 'deliberately does NOT measure (TLS, RSS per connection, `num_shards`'
   echo 'scaling, end-to-end round-trip, io_uring submit cost), and how to read the'
   echo 'min/p50/p99 columns.'
 }

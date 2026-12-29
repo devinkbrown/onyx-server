@@ -117,19 +117,7 @@ fn assertThisHostRefusesForeignKernels() !void {
     try testing.expect(!defaults.oper_ocg2.minting_enabled);
     try testing.expect(!defaults.media.dtls13);
     try testing.expect(!defaults.io.defer_taskrun);
-    try testing.expect(defaults.tls.ktls == .off);
 
-    const key: [16]u8 = @splat(0x11);
-    const iv: [12]u8 = @splat(0x22);
-    const seq: [8]u8 = @splat(0);
-    try testing.expectError(error.MissingOp, kernel_other.enableKernelTls(
-        0,
-        .tx,
-        kernel_other.crypto_aes_nist_gcm_16,
-        &key,
-        &iv,
-        seq,
-    ));
     try testing.expectError(error.MissingOp, kernel_other.pledgeDaemonPaths());
     try testing.expectError(error.MissingOp, kernel_other.assignDaemonJob());
     try testing.expectError(error.MissingOp, io_backend.IoBackend.openOwned(.iocp, 32, .{}));
@@ -152,11 +140,11 @@ test "section 13 remainder stays unwitnessed on this host" {
     try scanDaemonImports(testing.io, daemon, testing.allocator, &hits);
     try testing.expectEqual(@as(usize, 0), hits);
 
-    std.debug.print("section 13 remainder branch=no further in-repo witnessable Accept; live IDENTIFY and live relay_v2_authoring=active stay unmet; FreeBSD kqueue, Windows IOCP, FreeBSD kernel TLS, OpenBSD pledge, and Windows RIO were not executed; commit 838ee337 does not close GAP-X3; GAP-K1 stays in the client repo; GAP-V7 stays a hold; section 12 and GAP-N stay unbuilt; headings stay unmarked; roadmap not closed\n", .{});
+    std.debug.print("section 13 remainder branch=no further in-repo witnessable Accept; live IDENTIFY and live relay_v2_authoring=active stay unmet; FreeBSD kqueue, Windows IOCP, OpenBSD pledge, and Windows RIO were not executed; commit 838ee337 does not close GAP-X3; GAP-K1 stays in the client repo; GAP-V7 stays a hold; section 12 and GAP-N stay unbuilt; headings stay unmarked; roadmap not closed\n", .{});
 }
 
 test "section 13 execution waiver keeps the live and foreign kernel Accepts unmet" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     try assertThisHostRefusesForeignKernels();
-    std.debug.print("section 13 waiver branch=live IDENTIFY, live relay_v2_authoring=active, executed FreeBSD kqueue, Windows IOCP, FreeBSD kernel TLS, OpenBSD pledge, and Windows RIO are waived as unverifiable on this host; the shipped paths still return MissingOp or Unsupported; commit 838ee337 does not close GAP-X3; headings stay unmarked; Accepts stay unmet; roadmap not closed\n", .{});
+    std.debug.print("section 13 waiver branch=live IDENTIFY, live relay_v2_authoring=active, executed FreeBSD kqueue, Windows IOCP, OpenBSD pledge, and Windows RIO are waived as unverifiable on this host; the shipped paths still return MissingOp or Unsupported; commit 838ee337 does not close GAP-X3; headings stay unmarked; Accepts stay unmet; roadmap not closed\n", .{});
 }

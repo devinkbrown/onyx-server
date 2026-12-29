@@ -184,7 +184,7 @@ pub fn handleChathistory(self: anytype, id: client_model.ClientId, conn: *ConnSt
         };
         defer self.allocator.free(replay);
         const websocket_open = if (conn.ws) |ws| ws.phase == .open else false;
-        const userspace_tls = if (conn.tls) |tls| tls.handshakeDone() and !conn.tls_tx_offloaded else false;
+        const userspace_tls = if (conn.tls) |tls| tls.handshakeDone() else false;
         const charge = linewiseReplayRawBound(replay, websocket_open, userspace_tls) orelse replay.len;
         const decision = turn.decide(self.output_class_policy, .replay, sendq.backlog(conn), conn.sendq_cap, charge);
         if (decision == .admit) {

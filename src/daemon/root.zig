@@ -102,7 +102,6 @@ pub const ircx_prop_inspector = @import("ircx_prop_inspector.zig");
 pub const isupport_advertise = @import("isupport_advertise.zig");
 pub const kernel_linux = @import("kernel_linux.zig");
 pub const key_transparency_store = @import("key_transparency_store.zig");
-pub const ktls = @import("ktls.zig");
 pub const lifecycle_output = @import("lifecycle_output.zig");
 pub const link_health = @import("link_health.zig");
 pub const linux_webtransport_helix = @import("linux_webtransport_helix.zig");
@@ -609,7 +608,6 @@ test {
     _ = kernel_other;
     _ = key_transparency_store;
     _ = key_transparency;
-    _ = ktls;
     _ = lifecycle_output;
     _ = link_health;
     _ = linux_webtransport_helix;

@@ -9,7 +9,7 @@
 //! ECH key (`armor ech-gen` output, loaded through `daemon/tls_ech_load.zig`),
 //! and a delegated credential (`armor dc mint` output).
 //!
-//! Not the daemon reactor: no kTLS, no session tickets, no 0-RTT.
+//! Not the daemon reactor: no session tickets, no 0-RTT.
 
 const std = @import("std");
 const onyx_server = @import("onyx_server");

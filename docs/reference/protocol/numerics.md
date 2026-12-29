@@ -123,7 +123,7 @@ meanings emitted during registration.
 | 338 | `RPL_WHOISACTUALLY` | WHOIS target real host/IP is visible to requester. | Actual host/IP. | `src/daemon/whois.zig`, `src/daemon/server.zig`, `src/proto/numeric.zig` |
 | 352 | `RPL_WHOREPLY` | Plain WHO matching row. | Channel/nick/user/host/server/flags/realname row. | `src/daemon/server.zig`, `src/proto/who.zig`, `src/proto/numeric.zig` |
 | 354 | `RPL_WHOSPCRPL` | WHOX matching row. | Requested WHOX fields. | `src/daemon/server.zig`, `src/proto/whox.zig`, `src/proto/numeric.zig` |
-| 671 | `RPL_WHOISSECURE` | WHOIS target is connected over TLS. | Secure-connection text, with cipher when known and `[kTLS: TX]`, `[kTLS: RX]`, or `[kTLS: TX+RX]` when those kernel directions are actually attached. | `src/daemon/whois.zig`, `src/daemon/server.zig`, `src/proto/numeric.zig` |
+| 671 | `RPL_WHOISSECURE` | WHOIS target is connected over TLS. | Secure-connection text, with cipher when known. | `src/daemon/whois.zig`, `src/daemon/server.zig`, `src/proto/numeric.zig` |
 
 Hidden secret/private channels now fail closed in both roster paths: a non-member
 receives a bare `RPL_ENDOFNAMES` 366 for `NAMES #chan` and no 353 rows

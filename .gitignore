@@ -25,3 +25,8 @@ dist/
 .upgrade-smoke/
 .zig-cache-*/
 .zig-global-cache*/
+
+# Local historical audit evidence and QEMU scratch images (not committed)
+docs/audit/evidence/
+qemu-verify/prior/
+qemu-verify/share-final/

@@ -828,12 +828,6 @@ pub const Config = struct {
     /// only describes intent. When `enabled` and no `cert_path`/`key_path` are
     /// given, the daemon bootstraps a self-signed Ed25519 leaf (see
     /// `tls_certs.loadOrBootstrap`) using `dns_name` as the CN/SAN.
-    /// kTLS (kernel TLS offload) mode (roadmap 3.1). `off` keeps TLS wholly
-    /// in userspace. `tx` offloads server-to-client TLS 1.3 record encryption;
-    /// `txrx` also offloads client-to-server decryption. Both require the
-    /// running kernel to advertise the TLS ULP, otherwise TLS stays userspace.
-    pub const KtlsMode = enum { off, tx, txrx };
-
     pub const Tls = struct {
         /// Whether to stand up a TLS listener at all.
         enabled: bool = false,
@@ -882,10 +876,6 @@ pub const Config = struct {
         /// offers `client_certificate_type = RawPublicKey` may present a raw
         /// SPKI for SASL EXTERNAL CertFP. Default false keeps the classic path.
         raw_public_key: bool = false,
-        /// kTLS (kernel TLS offload) mode — see `Config.KtlsMode`. Default
-        /// `off`. `txrx` arms both directions on a kTLS-capable kernel; the
-        /// kernel-control KeyUpdate path reinstalls rotated RX and TX epochs.
-        ktls: KtlsMode = .off,
         /// Additional SNI-selectable certificates (`[[tls.sni]]`, owned). When a
         /// ClientHello's server_name matches an entry's `server_names`, the TLS
         /// layer presents that entry's cert instead of the default leaf above.
@@ -1376,6 +1366,8 @@ pub const TomlError = toml.ParseError || error{
     /// Keys that only ever tuned modules outside the daemon; refused.
     @"tls.ratchet_max_skip was removed: it never applied to the daemon",
     @"tls.treekem_max_members was removed: it never applied to the daemon",
+    /// Kernel TLS offload was removed (kernel kTLS CVEs): only `ktls = "off"` loads.
+    @"tls.ktls was removed for security reasons (kernel TLS CVEs): delete the key or set it to off",
 } || std.mem.Allocator.Error;
 
 /// Return a concise operator hint for semantic TLS policy errors. The error
@@ -1392,6 +1384,7 @@ pub fn tlsPolicyHint(err: anyerror) ?[]const u8 {
         error.@"tls.strict_alpn" => "Set strict_alpn to true or false. The default rejects unmatched ALPN offers. Clients that omit ALPN can still connect.",
         error.@"tls.alpn" => std.fmt.comptimePrint("List up to {d} distinct protocol names of 1 to 255 bytes each. Use alpn = [] to disable ALPN.", .{Config.max_tls_alpn_protocols}),
         error.@"webtransport.early_data" => "Set early_data to true or false. Enabling it requires resumption = true. Leave it off with require_hybrid_kex.",
+        error.@"tls.ktls was removed for security reasons (kernel TLS CVEs): delete the key or set it to off" => "Delete the ktls key or set ktls = \"off\". Kernel TLS offload was removed because of kernel kTLS CVEs; record encryption always runs in Armor.",
         error.@"webtransport.resumption" => "Set resumption to true or false. You can resume a session while keeping early_data = false.",
         else => null,
     };
@@ -1987,7 +1980,12 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     if (try optBool(&doc, "tls.enable_resumption")) |b| cfg.tls.enable_resumption = b;
     cfg.tls.early_data_max_size = @intCast(try uintField(doc, "tls.early_data_max_size", cfg.tls.early_data_max_size, 0, std.math.maxInt(u32)));
     if (try optBool(&doc, "tls.raw_public_key")) |b| cfg.tls.raw_public_key = b;
-    if (doc.getString("tls.ktls")) |s| cfg.tls.ktls = parseKtlsMode(s) orelse return error.ParseError;
+    // Kernel TLS offload was removed for security reasons. The key is accepted
+    // only as "off" so existing configs keep loading; anything else is an error.
+    if (doc.get("tls.ktls")) |value| switch (value.*) {
+        .string => |mode| if (!std.mem.eql(u8, mode, "off")) return error.@"tls.ktls was removed for security reasons (kernel TLS CVEs): delete the key or set it to off",
+        else => return error.@"tls.ktls was removed for security reasons (kernel TLS CVEs): delete the key or set it to off",
+    };
     try parseTlsPolicy(allocator, resolver, doc, &cfg);
     try parseWebTransportPolicy(allocator, resolver, doc, &cfg);
     if (cfg.tls.require_hybrid_kex) {
@@ -2520,14 +2518,6 @@ fn portField(doc: toml.Document, path: []const u8, current: u16) TomlError!u16 {
     const v = doc.getInt(path) orelse return current;
     if (v < 0 or v > 65535) return error.ParseError;
     return @intCast(v);
-}
-
-/// Map a `[tls] ktls` string to the mode enum, or null for an unknown value.
-fn parseKtlsMode(s: []const u8) ?Config.KtlsMode {
-    if (std.mem.eql(u8, s, "off")) return .off;
-    if (std.mem.eql(u8, s, "tx")) return .tx;
-    if (std.mem.eql(u8, s, "txrx")) return .txrx;
-    return null;
 }
 
 /// `[tls]` handshake policy keys. Each key is type-checked: a present key of
@@ -5376,7 +5366,6 @@ test "parseToml: [tls] section projects onto Config" {
         \\enable_resumption = true
         \\early_data_max_size = 16384
         \\raw_public_key = true
-        \\ktls = "tx"
         \\[[tls.ech_keys]]
         \\config_path = "/etc/onyx/echconfig.bin"
         \\private_key = "1111111111111111111111111111111111111111111111111111111111111111"
@@ -5400,7 +5389,6 @@ test "parseToml: [tls] section projects onto Config" {
     try testing.expect(cfg.tls.enable_resumption);
     try testing.expectEqual(@as(u32, 16384), cfg.tls.early_data_max_size);
     try testing.expect(cfg.tls.raw_public_key);
-    try testing.expectEqual(Config.KtlsMode.tx, cfg.tls.ktls);
     try testing.expectEqual(@as(usize, 1), cfg.tls.ech_keys.len);
     try testing.expectEqualStrings("/etc/onyx/echconfig.bin", cfg.tls.ech_keys[0].config_path);
     try testing.expectEqual(@as([32]u8, @splat(0x11)), cfg.tls.ech_keys[0].private_key);
@@ -5804,13 +5792,17 @@ test "parseToml: webtransport QUIC policy defaults off and validates" {
     try testing.expectError(error.@"webtransport.stateless_reset_key", parseToml(allocator, base ++ "[webtransport]\nstateless_reset_key = \"" ++ "0000000000000000000000000000000000000000000000000000000000000000" ++ "\"\n", .{}));
 }
 
-test "parseToml: ktls mode parses txrx and rejects an unknown value" {
+test "parseToml: ktls = \"off\" is accepted and every other value is a removal error" {
     const allocator = testing.allocator;
-    var cfg = try parseToml(allocator, "[node]\nid=1\n[listen]\nirc=6680\n[tls]\nktls = \"txrx\"\n", .{});
-    defer cfg.deinit(allocator);
-    try testing.expectEqual(Config.KtlsMode.txrx, cfg.tls.ktls);
-    // An unrecognized mode is a hard config error, not a silent fallback.
-    try testing.expectError(error.ParseError, parseToml(allocator, "[node]\nid=1\n[listen]\nirc=6680\n[tls]\nktls = \"bogus\"\n", .{}));
+    const base = "[node]\nid=1\n[listen]\nirc=6680\n[tls]\n";
+    var cfg = try parseToml(allocator, base ++ "ktls = \"off\"\n", .{});
+    cfg.deinit(allocator);
+    for ([_][]const u8{ "ktls = \"txrx\"\n", "ktls = \"tx\"\n", "ktls = \"bogus\"\n", "ktls = true\n", "ktls = 1\n" }) |line| {
+        const text = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, line });
+        defer allocator.free(text);
+        try testing.expectError(error.@"tls.ktls was removed for security reasons (kernel TLS CVEs): delete the key or set it to off", parseToml(allocator, text, .{}));
+    }
+    try testing.expect(tlsPolicyHint(error.@"tls.ktls was removed for security reasons (kernel TLS CVEs): delete the key or set it to off") != null);
 }
 
 test "parseToml: [tls] omitted keeps secure defaults" {
@@ -5828,7 +5820,6 @@ test "parseToml: [tls] omitted keeps secure defaults" {
     try testing.expectEqual(@as(?[]const u8, null), cfg.tls.cert_path);
     try testing.expectEqual(@as(?[]const u8, null), cfg.tls.key_path);
     try testing.expectEqualStrings("localhost", cfg.tls.dns_name);
-    try testing.expectEqual(Config.KtlsMode.off, cfg.tls.ktls);
 }
 
 test "parseToml: [acme] section projects onto Config" {

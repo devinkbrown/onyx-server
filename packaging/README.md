@@ -128,8 +128,8 @@ host-runtime recovery boundary.
 ## Production TLS card
 
 Use the [canonical TLS/STS guide](../docs/guide/tls.md#production-tls-card)
-for public DNS, trusted certificate paths, ACME, `wss`, optional TLS 1.2 and
-kTLS behavior. The packaged quickstart binds plaintext IRC/WebSocket on `::`;
+for public DNS, trusted certificate paths, ACME, `wss`, and optional TLS 1.2
+behavior. The packaged quickstart binds plaintext IRC/WebSocket on `::`;
 it is an evaluation config, not a public TLS deployment. Replace it with your
 reviewed node-specific configuration and verify real hostname-checked TLS.
 Keep certificate/key access compatible with the intended service account and

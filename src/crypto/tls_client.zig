@@ -1579,7 +1579,7 @@ pub const Client = struct {
 
     /// Test-only: emit a post-handshake KeyUpdate — a TLS 1.3 *control* record
     /// (inner content_type = handshake). Drain it via `takePendingSend`. Used to
-    /// exercise how a kTLS-RX peer surfaces a non-application-data record.
+    /// exercise how a peer surfaces a non-application-data record.
     pub fn sendKeyUpdateForTest(self: *Client) Error!void {
         try self.sendKeyUpdate(.not_requested);
     }

@@ -819,10 +819,6 @@ pub const Server = struct {
     peer_alert: ?tls_alert.Alert = null,
     /// Set once `closeNotify` has emitted our close_notify (RFC 8446 §6.1).
     close_notify_sent: bool = false,
-    /// Set by `markTxOffloaded` once the server→client direction has been
-    /// handed to the kernel (kTLS `TLS_TX`). From then on the userspace write
-    /// sequence is stale, so every userspace seal fails closed with BadState.
-    tx_offloaded: bool = false,
     /// RFC 8446 §8.2–8.3: false when the accepted PSK's reported
     /// `obfuscated_ticket_age` fell OUTSIDE the freshness window. It only gates
     /// early_data (a stale-age resumption still completes at 1-RTT). Defaults
@@ -1198,7 +1194,6 @@ pub const Server = struct {
             .wait_client_cert, .wait_client_cert_verify, .wait_client_finished, .connected => true,
             .idle => return null,
         };
-        if (encrypted and self.tx_offloaded) return null;
         const seq = if (encrypted) self.reserveControlSeq() catch return null else 0;
         const record = if (encrypted)
             alertRecordEncrypted(self.allocator, err, self.selected_suite orelse return null, &self.server_app_keys, seq) orelse return null
@@ -1277,116 +1272,24 @@ pub const Server = struct {
         return self.ticket_key;
     }
 
-    /// Cipher identity for Linux kTLS offload, deliberately decoupled from the
-    /// daemon's `ktls` module (crypto must not depend on the daemon). The daemon
-    /// maps this to the kernel `TLS_CIPHER_*` code points.
-    pub const KtlsCipher = enum { aes_128_gcm, aes_256_gcm, chacha20_poly1305 };
+    pub const KeyDirection = enum { rx, tx };
 
-    /// Record that TX has been installed into the kernel (kTLS `TLS_TX`) with
-    /// the parameters from `ktlsTxParams`. Afterwards `closeNotify`,
-    /// `prepareAppWrite` and `encrypt` return BadState instead of sealing
-    /// under a sequence number the kernel has already consumed.
-    pub fn markTxOffloaded(self: *Server) void {
-        self.tx_offloaded = true;
-    }
-
-    /// The server→client (TX) crypto material a completed TLS 1.3 AEAD session
-    /// hands to the kernel for `setsockopt(TLS_TX)`: the negotiated cipher, the
-    /// application write key, the 12-byte static write IV, and the current write
-    /// sequence number. `key` aliases the live traffic key (valid only while this
-    /// `Server`'s keys are unrotated) and is exposed ONLY for the kernel-offload
-    /// path — treat it as sensitive.
-    pub const KtlsTxParams = struct {
-        cipher: KtlsCipher,
-        key: []const u8,
-        iv: [12]u8,
-        seq: u64,
-    };
-
-    /// TX offload parameters for a connected TLS 1.3 session, or null before the
-    /// handshake completes (kTLS can only be attached post-handshake).
-    pub fn ktlsTxParams(self: *const Server) ?KtlsTxParams {
-        return self.ktlsTxParamsWithBudget(true);
-    }
-
-    /// Current server-to-client traffic epoch even when its next software record
-    /// would exhaust the TLS record budget. This is for inspecting an established
-    /// TX epoch to seal one terminal control record; new kTLS attachment must use
-    /// `ktlsTxParams`, which retains the full fresh-attachment budget check.
-    pub fn ktlsTxEpochParams(self: *const Server) ?KtlsTxParams {
-        return self.ktlsTxParamsWithBudget(false);
-    }
-
-    fn ktlsTxParamsWithBudget(self: *const Server, require_record_budget: bool) ?KtlsTxParams {
-        // Kernel recordization cannot honor a smaller negotiated plaintext cap.
-        if (tls_record.recordContentLimit(self.peer_record_size_limit) != tls_record.max_plaintext_len) return null;
-        if (self.read_failed or self.app_write_active != null) return null;
-        if (self.state != .connected) return null;
-        const suite = self.selected_suite orelse return null;
-        if (require_record_budget) {
-            tls_record.checkRecordBudget(self.app_write_seq, 1, self.writeLimit(suite) catch return null, 1) catch return null;
-        }
-        const cipher: KtlsCipher = switch (suite) {
-            .tls_aes_128_gcm_sha256 => .aes_128_gcm,
-            .tls_aes_256_gcm_sha384 => .aes_256_gcm,
-            .tls_chacha20_poly1305_sha256 => .chacha20_poly1305,
-        };
-        return .{
-            .cipher = cipher,
-            .key = self.server_app_keys.key[0..suite.keyLen()],
-            .iv = self.server_app_keys.iv,
-            .seq = self.app_write_seq,
-        };
-    }
-
-    /// RX offload parameters for a connected TLS 1.3 session: the client→server
-    /// (decrypt) direction — the client application key, the client's 12-byte
-    /// static IV, and the current read sequence. Same `KtlsTxParams` shape (the
-    /// kernel `crypto_info` is direction-agnostic). Null before the handshake.
-    /// `key` aliases the live traffic key — exposed only for the offload path.
-    pub fn ktlsRxParams(self: *const Server) ?KtlsTxParams {
-        if (self.record_size_limit_offered and self.receive_record_size_limit != tls_record.record_size_limit_max) return null;
-        if (self.read_failed or self.app_write_active != null or self.state != .connected) return null;
-        const suite = self.selected_suite orelse return null;
-        const cipher: KtlsCipher = switch (suite) {
-            .tls_aes_128_gcm_sha256 => .aes_128_gcm,
-            .tls_aes_256_gcm_sha384 => .aes_256_gcm,
-            .tls_chacha20_poly1305_sha256 => .chacha20_poly1305,
-        };
-        return .{
-            .cipher = cipher,
-            .key = self.client_app_keys.key[0..suite.keyLen()],
-            .iv = self.client_app_keys.iv,
-            .seq = self.app_read_seq,
-        };
-    }
-
-    pub const KernelDirection = enum { rx, tx };
-
-    /// A turn-local rekey candidate. Kernel installation precedes commit(); no
-    /// engine state changes if deriving or installing the candidate fails.
-    pub const PreparedKernelKey = struct {
+    /// A turn-local rekey candidate. No engine state changes until commit().
+    pub const PreparedTrafficKey = struct {
         owner: *Server,
-        direction: KernelDirection,
+        direction: KeyDirection,
         original_secret: [max_hash_len]u8,
         original_seq: u64,
         secret: [max_hash_len]u8,
         keys: TrafficKeys,
         suite: CipherSuite,
 
-        pub fn deinit(self: *PreparedKernelKey) void {
+        pub fn deinit(self: *PreparedTrafficKey) void {
             secureZero(&self.original_secret);
             secureZero(&self.secret);
             self.keys.wipe();
         }
-        pub fn params(self: *const PreparedKernelKey) KtlsTxParams {
-            return .{ .cipher = switch (self.suite) {
-                .tls_aes_128_gcm_sha256 => .aes_128_gcm,
-                .tls_aes_256_gcm_sha384 => .aes_256_gcm,
-                .tls_chacha20_poly1305_sha256 => .chacha20_poly1305,
-            }, .key = self.keys.key[0..self.suite.keyLen()], .iv = self.keys.iv, .seq = 0 };
-        }
-        pub fn commit(self: *PreparedKernelKey) void {
+        pub fn commit(self: *PreparedTrafficKey) void {
             const owner = self.owner;
             const secret = if (self.direction == .rx) &owner.client_app_secret else &owner.server_app_secret;
             const seq = if (self.direction == .rx) &owner.app_read_seq else &owner.app_write_seq;
@@ -1402,20 +1305,20 @@ pub const Server = struct {
         }
     };
 
-    pub fn prepareKernelKeyUpdate(self: *Server, direction: KernelDirection) Error!PreparedKernelKey {
+    pub fn prepareKeyRotation(self: *Server, direction: KeyDirection) Error!PreparedTrafficKey {
         if (self.read_failed or self.app_write_active != null or self.state != .connected) return error.BadState;
         const suite = self.selected_suite orelse return error.BadState;
         const secret = if (direction == .rx) self.client_app_secret else self.server_app_secret;
         const seq = if (direction == .rx) self.app_read_seq else self.app_write_seq;
         if (direction == .tx) _ = try self.reserveControlSeq();
-        var prepared: PreparedKernelKey = .{ .owner = self, .direction = direction, .original_secret = secret, .original_seq = seq, .secret = secret, .keys = if (direction == .rx) self.client_app_keys else self.server_app_keys, .suite = suite };
+        var prepared: PreparedTrafficKey = .{ .owner = self, .direction = direction, .original_secret = secret, .original_seq = seq, .secret = secret, .keys = if (direction == .rx) self.client_app_keys else self.server_app_keys, .suite = suite };
         errdefer prepared.deinit();
         try self.applyKeyUpdate(&prepared.secret, &prepared.keys);
         return prepared;
     }
 
     pub const PreparedKeyUpdateReply = struct {
-        key: PreparedKernelKey,
+        key: PreparedTrafficKey,
         allocator: Allocator,
         ciphertext: ?[]u8,
 
@@ -1436,25 +1339,14 @@ pub const Server = struct {
         }
     };
 
-    /// Prepare full software reply custody before a kernel RX read may consume
-    /// the final request. Aborting this candidate leaves the TX epoch untouched.
+    /// Prepare full software reply custody before a requested KeyUpdate is
+    /// admitted. Aborting this candidate leaves the TX epoch untouched.
     pub fn prepareKeyUpdateReply(self: *Server) Error!PreparedKeyUpdateReply {
-        var key = try self.prepareKernelKeyUpdate(.tx);
+        var key = try self.prepareKeyRotation(.tx);
         errdefer key.deinit();
         const suite = self.selected_suite orelse return error.BadState;
         const ciphertext = try sealRecordAlloc(self.allocator, suite, &self.server_app_keys, key.original_seq, .handshake, &.{ 24, 0, 0, 1, 0 });
         return .{ .key = key, .allocator = self.allocator, .ciphertext = ciphertext };
-    }
-
-    /// Legacy turn-local users: caller must own the corresponding syscall cut.
-    pub fn advanceRxKeyForKtls(self: *Server) Error!KtlsTxParams {
-        // Eligibility is fallible policy validation, so it must precede the
-        // no-fail secret/sequence cut. A low receive bound stays in userspace.
-        if (self.ktlsRxParams() == null) return error.BadState;
-        var prepared = try self.prepareKernelKeyUpdate(.rx);
-        defer prepared.deinit();
-        prepared.commit();
-        return self.ktlsRxParams() orelse error.BadState;
     }
 
     /// Authenticate a control completion WITHOUT admission, sequence movement,
@@ -1477,15 +1369,6 @@ pub const Server = struct {
         if (total < 5) return false;
         if (candidate[4] > 1) return error.BadHandshake;
         return candidate[4] == 1;
-    }
-
-    /// Kernel TX owns reply emission. Admit userspace RX's authenticated request
-    /// with only an RX rekey; the adapter installs/commits TX after typed custody.
-    pub fn acceptRequestedWithKernelTx(self: *Server, record: []const u8) Error!void {
-        if (!try self.requestedKeyUpdate(record)) return error.BadHandshake;
-        var prepared = try self.prepareKernelKeyUpdate(.rx);
-        defer prepared.deinit();
-        prepared.commit();
     }
 
     /// True when the current handshake accepted a PSK ticket and used the
@@ -1922,7 +1805,7 @@ pub const Server = struct {
     pub fn prepareAppWrite(self: *Server, chunks: []const []const u8) Error!PreparedAppWrite {
         if (self.read_failed) return error.BadState;
         // RFC 8446 §6.1: nothing may be written after our close_notify.
-        if (self.close_notify_sent or self.tx_offloaded) return error.BadState;
+        if (self.close_notify_sent) return error.BadState;
         if (self.state != .connected or self.app_write_active != null) return error.BadState;
         if (self.app_write_generation == std.math.maxInt(u64)) return error.BadState;
         const suite = self.selected_suite orelse return error.BadState;
@@ -1993,18 +1876,18 @@ pub const Server = struct {
         return prepared.takeBytes();
     }
 
-    pub const ControlPolicy = enum { software_reply, hold_requested, kernel_reply };
-    pub const Decrypted = union(enum) { plaintext: []u8, held_request, kernel_reply };
+    pub const ControlPolicy = enum { software_reply, hold_requested };
+    pub const Decrypted = union(enum) { plaintext: []u8, held_request };
 
     pub fn decrypt(self: *Server, record: []const u8) Error![]u8 {
         return switch (try self.decryptWithControlPolicy(record, .software_reply)) {
             .plaintext => |owned| owned,
-            .held_request, .kernel_reply => unreachable,
+            .held_request => unreachable,
         };
     }
 
     /// One authentication per incoming record. A held request returns without
-    /// admission; a kernel reply rotates only RX and leaves TX with its owner.
+    /// admission.
     pub fn decryptWithControlPolicy(self: *Server, record: []const u8, policy: ControlPolicy) Error!Decrypted {
         if (self.read_failed or self.app_write_active != null or self.state != .connected) return error.BadState;
         return self.decryptCandidate(record, policy) catch |err| {
@@ -2046,13 +1929,6 @@ pub const Server = struct {
                 self.allocator.free(opened.content);
                 return .held_request;
             }
-            if (total == 5 and candidate[4] == 1 and policy == .kernel_reply) {
-                var prepared = try self.prepareKernelKeyUpdate(.rx);
-                defer prepared.deinit();
-                prepared.commit();
-                self.allocator.free(opened.content);
-                return .kernel_reply;
-            }
             const empty = try self.allocator.alloc(u8, 0);
             errdefer self.allocator.free(empty);
             try self.handlePostHandshake(opened.content, seq + 1);
@@ -2085,7 +1961,7 @@ pub const Server = struct {
     /// owns) and rotates the server→client application keys. When `request_peer`
     /// is true the client is asked to update its keys in return.
     pub fn initiateKeyUpdate(self: *Server, request_peer: bool) Error![]u8 {
-        if (self.app_write_active != null or self.tx_offloaded or self.close_notify_sent) return error.BadState;
+        if (self.app_write_active != null or self.close_notify_sent) return error.BadState;
         if (self.state != .connected) return error.BadState;
         const request: KeyUpdateRequest = if (request_peer) .requested else .not_requested;
         return self.buildKeyUpdateRecord(request);
@@ -2224,7 +2100,6 @@ pub const Server = struct {
         var reply: ?[]u8 = null;
         defer if (reply) |owned| self.allocator.free(owned);
         if (candidate[4] == @backingInt(KeyUpdateRequest.requested)) {
-            if (self.tx_offloaded) return error.BadState;
             const suite = self.selected_suite orelse return error.BadState;
             const seq = try self.reserveControlSeq();
             const reply_hs = [_]u8{ @backingInt(HandshakeType.key_update), 0, 0, 1, 0 };
@@ -4122,15 +3997,8 @@ pub const Server = struct {
     /// once the handshake completed; the record is sealed under the current
     /// server application traffic key at the next write sequence, and no further
     /// application data may be written afterwards. Caller owns the bytes.
-    ///
-    /// Userspace-TX connections only. Once TX has been offloaded to kTLS the
-    /// kernel owns the write sequence; re-sealing here would reuse a
-    /// (key, nonce) pair the kernel already used, breaking AES-GCM and
-    /// ChaCha20-Poly1305. The caller must then send the alert as a kernel
-    /// control record (`TLS_SET_RECORD_TYPE` cmsg with type 21) instead. Call
-    /// `markTxOffloaded` at kTLS TX install so this fails closed (BadState).
     pub fn closeNotify(self: *Server) Error![]u8 {
-        if (self.state != .connected or self.app_write_active != null or self.close_notify_sent or self.tx_offloaded) return error.BadState;
+        if (self.state != .connected or self.app_write_active != null or self.close_notify_sent) return error.BadState;
         const suite = self.selected_suite orelse return error.BadState;
         const seq = try self.reserveControlSeq();
         const body = [_]u8{ @backingInt(AlertLevel.warning), @backingInt(AlertDescription.close_notify) };
@@ -5754,8 +5622,6 @@ test "loopback: tls_client completes a handshake against tls_server + app data b
 
     // No suite negotiated before the ClientHello is processed.
     try std.testing.expectEqual(@as(?[]const u8, null), server.cipherName());
-    // kTLS TX params are unavailable until the handshake completes.
-    try std.testing.expect(server.ktlsTxParams() == null);
 
     const ch = try client.start();
     defer alloc.free(ch);
@@ -5775,27 +5641,9 @@ test "loopback: tls_client completes a handshake against tls_server + app data b
     _ = try server.feed(cfin);
     try std.testing.expect(server.handshakeDone());
 
-    // kTLS TX offload params: available once connected, matching the live server
-    // app write keys and the negotiated (default AES-128-GCM) suite. Checked
-    // before any encrypt() so app_write_seq is still 0.
-    {
-        const p = server.ktlsTxParams() orelse return error.TestUnexpectedResult;
-        const expected_suite: CipherSuite = if (compiled_aes_accelerated) .tls_aes_128_gcm_sha256 else .tls_chacha20_poly1305_sha256;
-        try std.testing.expectEqual(expected_suite, server.selected_suite.?);
-        try std.testing.expectEqual(if (compiled_aes_accelerated) Server.KtlsCipher.aes_128_gcm else Server.KtlsCipher.chacha20_poly1305, p.cipher);
-        try std.testing.expectEqual(expected_suite.keyLen(), p.key.len);
-        try std.testing.expectEqualSlices(u8, server.server_app_keys.key[0..expected_suite.keyLen()], p.key);
-        try std.testing.expectEqualSlices(u8, &server.server_app_keys.iv, &p.iv);
-        try std.testing.expectEqual(server.app_write_seq, p.seq);
-    }
-
-    // A fresh kTLS attachment still needs a full record plus a spare control
-    // record. This accessor only inspects the live TX epoch for a terminal
-    // control record, so it remains available when that spare is gone.
-    server.test_write_limit = 1;
-    try std.testing.expect(server.ktlsTxParams() == null);
-    try std.testing.expect(server.ktlsTxEpochParams() != null);
-    server.test_write_limit = null;
+    // The negotiated default suite matches the build's AES acceleration.
+    const expected_suite: CipherSuite = if (compiled_aes_accelerated) .tls_aes_128_gcm_sha256 else .tls_chacha20_poly1305_sha256;
+    try std.testing.expectEqual(expected_suite, server.selected_suite.?);
 
     // The negotiated suite renders as its exact IANA name for WHOIS 671.
     const negotiated = server.cipherName() orelse return error.TestUnexpectedResult;
@@ -12876,7 +12724,7 @@ test "TLS record limit: server KU final-fragment OOM preserves prefix and exact 
     return error.TestUnexpectedResult;
 }
 
-test "TLS record limit: raw future peer limit is retained and effective kTLS TX capacity is checked" {
+test "TLS record limit: raw future peer limit is retained and effective TX record size is checked" {
     const a = std.testing.allocator;
     var cert: [1024]u8 = undefined;
     const fixture = try exploitServerFixture(&cert, 0x75);
@@ -12892,7 +12740,6 @@ test "TLS record limit: raw future peer limit is retained and effective kTLS TX 
         std.mem.writeInt(u16, hello[at + 4 ..][0..2], limit, .big);
         _ = try server.processClientHello(hello[9..], hello[5..]);
         try std.testing.expectEqual(@as(usize, limit), server.peer_record_size_limit);
-        try std.testing.expectEqual(limit >= 16385, server.ktlsTxParams() != null);
         const payload: [17000]u8 = @splat(0x62);
         const wire = try server.encrypt(&payload);
         defer a.free(wire);
@@ -13051,7 +12898,7 @@ test "TLS record limit: actual mTLS64 rejects wrong CertificateVerify key" {
     try authenticatedMtlsRecordLimitProof(64, true);
 }
 
-test "TLS record limit: local receive policy checks padding refuses kTLS RX and carries exact hot policy" {
+test "TLS record limit: local receive policy checks padding and carries exact hot policy" {
     const a = std.testing.allocator;
     var cert: [1024]u8 = undefined;
     const fixture = try exploitServerFixture(&cert, 0x7c);
@@ -13059,10 +12906,6 @@ test "TLS record limit: local receive policy checks padding refuses kTLS RX and 
     var server = try recordLimitConnectedServer(a, config);
     defer server.deinit();
     server.record_size_limit_offered = true;
-    try std.testing.expect(server.ktlsRxParams() == null);
-    const rx_before = server.client_app_secret;
-    try std.testing.expectError(error.BadState, server.advanceRxKeyForKtls());
-    try std.testing.expectEqualSlices(u8, &rx_before, &server.client_app_secret);
     const low_policy = try server.exportResume();
     try std.testing.expectEqual(@as(u16, 64), low_policy.local_receive_policy);
     var ordinary = try recordLimitConnectedServer(a, .{ .cert_chain = &.{fixture.der}, .signing_key = fixture.kp });
@@ -15055,36 +14898,6 @@ test "conformance: ALPN mismatch sends fatal no_application_protocol by default"
     const alert = server.takeAlert(error.NoApplicationProtocol) orelse return error.TestUnexpectedResult;
     defer alloc.free(alert);
     try std.testing.expectEqualSlices(u8, &.{ 21, 3, 3, 0, 2, 2, 120 }, alert);
-}
-
-test "conformance: after markTxOffloaded no userspace seal reuses a kernel-owned nonce" {
-    const tls_client = @import("tls_client.zig");
-    const alloc = std.testing.allocator;
-    var cert_buf: [1024]u8 = undefined;
-    const fx = try exploitServerFixture(&cert_buf, 0x6a);
-    var server = try Server.init(alloc, .{ .cert_chain = &.{fx.der}, .signing_key = fx.kp });
-    defer server.deinit();
-    var client = try tls_client.Client.init(alloc, .{ .server_name = "exploit.test", .trust_anchors = &.{fx.der} });
-    defer client.deinit();
-    const ch = try client.start();
-    defer alloc.free(ch);
-    const sflight = switch (try server.feed(ch)) {
-        .bytes_to_send => |b| b,
-        .need_more => return error.TestUnexpectedResult,
-    };
-    defer alloc.free(sflight);
-    const cfin = switch (try client.feed(sflight)) {
-        .bytes_to_send => |b| b,
-        .need_more => return error.TestUnexpectedResult,
-    };
-    defer alloc.free(cfin);
-    _ = try server.feed(cfin);
-    try std.testing.expect(server.handshakeDone());
-    const seq = server.app_write_seq;
-    server.markTxOffloaded();
-    try std.testing.expectError(error.BadState, server.closeNotify());
-    try std.testing.expectError(error.BadState, server.encrypt("x"));
-    try std.testing.expectEqual(seq, server.app_write_seq);
 }
 
 test "security: pre-auth ClientHello bounds advisory controls and >64 KiB bodies" {

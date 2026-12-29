@@ -1996,7 +1996,7 @@ pub fn resumeBootstrapRawBound(conn: *const ConnState, plaintext: []const u8) ?u
         }
     }
     if (conn.tls) |tls| {
-        if (tls.handshakeDone() and !conn.tls_tx_offloaded) {
+        if (tls.handshakeDone()) {
             if (records == 0)
                 records = if (bytes == 0) 0 else (bytes + 16 * 1024 - 1) / (16 * 1024);
             bytes = std.math.add(usize, bytes, std.math.mul(usize, records, 256) catch return null) catch return null;

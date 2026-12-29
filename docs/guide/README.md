@@ -16,7 +16,7 @@ not a guarantee about a new checkout.
 | Install Linux supervision | [OpenRC/systemd](service-management.md) | Effective account/CWD, validated start/reload and actual runtime sandbox |
 | Operate on Alpine | [Alpine](alpine.md) | Native musl runtime, private state, bounded process/recovery evidence |
 | Operate on Windows | [Windows](windows.md) | Native IOCP, private directories and platform-specific service/Helix acceptance |
-| Configure public TLS | [TLS/STS](tls.md) | Trusted certificates, hostname checks, correct listener and optional kTLS attachment |
+| Configure public TLS | [TLS/STS](tls.md) | Trusted certificates, hostname checks, correct listener and TLS policy |
 | Configure a mesh | [Mesh/S2S](mesh.md) | Identity/trust roots, durable guest presence and secured convergence |
 | Administer policy | [Operators](operators.md) | Connection classes, permissions, events and current command reference |
 | Preserve persistent state | [Persistence](persistence.md) | Coherent WAL/snapshot custody, declared backup scope and restore drill |

@@ -270,8 +270,7 @@ class ConfigTests(unittest.TestCase):
         base = '[node]\nid=1\n[limits]\nmax_clients=128\n[tls]\nenabled=true\n'
         for mode in (0, 10, 1000):
             text = bench.phase_config(base, mode, 12345)
-            self.assertIn('ktls = "off"', text)
-            self.assertNotIn("txrx", text)
+            self.assertNotIn("ktls", text)
             self.assertIn("num_shards = 1", text)
             self.assertIn(f"sqpoll_idle_ms = {mode or 10}", text)
             self.assertIn(f"sqpoll = {'true' if mode else 'false'}", text)

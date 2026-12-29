@@ -698,7 +698,7 @@ fn validateManagedBootPlan(allocator: std.mem.Allocator, io: std.Io, loaded: *co
     }
     if (loaded.parsed.meshCloakSecretMissing()) return error.MissingMeshCloakSecret;
     if (loaded.parsed.meshPresenceStoreMissing()) return error.MissingMeshPresenceStorePath;
-    if (boot.configCheckError(loaded.io, loaded.tls.ktls) != null) return error.InvalidManagedIoPolicy;
+    if (boot.configCheckError(loaded.io) != null) return error.InvalidManagedIoPolicy;
     if (boot.unsecuredMeshPeerError(loaded.parsed.mesh.connect.len, loaded.parsed.mesh.require_secured) != null) return error.UnsecuredManagedMesh;
     if (loaded.parsed.node.secret_key) |secret| {
         var identity = try onyx_server.daemon.node_identity.fromConfig(secret, loaded.parsed.mesh.realm);
@@ -772,7 +772,6 @@ test "managed boot: parsed preflight refuses mesh policy without creating state"
         error.UnsupportedManagedTransport;
     try std.testing.expectError(mesh_error, validateManagedBootPlan(std.testing.allocator, std.testing.io, &loaded, "/not-created/onyx-server.toml"));
     loaded.parsed.listen.s2s = 0;
-    loaded.tls.ktls = .txrx;
     try validateManagedBootPlan(std.testing.allocator, std.testing.io, &loaded, "/not-created/onyx-server.toml");
 }
 
@@ -1258,7 +1257,7 @@ fn setupMediaInput(loaded: *const onyx_server.daemon.config_boot.Loaded) setup.m
 
 fn setupValidationError(loaded: *const onyx_server.daemon.config_boot.Loaded) ?[]const u8 {
     const boot = onyx_server.daemon.config_boot;
-    return boot.configCheckError(loaded.io, loaded.tls.ktls) orelse
+    return boot.configCheckError(loaded.io) orelse
         boot.portableTransportError(builtin.os.tag, loaded.parsed) orelse
         boot.unsecuredMeshPeerError(loaded.parsed.mesh.connect.len, loaded.parsed.mesh.require_secured) orelse
         (if (loaded.parsed.meshCloakSecretMissing()) @as(?[]const u8, "meshed nodes require the same configured cloak secret") else null) orelse
@@ -2155,7 +2154,7 @@ pub fn main(init: std.process.Init) !void {
                             std.process.exit(1);
                         };
                     }
-                    if (onyx_server.daemon.config_boot.configCheckError(l.io, l.tls.ktls)) |why| {
+                    if (onyx_server.daemon.config_boot.configCheckError(l.io)) |why| {
                         std.debug.print("config ERROR in {s}: {s}\n", .{ path, why });
                         std.process.exit(1);
                     }
@@ -2398,7 +2397,7 @@ pub fn main(init: std.process.Init) !void {
         strict_owner = owner;
         const loaded = owner.loaded;
         if (onyx_server.daemon.config_boot.portableTransportError(builtin.os.tag, loaded.parsed) != null or
-            onyx_server.daemon.config_boot.configCheckError(loaded.io, loaded.tls.ktls) != null or
+            onyx_server.daemon.config_boot.configCheckError(loaded.io) != null or
             onyx_server.daemon.config_boot.unsecuredMeshPeerError(loaded.parsed.mesh.connect.len, loaded.parsed.mesh.require_secured) != null)
             return error.InvalidServiceConfig;
         held = loaded;
@@ -2516,7 +2515,7 @@ pub fn main(init: std.process.Init) !void {
                             std.process.exit(1);
                         };
                     }
-                    if (onyx_server.daemon.config_boot.configCheckError(loaded.io, loaded.tls.ktls)) |why| {
+                    if (onyx_server.daemon.config_boot.configCheckError(loaded.io)) |why| {
                         std.debug.print("onyx-server: fatal config error in {s}: {s}\n", .{ path, why });
                         std.process.exit(1);
                     }
@@ -2762,29 +2761,6 @@ pub fn main(init: std.process.Init) !void {
                 srv_cfg.tls_enable_resumption = h.tls.enable_resumption;
                 srv_cfg.tls_early_data_max_size = h.tls.early_data_max_size;
                 std.debug.print("onyx-server: TLS listener enabled on port {d}\n", .{h.tls.port});
-                // kTLS offload (roadmap 3.1): activate kernel record crypto only
-                // when the operator opted in via `[tls] ktls` AND the running
-                // kernel offers the TLS ULP. `tx` offloads server→client encryption;
-                // `txrx` additionally offloads client→server decryption.
-                const ktls_capable = onyx_server.daemon.ktls.probeUlpSupport();
-                const ktls_offload = onyx_server.daemon.config_boot.resolveKtlsOffload(h.tls.ktls, ktls_capable);
-                srv_cfg.tls_ktls_tx = ktls_offload.tx;
-                srv_cfg.tls_ktls_rx = ktls_offload.rx;
-                if (h.tls.ktls != .off) {
-                    if (ktls_capable) {
-                        if (h.tls.ktls == .txrx) {
-                            std.debug.print("onyx-server: kTLS TX+RX offload ACTIVE (txrx) — TLS 1.3 record crypto runs in the kernel\n", .{});
-                        } else {
-                            std.debug.print("onyx-server: kTLS TX offload ACTIVE (tx) — TLS 1.3 record crypto runs in the kernel\n", .{});
-                        }
-                    } else {
-                        std.debug.print("onyx-server: kTLS {s} requested but this kernel has no TLS ULP — TLS stays in userspace\n", .{@tagName(h.tls.ktls)});
-                    }
-                } else if (ktls_capable) {
-                    std.debug.print("onyx-server: kTLS-capable kernel detected (TLS ULP present); set [tls] ktls=tx to offload server→client encryption\n", .{});
-                } else {
-                    std.debug.print("onyx-server: kTLS unavailable on this kernel (no TLS ULP); TLS stays in userspace\n", .{});
-                }
                 if (h.tls.enable_tls12) {
                     if (tls_loaded.?.key_kind == .ecdsa_p256) {
                         // The loaded ECDSA-P256 leaf serves the 1.2 leg natively.

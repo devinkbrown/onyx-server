@@ -138,7 +138,7 @@ def check_report(report,online):
     require(isinstance(obs,dict) and set(obs)==fields)
     for key in fields-{'freshness','service_readiness','connection_events'}:require(obs[key] is None or (type(obs[key]) is int and 0<=obs[key]<2**64))
     require(isinstance(obs['freshness'],str) and isinstance(obs['service_readiness'],str) and obs['established_links'] is not None and obs['established_links']>=1)
-    events={'accepted','adopted','registered','closed','refused','recv_eof','recv_error','send_error','recv_buffer_missing','recv_buffer_bounds','recv_buffer_replenish','ktls_rx_close','tls_established','tls_kernel_handshake_conflict','tls_output_error','tls_error','command_quit','parser_error','recvq_limit','nick_auth_required','nick_denial_output','websocket_peer_close','websocket_close'}
+    events={'accepted','adopted','registered','closed','refused','recv_eof','recv_error','send_error','recv_buffer_missing','recv_buffer_bounds','recv_buffer_replenish','tls_established','tls_output_error','tls_error','command_quit','parser_error','recvq_limit','nick_auth_required','nick_denial_output','websocket_peer_close','websocket_close'}
     require(isinstance(obs['connection_events'],list) and len(obs['connection_events'])==len(events))
     for item in obs['connection_events']:
         require(isinstance(item,dict) and set(item)=={'event','count'} and item['event'] in events and (item['count'] is None or (type(item['count']) is int and 0<=item['count']<2**64)))

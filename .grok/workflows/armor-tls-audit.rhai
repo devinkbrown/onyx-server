@@ -44,7 +44,7 @@ for lens in lenses {
     prompt += "Read the shipped code with grep and read_file before you answer. Lens: " + lens + ". ";
     prompt += "Report only defects you can point at with a file path and a line number in these files: " + owned + ". ";
     prompt += "A finding is a fail-open check, a skipped verify, a nonce or transcript mixup, or an accept of a certificate the path builder should reject. ";
-    prompt += "Do not report style, naming, or missing roadmap features. Do not propose kTLS txrx, live OCSP enablement, FEC, or a new TLS version. ";
+    prompt += "Do not report style, naming, or missing roadmap features. Do not propose kernel TLS (kTLS was removed), live OCSP enablement, FEC, or a new TLS version. ";
     prompt += "Do not write exploit programs, payloads, or attack procedures. Empty findings is correct when the lens is clean. At most 8 findings.";
     jobs.push(#{
         prompt: prompt,
@@ -88,8 +88,8 @@ phase("Fix");
 let fix_prompt = "Repository: /home/kain/onyx-server. You are in a private worktree. Fix only the confirmed Armor defects in this JSON, and only if you can still see the bug in the current source. JSON: ";
 fix_prompt += json_encode(findings);
 fix_prompt += " Owned files, the only files you may edit: " + owned + ". ";
-fix_prompt += "Do not edit src/daemon/server.zig, src/daemon/config_boot.zig, src/daemon/config_format.zig, src/daemon/dispatch.zig, src/daemon/services.zig, src/proto/sasl.zig, docs/reference/config.md, or any ktls, tls_conn, tls12, aead, hkdf, or ocsp file. ";
-fix_prompt += "Do not enable kTLS txrx, live OCSP, defer_taskrun, or MESSAGE_V2 active. Do not add exploit programs. A regression test must call the shipped function and expect the closed behavior. ";
+fix_prompt += "Do not edit src/daemon/server.zig, src/daemon/config_boot.zig, src/daemon/config_format.zig, src/daemon/dispatch.zig, src/daemon/services.zig, src/proto/sasl.zig, docs/reference/config.md, or any tls_conn, tls12, aead, hkdf, or ocsp file. kTLS was removed and src/daemon/ktls.zig no longer exists. ";
+fix_prompt += "Do not reintroduce kTLS (removed), enable live OCSP, defer_taskrun, or MESSAGE_V2 active. Do not add exploit programs. A regression test must call the shipped function and expect the closed behavior. ";
 fix_prompt += "Zig 0.17, no C, no std.heap.GeneralPurposeAllocator. Use std.testing.allocator in tests. Run zig fmt on each file you change. ";
 fix_prompt += "Tests: export ZIG_GLOBAL_CACHE_DIR=\"$PWD/.zig-cache\" and run zig build test-tls-verbose. Do not commit. Do not push. Do not touch /home/kain/onyx-server-run or signal any service. ";
 fix_prompt += "Then git add only the owned files you changed and run git diff --cached > /tmp/grok-goal-087b6870ad2c/implementer/armor-grok.patch. ";

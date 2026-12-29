@@ -129,20 +129,6 @@ def connect(port: int, tls_mode: str, timeout: float) -> socket.socket:
     return ctx.wrap_socket(raw, server_hostname="localhost")
 
 
-def ktls_note(log: Path, tls_mode: str) -> str:
-    if tls_mode != "ktls":
-        return ""
-    try:
-        text = log.read_text(errors="replace")
-    except OSError:
-        return ""
-    if "kTLS TX+RX offload ACTIVE" in text or "kTLS TX offload ACTIVE" in text:
-        return "ktls-active"
-    if "no TLS ULP" in text:
-        return "ktls-fallback-userspace"
-    return "ktls-unknown"
-
-
 def register(sock: socket.socket, nick: str, timeout: float) -> None:
     sock.sendall(f"NICK {nick}\r\nUSER {nick} 0 * :bench\r\n".encode())
     welcome = recv_until(sock, b" 001 ", timeout)
@@ -163,13 +149,11 @@ def write_config(
 ) -> None:
     tls_block = ""
     if tls_mode != "off":
-        ktls = "txrx" if tls_mode == "ktls" else "off"
         tls_block = (
             "[tls]\n"
             "enabled = true\n"
             f"port = {tls_port}\n"
             'dns_name = "localhost"\n'
-            f'ktls = "{ktls}"\n'
         )
     path.write_text(
         "[node]\n"
@@ -289,7 +273,7 @@ def run_cell(
                 clients,
                 error=f"{why}: {tail}",
             )
-        note = ktls_note(log, tls_mode)
+        note = ""
 
         rss_idle = rss_kib(proc.pid)
         socks: list[socket.socket] = []
@@ -354,7 +338,6 @@ def run_cell(
             None,
             None,
             clients,
-            note=ktls_note(log, tls_mode),
             error=str(exc),
         )
     finally:
@@ -476,9 +459,8 @@ def render(
             "RSS/client is (loaded − idle) / N after JOIN. A small or negative",
             "delta means the idle image already dwarfs N clients — do not treat",
             "it as a per-conn floor. A blank timing with an error is an unmeasured",
-            "cell, not a zero. TLS `userspace` sets `ktls = \"off\"`. The kTLS",
-            "`txrx` cell, when present, is configured intent only; the note says",
-            "whether the kernel attached ULP. `[io] sqpoll` is set without",
+            "cell, not a zero. TLS `userspace` is the only TLS mode: Armor",
+            "performs all record crypto in process. `[io] sqpoll` is set without",
             "`defer_taskrun`.",
             "",
             "This command writes the Linux rows only. A later run keeps an",
@@ -579,7 +561,6 @@ def main() -> int:
             {"tls": "off", "shards": 1, "ring": 128, "cqe": 256, "sqpoll": False},
             {"tls": "off", "shards": 1, "ring": 32, "cqe": 512, "sqpoll": False},
             {"tls": "userspace", "shards": 1, "ring": 32, "cqe": 256, "sqpoll": False},
-            {"tls": "ktls", "shards": 1, "ring": 32, "cqe": 256, "sqpoll": False},
         ]
         clients = args.clients or 8
         samples = args.samples or 16
@@ -996,7 +977,6 @@ def phase_config(base, mode, metrics_port):
         raise PhaseFailure("generated bundle shape changed")
     if base.count("[tls]\n") != 1 or "ktls =" in base:
         raise PhaseFailure("generated TLS template shape changed")
-    base = base.replace("[tls]\n", '[tls]\nktls = "off"\n', 1)
     return base.replace("[limits]\n", '[limits]\nnum_shards = 1\nsweep_interval = "2s"\n', 1) + (
         f"\n[io]\nring_entries = 512\ncqe_batch = 256\nsqpoll = {'true' if mode else 'false'}\nsqpoll_idle_ms = {mode or 10}\n"
         f'[metrics]\nlisten = {metrics_port}\nbind = "127.0.0.1"\n[stats]\ninterval = "1s"\n'
@@ -1018,7 +998,7 @@ def run_phase_matrix(args, binary):
                   kernel=platform.release(), driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                   review_helper_sha256=hashlib.sha256(Path(setup_review_client.__file__).read_bytes()).hexdigest(),
                   fixed=dict(clients=4, shards=1, ring=512, cqe=256, payload_bytes=128, window=64,
-                             sweep_ms=2000, stats_ms=1000, tls="TLS1.3", ktls="off"), records=[])
+                             sweep_ms=2000, stats_ms=1000, tls="TLS1.3"), records=[])
     output = Path(args.phase_json)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="phases-", dir=scratch) as temporary:

@@ -41,11 +41,14 @@ each service's working directory.
 
 Both nodes upgraded sequentially via zero-drop Helix reload (`SIGUSR2`):
 `ircx.us` reloaded first keeping PID `664416` (`42` capsules, issuer epoch
-`14`, commit gen `29`, `2` TLS clients re-attached with `kTLS TX+RX`,
-`mesh S2S established (helix-resume)`), and `eshmaki.me` reloaded second
-keeping PID `38509` (`41` capsules, issuer epoch `16`, commit gen `109`,
-`2` TLS clients re-attached with `kTLS TX+RX`, ACME schedule carried,
-`mesh S2S established (helix-resume)`). Both nodes report one secured mesh
+`14`, commit gen `29`, `2` TLS clients re-attached with `kTLS TX+RX` at rollout,
+`mesh S2S established (helix-resume)`; subsequently switched to
+`[tls] ktls = "off"` with the kernel `tls` module unloaded on 2026-12-21 — see
+the 2026-12-22 update below), and `eshmaki.me` reloaded second keeping PID
+`38509` (`41` capsules, issuer epoch `16`, commit gen `109`, `2` TLS clients
+re-attached with `kTLS TX+RX` at rollout, ACME schedule carried,
+`mesh S2S established (helix-resume)`; subsequently switched to
+`[tls] ktls = "off"` on 2026-12-21). Both nodes report one secured mesh
 link, one peer up, zero partitions, and zero registered TLS errors
 (`tools/mesh_health_smoke.py` and verified-TLS `tools/mesh_chat_smoke.py`
 passed), and live `openssl s_client -tls1_3 -groups X25519MLKEM768` verified
@@ -517,6 +520,14 @@ a Helix UPGRADE back to `0.10.4` passed the capability probe and executed the
 old image. The old successor then rejected the handoff ("noncanonical
 TLS-session capsule") and dropped every client on the node.
 
+Update 2026-12-22: kernel TLS offload was removed (kernel TLS CVEs). Both live
+nodes have run `[tls] ktls = "off"` with the kernel `tls` module unloaded and
+blocked since 2026-12-21, so no live connection is offloaded. An image built
+from this change never writes offload state, so the kTLS refusal and steps 1
+and 2 below apply only while the running image still predates the removal. A
+Helix checkpoint that still carries offload state fails the successor's adopt
+closed. The text below is kept as the record of the earlier behavior.
+
 The predecessor now reads the target's rolling state capabilities from its
 probe answer. A current image prints extra lines after the unchanged base
 token. `0.10.4` prints neither line:
@@ -530,7 +541,7 @@ When the target lacks them, the predecessor does this before exec:
 - A bound but not offloaded TLS 1.2 row drops only its channel binding and is
   written as v3. `0.10.4` never offers SCRAM `-PLUS` on TLS 1.2, so the
   successor loses nothing it could use. The log counts these rows.
-- A kTLS-offloaded TLS 1.2 row has no v3 form. UPGRADE is refused with
+- (Images before the kTLS removal only.) A kTLS-offloaded TLS 1.2 row has no v3 form. UPGRADE is refused with
   `UPGRADE refused: target binary cannot adopt N kTLS TLS 1.2 session(s)
   (tls-session-v4) ...`. Every connection stays up and nothing is executed.
 - WebTransport: QUIC session-ticket keys are dropped, so the checkpoint is
@@ -538,7 +549,8 @@ When the target lacks them, the predecessor does this before exec:
   A live `TLS_AES_256_GCM_SHA384` WebTransport connection refuses UPGRADE
   (`quic-wide-key-update-v1`) and stays connected.
 
-Hot rollback procedure (one node at a time):
+Hot rollback procedure (one node at a time; steps 1 and 2 are needed only
+while the running image still predates the kTLS removal):
 
 1. Set `[tls] ktls = "off"`. Then Helix UPGRADE to the **current** image.
    The successor reads the new config. Existing connections are carried, and
@@ -558,8 +570,7 @@ Hot rollback procedure (one node at a time):
    the node serving. Read the NOTICE or log line, fix the cause, and retry.
 4. If you cannot wait, cold-restart onto `0.10.4`. Clients reconnect.
 
-There is no TLS-1.2-only offload switch yet. `ktls = "off"` also stops TLS 1.3
-offload, but TLS 1.3 rows are rollback-safe either way.
+TLS 1.3 rows are rollback-safe either way.
 
 ## Log retention (eshmaki)
 

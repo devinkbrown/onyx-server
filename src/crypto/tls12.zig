@@ -559,11 +559,8 @@ pub fn openRecordAlloc(
 
 /// The 8-byte GCM explicit nonce (RFC 5288 §3 `GCMNonce.nonce_explicit`) this
 /// engine sends for record sequence `seq`: exactly `seq` big-endian, as RFC 5288
-/// §3 recommends. Kernel-TLS handoff (Linux `tls12_crypto_info_aes_gcm_*`)
-/// depends on this invariant: the kernel writes its `iv` field as the explicit
-/// nonce and increments it together with `rec_seq` after every record, so
-/// installing `iv = rec_seq = seq` keeps the kernel on the same `salt ‖ seq`
-/// nonce line and no nonce is ever reused across the userspace→kernel cut.
+/// §3 recommends. Nonces are therefore unique per (key, sequence) with no
+/// separate counter to export, persist, or desynchronize across a Helix resume.
 pub fn gcmExplicitNonce(seq: u64) [8]u8 {
     var out: [8]u8 = undefined;
     std.mem.writeInt(u64, &out, seq, .big);
@@ -843,11 +840,9 @@ test "TLS 1.2 exporter refuses key-schedule labels, empty labels and oversized c
     try exportKeyingMaterial(.sha256, &ms, &cr, &sr, "EXPERIMENTAL-x", big[0..std.math.maxInt(u16)], &out);
 }
 
-test "TLS 1.2 GCM explicit nonce is the record sequence (kTLS handoff invariant)" {
-    // The kernel's TLS 1.2 GCM TX path emits `iv` as the explicit nonce and
-    // increments it with `rec_seq`; a kTLS handoff at sequence N installs
-    // iv = rec_seq = N. That is only collision-free if every record this engine
-    // sealed under the key used explicit nonce == its sequence number.
+test "TLS 1.2 GCM explicit nonce is the record sequence" {
+    // Nonce uniqueness rests on every record this engine seals under a key
+    // using explicit nonce == its sequence number.
     const allocator = std.testing.allocator;
     var keys: DirectionKeys = .{};
     for (keys.key[0..32], 0..) |*b, i| b.* = @intCast(i);

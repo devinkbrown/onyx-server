@@ -38,16 +38,19 @@ const std = @import("std");
 const tls_conn = @import("../tls_conn.zig");
 const tls_server = @import("../../crypto/tls_server.zig");
 const tls12_server = @import("../../crypto/tls12_server.zig");
-const tls_record = @import("../../crypto/tls_record.zig");
 
-pub const Error = error{ Truncated, TrailingBytes, InvalidFlags, BadCertfp, TooLong, BadEngine, BadLength, BadState, UnsupportedVersion };
+pub const Error = error{ Truncated, TrailingBytes, InvalidFlags, BadCertfp, TooLong, BadEngine, BadLength, BadState, UnsupportedVersion, KernelTlsRemoved };
 
 const engine_tls13: u8 = 1;
 const engine_tls12: u8 = 2;
 
 /// Canonical connected-state schema written by this binary. v4 adds the TLS
-/// 1.2 channel-binding tail and TLS 1.2 kTLS offload; `decode` also accepts
-/// v3 (whose layout is v4 without that tail).
+/// 1.2 channel-binding tail; `decode` also accepts v3 (whose layout is v4
+/// without that tail). Both schemas still carry the offload flags and kernel
+/// prefix cursor of builds that supported kernel TLS offload (removed for
+/// security reasons): they are always written as zero, and a row carrying any
+/// kernel-TLS state is refused with `error.KernelTlsRemoved` so a successor
+/// never adopts a connection whose record layer lives in the kernel.
 pub const schema_version: u16 = 4;
 pub const min_schema_version: u16 = 3;
 
@@ -65,25 +68,11 @@ pub const Snapshot = struct {
     /// The adapter-level resume state (engine, suite, secrets, seqs, pending
     /// inbound bytes).
     state: tls_conn.TlsConn.ResumeState,
-    /// Exact queued FIFO: ciphertext TLS records for software TX, application
-    /// plaintext for kernel TX. The kernel prefix partitions this stream once;
-    /// software deferred plaintext has its separate canonical envelope domain.
+    /// Exact queued FIFO of ciphertext TLS records. Software deferred
+    /// plaintext has its separate canonical envelope domain.
     pending_out: []const u8 = &.{},
     /// The bound mTLS client-cert fingerprint (lowercase hex), or empty.
     certfp: []const u8 = &.{},
-    /// kTLS TX offload (roadmap 3.1): true when the predecessor had offloaded
-    /// server→client encryption to the kernel. The kernel TX state rides the
-    /// inherited fd across execve, so the successor re-attaches nothing — it just
-    /// resumes sending plaintext (RX + the engine's carried secrets/seqs stay
-    /// userspace exactly as for a non-offloaded conn).
-    tx_offloaded: bool = false,
-    /// kTLS RX offload: true when the predecessor had offloaded client→server
-    /// decryption. Same path-A carry: the kernel RX state survives execve on the
-    /// inherited fd, so the successor re-attaches nothing and just resumes reading
-    /// plaintext from `recv()` (routing it past the userspace TLS engine).
-    rx_offloaded: bool = false,
-    /// Exact old kernel plaintext prefix; required even when zero.
-    kernel_tx_prefix_remaining: u64,
     control_charge: u32 = 0,
     deferred_ciphertext_charge: u64 = 0,
     deferred_plain: []const u8 = &.{},
@@ -103,73 +92,54 @@ pub fn validate(snap: Snapshot) Error!void {
         for (snap.certfp) |byte| if (!((byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f'))) return error.BadCertfp;
     }
     const st = snap.state;
-    tls_conn.validateKernelTxPrefix(snap.tx_offloaded, st.barrier_phase, st.tx_ku_reply_pending, snap.control_charge, snap.kernel_tx_prefix_remaining, snap.pending_out.len) catch return error.BadState;
-    tls_conn.validateKernelRxControlPhase(snap.rx_offloaded, st.barrier_phase, if (st.engine == .tls13) st.engine.tls13.ku_prefix_len else 0, st.rx_open_control_type, st.alert_prefix_len) catch return error.BadState;
-    if (st.rx_open_control_type != 0 and st.rx_open_control_type != 21 and st.rx_open_control_type != 22) return error.BadState;
-    if ((st.alert_prefix_len == 0 and st.alert_prefix_byte != 0) or
-        (st.alert_prefix_len != 0 and st.rx_open_control_type != 21) or
-        (!st.tx_ku_reply_pending and st.tx_ku_reply_sent != 0) or st.tx_ku_reply_sent > 4) return error.BadState;
-    if (!snap.rx_offloaded and (st.rx_open_control_type != 0 or st.alert_prefix_len != 0)) return error.BadState;
-    if (snap.rx_offloaded and st.pending_recv.len != 0) return error.BadState;
-    if (st.tx_ku_reply_pending and !snap.tx_offloaded) return error.BadState;
+    if (kernelTlsState(st)) return error.KernelTlsRemoved;
     switch (st.engine) {
-        .tls13 => |rs| {
-            tls_server.Server.validateResumeState(rs) catch return error.BadState;
-            if (st.rx_open_control_type == 22 and (rs.ku_prefix_len == 0 or st.alert_prefix_len != 0)) return error.BadState;
-            if (snap.tx_offloaded and rs.peer_record_size_limit_raw < 16385) return error.BadState;
-            if (snap.rx_offloaded and rs.record_size_limit_negotiated and rs.local_receive_policy != 16385) return error.BadState;
-        },
+        .tls13 => |rs| tls_server.Server.validateResumeState(rs) catch return error.BadState,
         .tls12 => |rs| {
             tls12_server.Server.validateResumeState(rs) catch return error.BadState;
-            // TLS 1.2 has no KeyUpdate: never a KU prefix, reply, or requested
-            // hold. kTLS offload (v4) may carry an open alert under the kernel
-            // control hold and deferred software plaintext behind it.
-            if (st.rx_open_control_type == 22 or st.tx_ku_reply_pending or
-                st.barrier_phase == .userspace_requested_ku_held) return error.BadState;
-            if (snap.tx_offloaded and tls_record.recordContentLimit12(rs.peer_record_size_limit_raw) != tls_record.max_plaintext_len) return error.BadState;
-            if (snap.rx_offloaded and rs.record_size_limit_negotiated and rs.local_receive_policy != tls_record.record_size_limit_max12) return error.BadState;
+            // TLS 1.2 has no KeyUpdate: never a requested hold.
+            if (st.barrier_phase == .userspace_requested_ku_held) return error.BadState;
         },
     }
     if (snap.tls12_channel_binding != null and st.engine != .tls12) return error.BadState;
     const charge = tls_conn.deferredCiphertextCharge(st.engine, snap.deferred_plain) catch return error.BadState;
     if (charge != snap.deferred_ciphertext_charge or charge > std.math.maxInt(usize) or
-        snap.deferred_plain.len > std.math.maxInt(u32) or snap.deferred_plain.len > charge or
-        (snap.tx_offloaded and snap.deferred_plain.len != 0)) return error.BadState;
+        snap.deferred_plain.len > std.math.maxInt(u32) or snap.deferred_plain.len > charge) return error.BadState;
     switch (st.barrier_phase) {
         .none => {
-            if (st.held_record_len != 0 or snap.deferred_plain.len != 0) return error.BadState;
-            const expected: u32 = if (st.tx_ku_reply_pending) 5 - @as(u32, st.tx_ku_reply_sent) else 0;
-            if (snap.control_charge != expected) return error.BadState;
+            if (st.held_record_len != 0 or snap.deferred_plain.len != 0 or snap.control_charge != 0) return error.BadState;
         },
-        .userspace_requested_ku_held, .kernel_control_read_held => {
-            if ((st.engine != .tls13 and st.barrier_phase == .userspace_requested_ku_held) or st.tx_ku_reply_pending) return error.BadState;
-            const expected: u32 = if (snap.tx_offloaded) 5 else 27;
-            if (snap.control_charge != 0 and snap.control_charge != expected) return error.BadState;
+        .userspace_requested_ku_held => {
+            if (snap.control_charge != 0 and snap.control_charge != 27) return error.BadState;
             if (snap.control_charge == 0 and snap.deferred_plain.len != 0) return error.BadState;
-            if (st.barrier_phase == .userspace_requested_ku_held) {
-                if (snap.rx_offloaded or st.pending_recv.len < 5 or st.held_record_len < 5 or st.held_record_len > st.pending_recv.len) return error.BadState;
-                const wire_len: usize = 5 + @as(usize, std.mem.readInt(u16, st.pending_recv[3..5], .big));
-                if (wire_len != st.held_record_len or st.pending_recv[0] != 23 or st.pending_recv[1] != 3 or st.pending_recv[2] != 3) return error.BadState;
-            } else if (!snap.rx_offloaded or st.held_record_len != 0 or st.pending_recv.len != 0) return error.BadState;
+            if (st.pending_recv.len < 5 or st.held_record_len < 5 or st.held_record_len > st.pending_recv.len) return error.BadState;
+            const wire_len: usize = 5 + @as(usize, std.mem.readInt(u16, st.pending_recv[3..5], .big));
+            if (wire_len != st.held_record_len or st.pending_recv[0] != 23 or st.pending_recv[1] != 3 or st.pending_recv[2] != 3) return error.BadState;
         },
+        .kernel_control_read_held => return error.KernelTlsRemoved,
         .software_tail_ready => {
-            if (snap.tx_offloaded or st.tx_ku_reply_pending or st.held_record_len != 0 or
-                snap.control_charge != 0 or snap.deferred_plain.len == 0) return error.BadState;
+            if (st.held_record_len != 0 or snap.control_charge != 0 or snap.deferred_plain.len == 0) return error.BadState;
         },
     }
 }
 
+/// True when `st` carries state only a kernel-TLS build could have produced
+/// (open kernel control record, pending typed KeyUpdate reply, kernel hold).
+fn kernelTlsState(st: tls_conn.TlsConn.ResumeState) bool {
+    return st.rx_open_control_type != 0 or st.alert_prefix_len != 0 or st.alert_prefix_byte != 0 or
+        st.tx_ku_reply_pending or st.tx_ku_reply_sent != 0 or st.barrier_phase == .kernel_control_read_held;
+}
+
 /// True when `snap` has an exact v3 representation that a v3-only binary
 /// (0.10.4, the Helix rollback target) adopts: every TLS 1.3 row (the v3 and
-/// v4 TLS 1.3 layouts are identical), and a TLS 1.2 row with no v4-only data —
-/// no RFC 9266 binding to carry, no kTLS offload, and none of the control /
-/// deferred-output state the v3 validator refused for TLS 1.2.
+/// v4 TLS 1.3 layouts are identical), and a TLS 1.2 row with no RFC 9266
+/// binding to carry and none of the control / deferred-output state the v3
+/// validator refused for TLS 1.2.
 pub fn representableAsV3(snap: Snapshot) bool {
     return switch (snap.state.engine) {
         .tls13 => true,
-        .tls12 => snap.tls12_channel_binding == null and !snap.tx_offloaded and !snap.rx_offloaded and
-            snap.state.rx_open_control_type == 0 and snap.state.alert_prefix_len == 0 and
-            !snap.state.tx_ku_reply_pending and snap.state.barrier_phase == .none and
+        .tls12 => snap.tls12_channel_binding == null and
+            snap.state.barrier_phase == .none and
             snap.state.held_record_len == 0 and snap.control_charge == 0 and
             snap.deferred_plain.len == 0 and snap.deferred_ciphertext_charge == 0,
     };
@@ -177,11 +147,11 @@ pub fn representableAsV3(snap: Snapshot) bool {
 
 /// The row a predecessor hands a successor that lacks `tls-session-v4`
 /// (0.10.4, which negotiates `.tls_session` exactly [3,3]). The TLS 1.2
-/// RFC 9266 binding is the only v4 datum that may be dropped: a [3,3] reader
-/// never offers SCRAM -PLUS on TLS 1.2, so it cannot use the value. Every
-/// other v4-only datum (kTLS offload, TLS 1.2 control/deferred state) is live
-/// transport state; null then means the row has no exact v3 form and the
-/// caller must refuse the UPGRADE before exec.
+/// RFC 9266 binding is the only v4 datum that may be dropped: a [3,3]
+/// reader never offers SCRAM -PLUS on TLS 1.2, so it cannot use the value.
+/// Any other TLS 1.2 control/deferred state is live transport state; null then
+/// means the row has no exact v3 form and the caller must refuse the UPGRADE
+/// before exec.
 pub fn forV3Target(snap: Snapshot) ?Snapshot {
     var out = snap;
     if (out.state.engine == .tls12) out.tls12_channel_binding = null;
@@ -240,8 +210,8 @@ pub fn encodeVersion(allocator: std.mem.Allocator, snap: Snapshot, version: u16)
     try out.appendSlice(allocator, snap.pending_out);
     try out.append(allocator, @intCast(snap.certfp.len));
     try out.appendSlice(allocator, snap.certfp);
-    try out.append(allocator, @intFromBool(snap.tx_offloaded));
-    try out.append(allocator, @intFromBool(snap.rx_offloaded));
+    // Retired kernel-TLS TX/RX offload flags: always clear.
+    try out.appendSlice(allocator, &.{ 0, 0 });
     switch (snap.state.engine) {
         inline else => |rs| {
             try appendInt(&out, allocator, u16, rs.peer_record_size_limit_raw);
@@ -265,7 +235,8 @@ pub fn encodeVersion(allocator: std.mem.Allocator, snap: Snapshot, version: u16)
     try out.appendSlice(allocator, &.{ snap.state.rx_open_control_type, snap.state.alert_prefix_len, snap.state.alert_prefix_byte, @intFromBool(snap.state.tx_ku_reply_pending), snap.state.tx_ku_reply_sent });
     try out.append(allocator, @backingInt(snap.state.barrier_phase));
     try appendInt(&out, allocator, u32, snap.state.held_record_len);
-    try appendInt(&out, allocator, u64, snap.kernel_tx_prefix_remaining);
+    // Retired kernel TX prefix cursor: always zero.
+    try appendInt(&out, allocator, u64, 0);
     try appendInt(&out, allocator, u32, snap.control_charge);
     try appendInt(&out, allocator, u64, snap.deferred_ciphertext_charge);
     try appendInt(&out, allocator, u32, @intCast(snap.deferred_plain.len));
@@ -363,10 +334,14 @@ fn decodeLayout(bytes: []const u8, tls12_tail: bool) Error!Snapshot {
     const deferred_charge = try r.int(u64);
     const deferred_plain = try r.take(try r.int(u32));
     if (r.pos != bytes.len) return error.TrailingBytes;
-    const snap: Snapshot = .{ .kernel_tx_prefix_remaining = kernel_prefix, .fd = fd, .state = state, .pending_out = pending_out, .certfp = certfp, .tx_offloaded = tx, .rx_offloaded = rx, .control_charge = control_charge, .deferred_ciphertext_charge = deferred_charge, .deferred_plain = deferred_plain, .tls12_channel_binding = channel_binding };
+    // Rows from builds that supported kernel TLS offload are decodable but
+    // never adoptable: the kernel owns that record layer and Armor cannot
+    // continue it.
+    if (tx or rx or kernel_prefix != 0) return error.KernelTlsRemoved;
+    const snap: Snapshot = .{ .fd = fd, .state = state, .pending_out = pending_out, .certfp = certfp, .control_charge = control_charge, .deferred_ciphertext_charge = deferred_charge, .deferred_plain = deferred_plain, .tls12_channel_binding = channel_binding };
     try validate(snap);
-    // A v3 producer never offloaded TLS 1.2; refuse a v3 blob claiming it.
-    if (!tls12_tail and state.engine == .tls12 and (tx or rx or state.barrier_phase != .none)) return error.BadState;
+    // A v3 producer never carried TLS 1.2 control state.
+    if (!tls12_tail and state.engine == .tls12 and state.barrier_phase != .none) return error.BadState;
     return snap;
 }
 
@@ -415,13 +390,10 @@ test "tls13 snapshot round-trips fd, suite, secrets, seqs, pending + certfp" {
     for (&s13.server_app_secret, 0..) |*b, i| b.* = @truncate(0x80 + i);
 
     const bytes = try encode(allocator, .{
-        .kernel_tx_prefix_remaining = 0,
         .fd = 42,
         .state = .{ .barrier_phase = .none, .held_record_len = 0, .engine = .{ .tls13 = s13 }, .pending_recv = "\x17\x03\x03" },
         .pending_out = "queued-record",
         .certfp = &repeatBytes("ab", 32),
-        .tx_offloaded = true,
-        .rx_offloaded = false,
     });
     defer allocator.free(bytes);
 
@@ -436,8 +408,6 @@ test "tls13 snapshot round-trips fd, suite, secrets, seqs, pending + certfp" {
     try testing.expectEqualStrings("\x17\x03\x03", got.state.pending_recv);
     try testing.expectEqualStrings("queued-record", got.pending_out);
     try testing.expectEqualStrings(&repeatBytes("ab", 32), got.certfp);
-    try testing.expect(got.tx_offloaded);
-    try testing.expect(!got.rx_offloaded);
 
     try testing.expectError(error.UnsupportedVersion, decode(bytes, 1));
     try testing.expectError(error.UnsupportedVersion, decode(bytes, 2));
@@ -461,7 +431,6 @@ test "tls12 snapshot round-trips key material and seqs" {
     for (&s12.keys.server_write.iv, 0..) |*b, i| b.* = @truncate(i + 4);
 
     const bytes = try encode(allocator, .{
-        .kernel_tx_prefix_remaining = 0,
         .fd = 7,
         .state = .{ .barrier_phase = .none, .held_record_len = 0, .engine = .{ .tls12 = s12 } },
     });
@@ -490,7 +459,7 @@ test "decode rejects truncation, unknown engines, and unknown versions" {
     // version switch and is rejected fail-closed — a layout this binary cannot
     // parse.
     const s13 = tls_server.Server.ResumeState{ .suite = 0x1302, .client_app_secret = @splat(1), .server_app_secret = @splat(2), .app_read_seq = 0, .app_write_seq = 0, .peer_record_size_limit_raw = 16385, .local_receive_policy = 16385, .record_size_limit_negotiated = false, .selected_alpn = &.{}, .exporter_master_secret = @splat(0), .exporter_master_secret_ready = true, .ku_prefix_len = 0, .ku_prefix = @splat(0) };
-    const bytes = try encode(allocator, .{ .kernel_tx_prefix_remaining = 0, .fd = 5, .state = .{ .barrier_phase = .none, .held_record_len = 0, .engine = .{ .tls13 = s13 } } });
+    const bytes = try encode(allocator, .{ .fd = 5, .state = .{ .barrier_phase = .none, .held_record_len = 0, .engine = .{ .tls13 = s13 } } });
     defer allocator.free(bytes);
     try testing.expectError(error.UnsupportedVersion, decode(bytes, schema_version + 1));
     try testing.expectError(error.UnsupportedVersion, decode(bytes, 0));
@@ -500,7 +469,6 @@ test "current decode requires canonical flags fingerprint and exact EOF" {
     const allocator = testing.allocator;
     const s13 = tls_server.Server.ResumeState{ .suite = 0x1302, .client_app_secret = @splat(1), .server_app_secret = @splat(2), .app_read_seq = 1, .app_write_seq = 2, .peer_record_size_limit_raw = 16385, .local_receive_policy = 16385, .record_size_limit_negotiated = false, .selected_alpn = &.{}, .exporter_master_secret = @splat(0), .exporter_master_secret_ready = true, .ku_prefix_len = 0, .ku_prefix = @splat(0) };
     const bytes = try encode(allocator, .{
-        .kernel_tx_prefix_remaining = 0,
         .fd = 17,
         .state = .{ .barrier_phase = .none, .held_record_len = 0, .engine = .{ .tls13 = s13 } },
         .certfp = &repeatBytes("ab", 32),
@@ -560,7 +528,7 @@ test "TLS3: canonical mandatory minimum every prefix and inactive suite tails" {
         .selected_alpn = &.{},
     };
     for ([_]tls_conn.TlsConn.ResumeState.EngineState{ .{ .tls13 = s13 }, .{ .tls12 = s12 } }) |engine| {
-        const snap: Snapshot = .{ .kernel_tx_prefix_remaining = 0, .fd = 17, .state = .{ .engine = engine, .barrier_phase = .none, .held_record_len = 0 } };
+        const snap: Snapshot = .{ .fd = 17, .state = .{ .engine = engine, .barrier_phase = .none, .held_record_len = 0 } };
         const wire = try encode(a, snap);
         defer a.free(wire);
         // v4: the TLS 1.2 layout gained the 33-byte channel-binding tail
@@ -604,7 +572,6 @@ test "TLS3: typed tail charge control modes and cursor relations refuse tamperin
     };
     const tail = "\x03\x00\x00\x00one\x03\x00\x00\x00two";
     const snap: Snapshot = .{
-        .kernel_tx_prefix_remaining = 0,
         .fd = 23,
         .state = .{ .engine = .{ .tls13 = s13 }, .barrier_phase = .software_tail_ready, .held_record_len = 0 },
         .deferred_plain = tail,
@@ -618,24 +585,31 @@ test "TLS3: typed tail charge control modes and cursor relations refuse tamperin
     try testing.expectEqualStrings("irc", decoded.state.engine.tls13.selected_alpn);
     try testing.expectEqualSlices(u8, tail, decoded.deferred_plain);
     for (0..wire.len) |n| if (decodeCurrent(wire[0..n])) |_| return error.TestUnexpectedResult else |_| {};
-    for (0..8) |which| {
+    for (0..4) |which| {
         var bad = snap;
         switch (which) {
             0 => bad.deferred_ciphertext_charge += 1,
             1 => bad.deferred_plain = "\x00\x00\x00\x00",
             2 => bad.control_charge = 27,
-            3 => bad.tx_offloaded = true,
-            4 => bad.rx_offloaded = true,
-            5 => bad.state.barrier_phase = .none,
-            6 => bad.state.tx_ku_reply_pending = true,
-            7 => bad.state.rx_open_control_type = 22,
+            3 => bad.state.barrier_phase = .none,
             else => unreachable,
         }
         try testing.expectError(error.BadState, validate(bad));
     }
+    // Kernel-TLS control state is never a valid current row.
+    for (0..3) |which| {
+        var bad = snap;
+        switch (which) {
+            0 => bad.state.tx_ku_reply_pending = true,
+            1 => bad.state.rx_open_control_type = 22,
+            2 => bad.state.barrier_phase = .kernel_control_read_held,
+            else => unreachable,
+        }
+        try testing.expectError(error.KernelTlsRemoved, validate(bad));
+    }
 }
 
-test "TLS3: required kernel prefix cursor rejects wrong phase domain funding and missing old shape" {
+test "TLS3: software RX partial KeyUpdate prefix remains a supported current cut" {
     const a = testing.allocator;
     const rs: tls_server.Server.ResumeState = .{
         .suite = 0x1302,
@@ -643,132 +617,68 @@ test "TLS3: required kernel prefix cursor rejects wrong phase domain funding and
         .server_app_secret = @splat(2),
         .exporter_master_secret = @splat(3),
         .exporter_master_secret_ready = true,
-        .app_read_seq = 0,
-        .app_write_seq = 0,
+        .app_read_seq = 1,
+        .app_write_seq = 2,
         .peer_record_size_limit_raw = 16385,
         .local_receive_policy = 16385,
         .record_size_limit_negotiated = true,
         .selected_alpn = &.{},
-        .ku_prefix_len = 0,
-        .ku_prefix = @splat(0),
+        .ku_prefix_len = 1,
+        .ku_prefix = .{ 24, 0, 0, 0 },
     };
-    const snap: Snapshot = .{
-        .fd = 11,
-        .state = .{ .engine = .{ .tls13 = rs }, .barrier_phase = .kernel_control_read_held, .held_record_len = 0 },
-        .tx_offloaded = true,
-        .rx_offloaded = true,
-        .pending_out = "oldnewsuffix",
-        .kernel_tx_prefix_remaining = 3,
-        .control_charge = 5,
-    };
+    const snap: Snapshot = .{ .fd = 11, .state = .{ .engine = .{ .tls13 = rs }, .barrier_phase = .none, .held_record_len = 0 } };
     const wire = try encode(a, snap);
     defer a.free(wire);
-    const restored = try decodeCurrent(wire);
-    try testing.expectEqual(@as(u64, 3), restored.kernel_tx_prefix_remaining);
-    try testing.expectEqualStrings("oldnewsuffix", restored.pending_out);
-    for (0..7) |which| {
-        var bad = snap;
-        switch (which) {
-            0 => bad.kernel_tx_prefix_remaining = snap.pending_out.len + 1,
-            1 => bad.control_charge = 0, // unfunded hold cannot contain a suffix
-            2 => bad.tx_offloaded = false,
-            3 => bad.state.barrier_phase = .none,
-            4 => {
-                bad.state.tx_ku_reply_pending = true;
-                bad.state.barrier_phase = .none;
-            },
-            5 => bad.state.barrier_phase = .software_tail_ready,
-            6 => bad.rx_offloaded = false,
-            else => unreachable,
-        }
-        try testing.expectError(error.BadState, validate(bad));
-    }
-    var unfunded = snap;
-    unfunded.control_charge = 0;
-    unfunded.kernel_tx_prefix_remaining = snap.pending_out.len;
-    try validate(unfunded);
-    var pending = snap;
-    pending.state.barrier_phase = .none;
-    pending.state.tx_ku_reply_pending = true;
-    pending.state.tx_ku_reply_sent = 3;
-    pending.control_charge = 2;
-    pending.kernel_tx_prefix_remaining = 0;
-    try validate(pending);
-    pending.kernel_tx_prefix_remaining = 1;
-    try testing.expectError(error.BadState, validate(pending));
-    // Delete the mandatory eight-byte cursor from the earlier provisional v3
-    // layout. Exact current decode must not infer zero or accept that shape.
-    const extension = wire.len - 29;
-    const omitted = try std.mem.concat(a, u8, &.{ wire[0 .. extension + 5], wire[extension + 13 ..] });
-    defer a.free(omitted);
-    if (decodeCurrent(omitted)) |_| return error.TestUnexpectedResult else |_| {}
+    const got = try decodeCurrent(wire);
+    try testing.expectEqual(@as(u3, 1), got.state.engine.tls13.ku_prefix_len);
 }
 
-test "TLS3: kernel RX partial control requires phase2 and cannot overlap reply or ready tail" {
+/// Offset of the retired TX offload flag in a row with empty pending buffers
+/// and no certfp: fixed prefix + two u32 lengths + one certfp length byte.
+fn flagOffset(wire: []const u8) usize {
+    return switch (wire[4]) {
+        engine_tls13 => 4 + 1 + 2 + 1 + 96 + 16 + 4 + 4 + 1,
+        else => 4 + 1 + 2 + 1 + 32 + 1 + 12 + 32 + 12 + 16 + 4 + 4 + 1,
+    };
+}
+
+test "kernel TLS offload state in a carried row fails closed (decode and validate)" {
     const a = testing.allocator;
-    for (0..3) |which| {
-        const rs: tls_server.Server.ResumeState = .{
-            .suite = 0x1302,
-            .client_app_secret = @splat(1),
-            .server_app_secret = @splat(2),
-            .exporter_master_secret = @splat(3),
-            .exporter_master_secret_ready = true,
-            .app_read_seq = 1,
-            .app_write_seq = 2,
-            .peer_record_size_limit_raw = 16385,
-            .local_receive_policy = 16385,
-            .record_size_limit_negotiated = true,
-            .selected_alpn = &.{},
-            .ku_prefix_len = if (which < 2) 1 else 0,
-            .ku_prefix = if (which < 2) .{ 24, 0, 0, 0 } else @splat(0),
-        };
-        const valid: Snapshot = .{
-            .fd = 11,
-            .kernel_tx_prefix_remaining = 0,
-            .rx_offloaded = true,
-            .state = .{
-                .engine = .{ .tls13 = rs },
-                .barrier_phase = .kernel_control_read_held,
-                .held_record_len = 0,
-                .rx_open_control_type = switch (which) {
-                    0 => 0,
-                    1 => 22,
-                    else => 21,
-                },
-                .alert_prefix_len = if (which == 2) 1 else 0,
-                .alert_prefix_byte = if (which == 2) 2 else 0,
-            },
-        };
-        const original = try encode(a, valid);
-        defer a.free(original);
-        _ = try decodeCurrent(original);
-        var bad = valid;
-        bad.state.barrier_phase = .none;
-        try testing.expectError(error.BadState, validate(bad));
-        const wire = try a.dupe(u8, original);
+    const s13: tls_server.Server.ResumeState = .{ .suite = 0x1302, .client_app_secret = @splat(1), .server_app_secret = @splat(2), .app_read_seq = 1, .app_write_seq = 2, .peer_record_size_limit_raw = 16385, .local_receive_policy = 16385, .record_size_limit_negotiated = false, .selected_alpn = &.{}, .exporter_master_secret = @splat(3), .exporter_master_secret_ready = true, .ku_prefix_len = 0, .ku_prefix = @splat(0) };
+    for ([_]tls_conn.TlsConn.ResumeState.EngineState{ .{ .tls13 = s13 }, .{ .tls12 = v4Tls12State() } }) |engine| {
+        const snap: Snapshot = .{ .fd = 12, .state = .{ .engine = engine, .barrier_phase = .none, .held_record_len = 0 } };
+        const wire = try encode(a, snap);
         defer a.free(wire);
-        wire[wire.len - 29] = @backingInt(tls_conn.ControlBarrierPhase.none);
-        try testing.expectError(error.BadState, decodeCurrent(wire));
-        bad.tx_offloaded = true;
-        bad.state.tx_ku_reply_pending = true;
-        bad.control_charge = 5;
-        try testing.expectError(error.BadState, validate(bad));
-        bad = valid;
-        bad.state.barrier_phase = .software_tail_ready;
-        bad.deferred_plain = "\x01\x00\x00\x00x";
-        bad.deferred_ciphertext_charge = 23;
-        try testing.expectError(error.BadState, validate(bad));
-        if (which < 2) {
-            // Software RX may retain a complete-record KU prefix without a
-            // caller pre-read barrier, and must remain a supported current cut.
-            var software = valid;
-            software.rx_offloaded = false;
-            software.state.barrier_phase = .none;
-            software.state.rx_open_control_type = 0;
-            const accepted = try encode(a, software);
-            defer a.free(accepted);
-            _ = try decodeCurrent(accepted);
+        _ = try decodeCurrent(wire);
+        // Flag bytes follow the empty certfp: TX at 129, RX at 130 (empty
+        // pending_recv/pending_out), for both engines' fixed prefix lengths.
+        const tx_at = flagOffset(wire);
+        for ([_]usize{ tx_at, tx_at + 1 }) |at| {
+            const forged = try a.dupe(u8, wire);
+            defer a.free(forged);
+            forged[at] = 1;
+            try testing.expectError(error.KernelTlsRemoved, decodeCurrent(forged));
         }
+        // Control tail: reply_pending at tail-2, phase at `tail`, then the
+        // 4-byte held_record_len and the retired 8-byte kernel prefix cursor.
+        const tail = wire.len - 29;
+        const forged = try a.dupe(u8, wire);
+        defer a.free(forged);
+        forged[tail + 5] = 1;
+        try testing.expectError(error.KernelTlsRemoved, decodeCurrent(forged));
+        // A pending typed KeyUpdate reply and an open kernel control record.
+        const reply = try a.dupe(u8, wire);
+        defer a.free(reply);
+        reply[tail - 2] = 1;
+        try testing.expectError(error.KernelTlsRemoved, decodeCurrent(reply));
+        const phase = try a.dupe(u8, wire);
+        defer a.free(phase);
+        phase[tail] = @backingInt(tls_conn.ControlBarrierPhase.kernel_control_read_held);
+        try testing.expectError(error.KernelTlsRemoved, decodeCurrent(phase));
+        // The same relation through programmatic validation.
+        var bad = snap;
+        bad.state.rx_open_control_type = 21;
+        try testing.expectError(error.KernelTlsRemoved, validate(bad));
     }
 }
 
@@ -794,7 +704,7 @@ fn tls12BindingOffset(wire: []const u8) usize {
 test "TLS4: TLS 1.2 channel binding round-trips and v3 rows decode without it" {
     const a = testing.allocator;
     const binding: [32]u8 = @splat(0xcb);
-    const snap: Snapshot = .{ .kernel_tx_prefix_remaining = 0, .fd = 21, .state = .{ .engine = .{ .tls12 = v4Tls12State() }, .barrier_phase = .none, .held_record_len = 0 }, .tls12_channel_binding = binding };
+    const snap: Snapshot = .{ .fd = 21, .state = .{ .engine = .{ .tls12 = v4Tls12State() }, .barrier_phase = .none, .held_record_len = 0 }, .tls12_channel_binding = binding };
     const wire = try encode(a, snap);
     defer a.free(wire);
     const got = try decode(wire, 4);
@@ -826,52 +736,13 @@ test "TLS4: TLS 1.2 channel binding round-trips and v3 rows decode without it" {
 
     // A TLS 1.3 row never carries a 1.2 binding.
     const s13 = tls_server.Server.ResumeState{ .suite = 0x1302, .client_app_secret = @splat(1), .server_app_secret = @splat(2), .app_read_seq = 0, .app_write_seq = 0, .peer_record_size_limit_raw = 16385, .local_receive_policy = 16385, .record_size_limit_negotiated = false, .selected_alpn = &.{}, .exporter_master_secret = @splat(0), .exporter_master_secret_ready = true, .ku_prefix_len = 0, .ku_prefix = @splat(0) };
-    try testing.expectError(error.BadState, validate(.{ .kernel_tx_prefix_remaining = 0, .fd = 22, .state = .{ .engine = .{ .tls13 = s13 }, .barrier_phase = .none, .held_record_len = 0 }, .tls12_channel_binding = binding }));
-}
-
-test "TLS4: TLS 1.2 kTLS offload rows validate; KeyUpdate state and v3 offload are refused" {
-    const a = testing.allocator;
-    const base: Snapshot = .{ .kernel_tx_prefix_remaining = 0, .fd = 23, .state = .{ .engine = .{ .tls12 = v4Tls12State() }, .barrier_phase = .none, .held_record_len = 0 }, .tx_offloaded = true, .rx_offloaded = true };
-    const wire = try encode(a, base);
-    defer a.free(wire);
-    const got = try decodeCurrent(wire);
-    try testing.expect(got.tx_offloaded and got.rx_offloaded);
-
-    // An alert split across kernel records may be open under the hold.
-    var alert = base;
-    alert.state.barrier_phase = .kernel_control_read_held;
-    alert.state.rx_open_control_type = 21;
-    alert.state.alert_prefix_len = 1;
-    alert.state.alert_prefix_byte = 2;
-    try validate(alert);
-
-    var ku = base;
-    ku.state.tx_ku_reply_pending = true;
-    ku.control_charge = 5;
-    try testing.expectError(error.BadState, validate(ku));
-    var hs = alert;
-    hs.state.rx_open_control_type = 22;
-    hs.state.alert_prefix_len = 0;
-    hs.state.alert_prefix_byte = 0;
-    try testing.expectError(error.BadState, validate(hs));
-    var small = base;
-    small.state.engine.tls12.peer_record_size_limit_raw = 4096;
-    small.state.engine.tls12.record_size_limit_negotiated = true;
-    try testing.expectError(error.BadState, validate(small));
-
-    // A v3 row cannot claim TLS 1.2 offload.
-    const flag_at = tls12BindingOffset(wire);
-    const v3 = try a.alloc(u8, wire.len - 33);
-    defer a.free(v3);
-    @memcpy(v3[0..flag_at], wire[0..flag_at]);
-    @memcpy(v3[flag_at..], wire[flag_at + 33 ..]);
-    try testing.expectError(error.BadState, decode(v3, 3));
+    try testing.expectError(error.BadState, validate(.{ .fd = 22, .state = .{ .engine = .{ .tls13 = s13 }, .barrier_phase = .none, .held_record_len = 0 }, .tls12_channel_binding = binding }));
 }
 
 test "TLS4 rollback: rows without v4-only data encode as v3 and decode under v3 and v4 rules" {
     const a = testing.allocator;
     // TLS 1.2 without binding/offload: exact v3 row (the v4 row minus the tail).
-    const plain12: Snapshot = .{ .kernel_tx_prefix_remaining = 0, .fd = 31, .state = .{ .engine = .{ .tls12 = v4Tls12State() }, .barrier_phase = .none, .held_record_len = 0 } };
+    const plain12: Snapshot = .{ .fd = 31, .state = .{ .engine = .{ .tls12 = v4Tls12State() }, .barrier_phase = .none, .held_record_len = 0 } };
     try testing.expectEqual(@as(u16, 3), minimalVersion(plain12));
     const v3 = try encodeVersion(a, plain12, minimalVersion(plain12));
     defer a.free(v3);
@@ -888,7 +759,7 @@ test "TLS4 rollback: rows without v4-only data encode as v3 and decode under v3 
 
     // TLS 1.3 rows have one layout in v3 and v4: always written as v3.
     const s13 = tls_server.Server.ResumeState{ .suite = 0x1302, .client_app_secret = @splat(1), .server_app_secret = @splat(2), .app_read_seq = 3, .app_write_seq = 4, .peer_record_size_limit_raw = 16385, .local_receive_policy = 16385, .record_size_limit_negotiated = false, .selected_alpn = &.{}, .exporter_master_secret = @splat(5), .exporter_master_secret_ready = true, .ku_prefix_len = 0, .ku_prefix = @splat(0) };
-    const row13: Snapshot = .{ .kernel_tx_prefix_remaining = 0, .fd = 32, .state = .{ .engine = .{ .tls13 = s13 }, .barrier_phase = .none, .held_record_len = 0 } };
+    const row13: Snapshot = .{ .fd = 32, .state = .{ .engine = .{ .tls13 = s13 }, .barrier_phase = .none, .held_record_len = 0 } };
     try testing.expectEqual(@as(u16, 3), minimalVersion(row13));
     const w13v3 = try encodeVersion(a, row13, 3);
     defer a.free(w13v3);
@@ -901,12 +772,9 @@ test "TLS4 rollback: rows without v4-only data encode as v3 and decode under v3 
 test "TLS4 rollback: v4 is used only when the row needs it and v3 never drops data" {
     const a = testing.allocator;
     const binding: [32]u8 = @splat(0x5c);
-    const bound: Snapshot = .{ .kernel_tx_prefix_remaining = 0, .fd = 33, .state = .{ .engine = .{ .tls12 = v4Tls12State() }, .barrier_phase = .none, .held_record_len = 0 }, .tls12_channel_binding = binding };
+    const bound: Snapshot = .{ .fd = 33, .state = .{ .engine = .{ .tls12 = v4Tls12State() }, .barrier_phase = .none, .held_record_len = 0 }, .tls12_channel_binding = binding };
     try testing.expectEqual(@as(u16, 4), minimalVersion(bound));
     try testing.expectError(error.BadState, encodeVersion(a, bound, 3));
-    const offloaded: Snapshot = .{ .kernel_tx_prefix_remaining = 0, .fd = 34, .state = .{ .engine = .{ .tls12 = v4Tls12State() }, .barrier_phase = .none, .held_record_len = 0 }, .tx_offloaded = true };
-    try testing.expectEqual(@as(u16, 4), minimalVersion(offloaded));
-    try testing.expectError(error.BadState, encodeVersion(a, offloaded, 3));
     const wire = try encodeVersion(a, bound, minimalVersion(bound));
     defer a.free(wire);
     try testing.expectEqualSlices(u8, &binding, &(try decode(wire, 4)).tls12_channel_binding.?);
@@ -914,12 +782,11 @@ test "TLS4 rollback: v4 is used only when the row needs it and v3 never drops da
     try testing.expectError(error.UnsupportedVersion, encodeVersion(a, bound, 5));
 }
 
-test "TLS4 rollback: forV3Target drops only the TLS 1.2 binding and refuses offloaded or control rows" {
+test "TLS4 rollback: forV3Target drops only the TLS 1.2 binding" {
     const a = testing.allocator;
     const binding: [32]u8 = @splat(0x6d);
-    // Bound, not offloaded: the binding is the only v4 datum -> exact v3 row.
-    const bound: Snapshot = .{ .kernel_tx_prefix_remaining = 0, .fd = 35, .state = .{ .engine = .{ .tls12 = v4Tls12State() }, .barrier_phase = .none, .held_record_len = 0 }, .tls12_channel_binding = binding };
-    const legacy = forV3Target(bound) orelse return error.TestUnexpectedResult;
+    const bound: Snapshot = .{ .fd = 35, .state = .{ .engine = .{ .tls12 = v4Tls12State() }, .barrier_phase = .none, .held_record_len = 0 }, .tls12_channel_binding = binding };
+    const legacy = forV3Target(bound).?;
     try testing.expect(legacy.tls12_channel_binding == null);
     try testing.expectEqual(@as(u16, 3), minimalVersion(legacy));
     const v3 = try encodeVersion(a, legacy, 3);
@@ -927,23 +794,26 @@ test "TLS4 rollback: forV3Target drops only the TLS 1.2 binding and refuses offl
     const got = try decode(v3, 3);
     try testing.expect(got.tls12_channel_binding == null and got.fd == 35);
     try testing.expectEqual(bound.state.engine.tls12.app_write_seq, got.state.engine.tls12.app_write_seq);
-    // Offloaded (either direction) or with TLS 1.2 control state: no v3 form.
-    var tx = bound;
-    tx.tx_offloaded = true;
-    try testing.expect(forV3Target(tx) == null);
-    var rx = bound;
-    rx.rx_offloaded = true;
-    try testing.expect(forV3Target(rx) == null);
-    var held = rx;
-    held.state.barrier_phase = .kernel_control_read_held;
-    held.state.rx_open_control_type = 21;
-    held.state.alert_prefix_len = 1;
-    held.state.alert_prefix_byte = 2;
-    try validate(held);
-    try testing.expect(forV3Target(held) == null);
-    // TLS 1.3 rows are unchanged (identical v3/v4 layout, even when offloaded).
+    // TLS 1.3 rows are unchanged (identical v3/v4 layout).
     const s13 = tls_server.Server.ResumeState{ .suite = 0x1301, .client_app_secret = @splat(1), .server_app_secret = @splat(2), .app_read_seq = 3, .app_write_seq = 4, .peer_record_size_limit_raw = 16385, .local_receive_policy = 16385, .record_size_limit_negotiated = false, .selected_alpn = &.{}, .exporter_master_secret = @splat(5), .exporter_master_secret_ready = true, .ku_prefix_len = 0, .ku_prefix = @splat(0) };
-    const row13: Snapshot = .{ .kernel_tx_prefix_remaining = 0, .fd = 36, .state = .{ .engine = .{ .tls13 = s13 }, .barrier_phase = .none, .held_record_len = 0 }, .tx_offloaded = true, .rx_offloaded = true };
-    const same = forV3Target(row13) orelse return error.TestUnexpectedResult;
-    try testing.expect(same.tx_offloaded and same.rx_offloaded);
+    const row13: Snapshot = .{ .fd = 36, .state = .{ .engine = .{ .tls13 = s13 }, .barrier_phase = .none, .held_record_len = 0 } };
+    const same = forV3Target(row13).?;
+    try testing.expectEqualSlices(u8, &s13.client_app_secret, &same.state.engine.tls13.client_app_secret);
+
+    // TLS 1.2 control or deferred state has no v3 form: the binding may be
+    // dropped, but nothing else, so the row is refused.
+    var held = bound;
+    held.state.barrier_phase = .software_tail_ready;
+    try testing.expect(!representableAsV3(held));
+    try testing.expect(forV3Target(held) == null);
+    var deferred = bound;
+    deferred.deferred_plain = "tail";
+    deferred.deferred_ciphertext_charge = 27;
+    try testing.expect(!representableAsV3(deferred));
+    try testing.expect(forV3Target(deferred) == null);
+    var unbound = bound;
+    unbound.tls12_channel_binding = null;
+    unbound.control_charge = 27;
+    try testing.expect(forV3Target(unbound) == null);
+    try testing.expect(forV3Target(bound) != null);
 }

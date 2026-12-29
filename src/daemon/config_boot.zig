@@ -590,9 +590,9 @@ test "sqpoll idle boot projection reaches the real reactor and neutral preflight
     try std.testing.expectEqual(@as(u32, 37), mapped.features.sqpoll_idle_ms);
     const neutral = mapIoBootConfig(parsed);
     try std.testing.expectEqual(@as(u32, 37), neutral.sqpoll_idle_ms);
-    try std.testing.expect(configCheckError(neutral, .off) == null);
-    try std.testing.expect(configCheckError(.{ .sqpoll_idle_ms = 0 }, .off) != null);
-    try std.testing.expect(configCheckError(.{ .sqpoll_idle_ms = 60_001 }, .off) != null);
+    try std.testing.expect(configCheckError(neutral) == null);
+    try std.testing.expect(configCheckError(.{ .sqpoll_idle_ms = 0 }) != null);
+    try std.testing.expect(configCheckError(.{ .sqpoll_idle_ms = 60_001 }) != null);
 }
 
 test "MESSAGE_V2 activation fields map without reparsing deployment identities" {
@@ -756,7 +756,6 @@ pub const TlsBootConfig = struct {
     enable_resumption: bool = false,
     early_data_max_size: u32 = 0,
     raw_public_key: bool = false,
-    ktls: config_format.Config.KtlsMode = .off,
     /// Additional SNI-selectable certificates (`[[tls.sni]]`). Strings borrow
     /// `parsed`; `main.zig` loads each entry's cert+key and hands the material to
     /// the TLS listener. Empty ⇒ no SNI certs (single-cert behavior).
@@ -810,7 +809,6 @@ pub fn mapTlsBootConfig(cfg: config_format.Config) TlsBootConfig {
         .enable_resumption = cfg.tls.enable_resumption,
         .early_data_max_size = cfg.tls.early_data_max_size,
         .raw_public_key = cfg.tls.raw_public_key,
-        .ktls = cfg.tls.ktls,
         .sni = cfg.tls.sni,
         .ech_keys = cfg.tls.ech_keys,
     };
@@ -865,28 +863,11 @@ pub fn mapIoBootConfig(cfg: config_format.Config) IoBootConfig {
 /// the pair so a file cannot ask for a setup this tree will not arm.
 pub const sqpoll_defer_taskrun_reason: []const u8 = "io.sqpoll + io.defer_taskrun rejected: kernel returns EINVAL for IORING_SETUP_SQPOLL|IORING_SETUP_DEFER_TASKRUN|IORING_SETUP_SINGLE_ISSUER";
 
-/// What the daemon actually arms from the configured kTLS intent and the
-/// boot-time kernel capability probe. `txrx` arms both directions only when
-/// the kernel advertises the TLS ULP; without that capability both directions
-/// fail closed to userspace TLS. TLS 1.3 peer KeyUpdate is handled by the
-/// kernel-control path: RX installs the rotated receive epoch, and a requested
-/// reply is sent under the old TX epoch before installing the rotated TX epoch.
-pub const KtlsOffload = struct {
-    tx: bool = false,
-    rx: bool = false,
-};
-
-pub fn resolveKtlsOffload(mode: config_format.Config.KtlsMode, ktls_capable: bool) KtlsOffload {
-    if (mode == .off or !ktls_capable) return .{};
-    return .{ .tx = true, .rx = mode == .txrx };
-}
-
 /// Refusal shared by `--check-config` and normal boot. Null means the loaded
-/// file is allowed to start. Io is reported before kTLS when both are unsafe.
-pub fn configCheckError(io: IoBootConfig, ktls: config_format.Config.KtlsMode) ?[]const u8 {
+/// file is allowed to start.
+pub fn configCheckError(io: IoBootConfig) ?[]const u8 {
     if (io.sqpoll and io.defer_taskrun) return sqpoll_defer_taskrun_reason;
     if (io.sqpoll_idle_ms == 0 or io.sqpoll_idle_ms > 60_000) return "io.sqpoll_idle_ms must be an integer from 1 through 60000";
-    _ = ktls; // Every parsed kTLS mode is admissible; capability is resolved at boot.
     return null;
 }
 
@@ -1787,7 +1768,7 @@ test "io defer_taskrun and sqpoll project onto Loaded.io and Config.features wit
         try testing.expect(loaded.config.features.send_zc);
     }
     try testing.expectEqual(@as(u16, 256), loaded.config.cqe_batch);
-    const why = configCheckError(loaded.io, loaded.tls.ktls) orelse return error.TestUnexpectedResult;
+    const why = configCheckError(loaded.io) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.indexOf(u8, why, "defer_taskrun") != null);
     try testing.expect(std.mem.indexOf(u8, why, "sqpoll") != null);
     try testing.expect(std.mem.indexOf(u8, why, "EINVAL") != null);
@@ -1807,43 +1788,21 @@ test "config check rejects sqpoll plus defer_taskrun with the kernel EINVAL reas
     ;
     var loaded = try loadFromText(allocator, text, .{ .port = 6680 }, .{});
     defer loaded.deinit(allocator);
-    const why = configCheckError(loaded.io, loaded.tls.ktls) orelse return error.TestUnexpectedResult;
+    const why = configCheckError(loaded.io) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings(sqpoll_defer_taskrun_reason, why);
     std.debug.print("GAP-A5 branch=refuse {s}\n", .{why});
 }
 
-test "config check admits ktls txrx and resolveKtlsOffload arms both directions" {
+test "config check accepts ktls off for compatibility and rejects kernel TLS offload modes" {
     const allocator = testing.allocator;
-    const text =
-        \\[node]
-        \\id = 1
-        \\[listen]
-        \\irc = 6680
-        \\[tls]
-        \\ktls = "txrx"
-        \\
-    ;
-    var loaded = try loadFromText(allocator, text, .{ .port = 6680 }, .{});
-    defer loaded.deinit(allocator);
-    try testing.expectEqual(config_format.Config.KtlsMode.txrx, loaded.tls.ktls);
-    try testing.expect(configCheckError(loaded.io, loaded.tls.ktls) == null);
-
-    const armed = resolveKtlsOffload(.txrx, true);
-    try testing.expect(armed.tx);
-    try testing.expect(armed.rx);
-
-    const incapable = resolveKtlsOffload(.txrx, false);
-    try testing.expect(!incapable.tx);
-    try testing.expect(!incapable.rx);
-
-    const tx_only = resolveKtlsOffload(.tx, true);
-    try testing.expect(tx_only.tx);
-    try testing.expect(!tx_only.rx);
-
-    const off = resolveKtlsOffload(.off, true);
-    try testing.expect(!off.tx);
-    try testing.expect(!off.rx);
-    std.debug.print("GAP-A6 branch=txrx-admitted rx=on-when-kernel-capable\n", .{});
+    const head = "[node]\nid = 1\n[listen]\nirc = 6680\n[tls]\n";
+    var off = try loadFromText(allocator, head ++ "ktls = \"off\"\n", .{ .port = 6680 }, .{});
+    off.deinit(allocator);
+    for ([_][]const u8{ "txrx", "tx" }) |mode| {
+        const text = try std.fmt.allocPrint(allocator, "{s}ktls = \"{s}\"\n", .{ head, mode });
+        defer allocator.free(text);
+        try testing.expectError(error.@"tls.ktls was removed for security reasons (kernel TLS CVEs): delete the key or set it to off", loadFromText(allocator, text, .{ .port = 6680 }, .{}));
+    }
 }
 
 test "config check GAP-A2 refuses a mesh peer without require_secured and keeps compat" {
@@ -1860,7 +1819,7 @@ test "config check GAP-A2 refuses a mesh peer without require_secured and keeps 
     ;
     var refused = try loadFromText(allocator, unsecured, .{ .port = 6680 }, .{});
     defer refused.deinit(allocator);
-    try testing.expect(configCheckError(refused.io, refused.tls.ktls) == null);
+    try testing.expect(configCheckError(refused.io) == null);
     const why = unsecuredMeshPeerError(
         refused.parsed.mesh.connect.len,
         refused.parsed.mesh.require_secured,
@@ -1939,7 +1898,7 @@ test "config check GAP-A7 refuses a listener add or remove with cold restart req
     defer live.deinit(allocator);
     const live_set = listenerSetFromParsed(live.parsed);
     try testing.expect(listenerChangeError(live_set, live_set) == null);
-    try testing.expect(configCheckError(live.io, live.tls.ktls) == null);
+    try testing.expect(configCheckError(live.io) == null);
 
     const added_text =
         \\[node]
@@ -1954,7 +1913,7 @@ test "config check GAP-A7 refuses a listener add or remove with cold restart req
     defer added.deinit(allocator);
     // A file that merely enables WebTransport is a valid cold boot. The
     // refusal is the delta against the running listener set.
-    try testing.expect(configCheckError(added.io, added.tls.ktls) == null);
+    try testing.expect(configCheckError(added.io) == null);
     const added_why = listenerChangeError(live_set, listenerSetFromParsed(added.parsed)) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings(config_format.cold_restart_required_reason, added_why);
     try testing.expect(std.mem.indexOf(u8, added_why, "cold restart required") != null);
@@ -2037,7 +1996,7 @@ test "config GAP-V1 hold-off: media.dtls13 defaults off" {
     try testing.expect(loaded.config.media_dtls_srtp);
     try testing.expect(!loaded.parsed.media.dtls13);
     try testing.expect(!loaded.config.media_dtls13);
-    try testing.expect(configCheckError(loaded.io, loaded.tls.ktls) == null);
+    try testing.expect(configCheckError(loaded.io) == null);
     std.debug.print("GAP-V1 branch=hold-off dtls13=off caveat=kept\n", .{});
 }
 

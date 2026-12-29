@@ -8607,7 +8607,7 @@ test "status.json: emits node health + mesh peers for the public status page" {
         try std.testing.expect(std.mem.indexOf(u8, text, "\"entry\":{\"network\":") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "\"description\":\"Alpha node\",\"users_online\":") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "\"channels\":1,\"messages\":1,\"active_channels_24h\":1}") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "\"features\":{\"s2s\":false,\"websocket\":false,\"webtransport\":false,\"proxy_protocol\":false,\"media\":false,\"webpush\":false,\"webauthn\":false,\"webhook\":false,\"metrics\":false,\"sts\":false,\"raw_public_key\":false,\"ktls_tx\":false,\"ktls_rx\":false,\"orowasm\":false,\"geo\":false,\"connection_throttle\":false,\"mesh_clone_limit\":false,\"reputation_gate\":false,\"dnsbl\":false}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "\"features\":{\"s2s\":false,\"websocket\":false,\"webtransport\":false,\"proxy_protocol\":false,\"media\":false,\"webpush\":false,\"webauthn\":false,\"webhook\":false,\"metrics\":false,\"sts\":false,\"raw_public_key\":false,\"orowasm\":false,\"geo\":false,\"connection_throttle\":false,\"mesh_clone_limit\":false,\"reputation_gate\":false,\"dnsbl\":false}") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "\"mesh\":{\"quorum\":") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "\"relay_v2\":{\"bridge_implemented\":true,\"authoring\":\"compat\",\"authoring_eligible\":false,\"activation_epoch\":0,\"roster_count\":0,\"roster_digest\":null}") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "\"mesh_admission\":{\"mode\":\"open\",\"secured_s2s\":false,\"require_secured\":false,\"require_signed_frames\":true,\"roots\":0,\"token_present\":false,\"min_revocation_epoch\":0}") != null);
@@ -8641,8 +8641,6 @@ test "status.json: emits node health + mesh peers for the public status page" {
         server.config.metrics_port = 9090;
         server.config.sts_value = "duration=86400";
         server.config.tls_raw_public_key = true;
-        server.config.tls_ktls_tx = true;
-        server.config.tls_ktls_rx = true;
         server.config.wasm_plugin_dir = "plugins";
         server.config.geo_enabled = true;
         server.config.throttle_connects = 5;
@@ -8653,7 +8651,7 @@ test "status.json: emits node health + mesh peers for the public status page" {
         const public_text = server.buildStatusJson(&buf);
         try std.testing.expect(std.mem.indexOf(u8, public_text, "\"discoverable\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, public_text, "\"directory\":{\"listed\":true,\"rank_score\":111") != null);
-        try std.testing.expect(std.mem.indexOf(u8, public_text, "\"features\":{\"s2s\":true,\"websocket\":true,\"webtransport\":true,\"proxy_protocol\":true,\"media\":true,\"webpush\":true,\"webauthn\":true,\"webhook\":true,\"metrics\":true,\"sts\":true,\"raw_public_key\":true,\"ktls_tx\":true,\"ktls_rx\":true,\"orowasm\":true,\"geo\":true,\"connection_throttle\":true,\"mesh_clone_limit\":true,\"reputation_gate\":true,\"dnsbl\":true}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, public_text, "\"features\":{\"s2s\":true,\"websocket\":true,\"webtransport\":true,\"proxy_protocol\":true,\"media\":true,\"webpush\":true,\"webauthn\":true,\"webhook\":true,\"metrics\":true,\"sts\":true,\"raw_public_key\":true,\"orowasm\":true,\"geo\":true,\"connection_throttle\":true,\"mesh_clone_limit\":true,\"reputation_gate\":true,\"dnsbl\":true}") != null);
     } else return error.SkipZigTest;
 }
 
@@ -8911,8 +8909,6 @@ test "GAP-O1 merges reactor latency samples once into the metrics snapshot" {
             .fd = -1,
             .transport = .tls,
             .registered = registered,
-            .ktls_rx = false,
-            .ktls_tx = false,
             .queued = 0,
             .failure = error.BadRecord,
         });

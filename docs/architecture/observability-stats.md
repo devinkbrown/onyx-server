@@ -166,8 +166,6 @@ The same chanstats flush also emits `status.json` beside the channel stats ([src
     "metrics": true,
     "sts": true,
     "raw_public_key": true,
-    "ktls_tx": true,
-    "ktls_rx": false,
     "orowasm": false,
     "geo": true,
     "connection_throttle": true,

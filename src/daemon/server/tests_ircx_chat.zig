@@ -101,7 +101,6 @@ const extractMsgid = server_mod.extractMsgid;
 const flood_guard = server_mod.flood_guard;
 const freeIsupportTokens = server_mod.freeIsupportTokens;
 const irc_line = server_mod.irc_line;
-const ktls = server_mod.ktls;
 const list = server_mod.list;
 const lockSpin = server_mod.lockSpin;
 const mediaRoutingBacking = server_mod.mediaRoutingBacking;
@@ -132,7 +131,6 @@ const test_account_switch_checker = server_mod.test_account_switch_checker;
 const test_account_switch_narrow_admin_bindings = server_mod.test_account_switch_narrow_admin_bindings;
 const test_oper_bindings = server_mod.test_oper_bindings;
 const test_oper_checker = server_mod.test_oper_checker;
-const tls3ServerKernelAdopt = server_mod.tls3ServerKernelAdopt;
 const tls_conn = server_mod.tls_conn;
 const tokenFromId = server_mod.tokenFromId;
 const waitMillis = server_mod.waitMillis;
@@ -142,14 +140,6 @@ const writeAllFd = server_mod.writeAllFd;
 const wsAdmitsBinaryApplication = server_mod.wsAdmitsBinaryApplication;
 const wsDriveHandshake = server_mod.wsDriveHandshake;
 const wsQueueControl = server_mod.wsQueueControl;
-
-test "TLS3: real kernel phase2 and partial KU preserve physical FD through two strict adoptions" {
-    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
-    if (!ktls.probeUlpSupport()) return error.SkipZigTest;
-    for ([_]u16{ 0x1301, 0x1302, 0x1303 }) |suite| {
-        for ([_]bool{ false, true }) |tx| try tls3ServerKernelAdopt(suite, tx);
-    }
-}
 
 fn daemonTlsOutputFailure(version: tls_conn.Version, cap_failure: bool) !void {
     const a = std.testing.allocator;
@@ -349,24 +339,16 @@ test "prepared daemon output capture and WS control retain exact adapter boundar
     try std.testing.expectEqualStrings("held", ws.tx_buf[0..ws.tx_len]);
 }
 
-test "prepared daemon output pre-handshake and declared kTLS preserve raw custody" {
+test "prepared daemon output pre-handshake preserves raw custody" {
     const a = std.testing.allocator;
     const pair = try DaemonOutputTestPair.create(.tls13);
     defer pair.destroy();
-    const before = pair.sequence();
-    // Branch-state proof only: no kernel offload syscall is asserted here.
-    pair.conn.tls_tx_offloaded = true;
-    pair.tls.ktls_tx_offloaded = true;
-    try appendSecuredToConn(&pair.conn, "kernel plaintext");
-    try std.testing.expectEqualStrings("kernel plaintext", pair.conn.send_buf[0..pair.conn.send_len]);
-    try std.testing.expectEqual(before, pair.sequence());
 
     const fresh = try a.create(tls_conn.TlsConn);
     defer a.destroy(fresh);
     fresh.* = try tls_conn.TlsConn.init(a, pair.tls.cfg13);
     defer fresh.deinit();
     pair.conn.tls = fresh;
-    pair.conn.tls_tx_offloaded = false;
     pair.conn.send_len = 0;
     const alert = fresh.takeAlert(error.BadHandshake) orelse return error.TestUnexpectedResult;
     defer a.free(alert);
@@ -10773,7 +10755,6 @@ test "whois profile remote facts follow the stored origin" {
     const wire = try whois_profile.encode(.{
         .present = true,
         .tls = true,
-        .ktls_tx = true,
         .away = true,
         .has_rdns = true,
         .websocket = true,
@@ -10791,8 +10772,6 @@ test "whois profile remote facts follow the stored origin" {
     try std.testing.expect(server.storeWhoisProfile(wire));
     const kept = server.remoteWhoisProfile("faruser", 9) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("TLS_AES_128_GCM_SHA256", kept.cipher);
-    try std.testing.expect((kept.flags & whois_profile.flag_ktls_tx) != 0);
-    try std.testing.expect((kept.flags & whois_profile.flag_ktls_rx) == 0);
     try std.testing.expect(server.remoteWhoisProfile("FarUser", 4) == null);
     try std.testing.expect(server.remoteWhoisProfile("FarUser", 0) != null);
 
@@ -10816,7 +10795,8 @@ test "whois profile remote facts follow the stored origin" {
     try expectContains(reply, " 317 ");
     try expectContains(reply, " 1700000000 ");
     try expectContains(reply, " 671 ");
-    try expectContains(reply, "TLS_AES_128_GCM_SHA256) [kTLS: TX]");
+    try expectContains(reply, "TLS_AES_128_GCM_SHA256)");
+    try std.testing.expect(std.mem.indexOf(u8, reply, "kTLS") == null);
     try expectContains(reply, " 301 ");
     try expectContains(reply, "brb");
     try expectContains(reply, "is using modes +iR");
@@ -10867,8 +10847,6 @@ test "whois profile remote facts follow the stored origin" {
         .has_rdns = true,
         .rdns_unconfirmed = true,
         .tls = true,
-        .ktls_tx = true,
-        .ktls_rx = true,
         .signon_unix = 1_700_000_000,
         .last_active_unix = 1_700_000_100,
         .revision_ms = 6,
@@ -10884,10 +10862,8 @@ test "whois profile remote facts follow the stored origin" {
     try server.sendRemoteWhois(watcher, &sink, remote);
     const raw_reply = watcher.send_buf[0..watcher.send_len];
     try expectContains(raw_reply, "rDNS ptr.example.net (not forward-confirmed)");
-    try expectContains(raw_reply, "TLS_AES_128_GCM_SHA256) [kTLS: TX+RX]");
-    const kept_rx = server.remoteWhoisProfile("faruser", 9) orelse return error.TestUnexpectedResult;
-    try std.testing.expect((kept_rx.flags & whois_profile.flag_ktls_tx) != 0);
-    try std.testing.expect((kept_rx.flags & whois_profile.flag_ktls_rx) != 0);
+    try expectContains(raw_reply, "TLS_AES_128_GCM_SHA256)");
+    try std.testing.expect(std.mem.indexOf(u8, raw_reply, "kTLS") == null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw_reply, "198.51.100.8"));
     try expectContains(raw_reply, "ptr.example.net 198.51.100.8 :Is actually using host");
 
@@ -11103,29 +11079,13 @@ test "oper or self WHOIS falls back to the socket address" {
     target.peer_addr = .{ .ipv4 = .{ 203, 0, 113, 77 } };
     target.is_tls = true;
     target.session.tls_cipher = "TLS_CHACHA20_POLY1305_SHA256";
-    target.tls_tx_offloaded = true;
     var profile_buf: [whois_profile.max_encoded_len]u8 = undefined;
-    const tx_wire = server.encodeUserWhois(target, false, 101, &profile_buf) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u8, 1), tx_wire[0]);
-    const tx_view = whois_profile.decode(tx_wire) orelse return error.TestUnexpectedResult;
-    try std.testing.expect((tx_view.flags & whois_profile.flag_ktls_tx) != 0);
-    try std.testing.expect((tx_view.flags & whois_profile.flag_ktls_rx) == 0);
-    target.tls_rx_offloaded = true;
-    const txrx_wire = server.encodeUserWhois(target, false, 102, &profile_buf) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u8, 2), txrx_wire[0]);
-    const txrx_view = whois_profile.decode(txrx_wire) orelse return error.TestUnexpectedResult;
-    try std.testing.expect((txrx_view.flags & whois_profile.flag_ktls_tx) != 0);
-    try std.testing.expect((txrx_view.flags & whois_profile.flag_ktls_rx) != 0);
-    var legacy_buf: [whois_profile.max_encoded_len]u8 = undefined;
-    const profile_pair = server.encodeUserWhoisPair(target, false, 103, &profile_buf, &legacy_buf) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u8, 2), profile_pair.full[0]);
-    const pair_view = whois_profile.decode(profile_pair.full) orelse return error.TestUnexpectedResult;
-    const legacy_wire = profile_pair.legacy orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u8, 1), legacy_wire[0]);
-    const legacy_view = whois_profile.decode(legacy_wire) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(pair_view.revision_ms, legacy_view.revision_ms);
-    try std.testing.expect((legacy_view.flags & whois_profile.flag_ktls_tx) != 0);
-    try std.testing.expect((legacy_view.flags & whois_profile.flag_ktls_rx) == 0);
+    const wire = server.encodeUserWhois(target, false, 101, &profile_buf) orelse return error.TestUnexpectedResult;
+    // The profile is always the version 1 encoding now that no kernel TLS
+    // offload state is published.
+    try std.testing.expectEqual(@as(u8, 1), wire[0]);
+    const view = whois_profile.decode(wire) orelse return error.TestUnexpectedResult;
+    try std.testing.expect((view.flags & whois_profile.flag_tls) != 0);
 
     const v6_id = try addTestLocalClient(server, "V6User", null);
     const v6 = server.connFor(v6_id) orelse return error.TestUnexpectedResult;
@@ -11148,7 +11108,7 @@ test "oper or self WHOIS falls back to the socket address" {
     try expectContains(self_reply, "cloak.opq.onyx");
     try std.testing.expect(std.mem.indexOf(u8, self_reply, "actual address") == null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, self_reply, "203.0.113.77"));
-    try expectContains(self_reply, "is using a secure connection (TLS_CHACHA20_POLY1305_SHA256) [kTLS: TX+RX]");
+    try expectContains(self_reply, "is using a secure connection (TLS_CHACHA20_POLY1305_SHA256)");
 
     oper.send_len = 0;
     var oper_line = try irc_line.parseLine("WHOIS SocketUser");

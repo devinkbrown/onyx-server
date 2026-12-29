@@ -13,7 +13,7 @@
 //! from that group. The daemon copies those bytes into the connection buffer
 //! before parse or a Helix snapshot, then replenishes the slice. Zero-copy send
 //! keeps the send buffer until `IORING_CQE_F_NOTIF`. Copy recv and copy send
-//! stay available for kTLS and for a ring with no group. Fixed files are
+//! stay available for a ring with no group. Fixed files are
 //! implemented here and are not used on the connection path: registration idles
 //! the ring, and Helix inherits raw fds. `buf_ring.registerAll` stays pure.
 

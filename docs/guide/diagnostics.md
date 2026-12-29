@@ -38,7 +38,7 @@ without embedding the private input. Keep the candidate configuration and any
 separately collected raw metrics private; redaction of this report does not
 redact arbitrary files added to a support archive.
 
-Checks cover incompatible I/O flags, the kTLS mode, configured mesh security
+Checks cover incompatible I/O flags, configured mesh security
 and cloak requirements, OCSP responder presence when enabled, TCP/established-link
 handshake symptoms, and the partition gauge when supplied. Missing, negative,
 fractional, nonfinite, overflowing, duplicated or malformed count gauges are

@@ -446,8 +446,6 @@ pub const TlsStats = struct {
         early_data_accepted: bool = false,
     };
 
-    pub const KtlsDirection = enum { tx, rx };
-
     failures: [@typeInfo(FailureClass).@"enum".field_names.len]AtomicU64 = @splat(.init(0)),
     versions: [@typeInfo(Version).@"enum".field_names.len]AtomicU64 = @splat(.init(0)),
     suites: [suite_slots]AtomicU64 = @splat(.init(0)),
@@ -456,7 +454,6 @@ pub const TlsStats = struct {
     resumptions: [@typeInfo(Version).@"enum".field_names.len]AtomicU64 = @splat(.init(0)),
     early_data_accepted: AtomicU64 = .init(0),
     early_data_rejected: AtomicU64 = .init(0),
-    ktls_offloads: [@typeInfo(KtlsDirection).@"enum".field_names.len]AtomicU64 = @splat(.init(0)),
 
     pub fn classifyFailure(err: anyerror) FailureClass {
         if (err == error.TlsAlert) return .peer_alert;
@@ -530,10 +527,6 @@ pub const TlsStats = struct {
         }
     }
 
-    pub fn onKtlsOffload(self: *TlsStats, direction: KtlsDirection) void {
-        _ = self.ktls_offloads[@backingInt(direction)].fetchAdd(1, .monotonic);
-    }
-
     fn header(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, help: []const u8) !void {
         try out.print(allocator, "# HELP {s} {s}\n# TYPE {s} counter\n", .{ name, help, name });
     }
@@ -569,10 +562,6 @@ pub const TlsStats = struct {
         try header(allocator, out, "onyx_tls_early_data_total", "TLS 1.3 0-RTT offers by outcome");
         try out.print(allocator, "onyx_tls_early_data_total{{result=\"accepted\"}} {d}\n", .{self.early_data_accepted.load(.acquire)});
         try out.print(allocator, "onyx_tls_early_data_total{{result=\"rejected\"}} {d}\n", .{self.early_data_rejected.load(.acquire)});
-        try header(allocator, out, "onyx_tls_ktls_offloads_total", "TLS connections whose record crypto moved into the kernel, by direction");
-        inline for (@typeInfo(KtlsDirection).@"enum".field_names, 0..) |name, index| {
-            try out.print(allocator, "onyx_tls_ktls_offloads_total{{direction=\"{s}\"}} {d}\n", .{ name, self.ktls_offloads[index].load(.acquire) });
-        }
     }
 };
 
@@ -770,7 +759,7 @@ test "TlsStats classifies handshake errors into a bounded reason set" {
     try testing.expectEqual(TlsStats.FailureClass.other, TlsStats.classifyFailure(error.SomethingNobodyNamed));
 }
 
-test "TlsStats renders version, suite, group, resumption, 0-RTT and kTLS series" {
+test "TlsStats renders version, suite, group, resumption and 0-RTT series" {
     const allocator = testing.allocator;
     var s = TlsStats{};
     s.onHandshakeComplete(.{ .version = .tls13, .suite_name = "TLS_AES_128_GCM_SHA256", .group = 0x11ec });
@@ -780,7 +769,6 @@ test "TlsStats renders version, suite, group, resumption, 0-RTT and kTLS series"
     s.onHandshakeComplete(.{ .version = .tls13, .suite_name = "TLS_FUTURE_SUITE", .group = 0x9999 });
     s.onHandshakeFailure(error.UnsupportedGroup);
     s.onHandshakeFailure(error.UnsupportedGroup);
-    s.onKtlsOffload(.tx);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try s.writePrometheus(allocator, &out);
@@ -799,8 +787,6 @@ test "TlsStats renders version, suite, group, resumption, 0-RTT and kTLS series"
         "onyx_tls_resumptions_total{version=\"tls13\"} 2\n",
         "onyx_tls_early_data_total{result=\"accepted\"} 1\n",
         "onyx_tls_early_data_total{result=\"rejected\"} 1\n",
-        "onyx_tls_ktls_offloads_total{direction=\"tx\"} 1\n",
-        "onyx_tls_ktls_offloads_total{direction=\"rx\"} 0\n",
     }) |needle| {
         if (std.mem.indexOf(u8, out.items, needle) == null) {
             std.debug.print("missing: {s}", .{needle});

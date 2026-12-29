@@ -272,12 +272,10 @@ early_data_max_size = 0
 # clients that explicitly offer RawPublicKey receive the server leaf SPKI. When
 # request_client_cert is also on, clients may present a raw SPKI for CertFP mTLS.
 raw_public_key = false
-# Linux kTLS offload intent: "off", "tx", or "txrx". "tx" offloads TLS 1.3 and
-# hardened TLS 1.2 server-to-client encryption; "txrx" also offloads
-# client-to-server decryption. The daemon only enables it when the kernel
-# advertises the TLS ULP; otherwise TLS stays userspace. Offloaded connections
-# survive Helix on the same descriptor. A TLS 1.2 connection whose client
-# negotiated a record_size_limit below 16384 stays in userspace.
+# Kernel TLS (kTLS) offload was removed for security reasons (kernel TLS CVEs):
+# all TLS record crypto runs in Armor, in process. This key is accepted only as
+# "off" so old configs keep loading; "tx" and "txrx" fail --check-config. Delete
+# the line when convenient.
 ktls = "off"
 # Key-exchange groups for TLS 1.3, most preferred first. Supported names are
 # "X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "MLKEM512",
@@ -599,7 +597,7 @@ cqe_batch = 256        # max CQEs reaped per event-loop drain (16..4096)
 # fails --check-config. sqpoll is opt-in and falls back if the kernel
 # rejects the setup. On Linux the daemon also arms provided-buffer
 # multishot recv and zero-copy send. Those are not keys. Fixed files stay
-# off, and kTLS stays on the copy path.
+# off.
 # defer_taskrun = false
 # sqpoll = false         # IORING_SETUP_SQPOLL
 # sqpoll_idle_ms = 10    # idle spin window when enabled (1..60000 ms)

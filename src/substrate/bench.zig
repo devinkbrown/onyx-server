@@ -102,7 +102,7 @@
 //!
 //! WHAT IT DOES **NOT** MEASURE (named gaps — do not claim these from this file)
 //! ---------------------------------------------------------------------------
-//!   * TLS and kTLS on/off. The handshake and record path are not exercised here;
+//!   * TLS on/off. The handshake and record path are not exercised here;
 //!     `outbound-tags`/`fanout-frame` measure plaintext framing only.
 //!   * Steady-state RSS per connection. Needs a live daemon under load; that is a
 //!     separate artifact, not this binary.

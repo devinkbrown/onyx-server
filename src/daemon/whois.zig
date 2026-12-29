@@ -116,12 +116,6 @@ pub const WhoisSubject = struct {
     /// appended to the 671 trailing as "... secure connection (<cipher>)".
     /// Only rendered when `is_secure` is set; null keeps the plain wording.
     secure_cipher: ?[]const u8 = null,
-    /// Actual kernel TLS offload state for this physical connection, appended
-    /// to the 671 trailing as `[kTLS: TX]`, `[kTLS: RX]`, or `[kTLS: TX+RX]`.
-    /// These must describe the currently attached directions, not merely the
-    /// configured `[tls] ktls` intent. Only rendered when `is_secure` is set.
-    ktls_tx: bool = false,
-    ktls_rx: bool = false,
     /// RPL_WHOISACTUALLY (338): the target's reverse name, or the literal
     /// address when no reverse name is known. Shown only to opers or self.
     /// Null suppresses the line.
@@ -258,7 +252,7 @@ pub fn writeWhoisWith(
         try writeWhoisCertfpLine(params, sink, server_name, requester_nick, subject.nick, fp);
     }
     if (subject.is_secure) {
-        try writeWhoisSecureLine(params, sink, server_name, requester_nick, subject.nick, subject.secure_cipher, subject.ktls_tx, subject.ktls_rx);
+        try writeWhoisSecureLine(params, sink, server_name, requester_nick, subject.nick, subject.secure_cipher);
     }
     if (subject.geo) |geo_text| {
         try writeWhoisSpecialLine(params, sink, server_name, requester_nick, subject.nick, geo_text);
@@ -717,8 +711,6 @@ fn writeWhoisSecureLine(
     requester_nick: []const u8,
     subject_nick: []const u8,
     cipher: ?[]const u8,
-    ktls_tx: bool,
-    ktls_rx: bool,
 ) WhoisError!void {
     var b = try sink.beginLine();
     b.max_line_bytes = params.max_line_bytes;
@@ -731,13 +723,6 @@ fn writeWhoisSecureLine(
             try b.appendBytes(c);
             try b.appendBytes(")");
         }
-    }
-    if (ktls_tx and ktls_rx) {
-        try b.appendBytes(" [kTLS: TX+RX]");
-    } else if (ktls_tx) {
-        try b.appendBytes(" [kTLS: TX]");
-    } else if (ktls_rx) {
-        try b.appendBytes(" [kTLS: RX]");
     }
     try b.crlf();
     try sink.commitLine(&b);
@@ -1054,7 +1039,7 @@ test "secure connection with negotiated cipher renders it in the 671 trailing" {
     try std.testing.expect(found_671);
 }
 
-test "secure connection renders actual kTLS offload state in the 671 trailing" {
+test "secure connection 671 trailing carries the cipher and no offload suffix" {
     var storage: [1024]u8 = undefined;
     var lines_storage: [12]WhoisLine = undefined;
     var sink = WhoisLineSink{ .lines = &lines_storage, .storage = &storage };
@@ -1062,7 +1047,6 @@ test "secure connection renders actual kTLS offload state in the 671 trailing" {
     var subject = sampleSubject();
     subject.is_secure = true;
     subject.secure_cipher = "TLS_CHACHA20_POLY1305_SHA256";
-    subject.ktls_tx = true;
     try writeWhois(&sink, "irc.example", "dan", subject);
 
     var found_671 = false;
@@ -1070,22 +1054,7 @@ test "secure connection renders actual kTLS offload state in the 671 trailing" {
         if (std.mem.indexOf(u8, line.bytes, " 671 ") != null) {
             found_671 = true;
             try std.testing.expectEqualStrings(
-                ":irc.example 671 dan alice :is using a secure connection (TLS_CHACHA20_POLY1305_SHA256) [kTLS: TX]\r\n",
-                line.bytes,
-            );
-        }
-    }
-    try std.testing.expect(found_671);
-
-    sink.reset();
-    subject.ktls_rx = true;
-    try writeWhois(&sink, "irc.example", "dan", subject);
-    found_671 = false;
-    for (sink.slice()) |line| {
-        if (std.mem.indexOf(u8, line.bytes, " 671 ") != null) {
-            found_671 = true;
-            try std.testing.expectEqualStrings(
-                ":irc.example 671 dan alice :is using a secure connection (TLS_CHACHA20_POLY1305_SHA256) [kTLS: TX+RX]\r\n",
+                ":irc.example 671 dan alice :is using a secure connection (TLS_CHACHA20_POLY1305_SHA256)\r\n",
                 line.bytes,
             );
         }

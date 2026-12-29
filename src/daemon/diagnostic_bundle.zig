@@ -520,8 +520,6 @@ fn writeRecord(jw: *Stringify, record: diagnostics.Record) Stringify.Error!void 
     try field(jw, "fd", c.fd);
     try field(jw, "transport", @tagName(c.transport));
     try field(jw, "registered", c.registered);
-    try field(jw, "ktls_rx", c.ktls_rx);
-    try field(jw, "ktls_tx", c.ktls_tx);
     try field(jw, "queued", c.queued);
     try field(jw, "result", c.result);
     const error_name: []const u8 = if (c.failure) |err| blk: {
@@ -647,8 +645,6 @@ fn testConnection(slot: u32) diagnostics.Connection {
         .fd = 40 + @as(i64, slot),
         .transport = .tls,
         .registered = true,
-        .ktls_rx = true,
-        .ktls_tx = false,
         .queued = 9,
     };
 }
@@ -946,10 +942,10 @@ fn fillWorstCase(recorder: *TestRecorder, diag: *diagnostics.Diagnostics) !void 
     connection.fd = std.math.minInt(i64);
     connection.queued = std.math.maxInt(u64);
     connection.result = std.math.minInt(i32);
-    connection.failure = error.TlsKernelHandshakeConflictWithAVeryLongDiagnosticErrorNameForBound;
+    connection.failure = error.TlsHandshakeFailureConflictWithAVeryLongDiagnosticErrorNameForBound;
     connection.reason = .input_allocation_failure;
     connection.registered = false;
-    for (0..300) |_| _ = diag.record(std.math.maxInt(u64), std.math.maxInt(u64), .tls_kernel_handshake_conflict, connection);
+    for (0..300) |_| _ = diag.record(std.math.maxInt(u64), std.math.maxInt(u64), .tls_error, connection);
 }
 
 test "diagnostic bundle: output is valid JSON parsed by std.json and stays under the comptime max size with full 128/256 rings" {

@@ -796,8 +796,6 @@ pub fn handleWhois(self: anytype, conn: *ConnState, parsed: *const irc_line.Line
         // (local connections only; remote users carry no local TLS state).
         .is_secure = tconn.is_tls,
         .secure_cipher = tconn.session.tls_cipher,
-        .ktls_tx = tconn.tls_tx_offloaded,
-        .ktls_rx = tconn.tls_rx_offloaded,
         // RPL_WHOISACTUALLY (338): reverse name, then the literal address
         // when they differ. Oper or self only.
         .actual_host = if (!show_addr) null else if (rdns_name.len != 0) rdns_name else if (ip_text.len > 0) ip_text else null,

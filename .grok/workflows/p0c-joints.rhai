@@ -37,7 +37,7 @@ impl += "The locate step said store=" + located.output.store_file + " emit=" + l
 impl += "Drive the shipped entry point. Do not start the assertion after a hand-built tally that production never writes. ";
 impl += "You may edit src/proto/activity.zig, src/daemon/activity_subscriptions.zig, and only the pushReactionActivity function plus one new test in src/daemon/server.zig. ";
 impl += "Do not edit handleKnock, completeIrcxAuth, mesh peer publication, oauth, sasl, config_boot, config_format, dispatch.zig, services.zig, or src/proto/sasl.zig. ";
-impl += "Do not edit src/crypto or src/daemon/ktls.zig, tls_conn.zig, tls_certs.zig, ocsp_staple.zig. ";
+impl += "Do not edit src/crypto or src/daemon/tls_conn.zig (kTLS and src/daemon/ktls.zig were removed), tls_certs.zig, ocsp_staple.zig. ";
 impl += "Do not deploy, do not signal onyx-server.service, do not edit /home/kain/onyx-server-run. Do not enable live mail. ";
 impl += "Zig 0.17. No std.heap.GeneralPurposeAllocator. error.SkipZigTest is one identifier with no space. A defer block has no trailing semicolon. zig fmt every file you touch. ";
 impl += "Test with ZIG_GLOBAL_CACHE_DIR=\"$PWD/.zig-cache\" zig build test-mod-verbose -Dtest-filter='GAP-P0c reaction'. The test name must contain that substring and must print the tally the late subscriber observes. ";

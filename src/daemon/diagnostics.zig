@@ -18,9 +18,7 @@ pub const Event = enum {
     recv_buffer_missing,
     recv_buffer_bounds,
     recv_buffer_replenish,
-    ktls_rx_close,
     tls_established,
-    tls_kernel_handshake_conflict,
     tls_output_error,
     tls_error,
     command_quit,
@@ -30,8 +28,6 @@ pub const Event = enum {
     nick_denial_output,
     websocket_peer_close,
     websocket_close,
-    ktls_tx_attach_failed,
-    ktls_rx_attach_failed,
 };
 
 /// Only server-defined categories enter logs. QUIT reasons and other arbitrary
@@ -123,8 +119,6 @@ pub const Connection = struct {
     fd: i64,
     transport: Transport,
     registered: bool,
-    ktls_rx: bool,
-    ktls_tx: bool,
     queued: u64,
     result: i32 = 0,
     failure: ?anyerror = null,
@@ -301,12 +295,11 @@ pub fn escapeBounded(input: []const u8, comptime max_bytes: usize, out: *[max_by
 pub fn formatConnection(out: []u8, wall_ms: u64, connection: Connection, event: Event, peer: []const u8, nick: []const u8, suppressed: u64) error{NoSpaceLeft}![]const u8 {
     var nick_buf: [256]u8 = undefined;
     var peer_buf: [256]u8 = undefined;
-    return std.fmt.bufPrint(out, "onyx-server: connection ts_ms={d} event={s} shard={d} slot={d} generation={d} fd={d} peer={s} transport={s} nick=\"{s}\" registered={} ktls_rx={} ktls_tx={} queued={d} result={d} errno={d} error={s} reason={s} suppressed={d}\n", .{
-        wall_ms,                     @tagName(event),       connection.id.shard,                                            connection.id.slot,
-        connection.id.generation,    connection.fd,         escapeBounded(peer, 64, &peer_buf),                             @tagName(connection.transport),
-        escapeNick(nick, &nick_buf), connection.registered, connection.ktls_rx,                                             connection.ktls_tx,
-        connection.queued,           connection.result,     if (connection.result < 0) -@as(i64, connection.result) else 0, if (connection.failure) |err| @errorName(err) else "none",
-        @tagName(connection.reason), suppressed,
+    return std.fmt.bufPrint(out, "onyx-server: connection ts_ms={d} event={s} shard={d} slot={d} generation={d} fd={d} peer={s} transport={s} nick=\"{s}\" registered={} queued={d} result={d} errno={d} error={s} reason={s} suppressed={d}\n", .{
+        wall_ms,                                                        @tagName(event),                                           connection.id.shard,                connection.id.slot,
+        connection.id.generation,                                       connection.fd,                                             escapeBounded(peer, 64, &peer_buf), @tagName(connection.transport),
+        escapeNick(nick, &nick_buf),                                    connection.registered,                                     connection.queued,                  connection.result,
+        if (connection.result < 0) -@as(i64, connection.result) else 0, if (connection.failure) |err| @errorName(err) else "none", @tagName(connection.reason),        suppressed,
     });
 }
 
@@ -316,8 +309,6 @@ fn fixtureConnection() Connection {
         .fd = 17,
         .transport = .tls,
         .registered = true,
-        .ktls_rx = false,
-        .ktls_tx = true,
         .queued = 5,
     };
 }

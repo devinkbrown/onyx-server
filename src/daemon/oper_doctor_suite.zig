@@ -85,8 +85,6 @@ pub fn evaluateMemoryBudget(input: MemoryInput) MemoryReport {
 
 pub const SecurityInput = struct {
     tls_enabled: bool = false,
-    ktls_tx: bool = false,
-    ktls_rx: bool = false,
     sasl_enabled: bool = false,
     sasl_auth_available: bool = false,
     allow_plaintext_sasl: bool = false,
@@ -377,8 +375,6 @@ pub fn handleDiagSubcommand(self: anytype, conn: anytype, sub: []const u8, param
 
         const sec_input = SecurityInput{
             .tls_enabled = tls_enabled,
-            .ktls_tx = self.config.tls_ktls_tx,
-            .ktls_rx = self.config.tls_ktls_rx,
             .sasl_enabled = self.config.sasl_enabled,
             .sasl_auth_available = sasl_ready,
             .allow_plaintext_sasl = self.config.allow_plaintext_password_sasl,
@@ -394,12 +390,10 @@ pub fn handleDiagSubcommand(self: anytype, conn: anytype, sub: []const u8, param
         };
         const rep = gradeSecurityPosture(sec_input);
 
-        const line1 = std.fmt.bufPrint(&buf, "DIAG SECURITY posture={s} warnings={d} tls={s} ktls_tx={s} ktls_rx={s} sasl={s} sasl_ready={s} plaintext_sasl={s}", .{
+        const line1 = std.fmt.bufPrint(&buf, "DIAG SECURITY posture={s} warnings={d} tls={s} sasl={s} sasl_ready={s} plaintext_sasl={s}", .{
             rep.posture,
             rep.warnings,
             if (tls_enabled) "true" else "false",
-            if (self.config.tls_ktls_tx) "true" else "false",
-            if (self.config.tls_ktls_rx) "true" else "false",
             if (self.config.sasl_enabled) "true" else "false",
             if (sasl_ready) "true" else "false",
             if (self.config.allow_plaintext_password_sasl) "true" else "false",
@@ -650,8 +644,6 @@ test "oper_doctor_suite handlers emit scrubbed notices and never expose key mate
             resource_per_client_bytes: u64 = 4096,
             tls_port: u16 = 6697,
             tls_cert_chain: []const []const u8 = &.{"cert"},
-            tls_ktls_tx: bool = true,
-            tls_ktls_rx: bool = true,
             sasl_enabled: bool = true,
             allow_plaintext_password_sasl: bool = false,
             s2s_port: u16 = 6699,

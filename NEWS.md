@@ -11,6 +11,44 @@ A source-only line is dated when the manifest changes and says so.
 
 ---
 
+## Unreleased — Kernel TLS (kTLS) offload removed (security)
+
+- **Linux and FreeBSD kernel TLS offload is gone.** The kernel TLS code has had
+  serious vulnerabilities: local privilege escalation (CVE-2026-145930,
+  "Dirty Wrap") and a remote denial of service in the kTLS receive path
+  (CVE-2026-143188). All record encryption and decryption now runs in Armor,
+  in process, on every platform. `src/daemon/ktls.zig`, the FreeBSD
+  `TCP_TXTLS_ENABLE`/`TCP_RXTLS_ENABLE` code and every kernel-record branch in
+  the TLS adapter, the reactor and the Helix seal and adopt path are deleted.
+  The live nodes already run `[tls] ktls = "off"` with the kernel `tls` module
+  unloaded and blocked (2026-12-21), so no live connection changes behavior.
+- **`[tls] ktls` is accepted only as `"off"`.** `"tx"`, `"txrx"` and any other
+  value are now configuration errors, reported by `--check-config`, that say
+  kernel TLS support was removed and tell the operator to delete the key.
+- **Helix fails closed on offload state.** A `tls_session` checkpoint row that
+  carries kernel offload state (offload flags, a kernel TX prefix cursor, or
+  kernel control-read, alert-prefix or KeyUpdate-reply state) is rejected by
+  decode and validation, so the successor's adopt aborts with a clear reason
+  and keeps the predecessor's descriptors. New checkpoints always write zero
+  offload state. The wire layout and schema versions are unchanged, so rows
+  from earlier non-offloaded sessions still decode. The `tls-session-v4` probe
+  capability is unchanged, and the "UPGRADE refused: kTLS TLS 1.2 session"
+  rollback guard is gone because that case can no longer occur.
+- **Observable changes.** WHOIS `671` no longer appends `[kTLS: ...]`. The
+  `onyx_tls_ktls_offloads_total`, `onyx_tls_ktls_active` and
+  `onyx_tls_ktls12_active` metrics, the `ktls_tx`/`ktls_rx` keys of the status
+  JSON `features` object, the `ktls_rx`/`ktls_tx` connection-log fields and
+  diagnostic bundle fields, the `ktls_*` and `tls_kernel_handshake_conflict`
+  diagnostic events, the `doctor` `ktls_txrx` check and the `DIAG SECURITY`
+  kTLS fields are removed. The mesh WHOIS profile no longer publishes kTLS
+  flags; profiles from older peers that carry them still decode and the bits
+  are ignored.
+- **Verification.** See the release record for the test counts. Removed tests
+  were those whose only subject was kernel offload; session, KeyUpdate,
+  budget, close_notify and Helix tests for the software path were kept.
+
+---
+
 ## 0.13.0+8e945617ce8a — Complete post-quantum cryptography across Armor TLS, QUIC, ECH, and DTLS 1.3 (2026-12-21)
 
 - **Constant-time P-384 ECDH, `SecP384r1MLKEM1024`, and standalone ML-KEM groups:**

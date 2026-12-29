@@ -189,42 +189,12 @@ pub fn nextWhoisRevision(_: anytype, conn: *ConnState) !u64 {
     return revision;
 }
 
-pub const WhoisProfileWires = struct {
-    full: []const u8,
-    legacy: ?[]const u8 = null,
-};
-
 pub fn encodeUserWhois(
     self: anytype,
     conn: *ConnState,
     include_rdns: bool,
     revision: u64,
     out: []u8,
-) ?[]const u8 {
-    return encodeUserWhoisVariant(self, conn, include_rdns, revision, out, false);
-}
-
-pub fn encodeUserWhoisPair(
-    self: anytype,
-    conn: *ConnState,
-    include_rdns: bool,
-    revision: u64,
-    full_out: []u8,
-    legacy_out: []u8,
-) ?WhoisProfileWires {
-    const full = encodeUserWhoisVariant(self, conn, include_rdns, revision, full_out, false) orelse return null;
-    if (!conn.tls_rx_offloaded) return .{ .full = full };
-    const legacy = encodeUserWhoisVariant(self, conn, include_rdns, revision, legacy_out, true) orelse return null;
-    return .{ .full = full, .legacy = legacy };
-}
-
-pub fn encodeUserWhoisVariant(
-    self: anytype,
-    conn: *ConnState,
-    include_rdns: bool,
-    revision: u64,
-    out: []u8,
-    omit_rx: bool,
 ) ?[]const u8 {
     const nick = conn.session.displayName();
     var modes_buf: [whois_profile.max_modes_len]u8 = undefined;
@@ -276,8 +246,6 @@ pub fn encodeUserWhoisVariant(
     const wire = whois_profile.encode(.{
         .present = true,
         .tls = conn.is_tls,
-        .ktls_tx = conn.tls_tx_offloaded,
-        .ktls_rx = conn.tls_rx_offloaded and !omit_rx,
         .bot = conn.session.isBot(),
         .regonly = conn.session.umodes.contains(.regonly_pm),
         .callerid = conn.session.umodes.contains(.callerid),
@@ -328,16 +296,7 @@ pub fn sendWhoisWire(peer: *ConnState, wire: []const u8) bool {
     return false;
 }
 
-pub fn sendWhoisWires(peer: *ConnState, wires: WhoisProfileWires) bool {
-    // Send the current encoding first. A current peer stores it and then
-    // drops the same-revision legacy fallback; an older peer drops the
-    // version 2 encoding and stores the version 1 fallback instead.
-    if (!sendWhoisWire(peer, wires.full)) return false;
-    if (wires.legacy) |legacy| return sendWhoisWire(peer, legacy);
-    return true;
-}
-
-pub fn emitWhoisToPeers(self: anytype, wires_rdns: WhoisProfileWires, wires_plain: WhoisProfileWires) void {
+pub fn emitWhoisToPeers(self: anytype, wire_rdns: []const u8, wire_plain: []const u8) void {
     // Client commands run on the socket's own reactor. The mesh link and its
     // send buffer live on reactor 0. Encoding into the link buffer is safe
     // under the completion world lock; paging that ciphertext into a SendQ
@@ -348,8 +307,8 @@ pub fn emitWhoisToPeers(self: anytype, wires_rdns: WhoisProfileWires, wires_plai
             if (!slot.occupied) continue;
             const peer = &slot.value;
             if (!peer.isActiveMeshPeer() or !whoisLinkSupportsProfile(peer)) continue;
-            const wires = if (whoisLinkOperInfo(peer)) wires_rdns else wires_plain;
-            if (!sendWhoisWires(peer, wires)) continue;
+            const wire = if (whoisLinkOperInfo(peer)) wire_rdns else wire_plain;
+            if (!sendWhoisWire(peer, wire)) continue;
             const pid = slotClientId(reactor, i, slot.gen);
             if (peer.s2s_secured) |link| {
                 _ = self.flushSecuredS2sOutboundTo(pid, link);
@@ -373,13 +332,11 @@ pub fn publishWhoisProfile(self: anytype, conn: *ConnState, force: bool) void {
         return;
     };
     var with_rdns: [whois_profile.max_encoded_len]u8 = undefined;
-    var with_rdns_legacy: [whois_profile.max_encoded_len]u8 = undefined;
     var plain: [whois_profile.max_encoded_len]u8 = undefined;
-    var plain_legacy: [whois_profile.max_encoded_len]u8 = undefined;
-    const wires_rdns = encodeUserWhoisPair(self, conn, true, revision, &with_rdns, &with_rdns_legacy) orelse return;
-    const wires_plain = encodeUserWhoisPair(self, conn, false, revision, &plain, &plain_legacy) orelse return;
+    const wire_rdns = encodeUserWhois(self, conn, true, revision, &with_rdns) orelse return;
+    const wire_plain = encodeUserWhois(self, conn, false, revision, &plain) orelse return;
     conn.whois_profile_sent_ms = now;
-    emitWhoisToPeers(self, wires_rdns, wires_plain);
+    emitWhoisToPeers(self, wire_rdns, wire_plain);
 }
 
 pub fn publishWhoisGone(self: anytype, conn: *ConnState, nick: []const u8) void {
@@ -395,7 +352,7 @@ pub fn publishWhoisGone(self: anytype, conn: *ConnState, nick: []const u8) void 
         .revision_ms = revision,
         .origin_node = self.config.node_id,
     }, &buf) catch return;
-    emitWhoisToPeers(self, .{ .full = wire }, .{ .full = wire });
+    emitWhoisToPeers(self, wire, wire);
 }
 
 /// One local user's profile on an already-open membership burst. The burst
@@ -407,9 +364,8 @@ pub fn sendOneWhoisProfile(self: anytype, peer: *ConnState, user: *ConnState) bo
         return false;
     };
     var buf: [whois_profile.max_encoded_len]u8 = undefined;
-    var legacy_buf: [whois_profile.max_encoded_len]u8 = undefined;
-    const wires = encodeUserWhoisPair(self, user, whoisLinkOperInfo(peer), revision, &buf, &legacy_buf) orelse return true;
-    if (!sendWhoisWires(peer, wires)) return false;
+    const wire = encodeUserWhois(self, user, whoisLinkOperInfo(peer), revision, &buf) orelse return true;
+    if (!sendWhoisWire(peer, wire)) return false;
     user.whois_profile_sent_ms = self.nowMs();
     return true;
 }
@@ -440,16 +396,9 @@ pub fn relayWhoisProfile(self: anytype, view: whois_profile.View, source: *ConnS
             const peer = &slot.value;
             if (peer == source or !peer.isActiveMeshPeer() or !whoisLinkSupportsProfile(peer)) continue;
             var buf: [whois_profile.max_encoded_len]u8 = undefined;
-            var legacy_buf: [whois_profile.max_encoded_len]u8 = undefined;
             const record = view.record(whoisLinkOperInfo(peer));
-            const full = whois_profile.encode(record, &buf) catch continue;
-            var wires = WhoisProfileWires{ .full = full };
-            if (record.ktls_rx) {
-                var legacy_record = record;
-                legacy_record.ktls_rx = false;
-                wires.legacy = whois_profile.encode(legacy_record, &legacy_buf) catch continue;
-            }
-            if (!sendWhoisWires(peer, wires)) continue;
+            const wire = whois_profile.encode(record, &buf) catch continue;
+            if (!sendWhoisWire(peer, wire)) continue;
             _ = self.flushMeshBurstStage(peer);
         }
     }
@@ -1422,8 +1371,6 @@ pub fn sendRemoteWhois(
     var show_idle = false;
     var is_secure = false;
     var secure_cipher: ?[]const u8 = null;
-    var ktls_tx = false;
-    var ktls_rx = false;
     var away: ?[]const u8 = null;
     var is_bot = false;
     var regonly = false;
@@ -1449,8 +1396,6 @@ pub fn sendRemoteWhois(
         }
         is_secure = (p.flags & whois_profile.flag_tls) != 0;
         if (is_secure and p.cipher.len != 0) secure_cipher = p.cipher;
-        ktls_tx = is_secure and (p.flags & whois_profile.flag_ktls_tx) != 0;
-        ktls_rx = is_secure and (p.flags & whois_profile.flag_ktls_rx) != 0;
         if ((p.flags & whois_profile.flag_away) != 0) away = if (p.away.len != 0) p.away else "Away";
         is_bot = (p.flags & whois_profile.flag_bot) != 0;
         regonly = (p.flags & whois_profile.flag_regonly) != 0;
@@ -1487,8 +1432,6 @@ pub fn sendRemoteWhois(
         .away = away,
         .is_secure = is_secure,
         .secure_cipher = secure_cipher,
-        .ktls_tx = ktls_tx,
-        .ktls_rx = ktls_rx,
         .regonly_msgs = regonly,
         .callerid = callerid,
         .common_chan = common_chan,

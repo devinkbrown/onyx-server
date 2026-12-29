@@ -116,15 +116,16 @@ session restored` (or `mesh session restored` when the authoritative session was
 reopened from the peer). Do not copy the issued session token into client config;
 the EXTERNAL path deliberately proves possession again on each transport.
 
-## Kernel TLS offload (kTLS)
+## Kernel TLS offload (removed)
 
-The implicit TLS listener supports Linux kernel offload for TLS 1.3 and
-eligible TLS 1.2 AEAD connections. Set `[tls] ktls` to `"off"` (the default),
-`"tx"` for server-to-client encryption or `"txrx"` to request decryption
-as well. A host without the kernel TLS ULP keeps the records in userspace.
-TLS 1.2 connections with a negotiated record size below 16,384 bytes also
-stay in userspace. WHOIS `671` reports the directions actually attached as
-`[kTLS: TX]`, `[kTLS: RX]` or `[kTLS: TX+RX]`.
+All TLS record encryption and decryption runs in Armor, in process, on every
+platform. Linux and FreeBSD kernel TLS (kTLS) offload was removed because the
+kernel TLS code has had serious vulnerabilities, including local privilege
+escalation (CVE-2026-145930, "Dirty Wrap") and a remote denial of service in
+the receive path (CVE-2026-143188). The `[tls] ktls` key is accepted only as
+`"off"` so existing configs keep loading; `"tx"` and `"txrx"` are
+configuration errors reported by `--check-config`. WHOIS `671` no longer carries
+a kTLS suffix and the `onyx_tls_ktls_*` metrics are gone.
 
 TLS 1.3 KeyUpdate changes the receive key when a peer updates its sending
 key. A requested reply changes the local sending key after the old records
@@ -132,7 +133,8 @@ and the reply have been sent. TLS 1.2 has no KeyUpdate. A new connection
 is required when the sender runs out of records. See the [sender
 limits](../audit/armor-roadmap-validation.md#sender-record-accounting)
 and the [Helix rollback procedure](../ops/onyx-server-paths.md#helix-rollback-to-0104)
-before choosing a target that cannot adopt offloaded TLS 1.2 connections.
+before choosing a rollback target. Only images older than the kTLS removal could
+carry offloaded TLS 1.2 connections, which a v3-only target cannot adopt.
 
 ## Protocol capabilities
 

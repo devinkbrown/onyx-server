@@ -372,7 +372,7 @@ pub const upgrade_capability_token =
 /// before exec when a live row has no such form.
 ///
 /// `tls-session-v4`: the target adopts `.tls_session` v4 rows (TLS 1.2
-/// RFC 9266 channel-binding tail, TLS 1.2 kTLS offload / control state).
+/// RFC 9266 channel-binding tail).
 /// 0.10.4 negotiates `.tls_session` exactly [3,3] and aborts the whole adopt
 /// on any v4 row ("noncanonical TLS-session capsule").
 pub const tls_session_v4_capability_token = "ONYX_HELIX_STATE_CAP=tls-session-v4";

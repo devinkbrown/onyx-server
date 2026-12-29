@@ -15,7 +15,6 @@ pub const Capabilities = packed struct(u16) {
     zerocopy_rx: bool = false,
     gso: bool = false,
     gro: bool = false,
-    ktls: bool = false,
     multishot_recv: bool = false,
     registered_buffers: bool = false,
     msg_ring: bool = false,
@@ -23,9 +22,9 @@ pub const Capabilities = packed struct(u16) {
     quic: bool = false,
     multipath: bool = false,
     ecn_l4s: bool = false,
-    _reserved: u4 = 0,
+    _reserved: u5 = 0,
 
-    pub const feature_mask: u16 = (1 << 12) - 1;
+    pub const feature_mask: u16 = (1 << 11) - 1;
     pub const empty: Capabilities = .{};
     pub const all: Capabilities = fromBits(feature_mask);
 

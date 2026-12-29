@@ -126,7 +126,6 @@ const idFromToken = server_mod.idFromToken;
 const identifyUpgradeSocketClientForTest = server_mod.identifyUpgradeSocketClientForTest;
 const initTlsPolicyTestServer = server_mod.initTlsPolicyTestServer;
 const irc_line = server_mod.irc_line;
-const ktls = server_mod.ktls;
 const legacy_guest_counter_floor = server_mod.legacy_guest_counter_floor;
 const listener_token = server_mod.listener_token;
 const lockSpin = server_mod.lockSpin;
@@ -11748,15 +11747,11 @@ test "armor3: TLS 1.2 RFC 9266 channel binding rides the tls_session row and is 
     try std.testing.expectEqualSlices(u8, &client_binding, &binding);
 
     var capture = try conn.tls.?.prepareCapture(a, .{
-        .fd = conn.fd,
-        .tx_offloaded = false,
-        .rx_offloaded = false,
         .wire_chunks = &.{},
         .deferred_plain = &.{},
         .deferred_ciphertext_charge = 0,
         .control_charge = 0,
         .queue_cap = conn.sendq_cap,
-        .kernel_tx_prefix_remaining = 0,
     });
     defer capture.deinit();
     const row = Server.tlsCaptureSnapshot(conn, &capture);
@@ -11785,8 +11780,7 @@ test "armor3: TLS 1.2 RFC 9266 channel binding rides the tls_session row and is 
 }
 
 /// Helix rollback fixture: one registered TLS 1.2 (EMS) client whose live
-/// path has derived the RFC 9266 binding, on a real TCP socket so kTLS can be
-/// attached. `exe_path` lets a test pin a fake probe target.
+/// path has derived the RFC 9266 binding, on a real TCP socket. `exe_path` lets a test pin a fake probe target.
 const HelixRollbackTls12Fixture = struct {
     server: *Server,
     pair: *DaemonOutputTestPair,
@@ -11984,117 +11978,6 @@ test "Helix rollback: a target without tls-session-v4 gets exact v3 TLS 1.2 rows
     server_mod.current_reactor = &fixture.server.reactors[0];
 }
 
-/// A tiny static x86-64 ELF whose only behaviour is write(stdout, reply) and
-/// exit(0): a stand-in Helix probe target that stays executable through the
-/// probe's pinned `/proc/self/fd` path.
-fn writeProbeReplyElfForTest(dir: std.Io.Dir, name: []const u8, comptime reply: []const u8) !void {
-    var image: [161 + reply.len]u8 = @splat(0);
-    @memcpy(image[0..7], "\x7fELF\x02\x01\x01");
-    std.mem.writeInt(u16, image[16..18], 2, .little); // ET_EXEC
-    std.mem.writeInt(u16, image[18..20], 62, .little); // EM_X86_64
-    std.mem.writeInt(u32, image[20..24], 1, .little);
-    std.mem.writeInt(u64, image[24..32], 0x400080, .little);
-    std.mem.writeInt(u64, image[32..40], 64, .little);
-    std.mem.writeInt(u16, image[52..54], 64, .little);
-    std.mem.writeInt(u16, image[54..56], 56, .little);
-    std.mem.writeInt(u16, image[56..58], 1, .little);
-    std.mem.writeInt(u32, image[64..68], 1, .little); // PT_LOAD
-    std.mem.writeInt(u32, image[68..72], 5, .little); // read + execute
-    std.mem.writeInt(u64, image[80..88], 0x400000, .little);
-    std.mem.writeInt(u64, image[88..96], 0x400000, .little);
-    std.mem.writeInt(u64, image[96..104], image.len, .little);
-    std.mem.writeInt(u64, image[104..112], image.len, .little);
-    std.mem.writeInt(u64, image[112..120], 4096, .little);
-    @memcpy(image[128..161], &[_]u8{
-        0xb8, 1, 0, 0, 0, // mov eax, SYS_write
-        0xbf, 1, 0, 0, 0, // mov edi, stdout
-        0x48, 0x8d, 0x35, 16, 0, 0, 0, // lea rsi, [rip + reply]
-        0xba, 0, 0, 0, 0, // mov edx, reply length
-        0x0f, 0x05, // syscall
-        0xb8, 60, 0, 0, 0, // mov eax, SYS_exit
-        0x31, 0xff, // xor edi, edi
-        0x0f, 0x05, // syscall
-    });
-    std.mem.writeInt(u32, image[146..150], reply.len, .little);
-    @memcpy(image[161..], reply);
-    try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = &image, .flags = .{ .permissions = .executable_file } });
-}
-
-/// Frozen 0.10.4 probe answer (base line only; boot-policy line on Linux).
-const release_0_10_4_probe_reply = helix_live.upgrade_capability_token ++ "\n" ++ helix_live.boot_policy_capability_token ++ "\n";
-
-test "Helix rollback: UPGRADE to a 0.10.4 target refuses before exec on a kTLS TLS 1.2 session, connection intact" {
-    if (comptime builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
-    if (!ktls.probeUlpSupport()) return error.SkipZigTest;
-    defer server_mod.current_reactor = null;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try writeProbeReplyElfForTest(tmp.dir, "onyx-0.10.4", release_0_10_4_probe_reply);
-    var path_buf: [256]u8 = undefined;
-    const old_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/onyx-0.10.4", .{tmp.sub_path});
-    const probe = try std.process.run(alloc, std.testing.io, .{ .argv = &.{ old_path, helix_live.upgrade_capability_arg } });
-    defer alloc.free(probe.stdout);
-    defer alloc.free(probe.stderr);
-    try std.testing.expectEqualStrings(release_0_10_4_probe_reply, probe.stdout);
-    // The 0.10.4 base line still satisfies the exact probe ...
-    try std.testing.expect(helix_live.hasUpgradeCapabilityLine(probe.stdout));
-    // ... but it advertises no rolling state capability.
-    try std.testing.expectEqual(helix_live.TargetStateCaps.legacy, helix_live.TargetStateCaps.fromOutput(probe.stdout));
-
-    var fixture = try HelixRollbackTls12Fixture.create(old_path);
-    defer fixture.deinit();
-    const conn = fixture.connection();
-    conn.tls.?.enableKtlsTx(conn.fd) catch return error.SkipZigTest;
-    conn.tls_tx_offloaded = true;
-
-    // The real probe pins the target and records it as a rollback image.
-    const pinned = try fixture.server.openCompatibleUpgradeTarget(old_path);
-    closeFd(pinned);
-    try std.testing.expectEqual(helix_live.TargetStateCaps.legacy, fixture.server.helix_target_state_caps);
-
-    // Seal level: the offloaded row has no v3 form, so the cut is incomplete.
-    {
-        var seal: HelixRollbackSeal = .{};
-        defer seal.deinit();
-        seal.run(fixture.server);
-        try std.testing.expectEqual(@as(usize, 1), seal.counts.clients_expected);
-        try std.testing.expectEqual(@as(usize, 0), seal.counts.clients);
-        try std.testing.expectEqual(@as(usize, 1), seal.counts.tls_rollback_refused);
-        try std.testing.expectEqual(@as(usize, 0), seal.fd_count);
-        try std.testing.expect(seal.tlsPiece() == null);
-    }
-    // The same row against a current target still seals as v4.
-    fixture.server.helix_target_state_caps = .current;
-    {
-        var seal: HelixRollbackSeal = .{};
-        defer seal.deinit();
-        seal.run(fixture.server);
-        try std.testing.expectEqual(@as(usize, 1), seal.counts.clients);
-        const piece = seal.tlsPiece() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@as(u16, 4), helix_live.pieceHeader(piece).version);
-        try std.testing.expect((try tls_snapshot.decode(piece.bytes, 4)).tx_offloaded);
-    }
-    try std.testing.expect(setCloexec(conn.fd, true));
-
-    // Full production path: probe -> quiesce -> seal -> refusal, never exec.
-    const listener_fd = fixture.server.reactors[0].listener_fd;
-    try std.testing.expect(setCloexec(listener_fd, true));
-    // Reset so the post-condition proves performUpgrade's own probe passed
-    // and re-learned the legacy target: the refusal then comes from the seal
-    // (no WebTransport listener here), never from the probe.
-    fixture.server.helix_target_state_caps = .current;
-    try std.testing.expectError(error.UpgradeTargetIncompatible, fixture.server.performUpgrade(.signal));
-    try std.testing.expectEqual(helix_live.TargetStateCaps.legacy, fixture.server.helix_target_state_caps);
-    const client_flags = linux.fcntl(conn.fd, posix.F.GETFD, 0);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(client_flags));
-    try std.testing.expect((client_flags & posix.FD_CLOEXEC) != 0);
-    try std.testing.expect((linux.fcntl(listener_fd, posix.F.GETFD, 0) & posix.FD_CLOEXEC) != 0);
-    try std.testing.expectEqual(@as(usize, 1), fixture.server.reactors[0].clients.len());
-    try std.testing.expect(fixture.connection() == conn and !conn.closing and conn.tls_tx_offloaded);
-    try std.testing.expectEqualSlices(u8, &fixture.binding, &conn.session.tls_exporter.?);
-}
-
 test "armor3: TLS ticket keys are per node, so a foreign node's ticket never resumes or replays 0-RTT" {
     if (comptime !(builtin.os.tag == .linux or builtin.os.tag == .openbsd)) return error.SkipZigTest;
     const tls_client = @import("../../crypto/tls_client.zig");
@@ -12158,7 +12041,7 @@ test "armor3: TLS ticket keys are per node, so a foreign node's ticket never res
     try std.testing.expect(at_a.engine.tls13.acceptedSessionTicket());
 }
 
-test "armor3: TLS metrics expose kTLS 1.2, delegated credential expiry and QUIC counters" {
+test "armor3: TLS metrics expose delegated credential expiry and QUIC counters" {
     if (comptime !(builtin.os.tag == .linux or builtin.os.tag == .openbsd)) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var leaf_buf: [1024]u8 = undefined;
@@ -12172,21 +12055,18 @@ test "armor3: TLS metrics expose kTLS 1.2, delegated credential expiry and QUIC 
         server.deinit();
         allocator.destroy(server);
     }
-    _ = server.tls_ktls12_active.fetchAdd(2, .monotonic);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try server.writeTlsPrometheus(allocator, &out, @divFloor(platform.realtimeMillis(), 1000));
-    try std.testing.expect(std.mem.indexOf(u8, out.items, "onyx_tls_ktls12_active 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "onyx_tls_delegated_credential_expiry_seconds 0\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "# TYPE onyx_quic_resumptions_total counter\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "onyx_quic_early_data_accepted_total ") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "onyx_quic_early_data_rejected_total ") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "onyx_quic_stateless_resets_sent_total ") != null);
-    _ = server.tls_ktls12_active.fetchSub(2, .monotonic);
 }
 
 /// Helix adoption fixture: one registered TLS client (1.3 or 1.2) on a real
-/// loopback TCP socket, so kTLS can be attached when the kernel supports it.
+/// loopback TCP socket.
 const HelixAdoptTlsFixture = struct {
     server: *Server,
     pair: *DaemonOutputTestPair,
@@ -12251,17 +12131,6 @@ const HelixAdoptTlsFixture = struct {
 
     fn connection(self: *HelixAdoptTlsFixture) *ConnState {
         return self.server.reactors[0].clients.get(self.id).?;
-    }
-
-    /// Attach kTLS TX+RX like `[tls] ktls = "txrx"`; false when unsupported.
-    fn offload(self: *HelixAdoptTlsFixture) bool {
-        if (!ktls.probeUlpSupport()) return false;
-        const conn = self.connection();
-        conn.tls.?.enableKtlsTx(conn.fd) catch return false;
-        conn.tls_tx_offloaded = true;
-        conn.tls.?.enableKtlsRx(conn.fd) catch return false;
-        conn.tls_rx_offloaded = true;
-        return true;
     }
 
     fn deinit(self: *HelixAdoptTlsFixture) void {
@@ -12329,11 +12198,10 @@ fn helixSealThenAdoptForTest(fixture: *HelixAdoptTlsFixture) !HelixAdoptOutcome 
     return outcome;
 }
 
-fn helixUnpublishedGuestAdoptCase(version: tls_conn.Version, offload: bool) !void {
+fn helixUnpublishedGuestAdoptCase(version: tls_conn.Version) !void {
     defer server_mod.current_reactor = null;
     var fixture = try HelixAdoptTlsFixture.create(version);
     defer fixture.deinit();
-    if (offload and !fixture.offload()) return error.SkipZigTest;
     // 0.11.0 publishOrdinaryGuest committed the incarnation before admission
     // and returned early (colliding retained quit record, or an unencodable
     // presence field): guest id set, every presence metadata field zero.
@@ -12352,15 +12220,11 @@ fn helixUnpublishedGuestAdoptCase(version: tls_conn.Version, offload: bool) !voi
 }
 
 test "Helix adopt: TLS 1.3 guest with an unpublished incarnation is adopted" {
-    try helixUnpublishedGuestAdoptCase(.tls13, false);
+    try helixUnpublishedGuestAdoptCase(.tls13);
 }
 
-test "Helix adopt: TLS 1.3 kTLS txrx guest with an unpublished incarnation is adopted" {
-    try helixUnpublishedGuestAdoptCase(.tls13, true);
-}
-
-test "Helix adopt: TLS 1.2 kTLS txrx guest with an unpublished incarnation is adopted" {
-    try helixUnpublishedGuestAdoptCase(.tls12, true);
+test "Helix adopt: TLS 1.2 guest with an unpublished incarnation is adopted" {
+    try helixUnpublishedGuestAdoptCase(.tls12);
 }
 
 test "Helix adopt: predecessor refuses the seal for a guest the successor would reject, connection intact" {

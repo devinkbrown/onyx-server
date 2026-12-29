@@ -166,7 +166,7 @@ Start with [RFC 9846 §§1.2 and 1.4](https://www.rfc-editor.org/rfc/rfc9846.htm
 
 [RFC 9846 §5.5](https://www.rfc-editor.org/rfc/rfc9846.html#section-5.5) gives per-key usage limits. For AES-GCM it discusses about 24 million full-sized records under a key. Sequence-number exhaustion is much later. The engineering task is to show that every owner initiates the required update in time or closes safely. The exact budget must follow the suite, transport and current standard.
 
-1. **Inventory the owners.** Trace `tls_record.protectedBatchLayout`, `reserveAppSeq`, userspace seals and opens, post-handshake control records, kTLS TX/RX, queued partial writes and handoff. Record how each advances a counter and when a key generation changes.
+1. **Inventory the owners.** Trace `tls_record.protectedBatchLayout`, `reserveAppSeq`, userspace seals and opens, post-handshake control records, queued partial writes and handoff. Record how each advances a counter and when a key generation changes.
 2. **Specify the accounting rule.** Account for the records in a batch before committing it. Include control records and space to signal a transition. Track directions independently. Define behavior when a peer declines or delays an update.
 3. **Exercise a small synthetic budget.** Inject the budget only in tests. Cover the last allowed batch, space for exactly one update, a pending update followed by more data, a split write, read-side transitions and simultaneous local and peer changes.
 4. **Prove ordering.** The old generation protects KeyUpdate. Activate the new generation at the correct record boundary. Consume a requested response once. Check that messages cannot cross a key boundary and that a pending write cannot switch keys halfway through.
@@ -713,7 +713,7 @@ The new settings are startup policy. Re-reading certificate files is a different
 
 1. Record the existing listener policy, group distribution, ticket behavior, active offload modes and attachment counts without storing secrets. Identify policy changes that affect inherited listener digests.
 2. Rehearse an unchanged-policy handoff first. Keep the same physical connections, export state, record owner and sequence, application session tokens, channel membership and delivery order. An adopted session contributes no fresh TLS negotiation.
-3. Repeat with an in-flight credential replacement, outbound control record, deferred kTLS transition, pending application bytes and an active WebTransport connection. Identify unsupported handoff states and verify refusal before committing the new process.
+3. Repeat with an in-flight credential replacement, outbound control record, pending application bytes and an active WebTransport connection. Identify unsupported handoff states and verify refusal before committing the new process.
 4. Compare history HTTPS material, group order, ALPN mode and replay-guard custody at the candidate. Reject missing or inconsistent state. A stricter default can be an intentional change even when the TOML file is unchanged.
 5. Exercise a second sequential upgrade and a migration between nodes. Verify each attached client receives each accepted message once, the signed origin remains unchanged and prior local session tokens remain valid according to their envelope rules.
 6. Rotate a ticket key and TLS credential in separate exercises. Confirm safe retirement of old references, correct use of current versus previous keys and predictable behavior for reconnecting clients.
