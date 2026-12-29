@@ -918,3 +918,62 @@ test "Wave 31: Q10 quiet cloak rotation, P08 ACCESS PREVIEW cloak/precedence, an
     try server.handleAccess(op_id, op, &undo_line);
     try ts.expectContains(op.send_buf[0..op.send_len], "UNDO_ALREADY_APPLIED");
 }
+
+test "Wave 37: honest opus/vp8 media planner, no unwired FEC, and KICK evicts media participant" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    defer ts.clearCurrentReactor();
+    const allocator = std.testing.allocator;
+    const server = ts.createTestServer(allocator, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer {
+        server.deinit();
+        allocator.destroy(server);
+    }
+    ts.setCurrentReactor(&server.reactors[0]);
+    server.start();
+
+    const op_id = try ts.addTestLocalClient(server, "W37Op", "w37op");
+    const bob_id = try ts.addTestLocalClient(server, "W37Bob", "w37bob");
+    const op = server.connFor(op_id).?;
+    const bob = server.connFor(bob_id).?;
+    op.session.registration.registered = true;
+    bob.session.registration.registered = true;
+    op.send_armed = true;
+    bob.send_armed = true;
+
+    try server.joinOne(op_id, op, "#sfu", null, 0);
+    try server.joinOne(bob_id, bob, "#sfu", null, 0);
+    try ts.joinTestMedia(server, bob_id, bob, "MEDIA JOIN #sfu voice");
+    try bob.bindMediaE2eeAttachment("#sfu", "W37Bob", @splat(0x42));
+    try std.testing.expect(server.media_rooms.isParticipant("#sfu", "W37Bob"));
+    try std.testing.expect(bob.media_e2ee_scope.bound);
+
+    // 1. Unwired-only codec offer fails closed with NO_COMMON_CODEC.
+    op.send_len = 0;
+    const bad_codecs = try irc_line.parseLine("MEDIA CODECS #sfu vp9,h264,av1");
+    try server.handleMedia(op_id, op, &bad_codecs);
+    try ts.expectContains(op.send_buf[0..op.send_len], "NO_COMMON_CODEC");
+
+    // 2. Mixed offer negotiates only opus,vp8 and honestly reports fec=none fec_pct=0.
+    op.send_len = 0;
+    const mix_codecs = try irc_line.parseLine("MEDIA CODECS #sfu opus,vp8,vp9");
+    try server.handleMedia(op_id, op, &mix_codecs);
+    try ts.expectContains(op.send_buf[0..op.send_len], "order=opus,vp8");
+    try ts.expectContains(op.send_buf[0..op.send_len], "fec=none fec_pct=0");
+
+    // 3. Heavy-loss recovery reports nack_rtx_throttled with fec_pct=0.
+    op.send_len = 0;
+    const rec_line = try irc_line.parseLine("MEDIA RECOVERY #sfu 30 400");
+    try server.handleMedia(op_id, op, &rec_line);
+    try ts.expectContains(op.send_buf[0..op.send_len], "mode=nack_rtx_throttled");
+    try ts.expectContains(op.send_buf[0..op.send_len], "fec_pct=0");
+
+    // 4. KICK evicts Bob from media_rooms and clears media_e2ee_scope.
+    op.send_len = 0;
+    const kick_line = try irc_line.parseLine("KICK #sfu W37Bob :removed");
+    try server.handleKick(op_id, op, &kick_line);
+    try std.testing.expect(!server.media_rooms.isParticipant("#sfu", "W37Bob"));
+    try std.testing.expect(!bob.media_e2ee_scope.bound);
+}

@@ -38,10 +38,14 @@ pub const CodecId = enum {
     pub fn isAudio(self: CodecId) bool {
         return self == .opus;
     }
+
+    pub fn isWired(self: CodecId) bool {
+        return self == .opus or self == .vp8;
+    }
 };
 
 pub const CodecPlan = struct {
-    order: [max_codecs_in_plan]CodecId = .{ .opus, .vp9, .vp8, .h264, .av1 },
+    order: [max_codecs_in_plan]CodecId = .{ .opus, .vp8, .vp9, .h264, .av1 },
     count: usize = 0,
     audio_codec: ?CodecId = null,
     video_codec: ?CodecId = null,
@@ -49,6 +53,7 @@ pub const CodecPlan = struct {
     fec_overhead_pct: u8 = 0,
     dtx: bool = false,
     invalid_tokens: usize = 0,
+    unsupported_tokens: usize = 0,
 
     pub fn slice(self: *const CodecPlan) []const CodecId {
         return self.order[0..self.count];
@@ -72,13 +77,16 @@ pub const CodecPlan = struct {
     }
 };
 
-const canonical_preference = [_]CodecId{ .opus, .vp9, .vp8, .h264, .av1 };
+const canonical_preference = [_]CodecId{ .opus, .vp8 };
 
-/// Compute bounded deterministic codec preference order and FEC settings from
-/// an optional comma-separated offer list (V02/V03/V04).
+/// Compute bounded deterministic codec preference order from an optional
+/// comma-separated offer list (V02/V03/V04). Only wired codecs (`opus`, `vp8`)
+/// are negotiated; parsed-but-unwired codecs are counted in
+/// `unsupported_tokens`, and FEC stays honestly `"none"` (`GAP-V7`).
 pub fn planCodecs(offer_csv: ?[]const u8) CodecPlan {
     var offered: std.EnumSet(CodecId) = .empty;
     var invalid_tokens: usize = 0;
+    var unsupported_tokens: usize = 0;
     const raw = if (offer_csv) |s| std.mem.trim(u8, s, " \t") else "";
 
     if (raw.len == 0) {
@@ -92,7 +100,11 @@ pub fn planCodecs(offer_csv: ?[]const u8) CodecPlan {
             if (tok.len == 0) continue;
             tokens_seen += 1;
             if (CodecId.parse(tok)) |cid| {
-                offered.insert(cid);
+                if (cid.isWired()) {
+                    offered.insert(cid);
+                } else {
+                    unsupported_tokens += 1;
+                }
             } else {
                 invalid_tokens += 1;
             }
@@ -101,6 +113,7 @@ pub fn planCodecs(offer_csv: ?[]const u8) CodecPlan {
 
     var plan = CodecPlan{
         .invalid_tokens = invalid_tokens,
+        .unsupported_tokens = unsupported_tokens,
     };
     for (canonical_preference) |cid| {
         if (!offered.contains(cid)) continue;
@@ -113,23 +126,9 @@ pub fn planCodecs(offer_csv: ?[]const u8) CodecPlan {
         }
     }
 
-    if (plan.audio_codec != null and plan.video_codec != null) {
-        plan.fec_scheme = "inband+ulpfec";
-        plan.fec_overhead_pct = 15;
-        plan.dtx = true;
-    } else if (plan.audio_codec != null) {
-        plan.fec_scheme = "inband_fec";
-        plan.fec_overhead_pct = 10;
-        plan.dtx = true;
-    } else if (plan.video_codec != null) {
-        plan.fec_scheme = "ulpfec";
-        plan.fec_overhead_pct = 15;
-        plan.dtx = false;
-    } else {
-        plan.fec_scheme = "none";
-        plan.fec_overhead_pct = 0;
-        plan.dtx = false;
-    }
+    plan.fec_scheme = "none";
+    plan.fec_overhead_pct = 0;
+    plan.dtx = (plan.audio_codec != null);
     return plan;
 }
 
@@ -221,27 +220,14 @@ pub fn planRecovery(req: RecoveryRequest) RecoveryPlan {
     const rtx_raw: u32 = 64 + (nack_window_ms / 4) + (@as(u32, loss) * 8);
     const rtx_cache_packets: u16 = @intCast(std.math.clamp(rtx_raw, @as(u32, 64), @as(u32, 1_024)));
 
-    const fec_overhead_pct: u8 = if (loss == 0)
-        0
-    else if (loss <= 2)
-        5
-    else if (loss <= 5)
-        10
-    else if (loss <= 12)
-        20
-    else if (loss <= 25)
-        30
-    else
-        35;
+    const fec_overhead_pct: u8 = 0;
 
     const mode: []const u8 = if (loss <= 1)
         "nack_only"
-    else if (loss <= 5)
+    else if (loss <= 10)
         "nack_rtx"
-    else if (loss <= 15)
-        "rtx_fec"
     else
-        "fec_heavy";
+        "nack_rtx_throttled";
 
     return .{
         .mode = mode,
@@ -337,7 +323,7 @@ pub fn handleSubcommand(
         const offer_csv: ?[]const u8 = if (trailing.len >= 1) trailing[0] else null;
         const plan = planCodecs(offer_csv);
         if (offer_csv != null and plan.count == 0) {
-            try self.failReply(conn, "MEDIA", "NO_COMMON_CODEC", "No supported codecs in offer (supported: opus, vp8, vp9, h264, av1)");
+            try self.failReply(conn, "MEDIA", "NO_COMMON_CODEC", "No supported codecs in offer (supported: opus, vp8)");
             return true;
         }
         self.stats.onMediaSfuPlan();
@@ -544,24 +530,37 @@ test "media_sfu_planner plans bounded codec preferences and FEC settings" {
     const testing = std.testing;
     const def_plan = planCodecs(null);
     var order_buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("opus,vp9,vp8,h264,av1", def_plan.formatOrder(&order_buf));
+    try testing.expectEqualStrings("opus,vp8", def_plan.formatOrder(&order_buf));
     try testing.expectEqual(CodecId.opus, def_plan.audio_codec.?);
-    try testing.expectEqual(CodecId.vp9, def_plan.video_codec.?);
-    try testing.expectEqual(@as(u8, 15), def_plan.fec_overhead_pct);
+    try testing.expectEqual(CodecId.vp8, def_plan.video_codec.?);
+    try testing.expectEqualStrings("none", def_plan.fec_scheme);
+    try testing.expectEqual(@as(u8, 0), def_plan.fec_overhead_pct);
+    try testing.expectEqual(@as(usize, 0), def_plan.unsupported_tokens);
     try testing.expect(def_plan.dtx);
 
-    const filtered = planCodecs("h264, av1, unknown_codec, opus");
-    try testing.expectEqualStrings("opus,h264,av1", filtered.formatOrder(&order_buf));
+    const filtered = planCodecs("vp9, h264, av1, vp8, unknown_codec, opus");
+    try testing.expectEqualStrings("opus,vp8", filtered.formatOrder(&order_buf));
+    try testing.expectEqual(@as(usize, 3), filtered.unsupported_tokens);
     try testing.expectEqual(@as(usize, 1), filtered.invalid_tokens);
-    try testing.expectEqual(CodecId.h264, filtered.video_codec.?);
+    try testing.expectEqual(CodecId.vp8, filtered.video_codec.?);
+    try testing.expectEqualStrings("none", filtered.fec_scheme);
+    try testing.expectEqual(@as(u8, 0), filtered.fec_overhead_pct);
 
     const audio_only = planCodecs("opus");
     try testing.expectEqualStrings("opus", audio_only.formatOrder(&order_buf));
-    try testing.expectEqualStrings("inband_fec", audio_only.fec_scheme);
-    try testing.expectEqual(@as(u8, 10), audio_only.fec_overhead_pct);
+    try testing.expectEqualStrings("none", audio_only.fec_scheme);
+    try testing.expectEqual(@as(u8, 0), audio_only.fec_overhead_pct);
+    try testing.expect(audio_only.dtx);
+
+    const unwired_only = planCodecs("vp9,h264,av1");
+    try testing.expectEqual(@as(usize, 0), unwired_only.count);
+    try testing.expectEqual(@as(usize, 3), unwired_only.unsupported_tokens);
+    try testing.expectEqual(@as(usize, 0), unwired_only.invalid_tokens);
+    try testing.expectEqualStrings("none", unwired_only.formatOrder(&order_buf));
 
     const empty = planCodecs("bogus");
     try testing.expectEqual(@as(usize, 0), empty.count);
+    try testing.expectEqual(@as(usize, 1), empty.invalid_tokens);
     try testing.expectEqualStrings("none", empty.formatOrder(&order_buf));
 }
 
@@ -583,9 +582,13 @@ test "media_sfu_planner budgets active-speaker simulcast priority and recovery w
     try testing.expect(rec_clean.nack_window_ms >= 60 and rec_clean.nack_window_ms <= 1000);
     try testing.expect(rec_clean.rtx_cache_packets >= 64 and rec_clean.rtx_cache_packets <= 1024);
 
+    const rec_mid = planRecovery(.{ .loss_pct = 8, .rtt_ms = 120 });
+    try testing.expectEqualStrings("nack_rtx", rec_mid.mode);
+    try testing.expectEqual(@as(u8, 0), rec_mid.fec_overhead_pct);
+
     const rec_heavy = planRecovery(.{ .loss_pct = 30, .rtt_ms = 400 });
-    try testing.expectEqualStrings("fec_heavy", rec_heavy.mode);
-    try testing.expectEqual(@as(u8, 35), rec_heavy.fec_overhead_pct);
+    try testing.expectEqualStrings("nack_rtx_throttled", rec_heavy.mode);
+    try testing.expectEqual(@as(u8, 0), rec_heavy.fec_overhead_pct);
     try testing.expectEqual(@as(u16, 2400), rec_heavy.pli_cooldown_ms);
     try testing.expectEqual(@as(u16, 840), rec_heavy.nack_window_ms);
     try testing.expect(rec_heavy.rtx_cache_packets <= 1024);
@@ -753,7 +756,7 @@ test "media_sfu_planner handleSubcommand dispatches all 5 subcommands and bumps 
 
     try testing.expect(std.mem.indexOf(u8, srv.replies.items[0], "CODECS #call order=opus,vp8") != null);
     try testing.expect(std.mem.indexOf(u8, srv.replies.items[1], "PRIORITY #call speakers=2 pinned=2") != null);
-    try testing.expect(std.mem.indexOf(u8, srv.replies.items[2], "RECOVERY #call mode=rtx_fec") != null);
+    try testing.expect(std.mem.indexOf(u8, srv.replies.items[2], "RECOVERY #call mode=nack_rtx") != null);
     try testing.expect(std.mem.indexOf(u8, srv.replies.items[3], "STAGE #call action=promote participants=2 speaking=1 queued=1") != null);
     // Non-oper METRICS must omit global cross-channel ABR totals.
     try testing.expect(std.mem.indexOf(u8, srv.replies.items[4], "METRICS #call participants=2 speaking=1 video=1 screen=0 abr_kf_suppressed=2 abr_rate_limited=1 profile=opus+vp8 fec=rs_block") != null);
