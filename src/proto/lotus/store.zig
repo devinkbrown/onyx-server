@@ -42,12 +42,14 @@ pub fn Lotus(comptime params: types.Params) type {
             entries: []retained.StoredMessage,
             start: usize,
             len: usize,
+            last_touch_seq: u64 = 0,
 
             fn init(allocator: std.mem.Allocator) std.mem.Allocator.Error!TargetLog {
                 return .{
                     .entries = try allocator.alloc(retained.StoredMessage, initial_capacity),
                     .start = 0,
                     .len = 0,
+                    .last_touch_seq = 0,
                 };
             }
 
@@ -56,14 +58,15 @@ pub fn Lotus(comptime params: types.Params) type {
             /// capped at `max_per_target`) and linearized. The only fallible
             /// step of an append into an existing target besides the message
             /// copy itself; it runs before any visible mutation.
-            fn ensureAppendCapacity(self: *TargetLog, allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
-                if (self.len < self.entries.len or self.entries.len == params.max_per_target) return;
+            fn ensureAppendCapacity(self: *TargetLog, allocator: std.mem.Allocator) std.mem.Allocator.Error!bool {
+                if (self.len < self.entries.len or self.entries.len == params.max_per_target) return false;
                 const new_capacity = @min(params.max_per_target, self.entries.len * 2);
                 const grown = try allocator.alloc(retained.StoredMessage, new_capacity);
                 for (0..self.len) |index| grown[index] = self.entries[self.slot(index)];
                 allocator.free(self.entries);
                 self.entries = grown;
                 self.start = 0;
+                return true;
             }
 
             fn deinit(self: *TargetLog, allocator: std.mem.Allocator) void {
@@ -72,23 +75,32 @@ pub fn Lotus(comptime params: types.Params) type {
                     self.entryMut(index).deinit(allocator);
                 }
                 allocator.free(self.entries);
-                self.* = .{ .entries = &.{}, .start = 0, .len = 0 };
+                self.* = .{ .entries = &.{}, .start = 0, .len = 0, .last_touch_seq = 0 };
             }
 
-            fn appendTake(self: *TargetLog, allocator: std.mem.Allocator, msg: retained.StoredMessage) bool {
+            /// O(1) eviction of the oldest slot in the ring.
+            fn popFront(self: *TargetLog, allocator: std.mem.Allocator) void {
+                std.debug.assert(self.len > 0);
+                self.entries[self.start].deinit(allocator);
+                self.start = (self.start + 1) % self.entries.len;
+                self.len -= 1;
+            }
+
+            fn appendTake(self: *TargetLog, allocator: std.mem.Allocator, msg: retained.StoredMessage) struct { evicted: bool, phys_slot: usize } {
                 if (self.len == params.max_per_target) {
                     std.debug.assert(self.entries.len == params.max_per_target);
-                    self.entries[self.start].deinit(allocator);
-                    self.entries[self.start] = msg;
+                    const write_index = self.start;
+                    self.entries[write_index].deinit(allocator);
+                    self.entries[write_index] = msg;
                     self.start = (self.start + 1) % self.entries.len;
-                    return true;
+                    return .{ .evicted = true, .phys_slot = write_index };
                 }
                 std.debug.assert(self.len < self.entries.len);
 
                 const write_index = self.slot(self.len);
                 self.entries[write_index] = msg;
                 self.len += 1;
-                return false;
+                return .{ .evicted = false, .phys_slot = write_index };
             }
 
             fn slot(self: *const TargetLog, logical_index: usize) usize {
@@ -151,8 +163,20 @@ pub fn Lotus(comptime params: types.Params) type {
             }
         };
 
+        const MsgidSlot = struct {
+            target: []const u8,
+            phys_slot: usize,
+            count: u32,
+        };
+
         allocator: std.mem.Allocator,
         targets: std.StringHashMap(TargetLog),
+        /// Secondary O(1) index from borrowed `StoredMessage.msgid` to its
+        /// owning target key and physical ring slot. When legacy `append`
+        /// inserts duplicate msgids, `count > 1` keeps keys alive until all
+        /// copies are evicted and callers fall back to scanning.
+        msgid_index: std.StringHashMapUnmanaged(MsgidSlot) = .empty,
+        touch_seq: u64 = 0,
         /// Canonical checkpoint body bytes for the currently retained state.
         /// Kept incrementally so normal ingestion does not need to rescan every
         /// ring merely to enforce the aggregate durable-state budget.
@@ -162,11 +186,14 @@ pub fn Lotus(comptime params: types.Params) type {
             return .{
                 .allocator = allocator,
                 .targets = std.StringHashMap(TargetLog).init(allocator),
+                .msgid_index = .empty,
+                .touch_seq = 0,
                 .checkpoint_body_len = 0,
             };
         }
 
         pub fn deinit(self: *Self) void {
+            self.msgid_index.deinit(self.allocator);
             var it = self.targets.iterator();
             while (it.next()) |entry| {
                 entry.value_ptr.deinit(self.allocator);
@@ -225,24 +252,58 @@ pub fn Lotus(comptime params: types.Params) type {
             const input = types.exactInput(msg);
             try validateMessage(input);
 
-            var found_exact = false;
-            var targets = self.targets.iterator();
-            while (targets.next()) |target_entry| {
-                const existing_target = target_entry.key_ptr.*;
-                const log = target_entry.value_ptr;
-                var index: usize = 0;
-                while (index < log.len) : (index += 1) {
-                    const existing = log.entry(index);
-                    if (!std.mem.eql(u8, existing.msgid, msg.msgid)) continue;
-                    if (!std.mem.eql(u8, existing_target, target) or
-                        !storedMatchesExact(existing, msg))
-                    {
-                        return .equivocation;
+            if (msg.msgid.len != 0) {
+                if (self.msgid_index.get(msg.msgid)) |slot| {
+                    if (slot.count == 1) {
+                        const log = self.targets.get(slot.target).?;
+                        const existing = &log.entries[slot.phys_slot];
+                        if (!std.mem.eql(u8, slot.target, target) or
+                            !storedMatchesExact(existing, msg))
+                        {
+                            return .equivocation;
+                        }
+                        return .exact_duplicate;
                     }
-                    found_exact = true;
+                    // Duplicate msgids inserted by legacy `append`: scan all rings.
+                    var found_exact = false;
+                    var targets = self.targets.iterator();
+                    while (targets.next()) |target_entry| {
+                        const existing_target = target_entry.key_ptr.*;
+                        const log = target_entry.value_ptr;
+                        var index: usize = 0;
+                        while (index < log.len) : (index += 1) {
+                            const existing = log.entry(index);
+                            if (!std.mem.eql(u8, existing.msgid, msg.msgid)) continue;
+                            if (!std.mem.eql(u8, existing_target, target) or
+                                !storedMatchesExact(existing, msg))
+                            {
+                                return .equivocation;
+                            }
+                            found_exact = true;
+                        }
+                    }
+                    if (found_exact) return .exact_duplicate;
                 }
+            } else {
+                var found_exact = false;
+                var targets = self.targets.iterator();
+                while (targets.next()) |target_entry| {
+                    const existing_target = target_entry.key_ptr.*;
+                    const log = target_entry.value_ptr;
+                    var index: usize = 0;
+                    while (index < log.len) : (index += 1) {
+                        const existing = log.entry(index);
+                        if (!std.mem.eql(u8, existing.msgid, msg.msgid)) continue;
+                        if (!std.mem.eql(u8, existing_target, target) or
+                            !storedMatchesExact(existing, msg))
+                        {
+                            return .equivocation;
+                        }
+                        found_exact = true;
+                    }
+                }
+                if (found_exact) return .exact_duplicate;
             }
-            if (found_exact) return .exact_duplicate;
 
             return .{ .insert = try self.prepareAppend(target, input, msg.tombstone) };
         }
@@ -251,16 +312,22 @@ pub fn Lotus(comptime params: types.Params) type {
             const target = prepared.target;
             const new_entry_len = prepared.new_entry_len;
             if (prepared.new_target) |new_target| {
-                // No allocation may follow global eviction: a failed insert must
+                // No allocation may follow eviction: a failed insert must
                 // never turn a valid append into history loss.
                 var evicted = false;
+                if (params.evict_lru_target and self.targets.count() >= params.max_targets) {
+                    self.evictLruTarget();
+                    evicted = true;
+                }
                 while (!self.appendFitsCheckpoint(target, new_entry_len)) {
                     self.evictGlobalOldest(target);
                     evicted = true;
                 }
                 self.targets.putAssumeCapacity(new_target.owned, new_target.log);
                 const inserted = self.targets.getPtr(new_target.owned).?;
-                _ = inserted.appendTake(self.allocator, prepared.stored);
+                const append_res = inserted.appendTake(self.allocator, prepared.stored);
+                self.indexInsert(new_target.owned, inserted.entries[append_res.phys_slot].msgid, append_res.phys_slot);
+                inserted.last_touch_seq = self.nextTouchSeq();
                 self.checkpoint_body_len += checkpoint.checkpoint_target_prefix_len + target.len + new_entry_len;
                 prepared.* = undefined;
                 return .{ .evicted = evicted, .target_len = inserted.len };
@@ -268,10 +335,14 @@ pub fn Lotus(comptime params: types.Params) type {
 
             var evicted = false;
             {
-                const log = self.targets.getPtr(target).?;
+                const kv = self.targets.getEntry(target).?;
+                const log = kv.value_ptr;
                 if (log.len == params.max_per_target) {
-                    self.checkpoint_body_len -= checkpoint.checkpointStoredEntryBodyLen(log.entry(0));
-                    log.removeAt(self.allocator, 0);
+                    const front_slot = log.slot(0);
+                    const front = log.entry(0);
+                    self.checkpoint_body_len -= checkpoint.checkpointStoredEntryBodyLen(front);
+                    self.indexRemove(kv.key_ptr.*, front.msgid, front_slot);
+                    log.popFront(self.allocator);
                     evicted = true;
                 }
             }
@@ -284,8 +355,11 @@ pub fn Lotus(comptime params: types.Params) type {
                 self.evictGlobalOldest(target);
                 evicted = true;
             }
-            const log = self.targets.getPtr(target).?;
-            _ = log.appendTake(self.allocator, prepared.stored);
+            const kv = self.targets.getEntry(target).?;
+            const log = kv.value_ptr;
+            const append_res = log.appendTake(self.allocator, prepared.stored);
+            self.indexInsert(kv.key_ptr.*, log.entries[append_res.phys_slot].msgid, append_res.phys_slot);
+            log.last_touch_seq = self.nextTouchSeq();
             self.checkpoint_body_len += new_entry_len;
             prepared.* = undefined;
             return .{ .evicted = evicted, .target_len = log.len };
@@ -314,17 +388,24 @@ pub fn Lotus(comptime params: types.Params) type {
         }
 
         fn prepareAppend(self: *Self, target: []const u8, msg: types.InputMessage, tombstone: bool) types.Error!PreparedAppend {
-            if (self.targets.get(target) == null and self.targets.count() >= params.max_targets)
+            if (!params.evict_lru_target and self.targets.get(target) == null and self.targets.count() >= params.max_targets)
                 return error.TargetLimitExceeded;
             const new_entry_len = try checkpoint.checkpointEntryBodyLen(msg);
             const minimum_body_len = try checkpoint.checkpointBodyLenAdd(checkpoint.checkpoint_target_prefix_len + target.len, new_entry_len);
             if (!checkpoint.checkpointBodyFits(minimum_body_len, params.max_checkpoint_bytes))
                 return error.CheckpointCapacityExceeded;
 
-            if (self.targets.getPtr(target)) |log| {
+            if (msg.msgid.len != 0) try self.msgid_index.ensureUnusedCapacity(self.allocator, 1);
+
+            if (self.targets.getEntry(target)) |kv| {
+                const log = kv.value_ptr;
                 // Growth preserves content, so it is safe before the copy below
                 // can fail; a full ring evicts in place instead of growing.
-                if (log.len < params.max_per_target) try log.ensureAppendCapacity(self.allocator);
+                if (log.len < params.max_per_target) {
+                    if (try log.ensureAppendCapacity(self.allocator)) {
+                        self.resyncTargetRange(log, 0);
+                    }
+                }
                 var stored = try retained.StoredMessage.init(self.allocator, msg);
                 stored.tombstone = tombstone;
                 return .{ .stored = stored, .target = target, .new_entry_len = new_entry_len };
@@ -408,27 +489,30 @@ pub fn Lotus(comptime params: types.Params) type {
         }
 
         pub fn redact(self: *Self, target: []const u8, msgid: []const u8) types.Error!void {
-            const entry = try self.findNewest(target, msgid);
-            entry.tombstone = true;
+            const kv = try self.findNewestEntry(target, msgid);
+            kv.entry.tombstone = true;
+            kv.log.last_touch_seq = self.nextTouchSeq();
         }
 
         pub fn edit(self: *Self, target: []const u8, msgid: []const u8, new_text: []const u8) types.Error!void {
             try validateText(new_text);
-            const entry = try self.findNewest(target, msgid);
+            const kv = try self.findNewestEntry(target, msgid);
+            const entry = kv.entry;
             const new_body_len = try self.bodyLenAfterEdit(entry, new_text.len);
             const owned_text = try self.allocator.dupe(u8, new_text);
             self.allocator.free(entry.text);
             entry.text = owned_text;
             entry.hash = retained.hashText(new_text);
+            kv.log.last_touch_seq = self.nextTouchSeq();
             self.checkpoint_body_len = new_body_len;
         }
 
         /// Resolve the newest non-tombstoned message matching `msgid` anywhere
         /// in `target`'s ring. The borrowed view dies at the next mutation.
         pub fn findMessage(self: *const Self, target: []const u8, msgid: []const u8) ?types.Message {
-            const log = self.targets.get(target) orelse return null;
-            const index = findNewestIndex(&log, msgid) orelse return null;
-            const entry = log.entry(index);
+            const kv = self.targets.getEntry(target) orelse return null;
+            const index = self.findNewestIndexIn(kv.key_ptr.*, kv.value_ptr, msgid) orelse return null;
+            const entry = kv.value_ptr.entry(index);
             if (entry.tombstone) return null;
             return entry.view();
         }
@@ -436,9 +520,9 @@ pub fn Lotus(comptime params: types.Params) type {
         /// Resolve even a redacted pivot while it remains in this target ring.
         /// The position is valid until the next mutation of the ring.
         pub fn positionOf(self: *const Self, target: []const u8, msgid: []const u8) ?Position {
-            const log = self.targets.get(target) orelse return null;
-            const index = findNewestIndex(&log, msgid) orelse return null;
-            return .{ .timestamp = log.entry(index).timestamp, .index = index };
+            const kv = self.targets.getEntry(target) orelse return null;
+            const index = self.findNewestIndexIn(kv.key_ptr.*, kv.value_ptr, msgid) orelse return null;
+            return .{ .timestamp = kv.value_ptr.entry(index).timestamp, .index = index };
         }
 
         pub fn timestampOf(self: *const Self, target: []const u8, msgid: []const u8) ?u64 {
@@ -461,19 +545,15 @@ pub fn Lotus(comptime params: types.Params) type {
         /// target. This frees the slot; `redact` only sets a tombstone.
         pub fn forget(self: *Self, target: []const u8, msgid: []const u8) types.Error!void {
             try validateTarget(target);
-            const log = self.targets.getPtr(target) orelse return error.NotFound;
-            var logical: ?usize = null;
-            var scanned: usize = 0;
-            while (scanned < log.len) : (scanned += 1) {
-                const logical_index = log.len - 1 - scanned;
-                if (std.mem.eql(u8, log.entry(logical_index).msgid, msgid)) {
-                    logical = logical_index;
-                    break;
-                }
-            }
-            const index = logical orelse return error.NotFound;
-            self.checkpoint_body_len -= checkpoint.checkpointStoredEntryBodyLen(log.entry(index));
+            const kv = self.targets.getEntry(target) orelse return error.NotFound;
+            const log = kv.value_ptr;
+            const index = self.findNewestIndexIn(kv.key_ptr.*, log, msgid) orelse return error.NotFound;
+            const phys_slot = log.slot(index);
+            const removed_entry = log.entry(index);
+            self.checkpoint_body_len -= checkpoint.checkpointStoredEntryBodyLen(removed_entry);
+            self.indexRemove(kv.key_ptr.*, removed_entry.msgid, phys_slot);
             log.removeAt(self.allocator, index);
+            self.resyncTargetRange(log, index);
             if (log.len != 0) return;
 
             var removed = self.targets.fetchRemove(target).?;
@@ -789,12 +869,84 @@ pub fn Lotus(comptime params: types.Params) type {
             return out;
         }
 
-        fn findNewest(self: *Self, target: []const u8, msgid: []const u8) types.Error!*retained.StoredMessage {
-            try validateTarget(target);
-            const log = self.targets.getPtr(target) orelse return error.NotFound;
+        fn nextTouchSeq(self: *Self) u64 {
+            self.touch_seq +%= 1;
+            if (self.touch_seq == 0) self.touch_seq = 1;
+            return self.touch_seq;
+        }
 
-            const index = findNewestIndex(log, msgid) orelse return error.NotFound;
-            return log.entryMut(index);
+        fn indexInsert(self: *Self, target_key: []const u8, stored_msgid: []const u8, phys_slot: usize) void {
+            if (stored_msgid.len == 0) return;
+            const gop = self.msgid_index.getOrPutAssumeCapacity(stored_msgid);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = .{
+                    .target = target_key,
+                    .phys_slot = phys_slot,
+                    .count = 1,
+                };
+            } else {
+                gop.value_ptr.count += 1;
+            }
+        }
+
+        fn indexRemove(self: *Self, target_key: []const u8, removed_msgid: []const u8, removed_phys_slot: usize) void {
+            if (removed_msgid.len == 0) return;
+            const entry = self.msgid_index.getEntry(removed_msgid) orelse unreachable;
+            if (entry.value_ptr.count == 1) {
+                self.msgid_index.removeByPtr(entry.key_ptr);
+                return;
+            }
+            entry.value_ptr.count -= 1;
+            if (entry.key_ptr.*.ptr == removed_msgid.ptr or entry.value_ptr.count == 1) {
+                var targets = self.targets.iterator();
+                while (targets.next()) |te| {
+                    const tkey = te.key_ptr.*;
+                    const log = te.value_ptr;
+                    var i: usize = 0;
+                    while (i < log.len) : (i += 1) {
+                        const ps = log.slot(i);
+                        if (tkey.ptr == target_key.ptr and ps == removed_phys_slot) continue;
+                        const candidate = &log.entries[ps];
+                        if (std.mem.eql(u8, candidate.msgid, removed_msgid)) {
+                            entry.key_ptr.* = candidate.msgid;
+                            entry.value_ptr.target = tkey;
+                            entry.value_ptr.phys_slot = ps;
+                            return;
+                        }
+                    }
+                }
+                unreachable;
+            }
+        }
+
+        fn resyncTargetRange(self: *Self, log: *const TargetLog, start_logical: usize) void {
+            var i: usize = start_logical;
+            while (i < log.len) : (i += 1) {
+                const ps = log.slot(i);
+                const msg = &log.entries[ps];
+                if (msg.msgid.len == 0) continue;
+                if (self.msgid_index.getPtr(msg.msgid)) |slot| {
+                    if (slot.count == 1) slot.phys_slot = ps;
+                }
+            }
+        }
+
+        fn findNewestEntry(self: *Self, target: []const u8, msgid: []const u8) types.Error!struct { log: *TargetLog, entry: *retained.StoredMessage } {
+            try validateTarget(target);
+            const kv = self.targets.getEntry(target) orelse return error.NotFound;
+            const index = self.findNewestIndexIn(kv.key_ptr.*, kv.value_ptr, msgid) orelse return error.NotFound;
+            return .{ .log = kv.value_ptr, .entry = kv.value_ptr.entryMut(index) };
+        }
+
+        fn findNewestIndexIn(self: *const Self, target: []const u8, log: *const TargetLog, msgid: []const u8) ?usize {
+            if (msgid.len != 0) {
+                const slot = self.msgid_index.get(msgid) orelse return null;
+                if (slot.count == 1) {
+                    if (!std.mem.eql(u8, slot.target, target)) return null;
+                    return (slot.phys_slot + log.entries.len - log.start) % log.entries.len;
+                }
+            }
+            return findNewestIndex(log, msgid);
         }
 
         fn findNewestIndex(log: *const TargetLog, msgid: []const u8) ?usize {
@@ -835,11 +987,42 @@ pub fn Lotus(comptime params: types.Params) type {
             return checkpoint.checkpointBodyFits(body_len, params.max_checkpoint_bytes);
         }
 
+        fn evictLruTarget(self: *Self) void {
+            var victim: ?[]const u8 = null;
+            var victim_seq: u64 = 0;
+            var it = self.targets.iterator();
+            while (it.next()) |entry| {
+                const seq = entry.value_ptr.last_touch_seq;
+                if (victim == null or seq < victim_seq or (seq == victim_seq and std.mem.lessThan(u8, entry.key_ptr.*, victim.?))) {
+                    victim = entry.key_ptr.*;
+                    victim_seq = seq;
+                }
+            }
+            const target_key = victim orelse return;
+            const removed = self.targets.fetchRemove(target_key).?;
+            var log = removed.value;
+            while (log.len > 0) {
+                const front_slot = log.start;
+                const front = &log.entries[front_slot];
+                self.checkpoint_body_len -= checkpoint.checkpointStoredEntryBodyLen(front);
+                self.indexRemove(removed.key, front.msgid, front_slot);
+                log.popFront(self.allocator);
+            }
+            self.checkpoint_body_len -= checkpoint.checkpoint_target_prefix_len + removed.key.len;
+            self.allocator.free(removed.key);
+            log.deinit(self.allocator);
+        }
+
         fn evictGlobalOldest(self: *Self, incoming_target: []const u8) void {
             const candidate = self.globalOldest() orelse unreachable;
-            const log = self.targets.getPtr(candidate.target).?;
-            self.checkpoint_body_len -= checkpoint.checkpointStoredEntryBodyLen(log.entry(candidate.index));
+            const kv = self.targets.getEntry(candidate.target).?;
+            const log = kv.value_ptr;
+            const phys_slot = log.slot(candidate.index);
+            const victim = log.entry(candidate.index);
+            self.checkpoint_body_len -= checkpoint.checkpointStoredEntryBodyLen(victim);
+            self.indexRemove(kv.key_ptr.*, victim.msgid, phys_slot);
             log.removeAt(self.allocator, candidate.index);
+            self.resyncTargetRange(log, candidate.index);
             if (log.len != 0 or std.mem.eql(u8, candidate.target, incoming_target)) return;
 
             var removed = self.targets.fetchRemove(candidate.target).?;

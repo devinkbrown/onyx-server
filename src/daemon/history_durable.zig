@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const store_mod = @import("store.zig");
+const store_contracts = @import("store/contracts.zig");
 const search_index_mod = @import("search_index.zig");
 const e2ee_policy = @import("../proto/e2ee_policy.zig");
 
@@ -55,10 +56,14 @@ fn readMeta(store: *const OroStore) Meta {
     };
 }
 
-fn writeMeta(store: *OroStore, meta: Meta) !void {
-    var raw: [16]u8 = undefined;
+fn encodeMeta(meta: Meta, raw: *[16]u8) void {
     std.mem.writeInt(u64, raw[0..8], meta.generation, .little);
     std.mem.writeInt(u64, raw[8..16], meta.count, .little);
+}
+
+fn writeMeta(store: *OroStore, meta: Meta) !void {
+    var raw: [16]u8 = undefined;
+    encodeMeta(meta, &raw);
     try store.put(.history, meta_key, &raw);
 }
 
@@ -185,44 +190,133 @@ fn loadOwned(store: *OroStore, allocator: std.mem.Allocator) ![]Owned {
     return rows;
 }
 
-/// Append one retained message. The count is published only after the record
-/// is durable, so a kill keeps the previous prefix.
+/// Append one retained message and advance `meta` in a single atomic batch
+/// (1 fsync, no orphan record window). Falls back to sequential put + meta
+/// only if combining the two exceeds `max_record_bytes`.
 pub fn append(store: *OroStore, rec: Record) !void {
     const meta = readMeta(store);
-    try putRecord(store, meta.generation, meta.count, rec);
-    try writeMeta(store, .{ .generation = meta.generation, .count = meta.count + 1 });
+    var body: [max_record_bytes]u8 = undefined;
+    const encoded = try encodeRecord(rec, &body);
+    var key_buf: [17]u8 = undefined;
+    const key = messageKey(meta.generation, meta.count, &key_buf);
+    var meta_buf: [16]u8 = undefined;
+    encodeMeta(.{ .generation = meta.generation, .count = meta.count + 1 }, &meta_buf);
+    var batch = store.prepareBatch(&.{
+        .{ .family = .history, .kind = .put, .key = key, .value = encoded },
+        .{ .family = .history, .kind = .put, .key = meta_key, .value = &meta_buf },
+    }) catch |err| switch (err) {
+        error.RecordTooLarge => {
+            try store.put(.history, key, encoded);
+            try writeMeta(store, .{ .generation = meta.generation, .count = meta.count + 1 });
+            return;
+        },
+        else => return err,
+    };
+    defer batch.deinit();
+    try batch.commit();
+}
+
+const replace_batch_max = store_contracts.max_batch_mutations;
+const batch_entry_overhead: usize = 4 + 10 + 17 + 64;
+
+fn flushPutBatch(
+    store: *OroStore,
+    muts: *[replace_batch_max]store_contracts.BatchMutation,
+    vals: *[replace_batch_max]?[]u8,
+    count: *usize,
+    bytes: *usize,
+) !void {
+    if (count.* == 0) return;
+    defer {
+        for (vals[0..count.*]) |*v| {
+            if (v.*) |buf| store.allocator.free(buf);
+            v.* = null;
+        }
+        count.* = 0;
+        bytes.* = 0;
+    }
+    var batch = try store.prepareBatch(muts[0..count.*]);
+    defer batch.deinit();
+    try batch.commit();
+}
+
+fn flushDeleteBatch(
+    store: *OroStore,
+    muts: *[replace_batch_max]store_contracts.BatchMutation,
+    count: *usize,
+) !void {
+    if (count.* == 0) return;
+    defer count.* = 0;
+    var batch = try store.prepareBatch(muts[0..count.*]);
+    defer batch.deinit();
+    try batch.commit();
 }
 
 /// Replace the durable image with the messages still inside `lotus`. The new
 /// generation is published last. An already-identical canonical image is a
-/// read-only, allocation-free no-op. Different ordering conservatively rewrites
-/// the image, preserving compaction and repair after failed ordinary appends.
+/// read-only, allocation-free no-op. Writes and deletes are batched in chunks
+/// to cut fsync count while preserving crash and OOM atomicity.
 pub fn replaceAll(comptime LotusT: type, store: *OroStore, lotus: *const LotusT) !void {
     const meta = readMeta(store);
     if (try imageMatches(LotusT, store, lotus, meta)) return;
     const generation = meta.generation + 1;
+    const max_batch_bytes = store.admissionLimits().max_record_bytes;
+    var keys: [replace_batch_max][17]u8 = undefined;
+    var vals: [replace_batch_max]?[]u8 = @splat(null);
+    var muts: [replace_batch_max]store_contracts.BatchMutation = undefined;
+    var batch_count: usize = 0;
+    var batch_bytes: usize = 3;
+    defer {
+        for (vals[0..batch_count]) |*v| {
+            if (v.*) |buf| store.allocator.free(buf);
+            v.* = null;
+        }
+    }
+    var body: [max_record_bytes]u8 = undefined;
     var seq: u64 = 0;
     var it = lotus.deterministicIterator();
     while (it.next()) |entry| {
-        const tags = entry.message.client_tags orelse "";
-        try putRecord(store, generation, seq, .{
+        const rec = Record{
             .target = entry.target,
             .msgid = entry.message.msgid,
             .sender = entry.message.sender,
             .text = entry.message.text,
             .timestamp = entry.message.timestamp,
             .command = entry.message.command,
-            .client_tags = tags,
+            .client_tags = entry.message.client_tags orelse "",
             .tombstone = entry.message.tombstone,
-        });
+        };
+        const encoded = try encodeRecord(rec, &body);
+        const est_len = encoded.len + batch_entry_overhead;
+        if (batch_count > 0 and (batch_count == replace_batch_max or batch_bytes + est_len > max_batch_bytes)) {
+            try flushPutBatch(store, &muts, &vals, &batch_count, &batch_bytes);
+            batch_bytes = 3;
+        }
+        if (3 + est_len > max_batch_bytes) {
+            var single_key: [17]u8 = undefined;
+            try store.put(.history, messageKey(generation, seq, &single_key), encoded);
+        } else {
+            const owned = try store.allocator.dupe(u8, encoded);
+            vals[batch_count] = owned;
+            const k = messageKey(generation, seq, &keys[batch_count]);
+            muts[batch_count] = .{ .family = .history, .kind = .put, .key = k, .value = owned };
+            batch_count += 1;
+            batch_bytes += est_len;
+        }
         seq += 1;
     }
+    try flushPutBatch(store, &muts, &vals, &batch_count, &batch_bytes);
     try writeMeta(store, .{ .generation = generation, .count = seq });
+
+    var del_count: usize = 0;
     var old_seq: u64 = 0;
     while (old_seq < meta.count) : (old_seq += 1) {
-        var old_key_buf: [17]u8 = undefined;
-        try store.delete(.history, messageKey(meta.generation, old_seq, &old_key_buf));
+        const k = messageKey(meta.generation, old_seq, &keys[del_count]);
+        muts[del_count] = .{ .family = .history, .kind = .delete, .key = k, .value = null };
+        del_count += 1;
+        if (del_count == replace_batch_max) try flushDeleteBatch(store, &muts, &del_count);
     }
+    try flushDeleteBatch(store, &muts, &del_count);
 }
 
 fn imageMatches(comptime LotusT: type, store: *OroStore, lotus: *const LotusT, meta: Meta) !bool {
@@ -410,4 +504,35 @@ test "history_durable security: replaceAll purges stale previous-generation reco
     try replaceAll(LotusT, &store, &lotus2);
 
     try std.testing.expect(store.get(.history, messageKey(meta1.generation, 0, &k1)) == null);
+}
+
+test "Wave 21: batched append and replaceAll round-trip > 64 records atomically" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try OroStore.open(alloc, std.testing.io, tmp.dir, "history-batched.wal");
+    defer store.deinit();
+
+    const LotusT = test_lotus.Lotus(.{ .max_targets = 4, .max_per_target = 128, .max_text = 128 });
+    var lotus = LotusT.init(alloc);
+    defer lotus.deinit();
+    var id_buf: [16]u8 = undefined;
+    for (0..80) |i| {
+        const id = try std.fmt.bufPrint(&id_buf, "b{d}", .{i});
+        try append(&store, .{ .target = "#batch", .msgid = id, .sender = "alice", .text = "hello", .timestamp = i });
+        _ = try lotus.append("#batch", .{ .msgid = id, .sender = "alice", .text = "hello", .timestamp = i });
+    }
+    try std.testing.expectEqual(@as(u64, 80), readMeta(&store).count);
+
+    // Edit one record so replaceAll rewrites all 80 records + deletes old gen in batches.
+    try lotus.edit("#batch", "b42", "edited-42");
+    try replaceAll(LotusT, &store, &lotus);
+
+    var restored = LotusT.init(alloc);
+    defer restored.deinit();
+    var search = search_index_mod.SearchIndex.init(alloc);
+    defer search.deinit();
+    try restoreInto(LotusT, &store, &restored, &search);
+    try std.testing.expectEqual(@as(usize, 80), restored.totalStoredCount());
+    try std.testing.expectEqualStrings("edited-42", restored.findMessage("#batch", "b42").?.text);
 }

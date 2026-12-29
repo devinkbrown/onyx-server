@@ -18,6 +18,10 @@ pub const Params = struct {
     max_command: usize = 64,
     max_client_tags: usize = 8 * 1024,
     max_checkpoint_bytes: usize = 64 * 1024 * 1024,
+    /// When true, inserting past `max_targets` evicts the least-recently-written
+    /// target instead of returning `error.TargetLimitExceeded`. Default false
+    /// preserves existing error contracts and checkpoint v1 framing.
+    evict_lru_target: bool = false,
 };
 
 pub const InputMessage = struct {

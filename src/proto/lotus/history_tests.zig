@@ -366,3 +366,56 @@ test "ring growth is atomic across allocation failures" {
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Sweep.run, .{});
 }
+
+test "Wave 21: O(1) msgid index stays exact across wrap, forget, duplicate append, and eviction" {
+    const Store = history.Lotus(.{ .max_targets = 3, .max_per_target = 20, .max_text = 32 });
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    // Grow past 16 and wrap past 20 via O(1) popFront.
+    var id_buf: [16]u8 = undefined;
+    for (0..35) |i| {
+        const id = try std.fmt.bufPrint(&id_buf, "u{d}", .{i});
+        _ = try store.append("#r", .{ .msgid = id, .sender = "a", .text = "t", .timestamp = i });
+    }
+    try std.testing.expect(store.findMessage("#r", "u14") == null);
+    try std.testing.expectEqual(@as(u64, 15), store.findMessage("#r", "u15").?.timestamp);
+    try std.testing.expectEqual(@as(u64, 34), store.findMessage("#r", "u34").?.timestamp);
+    try std.testing.expectEqual(@as(?usize, 0), store.positionOf("#r", "u15").?.index);
+    try std.testing.expectEqual(@as(?usize, 19), store.positionOf("#r", "u34").?.index);
+
+    // Forget middle and front entries; verify subsequent indices remain exact.
+    try store.forget("#r", "u20");
+    try std.testing.expect(store.findMessage("#r", "u20") == null);
+    try std.testing.expectEqual(@as(u64, 34), store.findMessage("#r", "u34").?.timestamp);
+    try std.testing.expectEqual(@as(?usize, 18), store.positionOf("#r", "u34").?.index);
+
+    // Legacy duplicate msgids across targets: removing the first keeps the index valid.
+    _ = try store.append("#dup1", .{ .msgid = "shared", .sender = "a", .text = "one", .timestamp = 100 });
+    _ = try store.append("#dup2", .{ .msgid = "shared", .sender = "b", .text = "two", .timestamp = 101 });
+    try store.forget("#dup1", "shared");
+    const survivor = store.findMessage("#dup2", "shared").?;
+    try std.testing.expectEqualStrings("two", survivor.text);
+    try std.testing.expect(store.findMessage("#dup1", "shared") == null);
+
+    // Default evict_lru_target=false preserves TargetLimitExceeded (#r, #dup2, #t2 = 3 targets).
+    _ = try store.append("#t2", .{ .msgid = "t2m", .sender = "a", .text = "x", .timestamp = 1 });
+    try std.testing.expectError(error.TargetLimitExceeded, store.append("#t3", .{ .msgid = "t3m", .sender = "a", .text = "x", .timestamp = 2 }));
+}
+
+test "Wave 21: opt-in evict_lru_target evicts least-recently-written target without losing capacity" {
+    const Store = history.Lotus(.{ .max_targets = 2, .max_per_target = 4, .max_text = 32, .evict_lru_target = true });
+    var store = Store.init(std.testing.allocator);
+    defer store.deinit();
+
+    _ = try store.append("#a", .{ .msgid = "a1", .sender = "u", .text = "1", .timestamp = 1 });
+    _ = try store.append("#b", .{ .msgid = "b1", .sender = "u", .text = "2", .timestamp = 2 });
+    // Touch #a so #b becomes least-recently-written.
+    _ = try store.append("#a", .{ .msgid = "a2", .sender = "u", .text = "3", .timestamp = 3 });
+    const res = try store.append("#c", .{ .msgid = "c1", .sender = "u", .text = "4", .timestamp = 4 });
+    try std.testing.expect(res.evicted);
+    try std.testing.expectEqual(@as(usize, 2), store.targetCount());
+    try std.testing.expect(store.findMessage("#b", "b1") == null);
+    try std.testing.expect(store.findMessage("#a", "a2") != null);
+    try std.testing.expect(store.findMessage("#c", "c1") != null);
+}

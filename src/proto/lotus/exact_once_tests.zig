@@ -329,3 +329,23 @@ test "prepared exact-once append is invisible until commit and discard leaves th
     _ = try reference.ingestExactOnce("#b", .{ .msgid = "m3", .sender = "bob", .text = "three", .timestamp = 3 });
     try std.testing.expectEqualSlices(u8, &reference.root(), &store.root());
 }
+
+test "Wave 21: exact-once O(1) index is allocation-failure atomic" {
+    const Store = history.Lotus(.{ .max_targets = 3, .max_per_target = 20, .max_text = 32 });
+    const Sweep = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var store = Store.init(allocator);
+            defer store.deinit();
+            var id_buf: [16]u8 = undefined;
+            for (0..18) |i| {
+                const id = try std.fmt.bufPrint(&id_buf, "e{d}", .{i});
+                const res = try store.ingestExactOnce("#e", .{ .msgid = id, .sender = "s", .text = "v", .timestamp = i });
+                try std.testing.expect(res == .inserted);
+            }
+            try std.testing.expect(try store.ingestExactOnce("#e", .{ .msgid = "e5", .sender = "s", .text = "v", .timestamp = 5 }) == .exact_duplicate);
+            try std.testing.expect(try store.ingestExactOnce("#e", .{ .msgid = "e5", .sender = "s", .text = "X", .timestamp = 5 }) == .equivocation);
+            try std.testing.expect(try store.ingestExactOnce("#other", .{ .msgid = "e5", .sender = "s", .text = "v", .timestamp = 5 }) == .equivocation);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Sweep.run, .{});
+}
