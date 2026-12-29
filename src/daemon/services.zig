@@ -2823,9 +2823,53 @@ pub const Services = struct {
     ) ?[]const u8 {
         self.lock.lockShared();
         defer self.lock.unlockShared();
+        return self.validateSessionTokenLocked(authcid, token, now_unix, account_out);
+    }
 
+    /// Resolve the canonical account name owning an active `sst_` session
+    /// token without requiring the caller to name the account up front.
+    /// Returns null for malformed, unknown, revoked, expired, suspended,
+    /// forbidden, or passkey-only tokens.
+    pub fn lookupAccountBySessionToken(
+        self: *Services,
+        token: []const u8,
+        now_unix: i64,
+        account_out: []u8,
+    ) ?[]const u8 {
+        var acct_buf: [durable_oper_authority.max_account_len]u8 = undefined;
+        {
+            self.lock.lockShared();
+            defer self.lock.unlockShared();
+            if (self.store.preparedWritesPoisoned()) return null;
+            if (!validSessionTokenText(token)) return null;
+
+            var digest: [hash_len]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
+            defer secureZero(digest[0..]);
+            var hash_hex = std.fmt.bytesToHex(digest, .lower);
+            defer secureZero(hash_hex[0..]);
+
+            var token_key_buf: [session_token_key_max]u8 = undefined;
+            const token_key = sessionTokenKey(&token_key_buf, hash_hex[0..]) orelse return null;
+            const encoded = self.store.family(.props).get(token_key) orelse return null;
+            const record = decodeSessionTokenRecord(encoded) catch return null;
+            if (record.expires_unix <= now_unix) return null;
+            const acct = record.account.asSlice();
+            if (acct.len == 0 or acct.len > acct_buf.len) return null;
+            @memcpy(acct_buf[0..acct.len], acct);
+            const matched = self.validateSessionTokenLocked(acct_buf[0..acct.len], token, now_unix, account_out);
+            return matched;
+        }
+    }
+
+    fn validateSessionTokenLocked(
+        self: *Services,
+        authcid: []const u8,
+        token: []const u8,
+        now_unix: i64,
+        account_out: []u8,
+    ) ?[]const u8 {
         if (self.store.preparedWritesPoisoned()) return null;
-
         const key = accountKey(authcid) catch return null;
         if (self.store.family(.accounts).get(key.asSlice()) == null) return null;
         if (!validSessionTokenText(token)) return null;
@@ -2836,8 +2880,6 @@ pub const Services = struct {
         var hash_hex = std.fmt.bytesToHex(digest, .lower);
         defer secureZero(hash_hex[0..]);
 
-        // A leftover token record after rotation or revocation is not authority.
-        // Require the account's current binding before accepting its credential.
         var acct_key_buf: [session_token_account_key_max]u8 = undefined;
         const acct_key = sessionTokenAccountKey(&acct_key_buf, key.asSlice()) orelse return null;
         const current_hash = self.store.family(.props).get(acct_key) orelse return null;
@@ -2858,8 +2900,7 @@ pub const Services = struct {
         if (record.hash.len != stored_hash.len) return null;
         @memcpy(&stored_hash, record.hash);
         defer secureZero(stored_hash[0..]);
-        const hash_ok = std.crypto.timing_safe.eql([hash_hex_len]u8, stored_hash, hash_hex);
-        if (!hash_ok) return null;
+        if (!std.crypto.timing_safe.eql([hash_hex_len]u8, stored_hash, hash_hex)) return null;
 
         const acct_value = self.store.family(.accounts).get(key.asSlice()) orelse return null;
         const acct_record = decodeAccount(acct_value) catch return null;

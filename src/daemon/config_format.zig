@@ -282,6 +282,9 @@ pub const Config = struct {
         revoked_blake3: []const [std.crypto.hash.Blake3.digest_length]u8 = &.{},
         /// Plugin names refused by the local trust policy / kill-switch.
         disabled_plugins: []const []const u8 = &.{},
+        /// Explicitly allow loading unpinned/unsigned `.wasm` modules when
+        /// `registry` is empty. Defaults to false (fail-closed).
+        allow_unpinned: bool = false,
     };
 
     pub const OperSection = struct {
@@ -1530,6 +1533,7 @@ pub fn parseToml(allocator: std.mem.Allocator, source: []const u8, resolver: Res
     if (try optBool(&doc, "oper.auto_override")) |b| cfg.oper.auto_override = b;
     if (try optBool(&doc, "oper.two_person_rule")) |b| cfg.oper.two_person_rule = b;
     try setOpt(allocator, resolver, doc.getString("wasm.plugin_dir"), &cfg.wasm.plugin_dir);
+    if (try optBool(&doc, "wasm.allow_unpinned")) |b| cfg.wasm.allow_unpinned = b;
     cfg.wasm.max_plugin_bytes = @intCast(try uintField(doc, "wasm.max_plugin_bytes", cfg.wasm.max_plugin_bytes, 1024, 64 * 1024 * 1024));
     cfg.wasm.max_memory_bytes = @intCast(try uintField(doc, "wasm.max_memory_bytes", cfg.wasm.max_memory_bytes, 64 * 1024, 16 * 1024 * 1024));
     cfg.wasm.default_fuel = try uintField(doc, "wasm.default_fuel", cfg.wasm.default_fuel, 1, 10_000_000);
@@ -3202,6 +3206,7 @@ const reloadable_config_fields = [_][]const u8{
     "wasm.registry",
     "wasm.revoked_blake3",
     "wasm.disabled_plugins",
+    "wasm.allow_unpinned",
     // Cert material is re-read and swapped for new handshakes on REHASH.
     "tls.cert_path",
     "tls.key_path",
@@ -3355,6 +3360,7 @@ test "configFieldClass: provably reloadable fields classify reloadable" {
         "wasm.registry",
         "wasm.revoked_blake3",
         "wasm.disabled_plugins",
+        "wasm.allow_unpinned",
         "tls.cert_path",
         "tls.key_path",
         "tls.dns_name",

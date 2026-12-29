@@ -112,7 +112,7 @@ def main() -> int:
             "[cloak]\nsecret = \"" + secrets.token_urlsafe(32) + "\"\n"
             "[limits]\nnum_shards = 2\n"
             f"[listen]\nhost = \"127.0.0.1\"\nirc = {port}\n"
-            '[wasm]\nplugin_dir = "plugins"\ndefault_fuel = 16384\n'
+            '[wasm]\nplugin_dir = "plugins"\nallow_unpinned = true\ndefault_fuel = 16384\n'
             '[sasl]\nenabled = true\naccount_db = "private/accounts.wal"\n'
             '[accounts]\npbkdf2_rounds = 10000\n'
             '[[oper_groups]]\nname = "netadmin"\nprivileges = ["server_restart", "server_rehash"]\n'

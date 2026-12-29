@@ -89,6 +89,9 @@ pub const Options = struct {
     registry: []const RegistryPin = &.{},
     revoked_hashes: []const [std.crypto.hash.Blake3.digest_length]u8 = &.{},
     disabled_plugins: []const []const u8 = &.{},
+    /// Allow loading unsigned/unpinned `.wasm` modules when `registry` is empty.
+    /// Defaults to false (fail-closed) for `initWithOptions`.
+    allow_unpinned_plugins: bool = false,
 };
 
 pub const PluginSummary = struct {
@@ -109,7 +112,7 @@ pub const Bridge = struct {
     blocked_loads: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) Bridge {
-        return initWithOptions(allocator, .{});
+        return initWithOptions(allocator, .{ .allow_unpinned_plugins = true });
     }
 
     pub fn initWithOptions(allocator: std.mem.Allocator, options: Options) Bridge {
@@ -337,14 +340,18 @@ pub const Bridge = struct {
     }
 
     fn enforceRegistry(self: *Bridge, name: []const u8, wasm: []const u8) !void {
-        if (self.options.registry.len == 0 and self.options.revoked_hashes.len == 0) return;
+        if (self.options.registry.len == 0 and self.options.revoked_hashes.len == 0 and self.options.allow_unpinned_plugins) return;
         var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
         std.crypto.hash.Blake3.hash(wasm, &digest, .{});
         if (self.hashRevoked(digest)) {
             self.blocked_loads += 1;
             return error.PluginHashRevoked;
         }
-        if (self.options.registry.len == 0) return;
+        if (self.options.registry.len == 0) {
+            if (self.options.allow_unpinned_plugins) return;
+            self.blocked_loads += 1;
+            return error.PluginUnpinned;
+        }
         const pin = self.findRegistryPin(name) orelse {
             self.blocked_loads += 1;
             return error.PluginUnpinned;
@@ -1013,6 +1020,7 @@ test "trust tiers gate privileged host capabilities and hook intents" {
     std.crypto.hash.Blake3.hash(&denied_wasm, &deny_digest, .{});
     var unlisted = Bridge.initWithOptions(std.testing.allocator, .{
         .allowed_caps = abi.CapabilitySet.initMany(&.{.store}),
+        .allow_unpinned_plugins = true,
     });
     defer unlisted.deinit();
     try unlisted.loadBytes("STORE", &denied_wasm);
@@ -1042,6 +1050,7 @@ test "privileged message-content intent is explicit and verified-tier gated" {
 
     var unlisted = Bridge.initWithOptions(std.testing.allocator, .{
         .allowed_intents = abi.IntentSet.initMany(&.{.message_content}),
+        .allow_unpinned_plugins = true,
     });
     defer unlisted.deinit();
     try unlisted.loadBytes("reader", &intent_wasm_bytes);

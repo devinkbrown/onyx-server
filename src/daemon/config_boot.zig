@@ -280,6 +280,7 @@ pub fn mapToServerConfig(cfg: config_format.Config, base: server.Config) server.
     out.wasm_registry = cfg.wasm.registry;
     out.wasm_revoked_hashes = cfg.wasm.revoked_blake3;
     out.wasm_disabled_plugins = cfg.wasm.disabled_plugins;
+    out.wasm_allow_unpinned = cfg.wasm.allow_unpinned;
     if (cfg.listen.irc != 0) out.port = cfg.listen.irc;
     if (cfg.listen.host.len != 0) out.host = cfg.listen.host;
     if (cfg.listen.s2s != 0) out.s2s_port = cfg.listen.s2s;

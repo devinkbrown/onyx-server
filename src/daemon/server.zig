@@ -2161,6 +2161,9 @@ pub const Config = struct {
     /// Plugin names refused by the local trust policy / kill-switch.
     /// `[wasm] disabled_plugins`.
     wasm_disabled_plugins: []const []const u8 = &.{},
+    /// Allow loading unsigned/unpinned `.wasm` modules when `wasm_registry` is
+    /// empty. `[wasm] allow_unpinned`. Defaults to false (fail-closed).
+    wasm_allow_unpinned: bool = false,
     /// Maximum stored channel topic length in bytes (advertised as TOPICLEN and
     /// enforced by handleTopic). Configurable via `[limits] topiclen`.
     topiclen: u32 = 390,
@@ -7257,6 +7260,7 @@ pub const LinuxServer = struct {
                 .registry = config.wasm_registry,
                 .revoked_hashes = config.wasm_revoked_hashes,
                 .disabled_plugins = config.wasm_disabled_plugins,
+                .allow_unpinned_plugins = config.wasm_allow_unpinned,
             }),
             .relay_seen = message_relay.SeenSet.init(allocator, 4096),
             .access_event_seen = message_relay_v2.SeenSet.init(allocator, 4096),
@@ -9851,10 +9855,16 @@ pub const LinuxServer = struct {
         try self.prepareMediaRoutingOwner();
     }
 
-    fn historyHttpsRead(ptr: *anyopaque, account: []const u8, target: []const u8, out: []u8) error{Denied}!usize {
+    fn historyHttpsRead(ptr: *anyopaque, bearer: []const u8, target: []const u8, out: []u8) error{Denied}!usize {
         const server: *LinuxServer = @ptrCast(@alignCast(ptr));
+        var account_buf: [128]u8 = undefined;
+        // Acquire World read lock across client/session visibility lookup and
+        // inner history spinlock (matches outer->inner lock order).
+        server.world.lockRead();
+        defer server.world.unlockRead();
+        const account = server.authenticateHistoryBearerLocked(bearer, &account_buf) orelse return error.Denied;
         var msgs: [8]lotus.Message = undefined;
-        const rows = try server.readAccountHistory(account, target, &msgs);
+        const rows = try server.readAccountHistoryLocked(account, target, &msgs);
         var n: usize = 0;
         for (rows) |row| {
             if (n >= out.len) break;
@@ -9862,6 +9872,24 @@ pub const LinuxServer = struct {
             n += line.len;
         }
         return n;
+    }
+
+    fn authenticateHistoryBearerLocked(self: *LinuxServer, bearer: []const u8, account_out: []u8) ?[]const u8 {
+        if (bearer.len == 0) return null;
+        if (std.mem.startsWith(u8, bearer, "sst_")) {
+            const svc = self.account_services orelse return null;
+            const now_unix: i64 = @intCast(@divTrunc(@max(@as(i64, 0), self.nowMs()), 1000));
+            return svc.lookupAccountBySessionToken(bearer, now_unix, account_out);
+        }
+        if (bearer.len == @sizeOf(sessions_mod.Token) * 2) {
+            var token: sessions_mod.Token = undefined;
+            defer std.crypto.secureZero(u8, &token);
+            _ = std.fmt.hexToBytes(&token, bearer) catch return null;
+            if (tokenIsNull(token)) return null;
+            const match = self.sessions.findByTokenInto(token, account_out) orelse return null;
+            return match.account;
+        }
+        return null;
     }
 
     pub fn deinit(self: *LinuxServer) void {
@@ -27870,6 +27898,12 @@ pub const LinuxServer = struct {
     /// Bodies the live account can already read with CHATHISTORY. A missing
     /// session or a failed visibility check is a denial, not an empty room.
     pub fn readAccountHistory(self: *LinuxServer, account: []const u8, target: []const u8, out: []lotus.Message) error{Denied}![]const lotus.Message {
+        self.world.lockRead();
+        defer self.world.unlockRead();
+        return self.readAccountHistoryLocked(account, target, out);
+    }
+
+    fn readAccountHistoryLocked(self: *LinuxServer, account: []const u8, target: []const u8, out: []lotus.Message) error{Denied}![]const lotus.Message {
         const live = self.connForAccount(account) orelse return error.Denied;
         if (self.historyView(live.id, live.conn, target) != .allow) return error.Denied;
         if (world_model.isChannelName(target)) {
@@ -27877,6 +27911,8 @@ pub const LinuxServer = struct {
         }
         var key_buf: [320]u8 = undefined;
         const store_target = self.historyKeyForTarget(live.conn, target, &key_buf);
+        lockSpin(&self.relay_v2_replay_mu);
+        defer self.relay_v2_replay_mu.unlock();
         return self.history.latest(store_target, out.len, out) catch return error.Denied;
     }
 
@@ -49306,6 +49342,7 @@ pub const LinuxServer = struct {
         self.config.wasm_registry = parsed.wasm.registry;
         self.config.wasm_revoked_hashes = parsed.wasm.revoked_blake3;
         self.config.wasm_disabled_plugins = parsed.wasm.disabled_plugins;
+        self.config.wasm_allow_unpinned = parsed.wasm.allow_unpinned;
         self.wasm.deinit();
         self.wasm = wasm_bridge.Bridge.initWithOptions(self.allocator, .{
             .max_plugin_bytes = self.config.wasm_max_plugin_bytes,
@@ -49316,6 +49353,7 @@ pub const LinuxServer = struct {
             .registry = self.config.wasm_registry,
             .revoked_hashes = self.config.wasm_revoked_hashes,
             .disabled_plugins = self.config.wasm_disabled_plugins,
+            .allow_unpinned_plugins = self.config.wasm_allow_unpinned,
         });
         self.loadWasmPlugins();
     }
@@ -54466,6 +54504,10 @@ pub fn monitorNumeric(n: monitor.MonitorNumeric) Numeric {
 /// connection. `ctx` is the per-invocation `*module_core.Core`. A plugin reply is
 /// framed as a server NOTICE to the requesting client.
 pub fn wasmReplyCb(ctx: *anyopaque, text: []const u8) void {
+    if (std.mem.indexOfAny(u8, text, "\r\n\x00") != null) {
+        srvLog("onyx-server: wasm-plugin: dropped reply containing control byte\n", .{});
+        return;
+    }
     const core: *module_core.Core = @ptrCast(@alignCast(ctx));
     var buf: [600]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, ":{s} NOTICE {s} :{s}\r\n", .{ protocol_inventory.currentServerName(), core.conn.session.displayName(), text }) catch return;

@@ -78,7 +78,7 @@ def probe(binary):
         config.write_text("\n".join((
             "[node]", "id = 1", "",
             "[listen]", f'host = "{HOST}"', f"irc = {port}", "",
-            "[wasm]", 'plugin_dir = "plugins"', "",
+            "[wasm]", 'plugin_dir = "plugins"', "allow_unpinned = true", "",
         )), encoding="utf-8")
 
         checked = run_cli(binary, run_dir, "--check-config", config)

@@ -124,7 +124,7 @@ pub fn handleRequest(request: []const u8, reader: Reader, body_buf: []u8, out: [
     const prefix = "Bearer ";
     if (auth.len <= prefix.len or !std.ascii.startsWithIgnoreCase(auth, prefix)) return writeResponse(401, "account required\n", out);
     const account = std.mem.trim(u8, auth[prefix.len..], " ");
-    if (account.len == 0 or account.len > 64) return writeResponse(401, "account required\n", out);
+    if (account.len == 0 or account.len > 256) return writeResponse(401, "account required\n", out);
     const n = reader.readFn(reader.ptr, account, target, body_buf) catch return writeResponse(403, "denied\n", out);
     return writeResponse(200, body_buf[0..n], out);
 }

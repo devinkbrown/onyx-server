@@ -19,6 +19,8 @@ pub const Error = error{
     TypeMismatch,
     UnknownExport,
     StackUnderflow,
+    OperandStackOverflow,
+    CallStackExhausted,
     LocalOutOfBounds,
     MemoryLimitExceeded,
     MemoryOutOfBounds,
@@ -26,6 +28,9 @@ pub const Error = error{
     UnknownImport,
     HostCallDenied,
 } || std.mem.Allocator.Error;
+
+pub const max_call_depth: u32 = 64;
+pub const max_stack_depth: usize = 1024;
 
 pub const Value = union(enum) { i32: u32 };
 pub const Config = struct { max_memory_bytes: usize = 64 * 1024 };
@@ -116,7 +121,7 @@ pub const Instance = struct {
     pub fn callWithHostcalls(self: *Instance, export_name: []const u8, args: []const Value, fuel: u64, host: ?HostCall) Error!?Value {
         const func_index = self.exportedFunction(export_name) orelse return error.UnknownExport;
         var remaining_fuel = fuel;
-        return self.executeCombined(func_index, args, &remaining_fuel, host);
+        return self.executeCombined(func_index, args, &remaining_fuel, host, 0);
     }
 
     pub fn memorySlice(self: *const Instance, ptr: u32, len: u32) Error![]const u8 {
@@ -133,14 +138,15 @@ pub const Instance = struct {
         return null;
     }
 
-    fn executeCombined(self: *Instance, func_index: u32, args: []const Value, fuel: *u64, host: ?HostCall) Error!?Value {
+    fn executeCombined(self: *Instance, func_index: u32, args: []const Value, fuel: *u64, host: ?HostCall, depth: u32) Error!?Value {
+        if (depth >= max_call_depth) return error.CallStackExhausted;
         if (func_index < self.imports.len) return self.callImport(@intCast(func_index), args, host);
         const defined_index: usize = @intCast(func_index - @as(u32, @intCast(self.imports.len)));
         if (defined_index >= self.functions.len) return error.MalformedModule;
-        return self.executeDefined(defined_index, args, fuel, host);
+        return self.executeDefined(defined_index, args, fuel, host, depth);
     }
 
-    fn executeDefined(self: *Instance, func_index: usize, args: []const Value, fuel: *u64, host: ?HostCall) Error!?Value {
+    fn executeDefined(self: *Instance, func_index: usize, args: []const Value, fuel: *u64, host: ?HostCall, depth: u32) Error!?Value {
         const func = self.functions[func_index];
         const ty = self.types[@intCast(func.type_index)];
         if (args.len != ty.params.len) return error.TypeMismatch;
@@ -162,9 +168,9 @@ pub const Instance = struct {
                 0x01 => {}, // nop
                 0x0b => return finish(ty, &stack),
                 0x0f => return finish(ty, &stack),
-                0x10 => try self.executeCall(&stack, try reader.readU32(), fuel, host),
+                0x10 => try self.executeCall(&stack, try reader.readU32(), fuel, host, depth),
                 0x1a => _ = try pop(&stack),
-                0x20 => try stack.append(self.allocator, try getLocal(locals, try reader.readU32())),
+                0x20 => try push(self.allocator, &stack, try getLocal(locals, try reader.readU32())),
                 0x21 => try setLocal(locals, try reader.readU32(), try pop(&stack)),
                 0x22 => {
                     const index = try reader.readU32();
@@ -175,7 +181,7 @@ pub const Instance = struct {
                     _ = try reader.readU32(); // alignment
                     const offset = try reader.readU32();
                     const addr = (try pop(&stack)).i32;
-                    try stack.append(self.allocator, .{ .i32 = try self.loadI32(addr, offset) });
+                    try push(self.allocator, &stack, .{ .i32 = try self.loadI32(addr, offset) });
                 },
                 0x36 => {
                     _ = try reader.readU32(); // alignment
@@ -184,7 +190,7 @@ pub const Instance = struct {
                     const addr = (try pop(&stack)).i32;
                     try self.storeI32(addr, offset, value);
                 },
-                0x41 => try stack.append(self.allocator, .{ .i32 = @bitCast(try reader.readI32()) }),
+                0x41 => try push(self.allocator, &stack, .{ .i32 = @bitCast(try reader.readI32()) }),
                 0x45 => try unaryI32(self.allocator, &stack, eqz),
                 0x6a => try binaryI32(self.allocator, &stack, add),
                 0x6b => try binaryI32(self.allocator, &stack, sub),
@@ -195,7 +201,7 @@ pub const Instance = struct {
         return error.MalformedModule;
     }
 
-    fn executeCall(self: *Instance, stack: *std.ArrayList(Value), func_index: u32, fuel: *u64, host: ?HostCall) Error!void {
+    fn executeCall(self: *Instance, stack: *std.ArrayList(Value), func_index: u32, fuel: *u64, host: ?HostCall, depth: u32) Error!void {
         const ty = try self.functionType(func_index);
         const call_args = try self.allocator.alloc(Value, ty.params.len);
         defer self.allocator.free(call_args);
@@ -204,11 +210,11 @@ pub const Instance = struct {
             i -= 1;
             call_args[i] = try pop(stack);
         }
-        const result = try self.executeCombined(func_index, call_args, fuel, host);
+        const result = try self.executeCombined(func_index, call_args, fuel, host, depth + 1);
         if (ty.results.len == 0) {
             if (result != null) return error.TypeMismatch;
         } else {
-            try stack.append(self.allocator, result orelse return error.TypeMismatch);
+            try push(self.allocator, stack, result orelse return error.TypeMismatch);
         }
     }
 
@@ -270,6 +276,11 @@ fn setLocal(locals: []Value, index: u32, value: Value) Error!void {
     locals[@intCast(index)] = value;
 }
 
+fn push(allocator: std.mem.Allocator, stack: *std.ArrayList(Value), value: Value) Error!void {
+    if (stack.items.len >= max_stack_depth) return error.OperandStackOverflow;
+    try stack.append(allocator, value);
+}
+
 fn pop(stack: *std.ArrayList(Value)) Error!Value {
     if (stack.items.len == 0) return error.StackUnderflow;
     return stack.pop().?;
@@ -282,13 +293,13 @@ fn peek(stack: *std.ArrayList(Value)) Error!Value {
 
 fn unaryI32(allocator: std.mem.Allocator, stack: *std.ArrayList(Value), op: fn (u32) u32) Error!void {
     const value = (try pop(stack)).i32;
-    try stack.append(allocator, .{ .i32 = op(value) });
+    try push(allocator, stack, .{ .i32 = op(value) });
 }
 
 fn binaryI32(allocator: std.mem.Allocator, stack: *std.ArrayList(Value), op: fn (u32, u32) u32) Error!void {
     const rhs = (try pop(stack)).i32;
     const lhs = (try pop(stack)).i32;
-    try stack.append(allocator, .{ .i32 = op(lhs, rhs) });
+    try push(allocator, stack, .{ .i32 = op(lhs, rhs) });
 }
 
 fn add(a: u32, b: u32) u32 {
@@ -540,4 +551,45 @@ test "hand assembled add function runs and fuel exhaustion traps" {
     const result = (try instance.call("add", &.{ .{ .i32 = 20 }, .{ .i32 = 22 } }, 16)).?;
     try std.testing.expectEqual(@as(u32, 42), result.i32);
     try std.testing.expectError(error.FuelExhausted, instance.call("add", &.{ .{ .i32 = 1 }, .{ .i32 = 2 } }, 2));
+}
+
+test "self-recursive function traps with CallStackExhausted before host stack overflow" {
+    const recurse_wasm = [_]u8{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
+        0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 'r',  0x00,
+        0x00, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x10, 0x00,
+        0x0b,
+    };
+    var instance = try Instance.init(std.testing.allocator, &recurse_wasm, .{});
+    defer instance.deinit();
+    try std.testing.expectError(error.CallStackExhausted, instance.call("r", &.{}, 1_000_000));
+}
+
+test "deep operand pushes trap with OperandStackOverflow" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    try buf.appendSlice(std.testing.allocator, &.{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
+        0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 'p',  0x00,
+        0x00,
+    });
+    const pushes = max_stack_depth + 1;
+    const body_len = 1 + pushes * 2 + 1; // 0x00 locals + (i32.const 0) * N + end
+    try buf.append(std.testing.allocator, 0x0a);
+    // Code section size (LEB128): 1 (vec count) + 2 (body len LEB128) + body_len
+    const sec_len = 1 + 2 + body_len;
+    try buf.append(std.testing.allocator, @intCast((sec_len & 0x7f) | 0x80));
+    try buf.append(std.testing.allocator, @intCast(sec_len >> 7));
+    try buf.append(std.testing.allocator, 0x01); // 1 function
+    try buf.append(std.testing.allocator, @intCast((body_len & 0x7f) | 0x80));
+    try buf.append(std.testing.allocator, @intCast(body_len >> 7));
+    try buf.append(std.testing.allocator, 0x00); // 0 local groups
+    for (0..pushes) |_| try buf.appendSlice(std.testing.allocator, &.{ 0x41, 0x00 });
+    try buf.append(std.testing.allocator, 0x0b);
+
+    var instance = try Instance.init(std.testing.allocator, buf.items, .{});
+    defer instance.deinit();
+    try std.testing.expectError(error.OperandStackOverflow, instance.call("p", &.{}, 100_000));
 }

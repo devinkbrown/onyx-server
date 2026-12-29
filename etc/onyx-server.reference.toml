@@ -798,6 +798,9 @@ allow_anonymous = false
 # `.wasm` file is read. Use this for registry trust incidents or emergency
 # rollback without deleting plugin artifacts.
 # disabled_plugins = []
+# Explicitly allow loading unsigned/unpinned `.wasm` modules when `registry`
+# is empty. Defaults to false (fail-closed).
+# allow_unpinned = false
 
 
 # --- [oper] — operator subsystem settings ------------------------------------

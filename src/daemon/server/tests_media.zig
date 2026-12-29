@@ -5788,6 +5788,12 @@ test "GAP-P12 a loopback history read matches CHATHISTORY visibility" {
 
     const member_id = try addTestLocalClient(server, "member", "member");
     const outsider_id = try addTestLocalClient(server, "outsider", "outsider");
+    const member_tok: [16]u8 = @splat(0xaa);
+    const outsider_tok: [16]u8 = @splat(0xbb);
+    const member_hex = std.fmt.bytesToHex(member_tok, .lower);
+    const outsider_hex = std.fmt.bytesToHex(outsider_tok, .lower);
+    _ = try server.sessions.attach("member", monitorIdFromClient(member_id), member_tok, 1_700_000_000);
+    _ = try server.sessions.attach("outsider", monitorIdFromClient(outsider_id), outsider_tok, 1_700_000_000);
     _ = try server.world.join("#room", worldIdFromClient(member_id));
     _ = try server.world.setChannelFlag("#room", .secret, true);
     server.recordHistoryRelayAt("#room", "member!member@localhost", "m1", "PRIVMSG", "visible line", null, server.meshWallMs());
@@ -5814,13 +5820,26 @@ test "GAP-P12 a loopback history read matches CHATHISTORY visibility" {
     try std.testing.expect(port != 0);
 
     var out: [2048]u8 = undefined;
-    const allowed = try gapP12Https(alloc, port, der, "GET /history?target=%23room HTTP/1.1\r\nHost: p12.test\r\nAuthorization: Bearer member\r\nConnection: close\r\n\r\n", &out);
+    var req_buf: [256]u8 = undefined;
+    const member_req = try std.fmt.bufPrint(&req_buf, "GET /history?target=%23room HTTP/1.1\r\nHost: p12.test\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n", .{member_hex});
+    const allowed = try gapP12Https(alloc, port, der, member_req, &out);
     try std.testing.expect(std.mem.indexOf(u8, allowed, " 200 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, allowed, "visible line") != null);
 
-    const denied = try gapP12Https(alloc, port, der, "GET /history?target=%23room HTTP/1.1\r\nHost: p12.test\r\nAuthorization: Bearer outsider\r\nConnection: close\r\n\r\n", &out);
+    const outsider_req = try std.fmt.bufPrint(&req_buf, "GET /history?target=%23room HTTP/1.1\r\nHost: p12.test\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n", .{outsider_hex});
+    const denied = try gapP12Https(alloc, port, der, outsider_req, &out);
     try std.testing.expect(std.mem.indexOf(u8, denied, " 403 ") != null);
     try std.testing.expect(std.mem.indexOf(u8, denied, "visible line") == null);
+
+    // Raw account name must NOT authenticate without a valid session token.
+    const spoofed = try gapP12Https(alloc, port, der, "GET /history?target=%23room HTTP/1.1\r\nHost: p12.test\r\nAuthorization: Bearer member\r\nConnection: close\r\n\r\n", &out);
+    try std.testing.expect(std.mem.indexOf(u8, spoofed, " 403 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spoofed, "visible line") == null);
+
+    // Compatibility-only all-zero sentinel tokens must never authenticate.
+    const zero_tok = try gapP12Https(alloc, port, der, "GET /history?target=%23room HTTP/1.1\r\nHost: p12.test\r\nAuthorization: Bearer 00000000000000000000000000000000\r\nConnection: close\r\n\r\n", &out);
+    try std.testing.expect(std.mem.indexOf(u8, zero_tok, " 403 ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zero_tok, "visible line") == null);
 
     const ghost = try gapP12Https(alloc, port, der, "GET /history?target=%23room HTTP/1.1\r\nHost: p12.test\r\nAuthorization: Bearer ghost\r\nConnection: close\r\n\r\n", &out);
     try std.testing.expect(std.mem.indexOf(u8, ghost, " 403 ") != null);
@@ -5831,7 +5850,41 @@ test "GAP-P12 a loopback history read matches CHATHISTORY visibility" {
     try std.testing.expect(std.mem.indexOf(u8, posted, " 405 ") != null);
 
     server_mod.current_reactor = null;
-    std.debug.print("GAP-P12 branch=loopback HTTPS GET /history returns the lines CHATHISTORY would and a public bind is refused\n", .{});
+    std.debug.print("GAP-P12 branch=loopback HTTPS GET /history requires valid bearer token, matches CHATHISTORY visibility, rejects raw account names, and refuses public bind\n", .{});
+}
+
+test "wasmReplyCb drops CRLF and NUL injection payloads while emitting clean replies" {
+    if (comptime builtin.os.tag != .linux and builtin.os.tag != .openbsd) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    defer server_mod.current_reactor = null;
+    const server = createTestServer(alloc, .{ .host = "127.0.0.1", .port = 0 }) catch |err| switch (err) {
+        error.Unsupported, error.PermissionDenied, error.SocketUnavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer alloc.destroy(server);
+    defer server.deinit();
+    server_mod.current_reactor = &server.reactors[0];
+    const id = try addTestLocalClient(server, "alice", "alice");
+    const conn = server.connFor(id).?;
+    conn.send_armed = true;
+    const parsed = try server_mod.irc_line.parseLine("PING");
+    var core = server_mod.module_core.Core{
+        .services = .{ .allocator = alloc, .config = &server.config },
+        .server = server,
+        .id = id,
+        .conn = conn,
+        .parsed = &parsed,
+        .line = "PING",
+    };
+    conn.send_len = 0;
+    server_mod.wasmReplyCb(&core, "ok\r\nPRIVMSG #ops :pwned");
+    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
+    server_mod.wasmReplyCb(&core, "ok\nPRIVMSG #ops :pwned");
+    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
+    server_mod.wasmReplyCb(&core, "ok\x00smuggled");
+    try std.testing.expectEqual(@as(usize, 0), conn.send_len);
+    server_mod.wasmReplyCb(&core, "hello");
+    try std.testing.expect(std.mem.indexOf(u8, conn.send_buf[0..conn.send_len], "NOTICE alice :hello\r\n") != null);
 }
 
 test "GAP-K4 a sealed room refuses the clear roster and an ordinary room still lists it" {
