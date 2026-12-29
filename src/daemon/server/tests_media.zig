@@ -5642,8 +5642,9 @@ test "GAP-P11 IRCX screens name a handler or a divergence" {
     const channel_src = @embedFile("channel_core_cmd.zig");
     const query_src = @embedFile("query_who_cmd.zig");
     const event_src = @embedFile("event_cmd.zig");
+    const names_src = @embedFile("names_projection.zig");
     const listx_line = gapP11HandlerLine(query_src, "pub fn handleListx(", "pub fn handleListx(") orelse return error.TestUnexpectedResult;
-    const auditorium_line = gapP11HandlerLine(src, "    pub fn sendNamesWithProjection(", "auditorium.visibleTo") orelse return error.TestUnexpectedResult;
+    const auditorium_line = gapP11HandlerLine(names_src, "pub fn sendNamesWithProjection(", "auditorium.visibleTo") orelse return error.TestUnexpectedResult;
     const hidden_line = gapP11HandlerLine(channel_src, "pub fn handleNames(", "isHidden(channel)") orelse return error.TestUnexpectedResult;
     const event_line = gapP11HandlerLine(event_src, "pub fn handleEvent(", "IrcxEventType.parse(params[1])") orelse return error.TestUnexpectedResult;
     const data_line = gapP11HandlerLine(src, "    pub fn handleData(", "pub fn handleData(") orelse return error.TestUnexpectedResult;
@@ -5654,7 +5655,7 @@ test "GAP-P11 IRCX screens name a handler or a divergence" {
 
     server_mod.current_reactor = null;
     std.debug.print("GAP-P11 row=LISTX handler=src/daemon/server/query_who_cmd.zig:{d} test=GAP-P0c remote LISTX carries the peer topic\n", .{listx_line});
-    std.debug.print("GAP-P11 row=NAMES +x handler=src/daemon/server.zig:{d} test=threaded server: +x auditorium hides regular members in NAMES\n", .{auditorium_line});
+    std.debug.print("GAP-P11 row=NAMES +x handler=src/daemon/server/names_projection.zig:{d} test=threaded server: +x auditorium hides regular members in NAMES\n", .{auditorium_line});
     std.debug.print("GAP-P11 row=NAMES +h handler=src/daemon/server/channel_core_cmd.zig:{d} test=GAP-P11 IRCX screens name a handler or a divergence\n", .{hidden_line});
     std.debug.print("GAP-P11 row=EVENT CHANNEL handler=src/daemon/server/event_cmd.zig:{d} test=GAP-P11 IRCX screens name a handler or a divergence\n", .{event_line});
     std.debug.print("GAP-P11 row=DATA handler=src/daemon/server.zig:{d} test=threaded server: +V NOCOMICDATA refuses non-op DATA with 531\n", .{data_line});
