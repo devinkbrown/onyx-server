@@ -76,12 +76,17 @@ roots with bounded parallel workers. Cached lanes reuse a root binary for
 runtime selections; documentation-only commits no longer invalidate test
 version metadata. Windows and cross targets retain their documented graphs.
 
-The complete `0.13.0+8e945617ce8a` Debug and ReleaseSafe gates each executed
-**13,115 tests: 12,798 passed, 317 skipped, zero failures, leaks or log errors**
-alongside `ct-check` (ReleaseFast `max|t| <= 2.10`, ReleaseSafe `max|t| <= 2.16`),
-strict OpenSSL 3.5.9 interop (`64/64`), `setup_tls_smoke.py` (`6/6`), and
-`armor_pq_interop.py`. Cold ReleaseSafe compilation remains expensive. Exact
-provenance and limits are in the
+The complete `0.13.0+c0e0f2674953` (2026-12-29) 50-wave ReleaseSafe rollout
+executed **13,164 Debug `all-checks` tests (12,855 passed, 308 skipped; fuzz
+101/101; BoGo shim 21/21)** alongside expanded `ct-check` (**15/15** primitives
+in ReleaseFast `max|t| <= 2.57` and ReleaseSafe `max|t| <= 8.33`), ReleaseSafe
+`test-smoke` / `test-cli` (`133/133`) / `test-exploit` (`179/179`), 5-target
+cross-compilation + WASM checks, and live dual-node mesh/TLS acceptance
+(including `X25519MLKEM768` verification); see
+[production paths](docs/ops/onyx-server-paths.md#current-fleet) and [NEWS](NEWS.md).
+The preceding `0.13.0+8e945617ce8a` Debug/ReleaseSafe post-quantum baseline
+(**13,115 tests: 12,798 passed, 317 skipped**, OpenSSL 3.5.9 interop `64/64`)
+remains documented in the
 [0.13.0+8e945617ce8a release record](docs/audit/release-0.13.0-post-quantum-2026-12-21.md);
 earlier test-speed measurements are in the
 [2026-11-03 report](docs/audit/release-and-test-speed-2026-11-03.md).

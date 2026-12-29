@@ -262,15 +262,17 @@ ECDSA P-256/SHA-256, and RSA-PSS-RSAE-SHA256.
 `zig build` produces a second binary alongside the daemon: `zig-out/bin/armor`, a standalone openssl-parity crypto toolkit backed by the same pure-Zig substrate the daemon uses (`build.zig`, `src/cli/armor_main.zig`). It is convenient for generating and inspecting the certificate material the `[tls]` block consumes without pulling in OpenSSL.
 
 ```sh
-armor genpkey -algorithm ec -out key.pem            # ECDSA P-256 private key (file mode 0600)
-armor req -key key.pem -cn irc.example.net -out csr.pem   # PKCS#10 CSR from the key
-armor x509 -in cert.pem -text                       # decode/print a certificate
-armor x509 -in cert.pem -fingerprint                # SHA-256 fingerprint + SPKI pin
-armor verify -CAfile ca.pem cert.pem                # verify a chain against a CA bundle
-armor ciphers                                       # list supported suites, groups, sig schemes
-armor dgst -sha256 file                             # digest (HMAC key is read from a file, never argv)
-armor asn1parse -in cert.der                        # dump a DER structure
-armor ocsp -in response.der -inform DER -text       # inspect a stapled OCSP response
+armor genpkey -algorithm ec -out key.pem                    # ECDSA P-256 private key (file mode 0600)
+armor genpkey -algorithm mldsa65 -out pq-key.pem            # RFC 9881 ML-DSA-44/65/87 seed-only PKCS#8 key
+armor req -key key.pem -cn irc.example.net -out csr.pem     # PKCS#10 CSR (P-256, Ed25519, or ML-DSA-44/65/87)
+armor req -x509 -key key.pem -cn irc.example.net -days 365 -out cert.pem  # self-signed X.509 v3 cert (add -ca for a CA cert)
+armor x509 -in cert.pem -text                               # decode/print a certificate
+armor x509 -in cert.pem -fingerprint                        # SHA-256 fingerprint + SPKI pin
+armor verify -CAfile ca.pem cert.pem                        # verify a chain against a CA bundle
+armor ciphers                                               # list supported suites, groups, sig schemes
+armor dgst -sha256 file                                     # digest (HMAC key is read from a file, never argv)
+armor asn1parse -in cert.der                                # dump a DER structure
+armor ocsp -in response.der -inform DER -text               # inspect a stapled OCSP response
 armor ocsp -in response.der -inform DER -verify -CAfile ca.pem
 armor crl -in revoked.crl -inform DER -verify -CAfile ca.pem
 ```

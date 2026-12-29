@@ -11,7 +11,21 @@ A source-only line is dated when the manifest changes and says so.
 
 ---
 
-## Unreleased — Kernel TLS (kTLS) offload removed (security)
+## 0.13.0+c0e0f2674953 — 50-wave audit hardening, kTLS removal, PQC CLI, modularization, and ReleaseSafe rollout (2026-12-29)
+
+- **Deployed live (2026-12-29):** Reproducible static `ReleaseSafe`
+  (`x86_64-linux-musl`, `-Dcpu=baseline`) binary `0.13.0+c0e0f2674953`
+  (SHA-256 `99303a3c9675…`) rolled out sequentially to `ircx.us` and
+  `eshmaki.me` with post-deploy mesh health, bidirectional CA-verified TLS
+  chat, and `X25519MLKEM768` acceptance. Follow-up commit `60485484` hardened
+  `argv[1]` dispatch in `src/main.zig` into an exhaustive `FirstArgKind` enum
+  `switch` with unit tests and added a mandatory predecessor → successor
+  `tools/upgrade_smoke.py` gate to
+  [mesh-metrics-deploy-checklist.md](docs/ops/mesh-metrics-deploy-checklist.md).
+  The standalone [ArmorTLS](https://github.com/devinkbrown/ArmorTLS) library
+  was synced to `v0.3.0` (`b774310`) from `0.13.0+60485484`.
+
+### Kernel TLS (kTLS) offload removed (security)
 
 - **Linux and FreeBSD kernel TLS offload is gone.** The kernel TLS code has had
   serious vulnerabilities: local privilege escalation (CVE-2026-145930,
@@ -49,7 +63,7 @@ A source-only line is dated when the manifest changes and says so.
 
 ---
 
-## Unreleased — 50-wave audit hardening, PQC CLI, modularization, and ReleaseSafe packaging
+### 50-wave audit hardening, PQC CLI, modularization, and ReleaseSafe packaging
 
 - **Security, crypto, TLS, mTLS, and post-quantum CLI:**
   - Expanded `ct-check` to 15 constant-time primitives, added constant-time

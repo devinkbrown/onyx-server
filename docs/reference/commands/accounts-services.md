@@ -52,14 +52,14 @@ When exact credentials are enabled and the canonical session has detached, the s
 
 ## TOTP
 
-- Syntax: `TOTP <ENROLL | CONFIRM <code> | DISABLE | STATUS>`
-- Description: Manages the logged-in account's TOTP (RFC 6238) two-factor authentication. `ENROLL` mints a 160-bit shared secret and returns it plus an `otpauth://` URI for an authenticator app (requires a TLS link — the secret must not cross plaintext). `CONFIRM <code>` activates the enrollment after verifying a code and durably saves the secret. `DISABLE` removes it. `STATUS` reports active/pending/disabled. Enabling or disabling 2FA revokes any existing SASL session token. Once active, every login path enforces the second factor: `IDENTIFY` requires the code; knowledge-factor SASL (PLAIN/SCRAM, over both IRCv3 `AUTHENTICATE` and IRCX `AUTH`) is refused with a pointer to use `IDENTIFY`. EXTERNAL, OAUTHBEARER, and SESSION-TOKEN are not gated by TOTP.
+- Syntax: `TOTP <ENROLL [<current-password> [<2fa-code>]] | CONFIRM <code> | DISABLE | STATUS>`
+- Description: Manages the logged-in account's TOTP (RFC 6238) two-factor authentication. `ENROLL` mints a 160-bit shared secret and returns it plus an `otpauth://` URI for an authenticator app (requires a TLS link — the secret must not cross plaintext — plus step-up verification: current password on password sessions, or an already-strong passkey/SASL EXTERNAL session). `CONFIRM <code>` activates the enrollment after verifying a code and durably saves the secret. `DISABLE` removes it. `STATUS` reports active/pending/disabled. Enabling or disabling 2FA revokes any existing SASL session token. Once active, every login path enforces the second factor: `IDENTIFY` requires the code; knowledge-factor SASL (PLAIN/SCRAM, over both IRCv3 `AUTHENTICATE` and IRCX `AUTH`) is refused with a pointer to use `IDENTIFY`. EXTERNAL, OAUTHBEARER, and SESSION-TOKEN are not gated by TOTP.
 - Privileges: Registered client logged in to an account.
-- Parameters: A subcommand; `CONFIRM` additionally takes the current 6-digit code.
+- Parameters: A subcommand; `ENROLL` takes `[<current-password> [<2fa-code>]]` on password sessions; `CONFIRM` takes the current 6-digit code.
 - Replies: Server `NOTICE` lines (secret + otpauth URI on `ENROLL`; status/confirmation otherwise).
-- Errors: IRCv3 `FAIL TOTP` with `ACCOUNT_REQUIRED`, `TEMPORARILY_UNAVAILABLE`, `INSECURE_TRANSPORT` (ENROLL off TLS), `ALREADY_ENROLLED`, `NEED_MORE_PARAMS`, `INVALID_CODE`, `NO_PENDING`, `INVALID_SUBCOMMAND`.
-- Example: `TOTP ENROLL` then `TOTP CONFIRM 492817`
-- Sources: `src/daemon/modules/accounts.zig`, `src/daemon/server.zig` (`handleTotp`), `src/daemon/totp_auth.zig`
+- Errors: `ERR_PASSWDMISMATCH 464`, IRCv3 `FAIL TOTP` with `ACCOUNT_REQUIRED`, `TEMPORARILY_UNAVAILABLE`, `INSECURE_TRANSPORT` (ENROLL off TLS), `STEPUP_REQUIRED`, `ALREADY_ENROLLED`, `NEED_MORE_PARAMS`, `INVALID_CODE`, `NO_PENDING`, `INVALID_SUBCOMMAND`.
+- Example: `TOTP ENROLL correct-horse` then `TOTP CONFIRM 492817`
+- Sources: `src/daemon/modules/accounts.zig`, `src/daemon/server/misc_user_cmd.zig` (`handleTotp`), `src/daemon/totp_auth.zig`
 
 ## LOGOUT
 
@@ -332,13 +332,13 @@ See [the enrollment checks and command handlers](../../../src/daemon/server/acco
 
 ## RECOVERYCODES
 
-- Syntax: `RECOVERYCODES STATUS | GENERATE [password] | CLEAR [password] | LOGIN <account> <code>`
-- Description: Generates a replacement set of single-use account recovery codes, reports the remaining count, clears the set, or consumes one code to log in without a password or TOTP. Generated codes are shown once as `XXXXX-XXXXX` and are never listed again. `GENERATE` requires TLS; the optional password re-checks the logged-in account.
+- Syntax: `RECOVERYCODES STATUS | GENERATE [<current-password> [<2fa-code>]] | CLEAR [<current-password> [<2fa-code>]] | LOGIN <account> <code>`
+- Description: Generates a replacement set of single-use account recovery codes, reports the remaining count, clears the set, or consumes one code to log in without a password or TOTP. Generated codes are shown once as `XXXXX-XXXXX` and are never listed again. `GENERATE` requires TLS; both `GENERATE` and `CLEAR` require credential step-up (`<current-password>` and `<2fa-code>` if TOTP is enabled on password sessions, or an already-strong passkey/SASL EXTERNAL session).
 - Privileges: `STATUS`, `GENERATE`, and `CLEAR` require a logged-in account; `LOGIN` is usable while logged out.
 - Replies: Notices with the count/codes or `RECOVERYCODES: login ok`; consumed codes are immediately spent.
-- Errors: `FAIL RECOVERYCODES ACCOUNT_REQUIRED`, `INSECURE_TRANSPORT`, `AUTH_FAILED`, `NEED_MORE_PARAMS`, `INVALID_SUBCOMMAND`, and temporary/internal store errors.
-- Example: `RECOVERYCODES GENERATE` then `RECOVERYCODES LOGIN alice ABCDE-FGHJK`
-- Sources: `src/daemon/modules/accounts.zig`, `src/daemon/server.zig`, `src/daemon/services.zig` recovery-code store
+- Errors: `ERR_PASSWDMISMATCH 464`, `FAIL RECOVERYCODES ACCOUNT_REQUIRED`, `INSECURE_TRANSPORT`, `STEPUP_REQUIRED`, `AUTH_FAILED`, `NEED_MORE_PARAMS`, `INVALID_SUBCOMMAND`, and temporary/internal store errors.
+- Example: `RECOVERYCODES GENERATE correct-horse 492817` then `RECOVERYCODES LOGIN alice ABCDE-FGHJK`
+- Sources: `src/daemon/modules/accounts.zig`, `src/daemon/server/misc_user_cmd.zig`, `src/daemon/services.zig` recovery-code store
 
 ## SETPASS
 
@@ -382,13 +382,13 @@ See [the enrollment checks and command handlers](../../../src/daemon/server/acco
 
 ## WEBAUTHN
 
-- Syntax: `WEBAUTHN STATUS | REGISTER [label] | REGISTER-FINISH <cred-id> <client-data-json> <authdata> [attestation] | AUTH <account> | AUTH-FINISH <cred-id> <client-data-json> <authdata> <signature> | LIST | REMOVE <cred-id> | RENAME <cred-id> :<label> | LOCK`
-- Description: Passkey (WebAuthn) registration and passwordless login. `REGISTER`/`REGISTER-FINISH` bind a credential to the logged-in account; `AUTH`/`AUTH-FINISH` issue and verify a single-use challenge; `LIST`, `REMOVE`, `RENAME`, and `STATUS` manage that account's credentials. `LOCK` refuses password, PLAIN, and SCRAM until a recovery code replaces the password, revokes SASL session tokens, and arms `oper_stepup`. It requires a passkey that is already stored. While that latch is set, a password, SCRAM, recovery-code, or session-token session does not become a network operator. A passkey or EXTERNAL session may. Recovery that replaces the password clears `passkey_only` and leaves the latch set until a later passkey sign-in. `ACCOUNTSET` cannot set or clear either bit. Attestation and user-verification requirements follow `[webauthn]` configuration.
-- Privileges: Registration, management, and `LOCK` require a logged-in account; authentication challenge may name an account while logged out. All ceremonies require a configured WebAuthn relying party and fail closed on malformed base64, origin, RP-ID, credential, or signature data.
+- Syntax: `WEBAUTHN STATUS | REGISTER [label [<current-password> [<2fa-code>]]] | REGISTER-FINISH <cred-id> <client-data-json> <authdata> [attestation] | AUTH <account> | AUTH-FINISH <cred-id> <client-data-json> <authdata> <signature> | LIST | REMOVE <cred-id|label> [<current-password> [<2fa-code>]] | RENAME <cred-id> :<label> | LOCK [<current-password> [<2fa-code>]]`
+- Description: Passkey (WebAuthn) registration and passwordless login. All passkey mutations and ceremonies require TLS (`INSECURE_TRANSPORT` off TLS; only `STATUS` and `LIST` are read-only). `REGISTER`, `REMOVE`, and `LOCK` require credential step-up (current password plus TOTP if enabled on password sessions, or an already-strong passkey/SASL EXTERNAL session). `AUTH` emits `ALLOW-CRED` lines only when the caller is already authenticated to that exact account, preventing unauthenticated account/credential enumeration (discoverable passkeys sign in with an empty allow-list). `LOCK` refuses password, PLAIN, and SCRAM until a recovery code replaces the password, revokes SASL session tokens, and arms `oper_stepup`. It requires a passkey that is already stored. While that latch is set, a password, SCRAM, recovery-code, or session-token session does not become a network operator. A passkey or EXTERNAL session may. Recovery that replaces the password clears `passkey_only` and leaves the latch set until a later passkey sign-in. `ACCOUNTSET` cannot set or clear either bit. Attestation and user-verification requirements follow `[webauthn]` configuration.
+- Privileges: Registration, management, and `LOCK` require a logged-in account over TLS; authentication challenge may name an account while logged out over TLS. All ceremonies require a configured WebAuthn relying party and fail closed on malformed base64, origin, RP-ID, credential, or signature data.
 - Replies: `WEBAUTHN` challenge/allow-credential lines, status/list notices, `WEBAUTHN LOCKED :password login disabled`, and a normal account login notice after a successful assertion.
-- Errors: `FAIL WEBAUTHN NOT_CONFIGURED`, `NOT_LOGGED_IN`, `NO_PENDING`, `BAD_CREDENTIAL_ID`, `BAD_CLIENT_DATA`, `BAD_AUTHDATA`, `BAD_SIGNATURE`, `BAD_ORIGIN`, `RP_MISMATCH`, `ASSERTION_FAILED`, `UNKNOWN_CREDENTIAL`, `CREDENTIAL_ACCOUNT_MISMATCH`, `PASSKEY_REQUIRED`, `INVALID_SUBCOMMAND`, and policy/temporary errors.
-- Example: `WEBAUTHN REGISTER phone`
-- Sources: `src/daemon/modules/accounts.zig`, `src/daemon/server.zig` (`handleWebauthn`), `src/crypto/webauthn.zig`, `src/daemon/webauthn_creds.zig`
+- Errors: `ERR_PASSWDMISMATCH 464`, `FAIL WEBAUTHN NOT_CONFIGURED`, `INSECURE_TRANSPORT`, `STEPUP_REQUIRED`, `NOT_LOGGED_IN`, `NO_PENDING`, `BAD_CREDENTIAL_ID`, `BAD_CLIENT_DATA`, `BAD_AUTHDATA`, `BAD_SIGNATURE`, `BAD_ORIGIN`, `RP_MISMATCH`, `ASSERTION_FAILED`, `UNKNOWN_CREDENTIAL`, `CREDENTIAL_ACCOUNT_MISMATCH`, `PASSKEY_REQUIRED`, `INVALID_SUBCOMMAND`, and policy/temporary errors.
+- Example: `WEBAUTHN REGISTER phone correct-horse`
+- Sources: `src/daemon/modules/accounts.zig`, `src/daemon/server/account_auth_cmd.zig` (`handleWebauthn`), `src/crypto/webauthn.zig`, `src/daemon/webauthn_creds.zig`
 
 ## E2EEGROUP
 
