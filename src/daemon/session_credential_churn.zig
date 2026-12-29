@@ -1569,3 +1569,60 @@ test "Wave 23: SCCH checkpoint round-trips slots, overflow, counters, relative a
     };
     try testing.checkAllAllocationFailures(testing.allocator, DecodeSweep.run, .{wire});
 }
+
+test "Wave 47: SCCH checkpoint rejects every prefix truncation, trailing byte, byte flip, and encode+decode OOM" {
+    var budget = try Budget.init(testing.allocator, .{
+        .capacity = 4,
+        .window_ms = 10_000,
+        .max_fresh_per_window = 2,
+        .max_rotations_per_window = 2,
+    });
+    defer budget.deinit();
+    budget.noteFresh("alice", 1_000);
+    _ = budget.noteRotation("bob", 2_000);
+    const wire = try budget.encodeCheckpoint(testing.allocator, 3_000);
+    defer freeCheckpoint(testing.allocator, wire);
+
+    // Every prefix truncation 0..wire.len must fail closed.
+    for (0..wire.len) |len| {
+        const res = decodeCheckpoint(testing.allocator, wire[0..len], 4_000);
+        if (res) |b_val| {
+            var b = b_val;
+            b.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+
+    // Trailing byte append must fail closed.
+    var extended = try testing.allocator.alloc(u8, wire.len + 1);
+    defer freeCheckpoint(testing.allocator, extended);
+    @memcpy(extended[0..wire.len], wire);
+    extended[wire.len] = 0xaa;
+    try testing.expectError(error.TrailingBytes, decodeCheckpoint(testing.allocator, extended, 4_000));
+
+    // Systematic single-bit flip at every byte position must fail closed.
+    var flipped = try testing.allocator.dupe(u8, wire);
+    defer freeCheckpoint(testing.allocator, flipped);
+    for (0..wire.len) |idx| {
+        flipped[idx] ^= 0x01;
+        const res = decodeCheckpoint(testing.allocator, flipped, 4_000);
+        flipped[idx] ^= 0x01;
+        if (res) |b_val| {
+            var b = b_val;
+            b.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+
+    // Full encodeCheckpoint + decodeCheckpoint OOM-atomicity sweep.
+    const RoundTrip = struct {
+        fn run(allocator: std.mem.Allocator, src: *const Budget) !void {
+            const encoded = try src.encodeCheckpoint(allocator, 3_000);
+            defer freeCheckpoint(allocator, encoded);
+            var decoded = try decodeCheckpoint(allocator, encoded, 4_000);
+            defer decoded.deinit();
+            try testing.expectEqual(src.len, decoded.len);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, RoundTrip.run, .{&budget});
+}

@@ -3089,3 +3089,59 @@ test "Wave 23: handoff_relations accepts optional SCCH and ORST checkpoints and 
     orst_bad_cap.header.min_supported = 2;
     try std.testing.expectError(error.InvalidOfferRetryStamps, validateWithEmptyPolicyStoresForTest(&(base ++ .{orst_bad_cap}), &.{}));
 }
+
+test "Wave 47: handoff_relations rejects truncated/corrupt SCCH, ORST, BGNT, THRD, and SCHD capsules" {
+    const allocator = std.testing.allocator;
+    const empty_event = try testEventSpineReplayCheckpoint(allocator);
+    defer allocator.free(empty_event);
+    const empty_relay = try testRelayV2ReplayCheckpoint(allocator);
+    defer allocator.free(empty_relay);
+    const empty_outbox = try testRelayV2OutboxCheckpoint(allocator);
+    defer allocator.free(empty_outbox);
+    const empty_log = try testRelayV2EventLogCheckpoint(allocator);
+    defer allocator.free(empty_log);
+    const empty_att = try testAttachmentDeliveryCheckpoint(allocator);
+    defer allocator.free(empty_att);
+    const empty_e2ee = try testE2eeGroupMeshAuthorityCheckpoint(allocator);
+    defer allocator.free(empty_e2ee);
+    var event_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_event }};
+    var event_cap = capsule.make(.mesh_checkpoint, &event_field);
+    event_cap.header.min_supported = 2;
+    var relay_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_relay }};
+    var relay_cap = capsule.make(.mesh_checkpoint, &relay_field);
+    relay_cap.header.min_supported = 2;
+    var outbox_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_outbox }};
+    var outbox_cap = capsule.make(.mesh_checkpoint, &outbox_field);
+    outbox_cap.header.min_supported = 2;
+    var event_log_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_log }};
+    var event_log_cap = capsule.make(.mesh_checkpoint, &event_log_field);
+    event_log_cap.header.min_supported = 2;
+    var attachment_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_att }};
+    var attachment_cap = capsule.make(.mesh_checkpoint, &attachment_field);
+    attachment_cap.header.min_supported = 2;
+    var e2ee_field = [_]capsule.Field{.{ .ordinal = 1, .bytes = empty_e2ee }};
+    var e2ee_cap = capsule.make(.mesh_checkpoint, &e2ee_field);
+    e2ee_cap.header.min_supported = 2;
+    const clock = try mesh_clock_snapshot.encode(.{}, 0, .{});
+    var clock_field: [1]capsule.Field = undefined;
+    const clock_cap = testMeshClockCap(&clock, &clock_field);
+    const base = [_]capsule.Capsule{ event_cap, relay_cap, outbox_cap, event_log_cap, attachment_cap, e2ee_cap, clock_cap };
+
+    const cases = [_]struct { bytes: []const u8, err: anyerror }{
+        .{ .bytes = "SCCH\x01\x00\x00\x00", .err = error.InvalidSessionChurn },
+        .{ .bytes = "ORST\x01\x00\x00\x00", .err = error.InvalidOfferRetryStamps },
+        .{ .bytes = "BGNT\x01\x00\x00\x00", .err = error.InvalidBotGrants },
+        .{ .bytes = "THRD\x01\x00\x00\x00", .err = error.InvalidThreads },
+        .{ .bytes = "SCHD\x01\x00\x00\x00", .err = error.InvalidSchedules },
+    };
+    for (cases) |case| {
+        var field = [_]capsule.Field{.{ .ordinal = 1, .bytes = case.bytes }};
+        var cap = capsule.make(.mesh_checkpoint, &field);
+        cap.header.min_supported = 2;
+        try std.testing.expectError(case.err, validateWithEmptyPolicyStoresForTest(&(base ++ .{cap}), &.{}));
+
+        var weak = cap;
+        weak.header.min_supported = 1;
+        try std.testing.expectError(case.err, validateWithEmptyPolicyStoresForTest(&(base ++ .{weak}), &.{}));
+    }
+}

@@ -1060,3 +1060,48 @@ test "Wave 23: ORST checkpoint round-trips tokens, cohort stamps, cursor, and re
     @memcpy(bad_cursor[bad_cursor.len - orst_checksum_len ..], &cursor_mac);
     try testing.expectError(error.InvalidField, validateCheckpoint(bad_cursor));
 }
+
+test "Wave 47: ORST checkpoint rejects every prefix truncation, trailing byte, byte flip, and encode+decode OOM" {
+    var table: StampTable = .{};
+    table.record(@splat(0x41), .{ .epoch = 1, .sequence = 5, .origin_node = 9 }, .none);
+    table.record(@splat(0x42), .{ .epoch = 2, .sequence = 6, .origin_node = 10 }, .{
+        .declared = true,
+        .epoch = 4,
+        .roster_digest = @splat(0xef),
+    });
+    const wire = try table.encodeCheckpoint(testing.allocator);
+    defer freeCheckpoint(testing.allocator, wire);
+
+    for (0..wire.len) |len| {
+        if (StampTable.decodeCheckpoint(wire[0..len])) |_| {
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+
+    var extended = try testing.allocator.alloc(u8, wire.len + 1);
+    defer freeCheckpoint(testing.allocator, extended);
+    @memcpy(extended[0..wire.len], wire);
+    extended[wire.len] = 0x55;
+    try testing.expectError(error.TrailingBytes, StampTable.decodeCheckpoint(extended));
+
+    var flipped = try testing.allocator.dupe(u8, wire);
+    defer freeCheckpoint(testing.allocator, flipped);
+    for (0..wire.len) |idx| {
+        flipped[idx] ^= 0x01;
+        const res = StampTable.decodeCheckpoint(flipped);
+        flipped[idx] ^= 0x01;
+        if (res) |_| {
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+
+    const RoundTrip = struct {
+        fn run(allocator: std.mem.Allocator, src: *const StampTable) !void {
+            const encoded = try src.encodeCheckpoint(allocator);
+            defer freeCheckpoint(allocator, encoded);
+            const decoded = try StampTable.decodeCheckpoint(encoded);
+            try testing.expectEqual(src.occupiedCount(), decoded.occupiedCount());
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, RoundTrip.run, .{&table});
+}
